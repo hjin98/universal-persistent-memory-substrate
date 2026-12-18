@@ -7,7 +7,7 @@
 set -euo pipefail
 ulimit -Sc 0
 ulimit -Hc 0
-exec /usr/bin/python3 -I - "$0" "$@" <<'PYTHON'
+exec /usr/bin/python3 -I -S - "$0" "$@" <<'PYTHON'
 import ctypes
 import hashlib
 import json
@@ -45,7 +45,7 @@ DEFERRED = frozenset(("authorize-reregister", "terminal", "reregister"))
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 CORE_FILE = re.compile(r"/?(?:[A-Za-z0-9_.+-]|%[%cCdDeEfFgGhHiIpPstu])+(?:/(?:[A-Za-z0-9_.+-]|%[%cCdDeEfFgGhHiIpPstu])+)*")
 MODEL_SHA256 = "7b1cad4112846cdb1ab9a2c8835dec96245d00318e35df383efb344f1f2ef2f2"
-LOCK_SHA256 = "9ff25d02bb4ddfb2614c063546e517bca9c087e9454e61065cedcfa8d1107fcf"
+LOCK_SHA256 = "70d0772dedd3158d8808904411e940961f4b41d026660e6f00b4f8018e7c8edd"
 UNIT_NAME = "upms-luks.service"
 UNIT_TEMPLATE = """[Unit]
 Description=UPMS Gate B test allocations (host-managed unlock)
@@ -299,6 +299,8 @@ class Tool:
         if action in DEFERRED:
             raise ValueError("deferred: owner authorization or transition is pending")
         self.check_legacy_and_public_gate(action)
+        if action == "setup":
+            self.check_setup_gate()
         if STUB and action == "setup":
             self.store.parent.mkdir(parents=True, exist_ok=True)
         self.store_fd = trusted_dir(self.root, self.store, create_last=action == "setup")
@@ -352,6 +354,19 @@ class Tool:
                 require(b"enrollment" not in tags, "B-0d: enrolled setup or teardown")
         require(not os.path.lexists(self.keys / "owner-v7.json"), "held: revision 7 owner history")
 
+    def check_setup_gate(self):
+        try:
+            raw = locks.read_owner_file(self.acquisition, self.state_file, mode=0o600)
+        except FileNotFoundError:
+            self.state = {"requests": {}, "restores": []}
+        else:
+            self.state = json.loads(raw, object_pairs_hook=unique_object)
+            require(self.state["version"] == 8, "held: unsupported owner state")
+            require(self.state["owner_account"] == self.account, "owner account differs from setup state")
+        self.read_config()
+        self.ledger, _ = self.chains()
+        self.inner_gate("setup")
+
     def load(self, action, args):
         try:
             raw = locks.read_owner_file(self.acquisition, self.state_file, mode=0o600)
@@ -374,7 +389,7 @@ class Tool:
             self.publish_serials("initial-serials")
             self.publish("setup-state")
             return
-        self.state = json.loads(raw)
+        self.state = json.loads(raw, object_pairs_hook=unique_object)
         require(self.state["version"] == 8, "held: unsupported owner state")
         if self.account is None:
             self.account = self.state["owner_account"]
@@ -391,15 +406,21 @@ class Tool:
         self.check_public()
 
     def check_public(self):
-        serials = locks.read_owner_file(self.acquisition, self.serials)
+        try:
+            serials = locks.read_owner_file(self.acquisition, self.serials)
+        except FileNotFoundError:
+            raise ValueError("held: owner serial document missing") from None
         require(serials == self.serial_bytes() and self.state["restore_serial"] == len(self.state["restores"]),
                 "held: generation or restore history missing beneath serial")
         for name in SCRATCH:
             require([item["number"] for item in self.state["volumes"][name]]
                     == list(range(1, self.state["generation_serials"][name])),
                     "held: generation history missing beneath serial")
-        require(locks.read_owner_file(self.acquisition, self.manifest) == self.manifest_bytes(),
-                "held: manifest differs from the durable owner prefix")
+        try:
+            manifest = locks.read_owner_file(self.acquisition, self.manifest)
+        except FileNotFoundError:
+            raise ValueError("held: owner manifest missing") from None
+        require(manifest == self.manifest_bytes(), "held: manifest differs from the durable owner prefix")
 
     def save(self, label):
         self.acquisition.check()
@@ -572,11 +593,11 @@ class Tool:
                     "current_proof_required: positive key and every-copy observation unavailable")
             return self.evidence(current, attestations=(
                 model.Attestation(model.Check.DISPOSE, OWNER, proof, role, number, incident),))
-        step = model.begin(state, action, evidence(state), actor=OWNER, role=role, **scope)
+        def plan(current, measured):
+            return model.begin(current, action, measured, actor=OWNER, role=role, **scope)
+        step = plan(state, evidence(state))
         self.point("plan-" + step.operation.value)
-        after = self.validate(step, evidence=evidence)
-        require(model.begin(state, action, evidence(state), actor=OWNER, role=role, **scope) == step,
-                "held: disposition proof changed before publication")
+        after = self.validate(step, evidence=evidence, replan=plan)
         attempt, _, number, taint, request, removal, incident, proof = after.owner_dispositions[-1]
         item = model._generation(model._slot(after, role), number)
         self.state.setdefault("dispositions", []).append([
@@ -610,7 +631,7 @@ class Tool:
             if any(item["step"] in ("intent", "closed") for item in records.values()):
                 raise ValueError("held: interrupted_close_requires_owner_reconciliation")
             if (records or any(row.kind == "retirement_request" for row in self.ledger.records)
-                    or any(name.endswith(".tsv") for name in self.request_names())):
+                    or action != "teardown" and any(name.endswith(".tsv") for name in self.request_names())):
                 raise ValueError("B-0d: retirement or close-dependent successor")
         if self.state.get("teardown_pending") or os.path.lexists(self.pub / "teardown.tsv"):
             raise ValueError("B-0d: resumed teardown")
@@ -619,7 +640,7 @@ class Tool:
                     "B-0d: enrolled setup or teardown")
         if self.state.get("teardown"):
             require(action == "teardown", "B-0d: resumed teardown")
-        if action not in ("status", "restore"):
+        if action not in ("status", "restore", "teardown"):
             require(not self.state["restores"], "held: owner_restore_pending_provenance")
 
     def policy_failures(self):
@@ -646,38 +667,45 @@ class Tool:
         require(not self.state.get("policy_sample"), "held: policy incident requires exact projection")
         require(not model._pending_supervisor_incident(self.snapshot(physical=False)),
                 "held: supervisor_policy_incident_awaiting_owner_projection")
-        if self.ready.exists() and not check_only:
+        failures = None
+        if check_only:
+            failures = self.policy_failures()
+            if not failures:
+                return
+            if not self.ready.exists() and not model._policy_affected(self.snapshot(physical=False)):
+                self.refuse_policy(failures)
+        if self.ready.exists():
             state = self.snapshot()
             step = model.withdraw_policy_readiness(state, actor=OWNER)
             self.point("plan-" + step.operation.value)
             self.validate(step)
             self.withdraw("policy-withdraw")
             self.observed(step, self.snapshot())
-        require(not self.ready.exists() or check_only, "held: readiness still visible before sampling")
-        if not check_only:
-            self.state["sampling"] = True
-            self.publish("policy-sampling")
-        failures = self.policy_failures()
-        if failures and check_only and self.ready.exists():
-            self.policy(check_only=False)
-            return
-        if not check_only:
-            state = self.snapshot(physical=False)
-            if failures and model._policy_affected(state):
-                incident = uuid.uuid4().hex
-                step = model.record_policy_incident(state, incident, model._policy_affected(state), actor=OWNER)
-                self.point("plan-" + step.operation.value)
-                after = self.validate(step, physical=False)
-                self.state.pop("sampling")
-                self.state["policy_sample"] = [incident, [list(pair) for pair in after.policy_uncertain]]
-                self.state["policy_guard"] = True
-                self.publish("policy-incident")
-                self.observed(step, self.snapshot(physical=False))
-            else:
-                self.state.pop("sampling")
-                self.publish("policy-sampled")
+        require(not self.ready.exists(), "held: readiness still visible before sampling")
+        self.state["sampling"] = True
+        self.publish("policy-sampling")
+        if failures is None:
+            failures = self.policy_failures()
+        state = self.snapshot(physical=False)
+        affected = model._policy_affected(state)
+        if failures and affected:
+            step = model.record_policy_incident(state, uuid.uuid4().hex, affected, actor=OWNER)
+            self.point("plan-" + step.operation.value)
+            after = self.validate(step, physical=False)
+            self.state.pop("sampling")
+            self.state["policy_sample"] = [after.policy_incident, [list(pair) for pair in after.policy_uncertain]]
+            self.state["policy_guard"] = True
+            self.publish("policy-incident")
+            self.observed(step, self.snapshot(physical=False))
+        else:
+            self.state.pop("sampling")
+            self.publish("policy-sampled")
         if failures:
-            raise ValueError("held: host memory policy violated or unknown (" + ", ".join(failures) + ")")
+            self.refuse_policy(failures)
+
+    @staticmethod
+    def refuse_policy(failures):
+        raise ValueError("held: host memory policy violated or unknown (" + ", ".join(failures) + ")")
 
     def project_policy(self):
         require(not self.state.get("sampling"), "held: interrupted owner policy sample")
@@ -1026,8 +1054,10 @@ class Tool:
         observations = {}
         for name in NAMES:
             item = self.active(name)
-            earlier = item is not None and item["boot"] != self.boot
             physical, directory = self.mapping_observation(name, item)
+            if name == "instance" and item and item.get("reopen_boot") == self.boot:
+                require(physical == "absent", "unpublished_mapping_unverified")
+            earlier = item is not None and item["boot"] != self.boot
             if earlier and physical != "absent":
                 raise ValueError("earlier_boot_mapping_present_or_ambiguous")
             if physical in ("incomplete", "ambiguous"):
@@ -1098,10 +1128,6 @@ class Tool:
                                        directory, self.state["generation_serials"][name], opening, intent,
                                        interrupted, completions=tuple(completions), close_intents=tuple(close_intents)))
         marker = locks.observe_readiness(self.acquisition)
-        if marker.status == "unproved":
-            # An earlier-boot marker is never a model absence. Boot classifies
-            # it separately before any attempt to withdraw it.
-            raise ValueError("held: readiness unproved: " + marker.reason)
         incident, refs = self.state.get("policy_sample", ("", ()))
         line = self.state.get("enrollment")
         return model.State(
@@ -1122,18 +1148,27 @@ class Tool:
                               lifecycle_session=self.acquisition.identity, **{"attestations": (), **kwargs})
 
     def boot_evidence(self, state, filesystems):
-        require(not self.policy_failures(), "held: current clean boot policy required")
+        self.policy()
         proof = hashlib.sha256(canonical([self.boot, self.state["store_identity"], "boot"])).hexdigest()
         return self.evidence(state, attestations=(model.Attestation(model.Check.OWNER_CLOSE, OWNER, proof),),
                              filesystem_ids=filesystems, policy_sample_clean=True)
 
-    def validate(self, step, *, physical=True, evidence=None, opened=None):
+    def validate(self, step, *, physical=True, evidence=None, replan=None):
+        self.check_owner_plan(step)
         fresh = self.snapshot(physical=physical)
         ev = self.evidence(fresh) if evidence is None else evidence(fresh)
+        after = model.apply(fresh, step, actor=OWNER, evidence=ev)
+        if replan is not None:
+            # apply rechecks recorded proof identities. A fresh proof still
+            # has to authorize this same step on the fresh observation.
+            require(replan(fresh, ev) == step, "held: owner inputs changed after plan")
+        self.point("validate-" + step.operation.value)
+        return after
+
+    def check_owner_plan(self, step):
         require(step.actor is OWNER and self.acquisition.actor == "O", "held: wrong owner actor")
         require(self.plan_session == self.acquisition.identity, "held: owner acquisition changed")
-        self.point("validate-" + step.operation.value)
-        return model.apply(fresh, step, actor=OWNER, evidence=ev, opened=opened)
+        self.acquisition.check()
 
     def observed(self, step, fresh):
         self.acquisition.check()
@@ -1168,8 +1203,8 @@ class Tool:
         # successor. The earlier-boot and close gates precede this function.
         observed = self.boot_observations()
         if self.state["boot"] != self.boot:
-            if self.ready.exists():
-                self.withdraw("boot-withdraw")
+            # The installed profile uses a boot-local R/run. A surviving
+            # earlier-boot marker is unproved and policy() has already held.
             self.state.update(boot=self.boot, phase="booting")
             self.publish("boot-intent")
         instance = self.active("instance")
@@ -1182,6 +1217,9 @@ class Tool:
             if new:
                 instance.update(step="opening", boot=self.boot)
                 self.save("instance-open-intent")
+            else:
+                instance["reopen_boot"] = self.boot
+                self.save("instance-reopen-intent")
             self.make_mapping("instance", instance, format_fs=new)
         if instance["step"] != "current":
             roots = {}
@@ -1194,6 +1232,7 @@ class Tool:
             sync_dir(self.mounts / "instance")
             self.state["setup_roles"] = roots
         instance.update(step="current", boot=self.boot, metadata_csum=True)
+        instance.pop("reopen_boot", None)
         self.publish("instance-current")
 
     def open_all(self, *, setup):
@@ -1201,10 +1240,10 @@ class Tool:
         # On an existing boot this is also the first-effect gate for interrupted open.
         if self.state["installed"] or all(name in self.state["backings"] for name in NAMES):
             self.boot_observations()
-        if not setup and self.state["phase"] == "ready" and self.state["boot"] == self.boot:
+        self.policy()
+        if self.state["phase"] == "ready" and self.state["boot"] == self.boot:
             require(locks.observe_readiness(self.acquisition).status == "current", "held: readiness is unavailable")
             return
-        self.policy()
         for name in NAMES:
             if setup:
                 self.setup_backing(name)
@@ -1231,8 +1270,10 @@ class Tool:
 
     def apply_boot_step(self, step, evidence):
         op = step.operation.value
+        def plan(current, measured):
+            return model.reconcile(current, measured).step
         if op == "publish_readiness":
-            self.validate(step, evidence=evidence)
+            self.validate(step, evidence=evidence, replan=plan)
             if not self.state["installed"]:
                 self.install()
             self.state["phase"] = "ready"
@@ -1253,8 +1294,9 @@ class Tool:
         if op == "open_mapping":
             # OPEN_MAPPING consumes a post-effect directory. Re-plan the exact
             # operation against fresh measurements prior to the physical effect.
+            self.check_owner_plan(step)
             fresh = self.snapshot()
-            require(model.reconcile(fresh, evidence(fresh)).step == step, "held: stale open plan")
+            require(plan(fresh, evidence(fresh)) == step, "held: stale open plan")
             self.point("validate-open_mapping")
             self.make_mapping(name, item, format_fs=True)
             physical, directory = self.mapping_observation(name, item)
@@ -1264,7 +1306,7 @@ class Tool:
                     "opened mapping readback differs")
             self.point("observe-open_mapping")
             return
-        after = self.validate(step, evidence=evidence)
+        after = self.validate(step, evidence=evidence, replan=plan)
         slot = model._slot(after, step.role)
         if op == "reserve_generation":
             generation = slot.generations[-1]
@@ -1307,7 +1349,7 @@ class Tool:
     def first_scope(self):
         # Enrollment starts on the exact independently observed setup-only
         # roots. No residue is assigned to a past attempt by a filename.
-        require(self.setup_roots_only(), "held: first enrollment allocation scope differs")
+        self.check_setup_roots()
 
     def enroll(self, action, args):
         require(locks.read_gate_b_switch(self.acquisition), "held: Gate B enrollment switch closed")
@@ -1321,19 +1363,20 @@ class Tool:
         line = model.Enrollment(self.instance, identity_value, self.ledger_path, digest, "pending")
         def evidence(current):
             require(locks.read_gate_b_switch(self.acquisition), "held: Gate B enrollment switch closed")
-            require(not self.policy_failures(), "held: enrollment policy changed")
+            self.policy()
             self.first_scope()
             return self.evidence(current, owner_line=line, policy_sample_clean=True,
                                  attestations=(model.Attestation(model.Check.FIRST, OWNER, digest),))
-        if action == "authorize":
-            step = model.begin(state, model.Action.AUTHORIZE, evidence(state), actor=OWNER)
-        else:
-            decision = model.reconcile(state, evidence(state))
-            step = decision.step
+        def plan(current, measured):
+            if action == "authorize":
+                return model.begin(current, model.Action.AUTHORIZE, measured, actor=OWNER)
+            step = model.reconcile(current, measured).step
             require(step and step.operation is model.Operation.ACTIVATE_ENROLLMENT
-                    and state.enrollment == line, "pending_enrollment_unverified")
+                    and current.enrollment == line, "pending_enrollment_unverified")
+            return step
+        step = plan(state, evidence(state))
         self.point("plan-" + step.operation.value)
-        after = self.validate(step, evidence=evidence)
+        after = self.validate(step, evidence=evidence, replan=plan)
         self.state["identity_config"] = [self.instance, self.ledger_path]
         self.state["enrollment"] = [after.enrollment.instance, after.enrollment.identity,
                                     after.enrollment.ledger_path, after.enrollment.authorization,
@@ -1406,11 +1449,11 @@ class Tool:
             expected = "decompress" if extension == "staging" else "custody"
             require(scope == expected, "held: recovery-copy name in wrong allocation")
 
-    def setup_roots_only(self):
+    def check_setup_roots(self):
         for name, records in self.state["volumes"].items():
             # A prior generation may have held registrations we can no longer inspect.
-            if len(records) > 1 or records and records[0]["step"] == "retired":
-                return False
+            require(len(records) <= 1 and (not records or records[0]["step"] != "retired"),
+                    f"held: later or retired generation outside disposable setup: {name}")
             generation = self.active(name)
             if name not in self.state["backings"]:
                 require(not self.mapper(name).exists() and not self.mount_state(name),
@@ -1419,50 +1462,50 @@ class Tool:
             device = self.mapped(name, generation)
             mounted = device is not None and self.mount_state(name, device)
             if not mounted:
-                if generation and (generation["step"] == "current" or generation.get("mount_intent")):
-                    return False
+                require(not generation or (generation["step"] != "current" and not generation.get("mount_intent")),
+                        f"held: setup mount or mount intent unverified: {name}")
                 continue
-            if self.probe_fs(name) != generation["fs"]:
-                return False
+            require(self.probe_fs(name) == generation["fs"], f"held: setup filesystem differs: {name}")
             root = os.open(self.mounts / name, DIR_FLAGS)
             try:
                 info = os.fstat(root)
-                if not STUB and f"{os.major(info.st_dev)}:{os.minor(info.st_dev)}" != device:
-                    return False
+                require(STUB or f"{os.major(info.st_dev)}:{os.minor(info.st_dev)}" == device,
+                        f"held: setup mount device differs: {name}")
                 expected = {"lost+found"}
                 if name == "instance" and generation["step"] == "current":
                     expected.update(model.PERSISTENT_ROLES)
                 names = os.listdir(root)
                 self.check_copy_names(name, names)
-                if set(names) != expected:
-                    return False
+                require(set(names) == expected, f"held: unaccounted setup root content: {name}")
                 for role in expected - {"lost+found"}:
                     fd = os.open(role, DIR_FLAGS, dir_fd=root)
                     try:
                         names = os.listdir(fd)
                         self.check_copy_names(role, names)
-                        if names or os.fstat(fd).st_ino != self.state.get("setup_roles", {}).get(role):
-                            return False
+                        require(not names and os.fstat(fd).st_ino == self.state.get("setup_roles", {}).get(role),
+                                f"held: unaccounted setup role content or identity: {role}")
                     finally:
                         os.close(fd)
                 entry = os.stat("lost+found", dir_fd=root, follow_symlinks=False)
-                if not stat.S_ISDIR(entry.st_mode) or entry.st_uid != os.geteuid() or entry.st_mode & 0o077:
-                    return False
+                require(stat.S_ISDIR(entry.st_mode) and entry.st_uid == os.geteuid() and not entry.st_mode & 0o077,
+                        f"held: untrusted lost+found: {name}")
                 lost = os.open("lost+found", DIR_FLAGS, dir_fd=root)
                 try:
-                    if identity(os.fstat(lost)) != identity(entry) or os.listdir(lost):
-                        return False
+                    require(identity(os.fstat(lost)) == identity(entry) and not os.listdir(lost),
+                            f"held: unaccounted lost+found content or identity: {name}")
                 finally:
                     os.close(lost)
             finally:
                 os.close(root)
-        return True
 
     def teardown(self):
-        require(not self.state.get("policy_sample") and not self.state.get("sampling")
-                and not self.state["restores"] and not self.state.get("policy_receipts")
-                and not self.policy_log.records and self.state["boot"] == self.boot,
-                "held: teardown requires an unheld same-boot disposable setup")
+        require(not self.state["restores"], "held: teardown has owner restore history")
+        require(self.state["boot"] == self.boot, "held: teardown requires the setup boot")
+        require(not self.state.get("policy_sample") and not self.state.get("sampling"),
+                "held: teardown has an outstanding policy hold")
+        require(not self.state.get("policy_receipts"), "held: teardown has policy receipt history")
+        require(not self.policy_log.records, "held: teardown has policy witness history")
+        require(not self.request_names(), "B-0d: teardown has outstanding request files")
         unit = os.path.lexists(self.unit)
         if unit:
             require(read_regular(self.unit, os.geteuid(), 0o644) == boot_unit(self.account[0]),
@@ -1471,9 +1514,9 @@ class Tool:
             require(hashlib.sha256(read_regular(self.installed, os.geteuid(), 0o755)).hexdigest()
                     == self.state["install_sha256"], "held: installed binary differs from owner state")
         if not self.state.get("teardown"):
-            require(not self.request_names()
-                    and not any(item["tainted"] for records in self.state["volumes"].values() for item in records)
-                    and self.setup_roots_only(), "held: setup-only mount or generation scope unverified")
+            require(not any(item["tainted"] for records in self.state["volumes"].values() for item in records),
+                    "held: teardown has a tainted generation")
+            self.check_setup_roots()
             self.point("validate-never-enrolled-teardown")
             self.withdraw("teardown-withdraw")
             self.state.update(teardown=True, teardown_boot=self.boot, teardown_unit=unit or self.state["installed"])
@@ -1553,10 +1596,12 @@ def main():
     os.umask(0o022)
     if STUB:
         require(os.geteuid() != 0 and len(ARGS) >= 3, "stub requires an unprivileged test user and fixture")
-        root = Path(ARGS[1]).resolve(strict=True)
-        require(root.parent == Path("/tmp") and root.name.startswith("upms-luks-test-")
+        root = Path(ARGS[1])
+        fixture_parent = Path(os.environ.get("TMPDIR") or "/tmp").resolve(strict=True)
+        require(root == root.resolve(strict=True) and root.parent == fixture_parent
+                and root.name.startswith("upms-luks-test-") and root.is_dir()
                 and root.stat().st_uid == os.getuid() and stat.S_IMODE(root.stat().st_mode) == 0o700,
-                "stub root must be a private test directory in /tmp")
+                "stub root must be a private test directory in TMPDIR")
         action, *args = ARGS[2:]
     else:
         require(os.geteuid() == 0, "owner tool requires root")

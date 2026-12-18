@@ -779,7 +779,11 @@ def lifecycle_readiness(paths: HostPaths = HostPaths()):
     """Hold the owner's shared lifecycle lock across readiness and caller use."""
     with lifecycle_acquisition(paths) as acquisition:
         observation = observe_readiness(acquisition)
-        _require(observation.status == "current", observation.reason or "ready: unreadable owner file (absent)")
+        try:
+            projection = observation.projection
+        except gateb_lock.LockUnavailable:
+            raise HostUnknown(observation.reason) from None
+        _require(projection is not None, "ready: unreadable owner file (absent)")
         yield observation.observations
 
 

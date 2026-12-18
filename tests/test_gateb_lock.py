@@ -4,9 +4,12 @@ import fcntl
 import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 from upms import gateb_lock as lock
+from upms.daemon import runtime_lock
+from upms.errors import UpmsError
 
 
 class LockHelper(unittest.TestCase):
@@ -52,13 +55,14 @@ class LockHelper(unittest.TestCase):
         directory.mkdir()
         fd = os.open(directory, os.O_DIRECTORY)
         self.addCleanup(os.close, fd)
-        def verify(acquisition, role, pin):
-            return role == "live" and os.path.samestat(os.stat(directory), os.fstat(pin))
-        with self.owner() as acquired, lock.descriptor_session(acquired, {"live": fd}, verify) as session:
+        pins = {"live": (directory, fd)}
+        def topology(acquisition, role, pin):
+            return True  # Even a permissive topology callback cannot waive path identity.
+        with self.owner() as acquired, lock.descriptor_session(acquired, pins, topology) as session:
             prior = session.revalidate(acquired)
             self.assertGreater(prior, 0)
         with self.observer() as acquired:
-            with lock.descriptor_session(acquired, {"live": fd}, verify) as session:
+            with lock.descriptor_session(acquired, pins, topology) as session:
                 first = session.revalidate(acquired)
                 self.assertNotEqual(first, prior)
                 with self.observer() as acquired_again:
@@ -115,3 +119,29 @@ class LockHelper(unittest.TestCase):
                 with self.assertRaises(BlockingIOError):
                     fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.assertEqual(lease.target, endpoint.with_suffix(".lease"))
+
+    def test_daemon_maps_untrusted_endpoint_to_forbidden(self):
+        endpoint = self.root / "endpoint"
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        endpoint.symlink_to(elsewhere, target_is_directory=True)
+        cfg = SimpleNamespace(socket=str(endpoint / "socket"))
+        def assert_forbidden():
+            with self.assertRaises(UpmsError) as caught, runtime_lock(cfg):
+                self.fail("untrusted endpoint acquired")
+            self.assertEqual(caught.exception.code, "forbidden")
+            self.assertEqual(caught.exception.fields["reason"], "runtime_directory")
+        assert_forbidden()
+        self.assertFalse((elsewhere / "socket.lease").exists())
+        endpoint.unlink()
+        endpoint.mkdir(mode=0o700)
+        lockfile = endpoint / "socket.lease"
+        lockfile.touch(mode=0o644)
+        assert_forbidden()
+        lockfile.chmod(0o600)
+        alias = lockfile.with_name("alias")
+        os.link(lockfile, alias)
+        assert_forbidden()
+        alias.unlink()
+        with runtime_lock(cfg) as fd:
+            self.assertFalse(os.get_inheritable(fd))

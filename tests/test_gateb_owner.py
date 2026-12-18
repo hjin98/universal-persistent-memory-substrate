@@ -1,6 +1,7 @@
 """B-0b witnesses through the isolated owner entry and command shims."""
 
 import hashlib
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -8,8 +9,11 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import unittest
+from dataclasses import replace
+from unittest.mock import patch
 
 from upms import gateb_host as host
 from upms import gateb_protocol as model
@@ -135,6 +139,10 @@ elif program == "mount":
                  "maj:min": Path(source).read_text()})
     mounts.write_text(json.dumps(rows))
     (Path(target) / "lost+found").mkdir(mode=0o700)
+    trigger = root / "swap-on-verify-mount"
+    if Path(target).name == "verify" and trigger.exists():
+        (root / "proc/swaps").write_bytes(trigger.read_bytes())
+        trigger.unlink()
     if Path(target).name == "instance":
         offline = Path(target).with_suffix(".offline")
         if offline.exists():
@@ -205,13 +213,15 @@ NAMES = ("instance", "verify", "decompress", "diag")
 COMMANDS = ("cryptsetup", "findmnt", "fallocate", "blkid", "mkfs.ext4", "e2fsck",
             "dumpe2fs", "mount", "umount", "systemctl")
 KILLED = -signal.SIGKILL
+FIXTURE_PARENT = Path(os.environ.get("TMPDIR") or "/tmp").resolve()
 
 
 @unittest.skipIf(os.geteuid() == 0, "owner fixture must run unprivileged")
 class Owner(unittest.TestCase):
     def setUp(self):
         self.addCleanup(os.umask, os.umask(0o022))
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="upms-luks-test-", dir="/tmp")))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(
+            prefix="upms-luks-test-", dir=FIXTURE_PARENT)))
         self.source = self.root / "upms-luks.sh"
         shutil.copyfile(R / "ops-draft/upms-luks.sh", self.source)
         self.source.chmod(0o700)
@@ -243,6 +253,10 @@ class Owner(unittest.TestCase):
         self.state = self.root / "etc/upms-luks/owner-v8.json"
         self.trace = self.root / "trace"
         self.commands = self.root / "commands"
+        self.store = self.root / "var/lib/upms-luks"
+        self.key = self.state.with_name("instance.key")
+        self.unit = self.root / "etc/systemd/system/upms-luks.service"
+        self.installed = self.root / "usr/local/sbin/upms-luks"
 
     def invoke(self, *args, status=0, reason="", cut=None, installed=False, sync_fault=None):
         if cut:
@@ -253,22 +267,25 @@ class Owner(unittest.TestCase):
             digest = hashlib.sha256(self.source.read_bytes()).hexdigest()
             args = (*args, "--expect-sha256", digest)
         if installed:
-            unit = self.root / "etc/systemd/system/upms-luks.service"
-            path, *entry = shlex.split(next(row.removeprefix("ExecStart=") for row in unit.read_text().splitlines()
-                                           if row.startswith("ExecStart=")))
             self.assertEqual(args, ("open",))
-            source, args = self.root / path.lstrip("/"), entry
+            command = self.boot_entry()
         else:
             source = self.source
             if args[0] in {"setup", "open", "teardown", "authorize"}:
                 args = (*args, "--owner-user", self.owner)
-        result = subprocess.run(["/bin/bash", source, "--stub", self.root, *args],
-                                capture_output=True, text=True, timeout=45)
+            command = ["/bin/bash", source, "--stub", self.root, *args]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=45)
         self.assertEqual(result.returncode, status, (args, cut, result.stdout, result.stderr))
         self.assertIn(reason, result.stderr)
         if cut or sync_fault:
             self.assertFalse((self.root / ("kill" if cut else "sync-fault")).exists())
         return result
+
+    def boot_entry(self):
+        path, *entry = shlex.split(next(row.removeprefix("ExecStart=")
+                                       for row in self.unit.read_text().splitlines()
+                                       if row.startswith("ExecStart=")))
+        return ["/bin/bash", self.root / path.lstrip("/"), "--stub", self.root, *entry]
 
     def read(self):
         return host.parse_manifest(self.manifest.read_bytes())
@@ -334,6 +351,31 @@ class Owner(unittest.TestCase):
         self.assertFalse(any(row.startswith(("cryptsetup close", "umount "))
                              for row in self.commands.read_text().splitlines()))
 
+    def assert_teardown_held(self, reason):
+        before = self.snapshot_files()
+        backings = {path: path.stat().st_ino for path in self.store.glob("*.img")}
+        self.assertTrue(backings)
+        self.invoke("teardown", status=1, reason=reason)
+        self.assertEqual(self.snapshot_files(), before)
+        self.assertEqual({path: path.stat().st_ino for path in self.store.glob("*.img")}, backings)
+        self.assert_no_close()
+
+    def assert_torn_or_complete(self, command, reason=None, *, installed=False):
+        if reason:
+            self.invoke(command, installed=installed, status=1, reason=reason)
+            self.assertFalse(self.ready.exists())
+        else:
+            self.invoke(command, installed=installed)
+            self.assertEqual(self.invoke("status").stdout.strip(), "current")
+
+    def assert_owner_steps(self, *operations):
+        events = self.trace_rows()
+        for operation in operations:
+            plan, apply, observe = (events.index(f"{phase}-{operation}")
+                                    for phase in ("plan", "validate", "observe"))
+            self.assertLess(plan, apply, operation)
+            self.assertLess(apply, observe, operation)
+
     def test_W01_G02_refuse_missing_or_mismatched_pinned_artifacts(self):
         for name in ("gateb_protocol.py", "gateb_lock.py"):
             with self.subTest(name=name):
@@ -346,16 +388,23 @@ class Owner(unittest.TestCase):
                 path.write_bytes(original)
                 self.assertFalse(self.commands.exists())
                 self.assertFalse(self.state.exists())
+        self.invoke("setup")
+        before = self.snapshot_files(), self.commands.read_bytes()
+        for path in self.code.glob("*.py"):
+            with self.subTest(installed=path.name):
+                original = path.read_bytes()
+                path.unlink()
+                self.invoke("open", installed=True, status=1, reason=path.name)
+                path.write_bytes(original + b"\n")
+                self.invoke("open", installed=True, status=1, reason="SHA-256 mismatch")
+                path.write_bytes(original)
+                self.assertEqual((self.snapshot_files(), self.commands.read_bytes()), before)
 
     def test_W04i_W04j_W32b_setup_plan_validate_observe_and_ready_last(self):
         self.invoke("setup")
+        self.assert_owner_steps("reserve_generation", "record_open_intent", "open_mapping",
+                                "publish_generation", "publish_readiness")
         events = self.trace_rows()
-        for operation in ("reserve_generation", "record_open_intent", "open_mapping", "publish_generation",
-                          "publish_readiness"):
-            plan, validate, observe = (events.index(f"{phase}-{operation}")
-                                       for phase in ("plan", "validate", "observe"))
-            self.assertLess(plan, validate)
-            self.assertLess(validate, observe)
         self.assertLess(events.index("boot-settled-manifest-after-parent-sync"), events.index("ready-after-rename"))
         self.assertEqual(events[-1], "observe-publish_readiness")
         self.assertEqual(self.invoke("status").stdout.strip(), "current")
@@ -367,6 +416,7 @@ class Owner(unittest.TestCase):
 
     def test_G02_W12_E35_refused_and_deferred_rows_leave_owner_prefix(self):
         self.invoke("setup")
+        put(self.public / "gate-b-enable", "enabled\n")
         before = self.snapshot_files()
         catalog = (
             ("rekey", "request"), ("retire",), ("close",), ("destroy",),
@@ -401,6 +451,7 @@ class Owner(unittest.TestCase):
 
     def test_G03a_G03b_G03c_G03f_W31b_W32a_installed_boot_holds_before_prefix(self):
         self.invoke("setup")
+        put(self.public / "gate-b-enable", "enabled\n")
         saved = self.manifest.read_text()
         gen = self.read().current[1]
         row = f"request\tenrollment\t1\tverify\t1\t{gen.filesystem_uuid}\t{'a'*64}\t{BOOT}\n"
@@ -427,6 +478,7 @@ class Owner(unittest.TestCase):
         backing = self.root / "var/lib/upms-luks/instance.img"
         before = (backing.stat().st_ino, hashlib.sha256(backing.read_bytes()).hexdigest())
         self.invoke("restore", "instance")
+        self.assert_owner_steps("record_owner_restore")
         self.assertFalse(self.ready.exists())
         self.assertEqual(self.read().restores, (host.RestoreEvent(1, "instance", BOOT),))
         self.assertEqual((backing.stat().st_ino, hashlib.sha256(backing.read_bytes()).hexdigest()), before)
@@ -454,18 +506,14 @@ class Owner(unittest.TestCase):
     def test_W40a_G04_exact_never_enrolled_teardown(self):
         self.invoke("setup")
         self.invoke("teardown")
-        self.assertFalse(self.state.exists())
-        self.assertFalse(self.manifest.exists())
-        self.assertFalse(self.ready.exists())
-        self.assertFalse(any((self.root / "var/lib/upms-luks").iterdir()))
+        for path in (self.state, self.manifest, self.serials, self.ready, self.key, self.unit, self.installed):
+            self.assertFalse(path.exists(), path.name)
+        self.assertFalse(any(self.store.iterdir()))
 
     def test_W40b_unobservable_mount_intent_refuses(self):
         self.invoke("setup")
         self.unmount_observation("verify")
-        before = self.snapshot_files()
-        self.invoke("teardown", status=1, reason="setup-only mount or generation scope unverified")
-        self.assertEqual(self.snapshot_files(), before)
-        self.assert_no_close()
+        self.assert_teardown_held("setup mount or mount intent unverified: verify")
 
     def test_W40c_supplied_later_generation_refuses_below_teardown(self):
         self.invoke("setup")
@@ -484,9 +532,188 @@ class Owner(unittest.TestCase):
             f"opening\tverify\t2\t{successor['fs']}\t{BOOT}\tno\tno\n"
             if line.startswith("opening\tverify\t") else line for line in lines))
         self.serials.write_text(self.serials.read_text().replace("verify\t2", "verify\t3"))
-        before = self.snapshot_files()
-        self.invoke("teardown", status=1, reason="setup-only mount or generation scope unverified")
-        self.assertEqual(self.snapshot_files(), before)
+        self.assert_teardown_held("later or retired generation outside disposable setup: verify")
+
+    def test_W40a_teardown_refuses_restore_request_taint_and_later_boot(self):
+        self.invoke("setup")
+        request = put(self.root / "requests/request.tsv", "outstanding request\n")
+        self.assert_teardown_held("teardown has outstanding request files")
+        self.assertTrue(request.is_file())
+        request.unlink()
+        original = self.snapshot_files()
+        state = json.loads(original[self.state])
+        state["volumes"]["verify"][0]["tainted"] = True
+        self.state.write_text(json.dumps(state, sort_keys=True, separators=(",", ":")) + "\n")
+        self.manifest.write_text("".join(
+            row.removesuffix("\tno\tyes\n") + "\tyes\tyes\n" if row.startswith("cur\tverify\t") else row
+            for row in original[self.manifest].decode().splitlines(keepends=True)))
+        self.assert_teardown_held("teardown has a tainted generation")
+        for path, raw in original.items():
+            path.write_bytes(raw)
+        self.boot.write_text(fs_uuid(80) + "\n")
+        self.assert_teardown_held("teardown requires the setup boot")
+        self.boot.write_text(BOOT + "\n")
+        self.invoke("restore", "instance")
+        self.assert_teardown_held("teardown has owner restore history")
+
+    def test_W40a_teardown_refuses_each_unaccounted_root_and_artifact(self):
+        self.invoke("setup")
+        for relative, reason in (
+                ("instance/.registration-nonce", "unaccounted setup root content: instance"),
+                ("verify/payload", "unaccounted setup root content: verify"),
+                ("instance/live/file", "unaccounted setup role content or identity: live"),
+                ("instance/lost+found/file", "unaccounted lost+found content or identity: instance")):
+            with self.subTest(relative=relative):
+                residue = put(self.root / "mnt/upms" / relative, "fixture residue")
+                self.assert_teardown_held(reason)
+                self.assertEqual(residue.read_text(), "fixture residue")
+                residue.unlink()
+        for path, reason in ((self.unit, "boot unit differs"), (self.installed, "installed binary differs")):
+            with self.subTest(artifact=path.name):
+                original = path.read_bytes()
+                path.write_bytes(original + b"\n")
+                self.assert_teardown_held(reason)
+                path.write_bytes(original)
+
+    def test_W40a_teardown_refuses_policy_witness_or_receipt(self):
+        self.ledger()
+        self.invoke("setup")
+        affected = (("scratch:verify", 1),)
+        row = model._record("policy_taint_observed", 0, ("incident-a", affected, "a"*64, "supervisor"), model.ZERO)
+        self.ledger(policy=(row,))
+        self.assert_teardown_held("teardown has policy witness history")
+        state = json.loads(self.state.read_bytes())
+        state["policy_receipts"] = [[row.digest, "incident-a", "supervisor"]]
+        self.state.write_text(json.dumps(state, sort_keys=True, separators=(",", ":")) + "\n")
+        self.manifest.write_text(self.manifest.read_text() + f"policy_receipt\t{row.digest}\tincident-a\tsupervisor\n")
+        self.assert_teardown_held("teardown has policy receipt history")
+
+    def test_W40a_never_enrolled_teardown_resumes_only_in_setup_boot(self):
+        self.invoke("setup")
+        self.invoke("teardown", status=KILLED, cut="teardown-remove-verify")
+        self.assertFalse((self.store / "verify.img").exists())
+        self.assertTrue((self.store / "decompress.img").is_file())
+        self.assertFalse(self.ready.exists())
+        original = self.snapshot_files(), self.commands.read_bytes()
+        self.boot.write_text(fs_uuid(80) + "\n")
+        self.invoke("teardown", status=1, reason="held: later-boot teardown")
+        self.assertEqual((self.snapshot_files(), self.commands.read_bytes()), original)
+        self.boot.write_text(BOOT + "\n")
+        self.invoke("teardown")
+        self.assertFalse(any(self.store.iterdir()))
+        for path in (self.state, self.manifest, self.serials, self.key, self.unit, self.installed):
+            self.assertFalse(path.exists(), path.name)
+
+    def test_E35_setup_gate_refuses_before_work_roots(self):
+        for residue, reason in (
+                ("etc/upms-luks.d/teardown.tsv", "B-0d: resumed teardown"),
+                ("requests/r1.tsv", "B-0d: retirement or close-dependent successor"),
+                ("ledger retirement request", "B-0d: retirement or close-dependent successor"),
+                ("private pending teardown", "B-0d: resumed teardown"),
+                ("private enrollment", "B-0d: enrolled setup or teardown")):
+            with self.subTest(residue=residue):
+                self.setUp()
+                if residue == "ledger retirement request":
+                    self.ledger((model._record("retirement_request", 1, (), model.ZERO),))
+                elif residue.startswith("private "):
+                    state = {"version": 8, "requests": {}, "restores": [],
+                             "owner_account": [self.owner, os.getuid(), os.getgid(), str(self.root)]}
+                    if residue == "private enrollment":
+                        self.ledger()
+                        state["enrollment"] = ["instance-a", "enrollment-a", "/external/ledger.json", "a"*64, "pending"]
+                    else:
+                        state["teardown_pending"] = True
+                    put(self.state, json.dumps(state)).chmod(0o600)
+                else:
+                    put(self.root / residue, "fixture residue\n")
+                put(self.public / "gate-b-enable", "enabled\n")
+                before = self.snapshot_files(), set(self.root.rglob("*"))
+                self.invoke("setup", status=1, reason=reason)
+                after = set(self.root.rglob("*")) - {self.root / "run", self.ready.parent,
+                                                      self.ready.with_name("lifecycle.lock")}
+                self.assertEqual((self.snapshot_files(), after), before)
+
+    def test_E35_setup_refuses_earlier_key_backing_or_serial_custody(self):
+        for attribute in ("key", "store", "serials"):
+            with self.subTest(custody=attribute):
+                self.setUp()
+                path = getattr(self, attribute)
+                if attribute == "store":
+                    path.mkdir(parents=True, mode=0o700)
+                    path /= "instance.img"
+                put(path, "fixture custody")
+                if attribute == "key":
+                    path.parent.chmod(0o700)
+                before = path.stat().st_ino
+                self.invoke("setup", status=1, reason="earlier backing, key or serial custody")
+                self.assertEqual((path.stat().st_ino, path.read_text()), (before, "fixture custody"))
+                self.assertFalse(self.state.exists())
+                self.assertFalse(self.commands.exists())
+
+    def test_E35_setup_refuses_unadmitted_backing_before_allocation_intent(self):
+        self.invoke("setup", status=KILLED, cut="setup-state-manifest")
+        path = put(self.store / "instance.img", "unadmitted fixture bytes")
+        path.chmod(0o600)
+        before = path.stat().st_ino
+        self.invoke("setup", status=1, reason="unadmitted backing already exists: instance")
+        self.assertEqual((path.stat().st_ino, path.read_text()), (before, "unadmitted fixture bytes"))
+        self.assertFalse(self.commands.exists())
+
+    def test_E35_setup_refuses_invalid_existing_key_custody(self):
+        self.invoke("setup", status=KILLED, cut="instance-key")
+        inode = self.key.stat().st_ino
+        self.key.chmod(0o600)
+        self.invoke("setup", status=1, reason="existing instance key custody differs")
+        self.key.write_bytes(b"short fixture key")
+        self.key.chmod(0o400)
+        self.invoke("setup", status=1, reason="existing instance key custody differs")
+        self.assertEqual(self.key.stat().st_ino, inode)
+        self.assertNotIn("cryptsetup luksFormat", self.commands.read_text().splitlines())
+
+    def test_E35_setup_refuses_wrong_source_digest_and_untrusted_directory(self):
+        self.invoke("setup", "--expect-sha256", "a"*64, status=1, reason="source SHA-256 mismatch")
+        directory = self.root / "source"
+        directory.mkdir(mode=0o775)
+        directory.chmod(0o775)
+        self.source = self.source.rename(directory / self.source.name)
+        self.invoke("setup", status=1, reason="untrusted directory in owner path")
+        self.assertFalse(self.state.exists())
+        self.assertFalse(self.store.exists())
+
+    def test_E35_setup_refuses_replaced_store(self):
+        self.invoke("setup", status=KILLED, cut="setup-state-manifest")
+        self.store.rename(self.store.with_suffix(".moved"))
+        self.store.mkdir(mode=0o700)
+        self.invoke("setup", status=1, reason="backing store identity differs")
+        self.assertFalse(any(self.store.iterdir()))
+
+    def test_E35_setup_refuses_replaced_backing_inode(self):
+        self.invoke("setup", status=KILLED, cut="backing-instance")
+        backing = self.store / "instance.img"
+        backing.rename(backing.with_suffix(".moved"))
+        put(backing, "different object").chmod(0o600)
+        before = backing.stat().st_ino, self.commands.read_bytes()
+        self.invoke("setup", status=1, reason="backing identity differs: instance")
+        self.assertEqual((backing.stat().st_ino, self.commands.read_bytes()), before)
+        self.assertEqual(backing.read_text(), "different object")
+
+    def test_E35_setup_install_uses_the_verified_buffer(self):
+        expected = self.source.read_bytes()
+        put(self.root / "replace-source-on-fallocate", "replace\n")
+        self.invoke("setup")
+        self.assertNotEqual(self.source.read_bytes(), expected)
+        self.assertEqual(self.installed.read_bytes(), expected)
+        self.assertEqual(self.invoke("status").stdout.strip(), "current")
+
+    def test_E35_setup_requires_feature_and_exact_measurement_uuid(self):
+        for fixture, reason in (("no-metadata-csum", "ext4 metadata_csum is absent: instance"),
+                                ("wrong-feature-uuid", "ext4 feature measurement UUID differs: instance")):
+            with self.subTest(fixture=fixture):
+                self.setUp()
+                put(self.root / fixture, "fault\n")
+                self.invoke("setup", status=1, reason=reason)
+                self.assertFalse(self.ready.exists())
+                self.assertNotIn("mount -o", self.commands.read_text().splitlines())
 
     def test_W04f_W10a_first_enrollment_and_activation_classifier(self):
         self.ledger()
@@ -598,6 +825,8 @@ class Owner(unittest.TestCase):
         witness = model._record("policy_taint_observed", 0, ("incident-a", affected, "a"*64, "supervisor"), model.ZERO)
         self.ledger(policy=(witness,))
         self.invoke("project-policy")
+        self.assert_owner_steps("project_supervisor_policy_incident", "persist_generation_taint",
+                                "clear_policy_guard", "finish_policy_invalidation")
         state = self.read()
         self.assertEqual(state.policy_receipts, ((witness.digest, "incident-a", "supervisor"),))
         self.assertIsNone(state.incident)
@@ -614,6 +843,7 @@ class Owner(unittest.TestCase):
         self.invoke("setup")
         self.pattern.write_text("|unexpected-handler\n")
         self.invoke("policy-check", status=1, reason="core pattern")
+        self.assert_owner_steps("withdraw_policy_readiness", "record_policy_incident")
         self.assertFalse(self.ready.exists())
         initial = self.read()
         self.assertTrue(initial.policy_guard[0])
@@ -668,9 +898,18 @@ class Owner(unittest.TestCase):
                         self.invoke("restore", "instance", status=1, reason="fixture sync fault", sync_fault=cut)
                     else:
                         self.invoke("restore", "instance", status=KILLED, cut=cut)
-                    if cut != "restore-withdraw-before-unlink":
-                        self.assertFalse(self.ready.exists())
-                        self.invoke("open", installed=True, status=1)
+                    committed = cut.endswith(("after-rename", "after-parent-sync"))
+                    if cut == "restore-withdraw-before-unlink":
+                        reason = None
+                    elif cut.startswith("restore-withdraw") or cut.startswith("restore-serial") and not committed:
+                        reason = "readiness is unavailable"
+                    elif cut.startswith("restore-serial") or cut.startswith("restore-event-state") and not committed:
+                        reason = "history missing beneath serial"
+                    elif cut.startswith("restore-event-state") or not committed:
+                        reason = "manifest differs from the durable owner prefix"
+                    else:
+                        reason = "owner_restore_pending_provenance"
+                    self.assert_torn_or_complete("open", reason, installed=True)
         self.assert_no_close()
 
     def test_W04f_W02_owner_enrollment_cuts_and_independent_readback(self):
@@ -723,8 +962,20 @@ class Owner(unittest.TestCase):
                         self.invoke("policy-check", status=1, reason="fixture sync fault", sync_fault=label)
                     else:
                         self.invoke("policy-check", status=KILLED, cut=label)
-                    if not label.endswith("before-unlink"):
-                        self.assertFalse(self.ready.exists())
+                    self.pattern.write_text("core.%p\n")
+                    committed = label.endswith(("after-rename", "after-parent-sync"))
+                    if label.endswith("before-unlink"):
+                        reason = None
+                    elif label.startswith("policy-withdraw") or label.startswith("policy-sampling-state") and not committed:
+                        reason = "readiness is unavailable"
+                    elif label.startswith("policy-sampling") or label.startswith("policy-incident-state") and not committed:
+                        reason = "interrupted owner policy sample"
+                    elif label.startswith("policy-incident-state") or not committed:
+                        reason = "manifest differs from the durable owner prefix"
+                    else:
+                        reason = "policy incident requires exact projection"
+                    self.assert_torn_or_complete("open", reason, installed=True)
+                    self.pattern.write_text("|handler\n")
                     self.assert_no_close()
 
     def test_W04i_boot_serial_reservation_intent_and_current_publication_cuts(self):
@@ -732,18 +983,52 @@ class Owner(unittest.TestCase):
                       *(f"{op}-verify-{store}"
                         for op in ("reserve_generation", "record_open_intent", "publish_generation")
                         for store in ("state", "manifest")))
-        for publisher in publishers:
-            for cut in ("before-file-sync", "after-file-sync", "after-rename", "after-parent-sync"):
-                for fail_sync in (False, True) if cut in ("before-file-sync", "after-rename") else (False,):
-                    with self.subTest(publisher=publisher, cut=cut, sync_error=fail_sync):
-                        self.setUp()
-                        label = publisher + "-" + cut
-                        if fail_sync:
-                            self.invoke("setup", status=1, reason="fixture sync fault", sync_fault=label)
-                        else:
-                            self.invoke("setup", status=KILLED, cut=label)
-                        self.assertFalse(self.ready.exists())
-                        self.assert_no_close()
+        for entry in ("setup", "open"):
+            for publisher in publishers:
+                for cut in ("before-file-sync", "after-file-sync", "after-rename", "after-parent-sync"):
+                    for fault in (False, True) if cut in ("before-file-sync", "after-rename") else (False,):
+                        with self.subTest(entry=entry, publisher=publisher, cut=cut, sync_error=fault):
+                            self.check_boot_publication_cut(entry, publisher, cut, fault)
+
+    def check_boot_publication_cut(self, entry, publisher, cut, fault):
+        self.setUp()
+        installed = entry == "open"
+        if installed:
+            self.invoke("setup")
+            self.reboot()
+        label = publisher + "-" + cut
+        if fault:
+            self.invoke(entry, installed=installed, status=1, reason="fixture sync fault", sync_fault=label)
+        else:
+            self.invoke(entry, installed=installed, status=KILLED, cut=label)
+        self.assertFalse(self.ready.exists())
+        renamed = cut in ("after-rename", "after-parent-sync")
+        if publisher == "serial-verify" and renamed or publisher == "reserve_generation-verify-state" and not renamed:
+            reason = "history missing beneath serial"
+        elif publisher.endswith("-state") and renamed or publisher.endswith("-manifest") and not renamed:
+            reason = "manifest differs from the durable owner prefix"
+        else:
+            reason = None
+        recorded = json.loads(self.state.read_text())["volumes"]["verify"]
+        observed = [row for row in recorded if row["boot"] == self.boot.read_text().strip()]
+        self.assert_torn_or_complete(entry, reason, installed=installed)
+        if reason is None:
+            manifest = self.read()
+            abandoned = publisher == "record_open_intent-verify-manifest" and renamed
+            verify = next(row for row in manifest.current if row.name == "verify")
+            number = verify.protection.generation
+            self.assertEqual(number, 1 + installed + abandoned)
+            if abandoned:
+                self.assert_owner_steps("retire_interrupted_open")
+                old = next(row for row in manifest.retired if row.generation == number - 1
+                           and row.name == "verify")
+                self.assertEqual((old.reason, old.filesystem_uuid), ("abandoned-open", observed[-1]["fs"]))
+            elif observed:
+                self.assertEqual(verify.filesystem_uuid, observed[-1]["fs"])
+            self.assertIn(f"generation_serial\tverify\t{number + 1}\n", self.serials.read_text())
+            if installed:
+                self.assert_owner_steps("record_restart_retirement")
+        self.assert_no_close()
 
     def test_W04f_active_manifest_and_private_state_publication_cuts(self):
         self.ledger()
@@ -767,6 +1052,11 @@ class Owner(unittest.TestCase):
                         self.assertEqual(self.ready.read_bytes(), original[self.ready])
                         if store == "manifest" and cut.endswith(("rename", "parent-sync")):
                             self.assertEqual(self.read().enrollment[-1], "active")
+                            self.assertEqual(self.invoke("status").stdout.strip(), "current")
+                        elif (store == "state") == cut.endswith(("rename", "parent-sync")):
+                            self.invoke("status", status=1, reason="manifest differs")
+                        else:
+                            self.assertEqual(self.read().enrollment[-1], "pending")
                             self.assertEqual(self.invoke("status").stdout.strip(), "current")
 
     def test_W04h_policy_guard_receipt_taint_and_clear_publication_cuts(self):
@@ -796,7 +1086,23 @@ class Owner(unittest.TestCase):
                         self.invoke("project-policy", status=1, reason="fixture sync fault", sync_fault=label)
                     else:
                         self.invoke("project-policy", status=KILLED, cut=label)
-                    if not label.endswith("before-unlink"):
+                    renamed = label.endswith(("after-rename", "after-parent-sync"))
+                    if "-state-" in label and renamed or "-manifest-" in label and not renamed:
+                        self.assert_torn_or_complete("open", "manifest differs from the durable owner prefix",
+                                                     installed=True)
+                    else:
+                        pending = label.startswith("policy-project-withdraw") or (
+                            label.startswith("policy-project-state") and not renamed)
+                        finished = label.startswith("finish_policy_invalidation-manifest") and renamed
+                        reason = ("supervisor_policy_incident_awaiting_owner_projection" if pending else
+                                  "readiness is unavailable" if finished else "policy incident requires exact projection")
+                        self.invoke("open", installed=True, status=1, reason=reason)
+                        if not finished:
+                            self.invoke("project-policy")
+                        manifest = self.read()
+                        self.assertEqual(manifest.policy_receipts, ((witness.digest, "incident-a", "supervisor"),))
+                        self.assertEqual(manifest.policy_guard, (False, "-"))
+                        self.assertTrue(all(row.tainted for row in manifest.current if row.name != "instance"))
                         self.assertFalse(self.ready.exists())
                     self.assert_no_close()
 
@@ -806,6 +1112,114 @@ class Owner(unittest.TestCase):
         self.invoke("setup", status=1, reason="history missing beneath serial")
         self.assertEqual(self.commands.read_text().splitlines().count("cryptsetup open"), 1)
         self.assert_no_close()
+
+    def test_W03b_owner_status_refuses_interior_generation_and_serial_loss(self):
+        self.invoke("setup")
+        self.reboot()
+        self.invoke("open", installed=True)
+        original = self.manifest.read_text()
+        without_retired = "".join(row for row in original.splitlines(keepends=True)
+                                  if not row.startswith("ret\tverify\t1\t"))
+        self.assertNotEqual(original, without_retired)
+        self.manifest.write_text(without_retired)
+        self.invoke("status", status=1, reason="manifest differs from the durable owner prefix")
+        self.manifest.write_text(original)
+        self.serials.unlink()
+        self.invoke("status", status=1, reason="owner serial document missing")
+
+    def test_W04i_setup_checkpoint_resume_preserves_key_header_and_backings(self):
+        cuts = (
+            ("setup-state-state-after-parent-sync", "owner manifest missing"),
+            ("instance-key-before-publish", None), ("instance-key-synced-unnamed", None),
+            ("instance-key-linked", None), ("instance-key", None), ("instance-header", None),
+            *((f"backing-created-{name}", f"unadmitted backing after allocation intent: {name}") for name in NAMES),
+            *((f"backing-{name}", None) for name in NAMES),
+            *((f"{stage}-{name}", "unpublished_mapping_unverified")
+              for name in NAMES for stage in ("mapped", "formatted")),
+            *((f"mounted-{name}", None) for name in NAMES),
+            ("install-script", None), ("install-unit", None), ("enable-unit", None),
+        )
+        for cut, reason in cuts:
+            with self.subTest(cut=cut):
+                self.setUp()
+                self.invoke("setup", status=KILLED, cut=cut)
+                key = (self.key.stat().st_ino, self.key.read_bytes()) if self.key.exists() else None
+                backings = {p: p.stat().st_ino for p in self.store.glob("*.img")}
+                self.assert_torn_or_complete("setup", reason)
+                if key:
+                    self.assertEqual((self.key.stat().st_ino, self.key.read_bytes()), key)
+                self.assertEqual({p: p.stat().st_ino for p in backings}, backings)
+                if self.commands.exists():
+                    self.assertLessEqual(self.commands.read_text().splitlines().count("cryptsetup luksFormat"), 1)
+                    self.assert_no_close()
+
+    def test_W04i_installed_boot_reopen_cuts_keep_the_instance_key(self):
+        for cut, reason in (("instance-reopen-intent", None), ("mapped-instance", "unpublished_mapping_unverified"),
+                            ("mounted-instance", "unpublished_mapping_unverified"),
+                            ("mapped-verify", "unpublished_mapping_unverified"), ("mounted-verify", None)):
+            with self.subTest(cut=cut):
+                self.setUp()
+                self.invoke("setup")
+                instance = self.read().current[0]
+                key = self.key.stat().st_ino, self.key.read_bytes()
+                self.reboot()
+                self.invoke("open", installed=True, status=KILLED, cut=cut)
+                self.assert_torn_or_complete("open", reason, installed=True)
+                if reason is None:
+                    reopened = self.read().current[0]
+                    self.assertEqual((reopened.protection, reopened.filesystem_uuid),
+                                     (instance.protection, instance.filesystem_uuid))
+                self.assertEqual((self.key.stat().st_ino, self.key.read_bytes()), key)
+                self.assertEqual(self.commands.read_text().splitlines().count("cryptsetup luksFormat"), 1)
+                self.assert_no_close()
+
+    def test_W23a_W04h_violations_without_readiness_record_exact_live_set(self):
+        clean_swap = "Filename Type Size Used Priority\n"
+        failed_swap = clean_swap + "/fixture-only/private.swap file 1024 0 -2\n"
+        for timing in ("during-open", "after-interruption"):
+            with self.subTest(timing=timing):
+                self.setUp()
+                self.invoke("setup")
+                self.reboot()
+                if timing == "during-open":
+                    put(self.root / "swap-on-verify-mount", failed_swap)
+                else:
+                    self.invoke("open", installed=True, status=KILLED, cut="observe-open_mapping")
+                    put(self.root / "proc/swaps", failed_swap)
+                result = self.invoke("open", installed=True, status=1, reason="active swap")
+                self.assertNotIn("private.swap", result.stderr)
+                observed = self.read()
+                self.assertEqual(observed.incident.affected, (("verify", 2),))
+                self.assertEqual(observed.policy_guard, (True, observed.incident.identity))
+                self.assertFalse(self.ready.exists())
+                put(self.root / "proc/swaps", clean_swap)
+                self.invoke("open", installed=True, status=1, reason="policy incident requires exact projection")
+                self.assertFalse(self.ready.exists())
+                self.assert_no_close()
+
+    def test_W23a_installed_boot_entry_policy_refuses_without_leaking_swap_path(self):
+        self.invoke("setup")
+        self.reboot()
+        put(self.root / "proc/swaps", "Filename Type Size Used Priority\n/fixture-only/private.swap file 1 0 -2\n")
+        before = self.commands.read_text().splitlines().count("cryptsetup open")
+        result = self.invoke("open", installed=True, status=1, reason="active swap")
+        self.assertNotIn("private.swap", result.stderr)
+        self.assertEqual(self.commands.read_text().splitlines().count("cryptsetup open"), before)
+        self.assertFalse(self.ready.exists())
+
+    def test_W02_owner_cli_waits_for_shared_lifecycle_lock(self):
+        self.invoke("setup")
+        with self.ready.with_name("lifecycle.lock").open("rb") as held:
+            fcntl.flock(held, fcntl.LOCK_SH)
+            with subprocess.Popen(self.boot_entry(), stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                try:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        proc.communicate(timeout=0.25)
+                finally:
+                    fcntl.flock(held, fcntl.LOCK_UN)
+                _, stderr = proc.communicate(timeout=45)
+            self.assertEqual(proc.returncode, 0, stderr)
+
 
     def test_W04j_ready_file_and_parent_sync_kill_cuts(self):
         for cut in ("before-file-sync", "after-file-sync", "after-parent-sync"):
@@ -817,6 +1231,7 @@ class Owner(unittest.TestCase):
                 else:
                     self.assertFalse(self.ready.exists())
                     self.invoke("open", installed=True, status=1, reason="readiness is unavailable")
+                    self.invoke("setup", status=1, reason="readiness is unavailable")
                 self.assert_no_close()
 
     def test_W04j_ready_rename_crash_visibility_and_observed_sync_failure(self):
@@ -841,6 +1256,138 @@ class Owner(unittest.TestCase):
         self.assertEqual(switch.read_bytes(), b"disabled\n")
         self.assertIn("plan-authorize_first_enrollment", self.trace_rows())
         self.assertEqual((self.manifest.read_bytes(), self.ready.read_bytes(), self.state.read_bytes()), before)
+
+    def fixture_tool(self):
+        # Execute the script's exact Python body and pin loader against the
+        # same fixture data as the CLI. Fault injection starts at validation.
+        self.assertEqual(self.root.parent, FIXTURE_PARENT)
+        raw = self.source.read_text().split("<<'PYTHON'\n", 1)[1].rsplit("\nPYTHON", 1)[0]
+        namespace = {"__name__": "owner_fixture"}
+        with patch.object(sys, "argv", ["fixture", str(self.source), "--stub", str(self.root), "status"]):
+            exec(compile(raw, str(self.source), "exec"), namespace)
+        protocol = namespace["pinned_module"](self.root, "gateb_protocol", namespace["MODEL_SHA256"])
+        lock = namespace["pinned_module"](self.root, "gateb_lock", namespace["LOCK_SHA256"])
+        namespace.update(model=protocol, locks=lock, OWNER=protocol.Actor.OWNER_TOOL)
+        return namespace["Tool"](self.root, None), protocol, lock
+
+    def test_W02_owner_revalidates_actor_state_lock_and_first_proof(self):
+        self.ledger()
+        self.invoke("setup")
+        put(self.public / "gate-b-enable", "enabled\n")
+        before = self.manifest.read_bytes(), self.ready.read_bytes(), self.state.read_bytes()
+        for change, reason in (("actor", "wrong owner actor"), ("state", "owner state changed after observation"),
+                               ("lock", "owner acquisition changed"),
+                               ("digest", "positive_owner_authorization_required"),
+                               ("missing", "current_proof_required")):
+            with self.subTest(change=change):
+                tool, protocol, lock = self.fixture_tool()
+                validate = tool.validate
+                def invalidate(step, **kwargs):
+                    self.assertEqual(self.trace_rows()[-1], "plan-authorize_first_enrollment")
+                    if change == "actor":
+                        return validate(replace(step, actor=protocol.Actor.SUPERVISOR), **kwargs)
+                    if change == "state":
+                        self.state.write_bytes(before[2] + b" ")
+                        try:
+                            return validate(step, **kwargs)
+                        finally:
+                            self.state.write_bytes(before[2])
+                    if change == "lock":
+                        previous = tool.acquisition
+                        fcntl.flock(previous._legacy_child_fd(), fcntl.LOCK_UN)
+                        with lock.acquire(self.root, actor="O", mode="exclusive", fixture=True,
+                                          verifier=tool.verify_readiness) as fresh:
+                            tool.acquisition = fresh
+                            try:
+                                return validate(step, **kwargs)
+                            finally:
+                                tool.acquisition = previous
+                    evidence = kwargs.pop("evidence")
+                    def withdrawn(state):
+                        ev = evidence(state)
+                        proofs = (replace(ev.attestations[0], digest="f"*64),) if change == "digest" else ()
+                        return replace(ev, attestations=proofs)
+                    return validate(step, evidence=withdrawn, **kwargs)
+                tool.validate = invalidate
+                with self.assertRaisesRegex(ValueError, reason):
+                    tool.locked("authorize", ["enrollment-a"])
+                self.assertEqual((self.manifest.read_bytes(), self.ready.read_bytes(), self.state.read_bytes()), before)
+        self.invoke("authorize", "enrollment-a")
+        self.assertEqual(self.read().enrollment[-1], "pending")
+        self.assert_owner_steps("authorize_first_enrollment")
+        line = self.read().enrollment
+        enrollment = model._record("enrolled", 0, tuple(line[:4]), model.ZERO)
+        self.ledger((enrollment,))
+        tool, _, _ = self.fixture_tool()
+        point = tool.point
+        def change_ledger_tail(label):
+            point(label)
+            if label == "plan-activate_enrollment":
+                added = model._record("attempt_probe", 1, (), enrollment.digest)
+                self.ledger((enrollment, added))
+        tool.point = change_ledger_tail
+        with self.assertRaisesRegex(ValueError, "stale_step"):
+            tool.locked("activate", [])
+        self.assertEqual(self.read().enrollment, line)
+        self.ledger((enrollment,))
+        self.invoke("activate")
+        self.assertEqual(self.read().enrollment[-1], "active")
+        self.assert_owner_steps("activate_enrollment")
+
+    def test_W02_after_plan_policy_change_records_safety_and_blocks_enrollment(self):
+        self.ledger()
+        self.invoke("setup")
+        put(self.public / "gate-b-enable", "enabled\n")
+        tool, _, _ = self.fixture_tool()
+        point = tool.point
+        def after_plan(label):
+            point(label)
+            if label == "plan-authorize_first_enrollment":
+                self.pattern.write_text("|fixture-handler\n")
+        tool.point = after_plan
+        with self.assertRaisesRegex(ValueError, "core pattern"):
+            tool.locked("authorize", ["enrollment-a"])
+        observed = self.read()
+        self.assertIsNone(observed.enrollment)
+        self.assertFalse(self.ready.exists())
+        self.assertEqual(observed.incident.affected, tuple((name, 1) for name in NAMES[1:]))
+        self.assertNotIn("observe-authorize_first_enrollment", self.trace_rows())
+
+    def test_W02_policy_receipt_loss_after_taint_plan_prevents_publication(self):
+        self.ledger()
+        self.invoke("setup")
+        affected = tuple(("scratch:" + name, 1) for name in NAMES[1:])
+        witness = model._record("policy_taint_observed", 0, ("incident-a", affected, "a"*64, "supervisor"), model.ZERO)
+        self.ledger(policy=(witness,))
+        self.invoke("project-policy", status=KILLED, cut="policy-project-manifest-after-parent-sync")
+        before = self.manifest.read_bytes(), self.state.read_bytes()
+        for loss, reason in (("receipt", "owner state changed after observation"),
+                             ("witness", "projected_policy_witness_missing")):
+            with self.subTest(loss=loss):
+                tool, _, _ = self.fixture_tool()
+                point = tool.point
+                def after_plan(label):
+                    point(label)
+                    if label != "plan-persist_generation_taint":
+                        return
+                    if loss == "receipt":
+                        state = json.loads(before[1])
+                        state.pop("policy_receipts")
+                        self.state.write_text(json.dumps(state, sort_keys=True, separators=(",", ":")) + "\n")
+                        self.manifest.write_bytes(b"".join(
+                            row for row in before[0].splitlines(keepends=True) if not row.startswith(b"policy_receipt\t")))
+                    else:
+                        self.ledger()
+                tool.point = after_plan
+                with self.assertRaisesRegex(ValueError, reason):
+                    tool.locked("project-policy", [])
+                self.assertEqual(self.trace_rows()[-1], "plan-persist_generation_taint")
+                self.assertFalse(any(row.tainted for row in self.read().current))
+                self.manifest.write_bytes(before[0])
+                self.state.write_bytes(before[1])
+                self.ledger(policy=(witness,))
+        self.invoke("project-policy")
+        self.assertFalse(self.read().policy_guard[0])
 
     def test_W04h_W24a_supervisor_policy_crash_keeps_readiness_withdrawn(self):
         self.ledger()
@@ -930,6 +1477,26 @@ class Owner(unittest.TestCase):
         retired = next(row for row in self.read().retired if row.name == "verify")
         self.assertTrue(retired.tainted)
         self.invoke("disposition", "verify", "1", status=1, reason="positive key and every-copy")
+        before = self.snapshot_files()
+        for field, value, reason in (("role", "scratch:diag", "current_proof_required"),
+                                     ("generation", 2, "current_proof_required"),
+                                     ("incident", "other-incident", "current_proof_required"),
+                                     ("digest", "f"*64, "owner inputs changed after plan")):
+            with self.subTest(withdrawn=field):
+                tool, _, _ = self.fixture_tool()
+                tool.disposition_proof = lambda *args: "b"*64
+                validate = tool.validate
+                def altered_scope(step, *, evidence, **kwargs):
+                    self.assertEqual(self.trace_rows()[-1], "plan-owner_resolves_unbound_scratch")
+                    def replaced_scope(state):
+                        ev = evidence(state)
+                        return replace(ev, attestations=(replace(ev.attestations[0], **{field: value}),))
+                    return validate(step, evidence=replaced_scope, **kwargs)
+                tool.validate = altered_scope
+                with self.assertRaisesRegex(ValueError, reason):
+                    tool.locked("disposition", ["verify", "1"])
+                self.assertEqual((self.manifest.read_bytes(), self.state.read_bytes(), self.ready.read_bytes()),
+                                 (before[self.manifest], before[self.state], marker))
         # Load the exact owner implementation in an isolated fixture interpreter.
         # Only the unavailable copy/key attestation is supplied by this harness.
         harness = r"""
@@ -938,7 +1505,8 @@ from pathlib import Path
 import resource
 import sys
 root = Path(sys.argv[1])
-assert os.geteuid() != 0 and root.parent == Path("/tmp") and root.name.startswith("upms-luks-test-")
+assert os.geteuid() != 0 and root.parent == Path(os.environ.get("TMPDIR") or "/tmp").resolve()
+assert root.name.startswith("upms-luks-test-")
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 source = root / "upms-luks.sh"
 sys.argv = ["fixture", str(source), "--stub", str(root), "disposition"]
@@ -953,7 +1521,7 @@ tool = ns["Tool"](root, None)
 tool.disposition_proof = lambda state, role, number, incident: "b"*64
 tool.locked("disposition", ["verify", "1"])
 """
-        command = ["/usr/bin/python3", "-I", "-c", harness, self.root]
+        command = ["/usr/bin/python3", "-I", "-S", "-c", harness, self.root]
         before = self.snapshot_files()
         for store in ("state", "manifest"):
             for cut in ("before-file-sync", "after-file-sync", "after-rename", "after-parent-sync"):
@@ -963,7 +1531,20 @@ tool.locked("disposition", ["verify", "1"])
                     put(self.root / "kill", f"owner_resolves_unbound_scratch-{store}-{cut} 1\n")
                     result = subprocess.run(command, capture_output=True, text=True, timeout=45)
                     self.assertEqual(result.returncode, KILLED, result.stderr)
+                    self.assertFalse((self.root / "kill").exists())
                     self.assertEqual(self.ready.read_bytes(), marker)
+                    renamed = cut in ("after-rename", "after-parent-sync")
+                    if (store == "state") == renamed:
+                        self.assertFalse(self.read().dispositions)
+                        self.invoke("status", status=1, reason="manifest differs")
+                    elif store == "state":
+                        self.assertFalse(self.read().dispositions)
+                        self.assertEqual(self.invoke("status").stdout.strip(), "current")
+                    else:
+                        self.assertEqual(self.read().dispositions, (("-", "0", "verify", "1", retired.filesystem_uuid,
+                                                                   "yes", "-", "mapping-unavailable", "incident-a",
+                                                                   "b"*64),))
+                        self.assertEqual(self.invoke("status").stdout.strip(), "current")
         for path, data in before.items():
             path.write_bytes(data)
         result = subprocess.run(command, capture_output=True, text=True, timeout=45)
@@ -973,6 +1554,7 @@ tool.locked("disposition", ["verify", "1"])
                                       "-", "mapping-unavailable", "incident-a", "b"*64))
         self.assertEqual(self.ready.read_bytes(), marker)
         self.invoke("status")
+        self.assert_owner_steps("owner_resolves_unbound_scratch")
         self.assert_no_close()
 
 

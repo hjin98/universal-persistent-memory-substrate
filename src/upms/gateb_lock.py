@@ -195,9 +195,15 @@ def read_gate_b_switch(acquisition):
 @dataclass(frozen=True)
 class Readiness:
     status: str
-    projection: tuple | None = None
+    _projection: tuple | None = None
     observations: tuple = ()
     reason: str = ""
+
+    @property
+    def projection(self):
+        if self.status == "unproved":
+            raise LockUnavailable("held: readiness unproved: " + self.reason)
+        return self._projection
 
 
 def readiness_bytes(boot, generations):
@@ -262,9 +268,15 @@ class _DescriptorSession:
                     or (acquisition.root, acquisition.target) != self._scope):
                 raise LockUnavailable("descriptor session scope changed")
             acquisition.check()
-            for role, fd in self._pins.items():
-                os.fstat(fd)
-                if not self._verify(acquisition, role, fd):
+            for role, (path, fd) in self._pins.items():
+                with ExitStack() as observed:
+                    visible = os.open(acquisition.root, _DIRECTORY)
+                    observed.callback(os.close, visible)
+                    for part in path.parts:
+                        visible = os.open(part, _DIRECTORY, dir_fd=visible)
+                        observed.callback(os.close, visible)
+                    same = os.path.samestat(os.fstat(visible), os.fstat(fd))
+                if not same or not self._verify(acquisition, role, fd):
                     raise LockUnavailable("directory path no longer resolves to its pin")
             acquisition.check()
         except BaseException:
@@ -275,13 +287,20 @@ class _DescriptorSession:
 
 @contextmanager
 def descriptor_session(acquisition, pins, verify):
-    """Hold duplicates of verified pins; recheck them on every reacquisition."""
+    """Hold role -> (absolute configured path, fd) pins across reacquisition.
+
+    The helper checks path identity. Verify supplies the remaining §B2.2
+    topology checks on each pinned descriptor under the acquisition.
+    """
     with ExitStack() as held:
         duplicates = {}
-        for role, fd in pins.items():
+        for role, (path, fd) in pins.items():
+            path = Path(path).relative_to(acquisition.root)
+            if not path.parts or ".." in path.parts:
+                raise LockUnavailable("unsafe descriptor pin locator")
             duplicate = os.dup(fd)
             held.callback(os.close, duplicate)
-            duplicates[role] = duplicate
+            duplicates[role] = path, duplicate
         if not duplicates:
             raise LockUnavailable("descriptor session requires pins")
         session = _DescriptorSession(acquisition, duplicates, verify)

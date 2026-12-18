@@ -587,7 +587,10 @@ class HostTree(unittest.TestCase):
             absent = gate.observe_readiness(lock)
             self.assertEqual((absent.status, absent.projection), ("absent", None))
             self.marker_path.symlink_to(self.lock_path)
-            self.assertEqual(gate.observe_readiness(lock).status, "unproved")
+            unproved = gate.observe_readiness(lock)
+            self.assertEqual(unproved.status, "unproved")
+            with self.assertRaisesRegex(gate.gateb_lock.LockUnavailable, "readiness unproved"):
+                _ = unproved.projection
             self.marker_path.unlink()
             self.republish_revision8()
             put(self.marker_path, self.marker_text.replace("verify 2 ", "verify 1 "))
@@ -595,6 +598,18 @@ class HostTree(unittest.TestCase):
             self.republish_revision8()
             self.manifest_path.with_name("serials.tsv").unlink()
             self.assertEqual(gate.observe_readiness(lock).status, "unproved")
+
+    def test_W03b_revision8_missing_interior_generation_beneath_surviving_serial(self):
+        self.set_revision8()
+        self.assertEqual(len(gate.check_readiness(self.paths)), 4)
+        previous = self.manifest_text
+        self.manifest_text = "".join(row for row in previous.splitlines(keepends=True)
+                                     if not row.startswith("ret\tverify\t1\t"))
+        self.assertNotEqual(self.manifest_text, previous)
+        self.republish_revision8()
+        self.assertTrue(self.manifest_path.with_name("serials.tsv").is_file())
+        with self.assertRaisesRegex(gate.HostUnknown, "manifest: generation history has a gap"):
+            gate.check_readiness(self.paths)
 
     def test_W04h_RB02_revision8_policy_hold_and_bound_retirement(self):
         self.set_revision8()
