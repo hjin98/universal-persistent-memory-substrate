@@ -688,6 +688,16 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Gate_B_B0c_Claude_Review_Part_A_Challenges_2026-12-18.md` | Review part (Claude agent) | SC-1–SC-9 verified against model, host, owner tool and 0.42. |
 | `UPMS_Gate_B_B0c_Claude_Review_Part_B_Witness_Allocation_2026-12-18.md` | Review part (Claude agent) | D4, D5 and exit trace: 3 Major, 9 Minor. |
 | `UPMS_Gate_B_B0c_Claude_Review_Part_C_Contracts_Interfaces_2026-12-18.md` | Review part (Claude agent) | D1, D2, D3, D6, R13, producer contracts: 6 Major, 9 Minor. |
+| `UPMS_Gate_B_B0c_D1_Operation_Contracts_r2_2026-12-18.md` | B-0c revision 2 (GPT-6.2 Sol) | D1 revision 2. |
+| `UPMS_Gate_B_B0c_D2_Owner_Producers_r2_2026-12-18.md` | B-0c revision 2 (GPT-6.2 Sol) | D2 revision 2. |
+| `UPMS_Gate_B_B0c_D3_Entry_Matrix_r2_2026-12-18.md` | B-0c revision 2 (GPT-6.2 Sol) | D3 revision 2: launch entries classified; resumed rows added. |
+| `UPMS_Gate_B_B0c_D4_Witness_Table_r2_2026-12-18.md` | B-0c revision 2 (GPT-6.2 Sol) | D4 revision 2: 227 rows. |
+| `UPMS_Gate_B_B0c_D5_Reachability_r2_2026-12-18.md` | B-0c revision 2 (GPT-6.2 Sol) | D5 revision 2. |
+| `UPMS_Gate_B_B0c_D6_Lock_Descriptor_Lifetimes_r2_2026-12-18.md` | B-0c revision 2 (GPT-6.2 Sol) | D6 revision 2. |
+| `UPMS_Gate_B_B0c_R13_Interfaces_r2_2026-12-18.md` | B-0c revision 2 (GPT-6.2 Sol) | R13 revision 2: readiness marker, outer switch, copy names, object witness. Three clarifications due in revision 3. |
+| `UPMS_Gate_B_B0c_Producer_Contracts_r2_2026-12-18.md` | B-0c revision 2 (GPT-6.2 Sol) | Producer contracts revision 2: scoped pre-START first-write absence. |
+| `UPMS_Gate_B_B0c_Exit_Trace_r2_2026-12-18.md` | B-0c revision 2 (GPT-6.2 Sol) | Exit trace revision 2: SC-5 to owner before L6b; other SCs dispositioned. |
+| `UPMS_Gate_B_B0c_R2_Claude_Delta_Check_2026-12-18.md` | Review record (Claude agent, cross-family delta check) | **PASS with repairs**: all 18 items applied; N1 (outer switch reaches beyond R12), N2 (readiness mapping), N3 (descriptor-session uniqueness) due as sentence-level fixes. |
 | `UPMS_Gate_B_B0_D1_Operation_Contracts_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | Per-operation contracts: ordering class, authority, producers, refusals, observations. Reviewed (Claude agent): fit with repairs. |
 | `UPMS_Gate_B_B0_D2_Owner_Producers_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | Owner tool chain and owner-record producers; gaps J1–J4. Reviewed (Claude agent): fit with repairs. |
 | `UPMS_Gate_B_B0_D3_Entry_Matrix_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | 35 entries and branches: class, first refusal, actors. Reviewed (Claude agent): fit with repairs. |
