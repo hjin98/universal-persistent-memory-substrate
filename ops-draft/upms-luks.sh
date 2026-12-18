@@ -50,6 +50,10 @@ ROLL_FORWARD = frozenset((
         "record_restart_retirement", "retire_interrupted_open")),
 ))
 PREFIX_HOLD = "held: manifest differs from the durable owner prefix"
+JOURNAL_HOLD = "held: owner publication journal differs from the durable owner prefix"
+SERIAL_HOLD = "held: generation or restore history missing beneath serial"
+SERIAL_PUBLICATIONS = {"restore-event": "restore-serial",
+                       **{f"reserve_generation-{name}": f"serial-{name}" for name in SCRATCH}}
 GATED = frozenset(("rekey", "retire", "close", "destroy", "withdraw-retirement-readiness",
                    "close-requested-mapping", "record-request-completion", "retirement-completion",
                    "remove-acknowledged-request", "publish-retirement-request", "adopt",
@@ -416,7 +420,7 @@ class Tool:
             if journal is not None:
                 require(journal["operation"] == "setup-state"
                         and journal["before_manifest"] is None and journal["before_state"] is None
-                        and serial == self.serial_bytes(), PREFIX_HOLD)
+                        and serial == self.serial_bytes(), JOURNAL_HOLD)
                 if private_residue:
                     remove_owner_file(self.state_file)
                 self.clear_publication()
@@ -443,22 +447,26 @@ class Tool:
         self.check_store()
         if self.state.get("teardown") and action == "teardown":
             require(self.state["teardown_boot"] == self.boot, "held: later-boot teardown")
-            require(journal is None, PREFIX_HOLD)
+            require(journal is None, JOURNAL_HOLD)
             return
         if journal is not None:
             self.recover_publication(raw, journal)
         self.check_public()
 
-    def check_serials(self):
+    def read_serials(self):
         try:
-            serials = locks.read_owner_file(self.acquisition, self.serials)
+            return locks.read_owner_file(self.acquisition, self.serials)
         except FileNotFoundError:
             raise ValueError("held: owner serial document missing") from None
-        require(serials == self.serial_bytes() and self.state["restore_serial"] == len(self.state["restores"]),
-                "held: generation or restore history missing beneath serial")
+
+    def check_serials(self, *, state=None, serials=None):
+        state = self.state if state is None else state
+        serials = self.read_serials() if serials is None else serials
+        require(serials == self.serial_bytes(state) and state["restore_serial"] == len(state["restores"]),
+                SERIAL_HOLD)
         for name in SCRATCH:
-            require([item["number"] for item in self.state["volumes"][name]]
-                    == list(range(1, self.state["generation_serials"][name])),
+            require([item["number"] for item in state["volumes"][name]]
+                    == list(range(1, state["generation_serials"][name])),
                     "held: generation history missing beneath serial")
 
     def check_public(self):
@@ -486,8 +494,8 @@ class Tool:
             journal = json.loads(raw, object_pairs_hook=unique_object)
             operation = journal["operation"]
             require(set(journal) == {"format", "operation", "before_manifest", "before_state",
-                                     "after_manifest", "after_state", "rollback_state"}
-                    and type(journal["format"]) is int and journal["format"] == 1
+                                     "after_manifest", "after_state", "rollback_state", "successor_state"}
+                    and type(journal["format"]) is int and journal["format"] == 2
                     and raw == canonical(journal) + b"\n"
                     and operation in ROLL_FORWARD | ROLL_BACK, "journal format")
             for name in ("before_manifest", "before_state", "after_manifest", "after_state"):
@@ -502,6 +510,12 @@ class Tool:
                         "journal predecessor bytes")
             else:
                 require(rollback is None, "journal unexpected rollback")
+            successor = journal["successor_state"]
+            if operation in SERIAL_PUBLICATIONS:
+                require(isinstance(successor, str) and digest(successor.encode("ascii")) == journal["after_state"],
+                        "journal successor bytes")
+            else:
+                require(successor is None, "journal unexpected successor")
         except (ValueError, KeyError, TypeError):
             raise ValueError("held: invalid owner publication journal") from None
         return journal
@@ -515,8 +529,39 @@ class Tool:
         self.point("publication-after-parent-sync")
         locks.check_owner_publication(self.acquisition, self.pub)
 
+    def check_publication_successor(self, state, journal):
+        operation = journal["operation"]
+        classification = "rollback" if operation in ROLL_BACK else "forward"
+        require(state.get("publication_operation") == [operation, classification], JOURNAL_HOLD)
+        projection = self.manifest_bytes(state)
+        require(digest(projection) == journal["after_manifest"], JOURNAL_HOLD)
+        return projection
+
+    def recover_serial_publication(self, journal, serials):
+        successor = journal["successor_state"].encode("ascii")
+        state = json.loads(successor, object_pairs_hook=unique_object)
+        projection = self.check_publication_successor(state, journal)
+        previous_serials = self.serial_bytes()
+        self.check_serials(serials=previous_serials)
+        next_serials = self.serial_bytes(state)
+        # Only the named serial can advance, exactly once. The journal's
+        # private successor is usable only beside that independently read prefix.
+        expected = dict(self.state, generation_serials=self.state["generation_serials"].copy())
+        operation = journal["operation"]
+        if operation == "restore-event":
+            expected["restore_serial"] += 1
+        else:
+            expected["generation_serials"][operation.removeprefix("reserve_generation-")] += 1
+        require(next_serials == self.serial_bytes(expected), JOURNAL_HOLD)
+        self.check_serials(state=state, serials=next_serials)
+        require(serials in (previous_serials, next_serials), SERIAL_HOLD)
+        if serials == next_serials:
+            sync_dir(self.pub)
+            self.replace_file(self.state_file, successor, "publication-forward-state", mode=0o600)
+            self.state = state
+            self.replace_file(self.manifest, projection, "publication-forward-manifest")
+
     def recover_publication(self, raw, journal):
-        self.check_serials()
         manifest = self.public_before
         current = digest(manifest)
         before, after = journal["before_manifest"], journal["after_manifest"]
@@ -524,15 +569,21 @@ class Tool:
         rollback = journal["rollback_state"]
         if digest(raw) == journal["before_state"]:
             # Unapplied publication, or retry after the rollback rename.
-            require(current == before and manifest == projection, PREFIX_HOLD)
+            require(current == before and manifest == projection, JOURNAL_HOLD)
+            if journal["successor_state"] is not None:
+                self.recover_serial_publication(journal, self.read_serials())
+            else:
+                self.check_serials()
         else:
-            require(digest(raw) == journal["after_state"] and digest(projection) == after
-                    and current in (before, after), PREFIX_HOLD)
+            require(digest(raw) == journal["after_state"]
+                    and current in (before, after), JOURNAL_HOLD)
+            projection = self.check_publication_successor(self.state, journal)
+            self.check_serials()
             if rollback is not None and (current != after or before == after):
                 predecessor = rollback.encode("ascii")
                 self.state = json.loads(predecessor, object_pairs_hook=unique_object)
                 self.check_serials()
-                require(digest(self.manifest_bytes()) == before, PREFIX_HOLD)
+                require(digest(self.manifest_bytes()) == before, JOURNAL_HOLD)
                 self.replace_file(self.state_file, predecessor, "publication-rollback-state", mode=0o600)
             elif manifest != projection:
                 # The state rename may have been visible before its parent sync.
@@ -569,12 +620,18 @@ class Tool:
             require(manifest == self.manifest_bytes(previous), PREFIX_HOLD)
         # Distinguish repeated attempts even when their public projection is identical.
         self.state["publication_id"] = uuid.uuid4().hex
+        classification = "rollback" if label in ROLL_BACK else "forward"
+        self.state["publication_operation"] = [label, classification]
         projection = self.manifest_bytes()
-        journal = {"format": 1, "operation": label,
+        successor = canonical(self.state) + b"\n"
+        journal = {"format": 2, "operation": label,
                    "before_manifest": digest(manifest), "after_manifest": digest(projection),
-                   "before_state": digest(predecessor), "after_state": digest(canonical(self.state) + b"\n"),
-                   "rollback_state": predecessor.decode("ascii") if label in ROLL_BACK else None}
+                   "before_state": digest(predecessor), "after_state": digest(successor),
+                   "rollback_state": predecessor.decode("ascii") if label in ROLL_BACK else None,
+                   "successor_state": successor.decode("ascii") if label in SERIAL_PUBLICATIONS else None}
         self.replace_file(self.journal, canonical(journal) + b"\n", label + "-journal", mode=0o600)
+        if label in SERIAL_PUBLICATIONS:
+            self.publish_serials(SERIAL_PUBLICATIONS[label])
         self.save(label)
         self.replace_file(self.manifest, projection, label + "-manifest")
         self.clear_publication()
@@ -590,11 +647,12 @@ class Tool:
                 "held: readiness withdrawal unverified")
         self.point(label)
 
-    def serial_bytes(self):
+    def serial_bytes(self, state=None):
+        state = self.state if state is None else state
         return encode_rows([("format", 8),
                             *(("generation_serial", name, number) for name, number in
-                              ((name, self.state["generation_serials"][name]) for name in SCRATCH)),
-                            ("restore_serial", self.state["restore_serial"])])
+                              ((name, state["generation_serials"][name]) for name in SCRATCH)),
+                            ("restore_serial", state["restore_serial"])])
 
     def publish_serials(self, label):
         self.replace_file(self.serials, self.serial_bytes(), label)
@@ -1468,7 +1526,6 @@ class Tool:
         if op == "reserve_generation":
             generation = slot.generations[-1]
             self.state["generation_serials"][name] = slot.generation_serial
-            self.publish_serials("serial-" + name)
             self.state["volumes"][name].append({"number": generation.number, "fs": generation.filesystem,
                                                 "luks": "-", "step": "reserved", "at": utc(),
                                                 "boot": self.boot, "tainted": False})
@@ -1591,7 +1648,6 @@ class Tool:
         self.validate(step)
         self.withdraw("restore-withdraw")
         self.state["restore_serial"] = serial
-        self.publish_serials("restore-serial")
         self.state["restores"].append([serial, name, self.boot])
         self.publish("restore-event")
         self.observed(step, self.snapshot())

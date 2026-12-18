@@ -357,6 +357,8 @@ class Owner(unittest.TestCase):
         self.journal.unlink(missing_ok=True)
         for path, data in saved.items():
             path.write_bytes(data)
+        if self.journal in saved:
+            self.journal.chmod(0o600)
 
     def assert_no_close(self):
         self.assertFalse(any(row.startswith(("cryptsetup close", "umount "))
@@ -914,17 +916,18 @@ class Owner(unittest.TestCase):
                         self.invoke("restore", "instance", status=1, reason="fixture sync fault", sync_fault=cut)
                     else:
                         self.invoke("restore", "instance", status=KILLED, cut=cut)
-                    committed = cut.endswith(("after-rename", "after-parent-sync"))
+                    committed = cut.endswith(RENAMED)
                     if cut == "restore-withdraw-before-unlink":
                         reason = None
-                    elif cut.startswith("restore-withdraw") or cut.startswith("restore-serial") and not committed:
+                    elif (cut.startswith(("restore-withdraw", "restore-event-journal"))
+                          or cut.startswith("restore-serial") and not committed):
                         reason = "readiness is unavailable"
-                    elif cut.startswith(("restore-serial", "restore-event-journal")) or (
-                            cut.startswith("restore-event-state") and not committed):
-                        reason = "history missing beneath serial"
                     else:
                         reason = "owner_restore_pending_provenance"
                     self.assert_torn_or_complete("open", reason, installed=True)
+                    self.assertFalse(self.journal.exists())
+                    events = self.read().restores
+                    self.assertEqual(len(events), int(reason == "owner_restore_pending_provenance"))
         self.assert_no_close()
 
     def test_W04f_W02_owner_enrollment_cuts_and_independent_readback(self):
@@ -1020,32 +1023,30 @@ class Owner(unittest.TestCase):
             self.invoke(entry, installed=installed, status=KILLED, cut=label)
         self.assertFalse(self.ready.exists())
         renamed = cut in ("after-rename", "after-parent-sync")
-        if (publisher == "serial-verify" and renamed
-                or publisher == "reserve_generation-verify-journal"
-                or publisher == "reserve_generation-verify-state" and not renamed):
-            reason = "history missing beneath serial"
-        else:
-            reason = None
         recorded = json.loads(self.state.read_text())["volumes"]["verify"]
         observed = [row for row in recorded if row["boot"] == self.boot.read_text().strip()]
-        self.assert_torn_or_complete(entry, reason, installed=installed)
-        if reason is None:
-            manifest = self.read()
-            abandoned = publisher == "record_open_intent-verify-manifest" or (
-                publisher == "record_open_intent-verify-state" and renamed)
-            verify = next(row for row in manifest.current if row.name == "verify")
-            number = verify.protection.generation
-            self.assertEqual(number, 1 + installed + abandoned)
-            if abandoned:
-                self.assert_owner_steps("retire_interrupted_open")
-                old = next(row for row in manifest.retired if row.generation == number - 1
-                           and row.name == "verify")
-                self.assertEqual((old.reason, old.filesystem_uuid), ("abandoned-open", observed[-1]["fs"]))
-            elif observed:
-                self.assertEqual(verify.filesystem_uuid, observed[-1]["fs"])
-            self.assertIn(f"generation_serial\tverify\t{number + 1}\n", self.serials.read_text())
-            if installed:
-                self.assert_owner_steps("record_restart_retirement")
+        if publisher == "serial-verify" and renamed or publisher == "reserve_generation-verify-state":
+            successor = json.loads(self.journal.read_text())["successor_state"]
+            reserved = json.loads(successor)["volumes"]["verify"][-1]
+            self.assertIn(f"generation_serial\tverify\t{reserved['number'] + 1}\n", self.serials.read_text())
+            observed = [reserved]
+        self.assert_torn_or_complete(entry, installed=installed)
+        manifest = self.read()
+        abandoned = publisher == "record_open_intent-verify-manifest" or (
+            publisher == "record_open_intent-verify-state" and renamed)
+        verify = next(row for row in manifest.current if row.name == "verify")
+        number = verify.protection.generation
+        self.assertEqual(number, 1 + installed + abandoned)
+        if abandoned:
+            self.assert_owner_steps("retire_interrupted_open")
+            old = next(row for row in manifest.retired if row.generation == number - 1
+                       and row.name == "verify")
+            self.assertEqual((old.reason, old.filesystem_uuid), ("abandoned-open", observed[-1]["fs"]))
+        elif observed:
+            self.assertEqual(verify.filesystem_uuid, observed[-1]["fs"])
+        self.assertIn(f"generation_serial\tverify\t{number + 1}\n", self.serials.read_text())
+        if installed:
+            self.assert_owner_steps("record_restart_retirement")
         self.assert_no_close()
 
     def test_W04f_active_manifest_and_private_state_publication_cuts(self):
@@ -1125,11 +1126,51 @@ class Owner(unittest.TestCase):
                     self.assertFalse(self.ready.exists())
                     self.assert_no_close()
 
-    def test_W04i_W03b_boot_reservation_serial_cut_blocks_open(self):
+    def test_W04i_W03b_boot_reservation_serial_cut_recovers_exactly(self):
         self.invoke("setup", status=KILLED, cut="serial-verify-after-parent-sync")
         self.assertFalse(self.ready.exists())
-        self.invoke("setup", status=1, reason="history missing beneath serial")
-        self.assertEqual(self.commands.read_text().splitlines().count("cryptsetup open"), 1)
+        exact = self.snapshot_files()
+        self.assertEqual(self.invoke("status").stdout.strip(), "absent")
+        self.assertFalse(self.journal.exists())
+        raw = json.loads(exact[self.journal])["successor_state"]
+        reserved = json.loads(raw)["volumes"]["verify"][-1]
+        for damage in ("missing journal", "wrong serial", "successor bytes", "successor serial jump"):
+            with self.subTest(damage=damage):
+                self.restore_files(exact)
+                reason = "history missing beneath serial"
+                if damage == "missing journal":
+                    self.journal.unlink()
+                elif damage == "wrong serial":
+                    self.serials.write_bytes(exact[self.serials].replace(b"restore_serial\t0\n", b"restore_serial\t1\n"))
+                else:
+                    journal = json.loads(exact[self.journal])
+                    successor = json.loads(raw)
+                    if damage == "successor bytes":
+                        successor["publication_id"] = "forged"
+                        reason = "invalid owner publication journal"
+                    else:
+                        successor["generation_serials"]["verify"] += 1
+                        reason = "owner publication journal differs"
+                    altered = json.dumps(successor, sort_keys=True, separators=(",", ":")) + "\n"
+                    journal["successor_state"] = altered
+                    if damage == "successor serial jump":
+                        journal["after_state"] = hashlib.sha256(altered.encode("ascii")).hexdigest()
+                    self.journal.write_text(json.dumps(journal, sort_keys=True, separators=(",", ":")) + "\n")
+                before = self.snapshot_files()
+                self.invoke("status", status=1, reason=reason)
+                self.assertEqual(self.snapshot_files(), before)
+        for publisher in ("state", "manifest"):
+            for cut in PUBLISH_CUTS:
+                with self.subTest(publisher=publisher, cut=cut):
+                    self.restore_files(exact)
+                    self.invoke("status", status=KILLED, cut=f"publication-forward-{publisher}-{cut}")
+                    self.assertEqual(self.invoke("status").stdout.strip(), "absent")
+                    self.assertIn(f"opening\tverify\t{reserved['number']}\t{reserved['fs']}\t",
+                                  self.manifest.read_text())
+                    self.assertFalse(self.journal.exists())
+        self.assert_torn_or_complete("setup")
+        verify = next(row for row in self.read().current if row.name == "verify")
+        self.assertEqual(verify.filesystem_uuid, reserved["fs"])
         self.assert_no_close()
 
     def test_W03b_owner_status_refuses_interior_generation_and_serial_loss(self):
@@ -1242,11 +1283,12 @@ class Owner(unittest.TestCase):
                     cut="authorize_first_enrollment-state-after-rename")
         original = self.snapshot_files()
         journal = json.loads(original[self.journal])
-        for field in ("before_manifest", "after_manifest", "after_state", "wrong mode", "malformed"):
+        for field in ("before_manifest", "after_manifest", "after_state", "before_state",
+                      "rollback_state", "operation", "wrong mode", "malformed"):
             with self.subTest(field=field):
                 self.journal.write_bytes(original[self.journal])
                 self.journal.chmod(0o600)
-                reason = "manifest differs from the durable owner prefix"
+                reason = "owner publication journal differs from the durable owner prefix"
                 if field == "wrong mode":
                     self.journal.chmod(0o644)
                     reason = "owner publication journal unreadable or untrusted"
@@ -1254,7 +1296,17 @@ class Owner(unittest.TestCase):
                     self.journal.write_bytes(b'{"format":1,"format":1}\n')
                     reason = "invalid owner publication journal"
                 else:
-                    self.journal.write_text(json.dumps({**journal, field: "a" * 64},
+                    forged = {**journal, field: "a" * 64}
+                    if field == "operation":
+                        forged.update(operation="boot-intent", rollback_state=None)
+                    elif field == "rollback_state":
+                        predecessor = json.loads(journal["rollback_state"])
+                        predecessor["publication_id"] = "different-predecessor"
+                        forged[field] = json.dumps(predecessor, sort_keys=True, separators=(",", ":")) + "\n"
+                        reason = "invalid owner publication journal"
+                    elif field == "before_state":
+                        reason = "invalid owner publication journal"
+                    self.journal.write_text(json.dumps(forged,
                                                        sort_keys=True, separators=(",", ":")) + "\n")
                 before = self.snapshot_files()
                 self.invoke("status", status=1, reason=reason)
@@ -1277,6 +1329,32 @@ class Owner(unittest.TestCase):
         self.assertEqual(self.snapshot_files(), before)
         self.assertEqual(self.invoke("status").stdout.strip(), "current")
         self.assertIsNone(self.read().enrollment)
+
+    def test_W04k_stale_private_and_journal_cannot_erase_public_incident(self):
+        self.invoke("setup", status=KILLED, cut="publish_generation-diag-state-after-rename")
+        stale = {path: path.read_bytes() for path in (self.state, self.journal)}
+        self.assert_torn_or_complete("setup")
+        swaps = self.root / "proc/swaps"
+        clean = swaps.read_text()
+        swaps.write_text(clean + "/fixture-only/active.swap file 1024 0 -2\n")
+        self.invoke("policy-check", status=1, reason="active swap")
+        swaps.write_text(clean)
+        manifest = self.manifest.read_bytes()
+        incident = self.read().incident
+        self.assertIsNotNone(incident)
+        self.assertTrue(self.read().policy_guard[0])
+        self.restore_files(stale)
+        for entry in ("status", "open"):
+            if entry == "open":
+                self.reboot()
+            before = self.snapshot_files()
+            self.invoke(entry, installed=entry == "open", status=1,
+                        reason="owner publication journal differs from the durable owner prefix")
+            self.assertEqual(self.snapshot_files(), before)
+            self.assertEqual(self.manifest.read_bytes(), manifest)
+            self.assertEqual(self.read().incident, incident)
+            self.assertTrue(self.read().policy_guard[0])
+        self.assert_no_close()
 
     def test_W04h_private_latch_clear_requires_committed_publication(self):
         self.invoke("setup")
