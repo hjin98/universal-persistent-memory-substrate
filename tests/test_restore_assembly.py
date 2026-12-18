@@ -519,9 +519,8 @@ class ProcessFixture:
     """The process is started once per phase. Readiness comes from upmsd's own notification."""
 
     def child_env(self):
-        # Under the S-9 write tap the daemon also loads the tap site (tests/tap_site/sitecustomize.py).
-        site = os.environ.get("UPMS_WRITE_TAP_SITE")
-        path = SOURCE if not site else site + os.pathsep + SOURCE
+        # The fixture site also runs the S-9 write tap when armed.
+        path = os.pathsep.join((os.environ["UPMS_FIXTURE_SITE"], SOURCE))
         return {**os.environ, "PYTHONPATH": path, "UPMS_TEST_SIZER": "stand-in", "PYTHONDONTWRITEBYTECODE": "1"}
 
     def start(self):

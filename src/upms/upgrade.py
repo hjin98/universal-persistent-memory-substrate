@@ -37,13 +37,14 @@ import struct
 import subprocess
 import time
 from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 
 import psycopg
 
-from . import config, daemon, gateb_entry, restore, upgrade_custody
+from . import config, daemon, gateb_entry, gateb_first_write, gateb_lock, gateb_protocol, restore, upgrade_custody
 from .db import migrate
 from .errors import UpmsError
-from .gateb_adapter import Reconciliation, Transaction
+from .gateb_adapter import Reconciliation, Target, Transaction
 from .gateb_protocol import Action, Outcome
 from .ids import new_id
 
@@ -460,7 +461,12 @@ def take_upgrade_lease(cfg: config.Config, stack: ExitStack) -> int:
 def _gate_b_upgrade(cfg, stack):
     entry, _ = stack.enter_context(gateb_entry.route(cfg))
     if entry is not None:
-        entry.endpoint_locks = daemon.endpoint_acquisitions(cfg, stack)
+        try:
+            entry.endpoint_locks = daemon.endpoint_acquisitions(cfg, stack)
+        except UpmsError as error:
+            if error.fields.get("reason") != "instance_running":
+                raise
+            raise _refuse("instance_busy") from None
     return entry
 
 
@@ -472,12 +478,38 @@ def enroll(cfg, *, hook=None):
         entry.action(Action.ENROLL, point=hook or (lambda _: None))
 
 
+def _upgrade_observer(entry):
+    entry._bind()
+    target = Target(entry.owner.instance, entry._directory("live"))
+
+    def observe(current, acquisition):
+        measured = entry._observed(current, acquisition)
+        return gateb_first_write.observe(current, acquisition, measured, entry.cfg.socket,
+                                         entry.endpoint_locks, entry.adapter.projections)
+
+    return replace(target, live=observe(target, entry.lock).directories[0]), observe
+
+
 def reconcile_gate_b(cfg, *, hook=None):
+    hit = hook or (lambda _: None)
     with ExitStack() as stack:
         entry = _gate_b_upgrade(cfg, stack)
         if entry is None:
             raise gateb_entry.refusal("no_owner_authorization")
-        result = entry.reconcile(project=True, point=hook or (lambda _: None))
+        try:
+            if gateb_lock.observe_readiness(entry.lock).status == "absent":
+                result = entry.reconcile(project=True, point=hit)
+            else:
+                target, observe = _upgrade_observer(entry)
+                result = entry.adapter.reconcile_one(target, entry.lock, observe)
+                if result.plan is not None and result.plan.step.operation in (
+                    *gateb_entry._PROJECTIONS, gateb_protocol.Operation.PROJECT_OWNER_DISPOSITION,
+                ):
+                    result = entry.adapter.execute(result.plan, observe, entry.lock, point=hit)
+        except gateb_protocol.Refused as error:
+            raise gateb_entry.refusal(str(error)) from None
+        except (OSError, gateb_entry.host.HostUnknown, gateb_lock.LockUnavailable):
+            raise gateb_entry.refusal("target_allocation_unproved") from None
         if isinstance(result, Reconciliation):
             if result.outcome != Outcome.PROCEED:
                 raise gateb_entry.refusal(result.reason)
@@ -489,6 +521,33 @@ def _require_no_capture_retry(previous):
     if isinstance(previous, Reconciliation):
         reason = previous.reason if previous.outcome != Outcome.PROCEED else "protected_transaction_held_by_b0d"
         raise gateb_entry.refusal(reason)
+
+
+def _run_gate_b_upgrade(entry, hit, *, abandon=False):
+    action = Action.RESCIND if abandon else Action.PREPARE
+    try:
+        target, observe = _upgrade_observer(entry)
+        adapter = entry.adapter
+        if not abandon:
+            current = adapter.reconcile_one(target, entry.lock, observe)
+            if current.outcome != Outcome.PROCEED:
+                _require_no_capture_retry(current)
+        inspected = adapter.ordinary(target, entry.lock, observe).observation
+        if inspected is None:
+            raise gateb_entry.refusal("target_allocation_unproved")
+        history = gateb_protocol._history(inspected.ledger)
+        if abandon and history.fact("prepared_settled") is not None:
+            action = Action.ABANDON
+        elif not abandon and history.head is not None and history.head.kind == gateb_protocol.Phase.PREPARED:
+            action = Action.INVENTORY if history.fact("inventory") is None else Action.READER
+        plan = adapter.plan(action, target, entry.lock, observe)
+        adapter.execute(plan, observe, entry.lock, point=hit)
+    except gateb_protocol.Refused as error:
+        if action == Action.PREPARE and str(error) == "current_proof_required":
+            raise gateb_entry.refusal("stopped_source_unproved") from None
+        raise gateb_entry.refusal(str(error)) from None
+    except (OSError, gateb_entry.host.HostUnknown, gateb_lock.LockUnavailable):
+        raise gateb_entry.refusal("target_allocation_unproved") from None
 
 
 def _prepare_image_attempt(cfg: config.Config, server: Server, *, profile_digest: str, hit) -> dict:
@@ -538,7 +597,7 @@ def abandon_prepared(cfg: config.Config) -> None:
     with ExitStack() as stack:
         entry = _gate_b_upgrade(cfg, stack)
         if entry is not None:
-            entry.action(Action.RESCIND)
+            _run_gate_b_upgrade(entry, lambda _: None, abandon=True)
             return
         stack.enter_context(child_reaping())
         lease = take_upgrade_lease(cfg, stack)
@@ -576,10 +635,7 @@ def upgrade(cfg: config.Config, *, hook=None) -> migrate.Report:
     with ExitStack() as stack:
         entry = _gate_b_upgrade(cfg, stack)
         if entry is not None:
-            current = entry.reconcile()
-            if current.outcome != Outcome.PROCEED:
-                _require_no_capture_retry(current)
-            entry.action(Action.PREPARE, point=hit)
+            _run_gate_b_upgrade(entry, hit)
             return migrate.Report()
         stack.enter_context(child_reaping())
         lease = take_upgrade_lease(cfg, stack)

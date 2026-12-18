@@ -310,7 +310,7 @@ class ProductionRouting(unittest.TestCase):
         record = model._record("enrolled", 0, self.line, model.ZERO)
         self.ledger.write_bytes(Chains(model.Ledger((record,), record.digest), model.Ledger()).encode())
 
-    def _hold(self, reason, operation):
+    def _hold(self, reason, operation, *, code=None):
         from upms.errors import UpmsError
 
         observed = tuple(path.read_bytes() if path.exists() else None for path in
@@ -318,6 +318,8 @@ class ProductionRouting(unittest.TestCase):
         with self.assertRaises(UpmsError) as caught:
             operation()
         self.assertEqual(caught.exception.fields["reason"], reason)
+        if code is not None:
+            self.assertEqual(caught.exception.code, code)
         self.assertEqual(observed, tuple(path.read_bytes() if path.exists() else None for path in
                                          (self.tree.marker_path, self.tree.manifest_path, self.ledger)))
 
@@ -573,15 +575,16 @@ class ProductionRouting(unittest.TestCase):
             with self._owner_exclusion():
                 pass
             for suffix in (".cutover", ".lease"):
-                self._hold("instance_running", lambda: daemon.runtime_acquisition(cfg, suffix=suffix).__enter__())
-            self._hold("instance_running", lambda: upgrade.upgrade(cfg))
-            self._hold("instance_running", lambda: cli._restore_job("fixture", restore_args))
-            with redirect_stderr(StringIO()) as diagnostics:
-                self.assertEqual(restore_command.main(cfg, ["--test"]), 1)
+                self._hold("instance_running", lambda: acquire(cfg, suffix=suffix).__enter__())
+            with patch.object(daemon, "runtime_acquisition", acquire):
+                self._hold("instance_busy", lambda: upgrade.upgrade(cfg), code="unsupported_in_slice")
+                self._hold("instance_running", lambda: cli._restore_job("fixture", restore_args))
+                self._hold("instance_running", lambda: cli.init(
+                    data_dir=cfg.data_dir, config_dir=cfg.owner_dir,
+                    runtime_dir=str(host_fixture.Path(cfg.socket).parent), pg_bin="fixture"))
+                with redirect_stderr(StringIO()) as diagnostics:
+                    self.assertEqual(restore_command.main(cfg, ["--test"]), 1)
             self.assertIn("instance_running", diagnostics.getvalue())
-            self._hold("instance_running", lambda: cli.init(
-                data_dir=cfg.data_dir, config_dir=cfg.owner_dir, runtime_dir=str(host_fixture.Path(cfg.socket).parent),
-                pg_bin="fixture"))
 
             def handle(frame):
                 with self.assertRaises(BlockingIOError), self._owner_exclusion():
@@ -639,7 +642,9 @@ class ProductionRouting(unittest.TestCase):
             inst.require_serving.assert_called_once_with(registry=False)
 
         start_thread = daemon._start_thread
+        acquire = daemon.runtime_acquisition
         with (patch.object(daemon.config, "load", return_value=cfg),
+              patch.object(daemon, "runtime_acquisition", wraps=acquire) as startup_acquire,
               patch.object(daemon, "disable_dumps"),
               patch.object(daemon, "_enrolled_postmaster", return_value=True),
               patch.object(daemon, "Instance", return_value=inst),
@@ -649,6 +654,8 @@ class ProductionRouting(unittest.TestCase):
               patch.object(restore_command, "sweep_staging", side_effect=AssertionError("legacy sweep")),
               patch.object(self.entry, "observe_inventory", wraps=self.entry.observe_inventory) as inventory):
             self.assertEqual(daemon.main(["--config", "fixture"]), 0)
+        self.assertEqual([call.kwargs.get("suffix", ".lease") for call in startup_acquire.call_args_list],
+                         [".cutover", ".lease"])
         self.assertGreaterEqual(inventory.call_count, 16)
         cutover, lease = inventory.call_args_list[0].args[3:5]
         for call in inventory.call_args_list:
@@ -688,12 +695,14 @@ class ProductionRouting(unittest.TestCase):
                 pass
 
         with (patch.object(daemon.config, "load", return_value=cfg), patch.object(daemon, "disable_dumps"),
-              patch.object(daemon, "runtime_acquisition", side_effect=acquire_after_route),
+              patch.object(daemon, "runtime_acquisition", side_effect=acquire_after_route) as startup_acquire,
               patch.object(daemon, "_service_cluster_running", return_value=True),
               patch.object(daemon, "Instance", return_value=inst), patch.object(daemon.hostcheck, "HostChecks"),
               patch.object(daemon.Daemon, "bind", autospec=True), patch("signal.signal"),
               patch.object(daemon.Daemon, "serve_forever", autospec=True, side_effect=serve)):
             self.assertEqual(daemon.main(["--config", "fixture"]), 0)
+        self.assertEqual([call.kwargs.get("suffix", ".lease") for call in startup_acquire.call_args_list],
+                         [".cutover", ".lease"])
 
     def test_W12_direct_enrolled_processes_take_both_endpoint_locks(self):
         from upms import cli, daemon, restore_command, upgrade
@@ -715,10 +724,14 @@ class ProductionRouting(unittest.TestCase):
               patch.object(cli, "_spawn_restore_job", side_effect=AssertionError("spawned restore")),
               patch.object(cli, "_initialize", side_effect=AssertionError("initialized instance")),
               daemon.runtime_acquisition(cfg)):
-            for direct in (lambda: upgrade.upgrade(cfg), lambda: cli._restore_job("fixture", args),
-                           child_restore, lambda: init(host_fixture.Path(cfg.socket).parent)):
+            for reason, code, direct in (
+                ("instance_busy", "unsupported_in_slice", lambda: upgrade.upgrade(cfg)),
+                ("instance_running", "restore_incomplete", lambda: cli._restore_job("fixture", args)),
+                ("instance_running", "restore_incomplete", child_restore),
+                ("instance_running", "restore_incomplete", lambda: init(host_fixture.Path(cfg.socket).parent)),
+            ):
                 with patch.object(daemon, "runtime_acquisition", wraps=daemon.runtime_acquisition) as acquire:
-                    self._hold("instance_running", direct)
+                    self._hold(reason, direct, code=code)
                 self.assertEqual([call.kwargs.get("suffix", ".lease") for call in acquire.call_args_list],
                                  [".cutover", ".lease"])
                 # Acquiring cutover succeeded and was unwound when the lease refused.

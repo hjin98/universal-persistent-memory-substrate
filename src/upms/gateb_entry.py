@@ -158,10 +158,28 @@ class _Entry:
         self.endpoint_locks = endpoint_locks
         self.bound = False
 
-    def _bind(self):
+    def _bind(self, *, disposition_only=False):
         if self.bound:
             return
-        chains = _readiness(self.lock)
+        chains = {} if disposition_only else _readiness(self.lock)
+        if disposition_only:
+            if self.owner.manifest.enrollment[-1] != "active":
+                raise model.Refused("active_enrollment_required")
+            records = {item.name: item for item in self.owner.manifest.current}
+            if records.keys() != set(host.ALLOCATIONS):
+                raise model.Refused("recovery_copy_allocation_unavailable")
+
+            def observe_chain(acquisition, name, fd):
+                if (locks.observe_readiness(acquisition).status != "absent"
+                        or read_owner_records(acquisition) != self.owner):
+                    raise model.Refused("readiness_unproved")
+                current = records[name]
+                if not current.preallocated or not current.metadata_csum:
+                    raise model.Refused("target_allocation_unproved")
+                backing = acquisition.root / current.protection.backing_path.lstrip("/")
+                current = replace(current, protection=replace(current.protection, backing_path=str(backing)))
+                return host._observe_chain(fd, current, self.paths)[0]
+
         pins = {}
         for role in model.ROLES:
             name = role.removeprefix("scratch:") if role in model.PROFILE_SCRATCH else "instance"
@@ -171,10 +189,14 @@ class _Entry:
             fd = host._open_directory(path)
             self.stack.callback(os.close, fd)
             pins[role] = path, fd
+            if disposition_only:
+                chain = observe_chain(self.lock, name, fd)
+                if chains.setdefault(name, chain) != chain:
+                    raise model.Refused("target_allocation_unproved")
 
         def verify(acquisition, role, fd):
             name = role.removeprefix("scratch:") if role in model.PROFILE_SCRATCH else "instance"
-            current = _readiness(acquisition)[name]
+            current = (observe_chain(acquisition, name, fd) if disposition_only else _readiness(acquisition)[name])
             info = host._descriptor_stat(fd)
             return (current == chains[name] and info.st_dev == os.makedev(*current.device)
                     and host._mount_id(fd, self.paths) == current.mount_id)
@@ -285,6 +307,15 @@ class _Entry:
 
     def reconcile(self, *, project=False, point=lambda _: None):
         try:
+            if project and locks.observe_readiness(self.lock).status == "absent":
+                # The marker is absent. Reobserve the actual pins rather
+                # than fabricating a ready set or relying on mount names.
+                self._bind(disposition_only=True)
+                target = self._target(Transaction.IN_PROCESS)
+                result = self.adapter.reconcile_one(target, self.lock, self._observed)
+                if result.plan is not None and result.plan.step.operation is model.Operation.PROJECT_OWNER_DISPOSITION:
+                    return self.adapter.execute(result.plan, self._observed, self.lock, point=point)
+                return result
             target = self._target(Transaction.IN_PROCESS)
             result = self.adapter.reconcile_one(target, self.lock, self._observed)
             if project and result.plan is not None and result.plan.step.operation in _PROJECTIONS:

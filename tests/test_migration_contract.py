@@ -49,6 +49,7 @@ from upms.db import migrate
 from upms.errors import UpmsError
 from upms.ids import new_id
 
+from .fixture_host import isolated_entry
 from .test_skeleton import SIZER
 
 PG_BIN = os.environ.get("UPMS_PG_BIN")
@@ -75,8 +76,7 @@ class UpgradeCase(unittest.TestCase):
 
     # ------------------------------------------------------------------ processes
     def entry(self, module):
-        return [sys.executable, "-I", "-c", f"import sys; sys.path.insert(0, {self.src!r}); "
-                f"from upms.{module} import main; raise SystemExit(main(sys.argv[1:]))"]
+        return [sys.executable, "-I", "-c", isolated_entry(self.src, module)]
 
     def cli(self, *args, **env):
         env = dict(os.environ, **env)

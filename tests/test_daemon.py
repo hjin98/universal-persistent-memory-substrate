@@ -30,6 +30,7 @@ from upms.ids import new_id
 from upms.restore import LOG_KEY_SECRET
 
 from .base import DbCase, cluster
+from .fixture_host import isolated_entry
 
 
 def _unix_sockets() -> bool:
@@ -518,12 +519,14 @@ class FailedStart(unittest.TestCase):
         import subprocess
         from unittest import mock
         stops = []
-        with tempfile.TemporaryDirectory(prefix="ust") as root, \
-                mock.patch.object(daemon.config, "load", return_value=make_config(root, "synthetic")), \
-                mock.patch.object(daemon, "pg_status", return_value="stopped"), \
-                mock.patch.object(daemon, "pg_start", side_effect=subprocess.CalledProcessError(1, "pg_ctl")), \
-                mock.patch.object(daemon, "pg_stop", side_effect=stops.append):
-            with self.assertRaises(subprocess.CalledProcessError):
+        with tempfile.TemporaryDirectory(prefix="ust") as root:
+            cfg = make_config(root, "synthetic")
+            os.mkdir(cfg.data_dir)
+            with (mock.patch.object(daemon.config, "load", return_value=cfg),
+                  mock.patch.object(daemon, "pg_status", return_value="stopped"),
+                  mock.patch.object(daemon, "pg_start", side_effect=subprocess.CalledProcessError(1, "pg_ctl")),
+                  mock.patch.object(daemon, "pg_stop", side_effect=stops.append),
+                  self.assertRaises(subprocess.CalledProcessError)):
                 daemon.main(["--config", "/nonexistent/config.toml"])
         self.assertEqual(len(stops), 1)
 
@@ -634,8 +637,7 @@ class InitCase(unittest.TestCase):
         env = dict(os.environ)
 
         def entry(module: str) -> list[str]:          # -I ignores PYTHONPATH, so the path is set here
-            return [sys.executable, "-I", "-c", f"import sys; sys.path.insert(0, {src!r}); "
-                    f"from upms.{module} import main; raise SystemExit(main(sys.argv[1:]))"]
+            return [sys.executable, "-I", "-c", isolated_entry(src, module)]
         try:
             path = __import__("upms.cli", fromlist=["init"]).init(
                 data_dir=os.path.join(root, "d"), config_dir=os.path.join(root, "c"),
