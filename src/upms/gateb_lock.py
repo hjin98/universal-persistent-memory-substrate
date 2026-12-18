@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import secrets
 import stat
+from types import MappingProxyType
 import uuid
 
 PROTOCOL = "upms-flock-v7"
@@ -271,10 +272,15 @@ class _DescriptorSession:
     def __init__(self, acquisition, pins, verify):
         self._identity = secrets.randbits(256) + 1
         self._scope = (acquisition.root, acquisition.target)
-        self._pins = pins
+        self._pins = MappingProxyType(pins)
         self._verify = verify
         self._pid = os.getpid()
         self._valid = True
+
+    @property
+    def pins(self):
+        """Read-only role to (path relative to the acquisition root, fd) mapping."""
+        return self._pins
 
     def revalidate(self, acquisition):
         if not self._valid:

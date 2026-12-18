@@ -1,5 +1,5 @@
 #!/bin/bash
-# Gate B owner tool, revision 8.
+# Gate B owner tool, format 8 (B-0b implementation revision 5).
 # Before setup, stage the reviewed gateb_protocol.py and gateb_lock.py as
 # root-owned mode 0644 in R/usr/local/lib/upms-gateb. The interpreter loads
 # exactly the verified bytes. Setup installs the exact reviewed script bytes.
@@ -17,6 +17,7 @@ import re
 import resource
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -36,6 +37,7 @@ ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}")
 OWNER_NAME = re.compile(r"[a-zA-Z0-9_.][a-zA-Z0-9_.-]*")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 RECOVERY_COPY = re.compile(r"upms-b8-([0-9a-f]{64})-([1-9][0-9]*)\.(upmsimg(?:\.partial)?|working|staging)")
+LEGACY_COPY = re.compile(r"upgrade-[a-z2-7]{26}\.upmsimg(?:\.partial)?")
 SCRATCH_ROLES = tuple("scratch:" + name for name in SCRATCH)
 ROLL_BACK = frozenset((
     "authorize_first_enrollment", "activate_enrollment", "clear_policy_guard",
@@ -60,9 +62,10 @@ GATED = frozenset(("rekey", "retire", "close", "destroy", "withdraw-retirement-r
                    "close-dependent-successor", "remove-partial-nonce-temporary"))
 DEFERRED = frozenset(("authorize-reregister", "terminal", "reregister"))
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 CORE_FILE = re.compile(r"/?(?:[A-Za-z0-9_.+-]|%[%cCdDeEfFgGhHiIpPstu])+(?:/(?:[A-Za-z0-9_.+-]|%[%cCdDeEfFgGhHiIpPstu])+)*")
 MODEL_SHA256 = "7b1cad4112846cdb1ab9a2c8835dec96245d00318e35df383efb344f1f2ef2f2"
-LOCK_SHA256 = "329beb486763a8ffb2531866edd5c35af95246a2ae3a43c8243fd7808ec8bb53"
+LOCK_SHA256 = "94b25b6bce81285be7138477097b8aa8e4a41b8a446c4c1ef6dfce29fcdba8f9"
 UNIT_NAME = "upms-luks.service"
 UNIT_TEMPLATE = """[Unit]
 Description=UPMS Gate B test allocations (host-managed unlock)
@@ -211,6 +214,65 @@ def core_file_pattern(pattern):
     return (CORE_FILE.fullmatch(pattern) is not None
             and (pattern.startswith("/") or "/" not in pattern)
             and pattern.rsplit("/", 1)[-1] not in (".", ".."))
+
+
+def stopped_source_file(parent, name, owner, size):
+    def stamp(info):
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    try:
+        with os.fdopen(os.open(name, FILE_FLAGS, dir_fd=parent), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            require(stat.S_ISREG(info.st_mode) and info.st_dev == os.fstat(parent).st_dev
+                    and info.st_uid == owner and info.st_nlink == 1
+                    and info.st_mode & stat.S_IRUSR and not info.st_mode & 0o022,
+                    f"held: unreadable stopped-source {name}")
+            raw = stream.read(size + 1)
+            require(stamp(info) == stamp(os.fstat(stream.fileno()))
+                    == stamp(os.stat(name, dir_fd=parent, follow_symlinks=False)),
+                    f"held: ambiguous stopped-source {name}")
+    except OSError:
+        raise ValueError(f"held: unreadable stopped-source {name}") from None
+    return raw
+
+
+def crc32c(raw):
+    checksum = 0xffffffff
+    for byte in raw:
+        checksum ^= byte
+        for _ in range(8):
+            checksum = (checksum >> 1) ^ (0x82f63b78 if checksum & 1 else 0)
+    return checksum ^ 0xffffffff
+
+
+def stopped_source(live, owner, names):
+    require("postmaster.pid" not in names, "held: stopped source unproved: postmaster.pid present")
+    require(stopped_source_file(live, "PG_VERSION", owner, 3) == b"16\n",
+            "held: stopped-source PostgreSQL version differs")
+    try:
+        global_fd = os.open("global", DIR_FLAGS, dir_fd=live)
+    except OSError:
+        raise ValueError("held: unreadable stopped-source global directory") from None
+    try:
+        info = os.fstat(global_fd)
+        require(info.st_dev == os.fstat(live).st_dev, "held: ambiguous stopped-source global directory")
+        control = stopped_source_file(global_fd, "pg_control", owner, 8192)
+        require(identity(info) == identity(os.stat("global", dir_fd=live, follow_symlinks=False)),
+                "held: ambiguous stopped-source global directory")
+    finally:
+        os.close(global_fd)
+    # PostgreSQL 16, native 64-bit ControlFileData layout. Refuse an
+    # incompatible ABI before interpreting the system identifier or DBState.
+    require(len(control) == 8192, "held: unreadable stopped-source pg_control size")
+    system_id, control_version, catalog_version, state = struct.unpack_from("=QIII", control)
+    require((control_version, catalog_version) == (1300, 202307071)
+            and struct.unpack_from("=d", control, 208)[0] == 1234567.0,
+            "held: stopped-source pg_control version or layout differs")
+    require(crc32c(control[:288]) == struct.unpack_from("=I", control, 288)[0] and system_id > 0,
+            "held: ambiguous stopped-source pg_control checksum or system identifier")
+    require(state == 1, "held: stopped-source pg_control is not DB_SHUTDOWNED")
+    require(set(os.listdir(live)) == set(names), "held: stopped-source directory changed during observation")
 
 
 def owner_account(name, root):
@@ -1180,6 +1242,21 @@ class Tool:
             generation["mount_intent"] = True
             self.save("mount-intent-" + name)
         self.cmd("mount", "-o", "nodev,nosuid", path, target)
+        if format_fs and name in SCRATCH:
+            mounted_fd = os.open(target, DIR_FLAGS)
+            try:
+                lost = os.open("lost+found", DIR_FLAGS, dir_fd=mounted_fd)
+                try:
+                    require(not os.listdir(lost), f"held: nonempty formatter lost+found: {name}")
+                    os.fchown(lost, self.owner, self.group)
+                    os.fchmod(lost, 0o700)
+                    if STUB:
+                        os.setxattr(lost, "user.stub_uid_gid", f"{self.owner}:{self.group}".encode())
+                    os.fsync(lost)
+                finally:
+                    os.close(lost)
+            finally:
+                os.close(mounted_fd)
         os.chown(target, self.owner, self.group)
         target.chmod(0o700)
         self.sync_file(target)
@@ -1561,9 +1638,9 @@ class Tool:
         return self.boot, rows, ()
 
     def first_scope(self):
-        # Enrollment starts on the exact independently observed setup-only
-        # roots. No residue is assigned to a past attempt by a filename.
-        self.check_setup_roots()
+        self.acquisition.check()
+        self.check_setup_roots(first=True)
+        self.acquisition.check()
 
     def enroll(self, action, args):
         require(locks.read_gate_b_switch(self.acquisition), "held: Gate B enrollment switch closed")
@@ -1664,7 +1741,7 @@ class Tool:
             expected = "decompress" if extension == "staging" else "custody"
             require(scope == expected, "held: recovery-copy name in wrong allocation")
 
-    def check_setup_roots(self):
+    def check_setup_roots(self, *, first=False):
         for name, records in self.state["volumes"].items():
             # A prior generation may have held registrations we can no longer inspect.
             require(len(records) <= 1 and (not records or records[0]["step"] != "retired"),
@@ -1686,10 +1763,13 @@ class Tool:
                 info = os.fstat(root)
                 require(STUB or f"{os.major(info.st_dev)}:{os.minor(info.st_dev)}" == device,
                         f"held: setup mount device differs: {name}")
+                if first:
+                    require(identity(info) == identity(os.fstat(self.dir_pins[self.mounts / name])),
+                            f"held: pinned setup mount changed: {name}")
+                names = os.listdir(root)
                 expected = {"lost+found"}
                 if name == "instance" and generation["step"] == "current":
                     expected.update(model.PERSISTENT_ROLES)
-                names = os.listdir(root)
                 self.check_copy_names(name, names)
                 require(set(names) == expected, f"held: unaccounted setup root content: {name}")
                 for role in expected - {"lost+found"}:
@@ -1697,17 +1777,38 @@ class Tool:
                     try:
                         names = os.listdir(fd)
                         self.check_copy_names(role, names)
-                        require(not names and os.fstat(fd).st_ino == self.state.get("setup_roles", {}).get(role),
+                        info = os.fstat(fd)
+                        require((not names or (first and role == "live"))
+                                and info.st_ino == self.state.get("setup_roles", {}).get(role),
                                 f"held: unaccounted setup role content or identity: {role}")
+                        if first:
+                            require(identity(info) == identity(os.fstat(self.dir_pins[self.mounts / name / role])),
+                                    f"held: pinned setup role changed: {role}")
+                        if first and role == "live" and names:
+                            require(not any(entry in ("authority", "journal", "marker")
+                                            or entry.startswith((".upms-nonce", ".upms-b1-"))
+                                            or LEGACY_COPY.fullmatch(entry) for entry in names),
+                                    "held: reserved stopped-source residue")
+                            stopped_source(fd, self.owner, names)
                     finally:
                         os.close(fd)
                 entry = os.stat("lost+found", dir_fd=root, follow_symlinks=False)
-                require(stat.S_ISDIR(entry.st_mode) and entry.st_uid == os.geteuid() and not entry.st_mode & 0o077,
+                require(stat.S_ISDIR(entry.st_mode) and not entry.st_mode & 0o077,
                         f"held: untrusted lost+found: {name}")
                 lost = os.open("lost+found", DIR_FLAGS, dir_fd=root)
                 try:
-                    require(identity(os.fstat(lost)) == identity(entry) and not os.listdir(lost),
+                    info = os.fstat(lost)
+                    require(identity(info) == identity(entry) and not os.listdir(lost),
                             f"held: unaccounted lost+found content or identity: {name}")
+                    if STUB:
+                        uid, gid = map(int, os.getxattr(lost, "user.stub_uid_gid").split(b":"))
+                    else:
+                        uid, gid = info.st_uid, info.st_gid
+                    formatter_owned = uid == os.geteuid() if not STUB else uid == 0
+                    service_owned = (name in SCRATCH and (uid, gid) == (self.owner, self.group)
+                                     and stat.S_IMODE(info.st_mode) == 0o700)
+                    require(service_owned or (formatter_owned and (name == "instance" or not first)),
+                            f"held: untrusted lost+found: {name}")
                 finally:
                     os.close(lost)
             finally:

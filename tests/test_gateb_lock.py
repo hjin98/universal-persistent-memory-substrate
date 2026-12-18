@@ -62,6 +62,12 @@ class LockHelper(unittest.TestCase):
         with self.owner() as acquired, lock.descriptor_session(acquired, pins, topology) as session:
             prior = session.revalidate(acquired)
             self.assertGreater(prior, 0)
+            path, duplicate = session.pins["live"]
+            self.assertEqual(path, directory.relative_to(self.root))
+            self.assertNotEqual(duplicate, fd)
+            self.assertTrue(os.path.samestat(os.fstat(duplicate), os.fstat(fd)))
+            with self.assertRaises(TypeError):
+                session.pins["live"] = path, fd
         with self.observer() as acquired:
             with lock.descriptor_session(acquired, pins, topology) as session:
                 first = session.revalidate(acquired)

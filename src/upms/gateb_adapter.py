@@ -222,7 +222,7 @@ class SupervisorAdapter:
         session = observed.descriptor_session.revalidate(acquisition)
         require(type(session) is int and session > 0, "descriptor_session_unproved")
         # The B-0b session owns these duplicated pins and revalidates their paths above.
-        pins = observed.descriptor_session._pins
+        pins = observed.descriptor_session.pins
         instance = next((row for row in owner.manifest.current if row.name == "instance"), None)
         witness_only = (allow_policy_witness and target.transaction is Transaction.IN_PROCESS
                         and (not sample_policy or bool(observed.policy_incident)))

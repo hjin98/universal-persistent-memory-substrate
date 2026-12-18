@@ -8,6 +8,7 @@ from pathlib import Path
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -140,7 +141,13 @@ elif program == "mount":
     rows.append({"target": target, "source": source, "fsroot": "/", "fstype": "ext4",
                  "maj:min": Path(source).read_text()})
     mounts.write_text(json.dumps(rows))
-    (Path(target) / "lost+found").mkdir(mode=0o700)
+    lost = Path(target) / "lost+found"
+    lost.mkdir(mode=0o700)
+    # This unprivileged shim cannot chown to root. Model the formatter's
+    # root:root ownership, separately from the service uid on the fixture.
+    os.setxattr(lost, "user.stub_uid_gid", b"0:0")
+    if Path(target).name == "verify" and (root / "nonempty-formatter-directory").exists():
+        (lost / "recovered").write_text("fixture residue")
     trigger = root / "swap-on-verify-mount"
     if Path(target).name == "verify" and trigger.exists():
         (root / "proc/swaps").write_bytes(trigger.read_bytes())
@@ -758,6 +765,131 @@ class Owner(unittest.TestCase):
         before = self.snapshot_files()
         self.invoke("teardown", status=1, reason="enrolled")
         self.assertEqual(self.snapshot_files(), before)
+
+    def stopped_live_fixture(self):
+        self.ledger()
+        self.invoke("setup")
+        put(self.public / "gate-b-enable", "enabled\n")
+        live = self.root / "mnt/upms/instance/live"
+        pg_bin = os.getenv("UPMS_PG_BIN")
+        initdb = str(Path(pg_bin) / "initdb") if pg_bin else shutil.which("initdb")
+        self.assertIsNotNone(initdb, "set UPMS_PG_BIN to the PostgreSQL 16 bin directory")
+        subprocess.run([initdb, "-D", live, "--no-sync", "-A", "trust", "--locale=C"],
+                       check=True, capture_output=True, timeout=45)
+        return live
+
+    def test_W10a_first_enrollment_and_activation_admit_stopped_postgresql(self):
+        live = self.stopped_live_fixture()
+        control = (live / "global/pg_control").read_bytes()
+        self.assert_teardown_held("unaccounted setup role content or identity: live")
+        self.invoke("authorize", "enrollment-a")
+        line = self.read().enrollment
+        self.assertEqual(line[-1], "pending")
+        self.ledger((model._record("enrolled", 0, line[:4], model.ZERO),))
+        self.invoke("activate")
+        self.assertEqual(self.read().enrollment, (*line[:4], "active"))
+        self.assertEqual((live / "global/pg_control").read_bytes(), control)
+
+    def assert_first_refuses(self, args, reason):
+        before = self.snapshot_files()
+        self.invoke(*args, status=1, reason=reason)
+        self.assertEqual(self.snapshot_files(), before)
+
+    def check_stopped_source_refusals(self, args, live):
+        control = live / "global/pg_control"
+        pid = put(live / "postmaster.pid", f"{os.getpid()}\n{live}\n")
+        self.assert_first_refuses(args, "postmaster.pid present")
+        pid.unlink()
+        control.chmod(0)
+        try:
+            self.assert_first_refuses(args, "unreadable stopped-source pg_control")
+        finally:
+            control.chmod(0o600)
+        original = control.read_bytes()
+        changed = bytearray(original)
+        changed[40] ^= 1
+        control.write_bytes(changed)
+        try:
+            self.assert_first_refuses(args, "pg_control checksum")
+        finally:
+            control.write_bytes(original)
+        version = live / "PG_VERSION"
+        version.write_text("17\n")
+        try:
+            self.assert_first_refuses(args, "PostgreSQL version differs")
+        finally:
+            version.write_text("16\n")
+
+    def check_first_scope_residue(self, args, live):
+        stem = "upms-b8-" + "a" * 64 + "-1"
+        for parent, name, reason in (
+                (live, ".upms-nonce", "reserved stopped-source residue"),
+                (live, ".upms-nonce.tmp", "reserved stopped-source residue"),
+                (live, "authority", "reserved stopped-source residue"),
+                (live, ".upms-b1-journal-" + "a" * 24 + ".tmp", "reserved stopped-source residue"),
+                (live, "upgrade-" + "a" * 26 + ".upmsimg.partial", "reserved stopped-source residue"),
+                (live, stem + ".working", "recovery-copy name in wrong allocation"),
+                (live, stem + ".verify", "unclassifiable recovery-copy name"),
+                (live.parent / "stage", "marker", "unaccounted setup role content or identity: stage"),
+                (live.parent / "custody", stem + ".upmsimg", "unaccounted setup role content or identity: custody"),
+                (self.root / "mnt/upms/decompress", stem + ".staging", "unaccounted setup root content: decompress")):
+            with self.subTest(action=args[0], root=parent.name, residue=name):
+                residue = put(parent / name, "fixture residue")
+                try:
+                    self.assert_first_refuses(args, reason)
+                finally:
+                    residue.unlink()
+
+    def test_W10a_first_enrollment_and_activation_refuse_unproved_stopped_scope(self):
+        live = self.stopped_live_fixture()
+        for args in (("authorize", "enrollment-a"), ("activate",)):
+            with self.subTest(action=args[0]):
+                self.check_stopped_source_refusals(args, live)
+                self.check_first_scope_residue(args, live)
+                original = live.with_name("original")
+                for role in (live, live.parent / "stage", live.parent / "custody"):
+                    role.rename(original)
+                    # Keep the containing allocation's root exact. Clone the
+                    # contents so only the setup role's inode distinguishes it.
+                    shutil.copytree(original, role)
+                    replacement = self.root / "replacement"
+                    original.rename(replacement)
+                    try:
+                        self.assert_first_refuses(args, f"unaccounted setup role content or identity: {role.name}")
+                    finally:
+                        shutil.rmtree(role)
+                        replacement.rename(role)
+                if args[0] == "authorize":
+                    self.invoke(*args)
+                    line = self.read().enrollment
+                    self.ledger((model._record("enrolled", 0, line[:4], model.ZERO),))
+
+    def test_W44a_setup_makes_formatter_directory_readable_by_service(self):
+        self.ledger()
+        self.invoke("setup")
+        put(self.public / "gate-b-enable", "enabled\n")
+        mounts = self.root / "mnt/upms"
+        instance_lost = mounts / "instance/lost+found"
+        self.assertEqual(os.getxattr(instance_lost, "user.stub_uid_gid"), b"0:0")
+        self.assertEqual(stat.S_IMODE(instance_lost.stat().st_mode), 0o700)
+        for name in ("verify", "decompress", "diag"):
+            lost = mounts / name / "lost+found"
+            self.assertEqual(os.getxattr(lost, "user.stub_uid_gid"), f"{os.getuid()}:{os.getgid()}".encode())
+            info = lost.stat()
+            self.assertEqual((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)),
+                             (os.getuid(), os.getgid(), 0o700))
+            self.assertEqual(list(lost.iterdir()), [])
+        # The previous layout can still be torn down, but FIRST cannot
+        # admit an unreadable scratch directory for the inventory producer.
+        os.setxattr(mounts / "verify/lost+found", "user.stub_uid_gid", b"0:0")
+        self.assert_first_refuses(("authorize", "enrollment-a"), "untrusted lost+found: verify")
+        self.invoke("teardown")
+
+    def test_W44a_setup_refuses_nonempty_formatter_directory_before_readiness(self):
+        put(self.root / "nonempty-formatter-directory", "")
+        self.invoke("setup", status=1, reason="nonempty formatter lost+found: verify")
+        self.assertFalse(self.ready.exists())
+        self.assertEqual((self.root / "mnt/upms/verify/lost+found/recovered").read_text(), "fixture residue")
 
     def discard_verify_mapping(self):
         self.unmount_observation("verify")

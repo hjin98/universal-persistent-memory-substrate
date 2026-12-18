@@ -268,6 +268,14 @@ class RecoveryFixture(unittest.TestCase):
                       "pg_subtrans", "pg_tblspc", "pg_twophase", "pg_wal", "pg_xact")
         stage_files = ("marker", "PG_VERSION", "pg_hba.conf", "pg_ident.conf", "postgresql.auto.conf",
                        "postgresql.conf", "postmaster.opts")
+        self.assertEqual(r.NONCE_NAMES, (".upms-nonce", ".upms-nonce.tmp"))
+        self.assertEqual(r._NON_COPY, {
+            "custody": {"authority": False, "journal": False},
+            "stage": {**dict.fromkeys(stage_dirs, True), **dict.fromkeys(stage_files, False)},
+            "scratch:verify": {"lost+found": True},
+            "scratch:decompress": {"lost+found": True},
+            "scratch:diag": {"lost+found": True},
+        })
         for role, (directory, _) in self.pins.items():
             if role != "live":
                 (directory / ".upms-nonce").write_bytes(b"x" * 32)
@@ -288,6 +296,45 @@ class RecoveryFixture(unittest.TestCase):
             with self.subTest(role=role, name=name), self.assertRaisesRegex(p.Refused, "name_unclassifiable"):
                 self.inspect()
             wrong.unlink()
+
+    def test_W44a_excluded_directories_really_are_empty(self):
+        for role, name in (("stage", "pg_tblspc"), ("scratch:verify", "lost+found"),
+                           ("scratch:decompress", "lost+found"), ("scratch:diag", "lost+found")):
+            with self.subTest(role=role, name=name):
+                directory = self.pins[role][0] / name
+                directory.mkdir()
+                self.assertEqual(self.inspect().present, ())
+                payload = directory / "fixture-entry"
+                payload.touch()
+                with self.assertRaisesRegex(p.Refused, "name_unclassifiable"):
+                    self.inspect()
+                payload.unlink()
+                directory.rmdir()
+
+    def test_W44a_wrong_type_and_near_miss_non_copy_names_hold(self):
+        stage = self.pins["stage"][0]
+        wrong_type = stage / "postmaster.opts"
+        wrong_type.mkdir()
+        with self.assertRaisesRegex(p.Refused, "recovery_copy_unreadable"):
+            self.inspect()
+        wrong_type.rmdir()
+        for role, name, directory in (
+                ("stage", "postmaster.pid", False), ("stage", "lost+found", True),
+                ("custody", "lost+found", True), ("scratch:diag", "lost+found2", True),
+                ("custody", "Authority", False)):
+            with self.subTest(role=role, name=name):
+                wrong = self.pins[role][0] / name
+                if directory:
+                    wrong.mkdir()
+                else:
+                    wrong.touch()
+                with self.assertRaisesRegex(p.Refused, "name_unclassifiable"):
+                    self.inspect()
+                if directory:
+                    wrong.rmdir()
+                else:
+                    wrong.unlink()
+        self.assertEqual(self.inspect().present, ())
 
     def test_W46a_W46b_sole_uncertain_and_different_links_keep_both_names(self):
         foreign = r.prospective_copies("foreign", 2, generations=GENERATIONS)[0]
