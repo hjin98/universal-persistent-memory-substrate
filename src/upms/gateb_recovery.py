@@ -109,7 +109,7 @@ def prospective_copies(enrollment, attempt, *, generations):
                  for suffix, (role, kind, directory) in _FORMS.items())
 
 
-def _checked_namespace(acquisition, descriptor_session, endpoint, cutover, lease):
+def _checked_namespace(acquisition, descriptor_session, endpoint, cutover, lease, *, disposition=False):
     check_supervisor_lifecycle(acquisition)
     endpoint = Path(endpoint)
     require(all(lock.root.is_relative_to(acquisition.root) and lock.actor == "S" and lock.mode == "exclusive"
@@ -124,7 +124,10 @@ def _checked_namespace(acquisition, descriptor_session, endpoint, cutover, lease
     descriptor_session.revalidate(acquisition)
     # The B-0b helper owns the revalidated duplicates. Reuse those exact pins.
     pins = descriptor_session.pins
-    require(_ROOTS <= pins.keys(), "recovery_copy_allocation_unavailable")
+    if disposition:
+        require(pins.keys() == set(model.PERSISTENT_ROLES), "recovery_copy_allocation_unavailable")
+    else:
+        require(_ROOTS <= pins.keys(), "recovery_copy_allocation_unavailable")
     return pins
 
 
@@ -187,10 +190,23 @@ def observe_inventory(acquisition, observed, endpoint, cutover, lease, enrollmen
     Each root is positively enumerated and each expected name is looked up
     against its pin. A failed scan returns no absence claim to the adapter.
     """
+    return _observe_inventory(acquisition, observed, endpoint, cutover, lease, enrollment, obligations,
+                              disposition=False)
+
+
+def observe_disposition_inventory(acquisition, observed, endpoint, cutover, lease, enrollment):
+    """Observe the instance roots for a disposition with measured unmapped scratch."""
+    return _observe_inventory(acquisition, observed, endpoint, cutover, lease, enrollment, (),
+                              disposition=True).project(observed)
+
+
+def _observe_inventory(acquisition, observed, endpoint, cutover, lease, enrollment, obligations, *, disposition):
     try:
         tag = _tag(enrollment) if enrollment is not None else None
-        pins = _checked_namespace(acquisition, observed.descriptor_session, endpoint, cutover, lease)
-        for role in ("stage", "custody"):
+        pins = _checked_namespace(acquisition, observed.descriptor_session, endpoint, cutover, lease,
+                                  disposition=disposition)
+        roots = model.PERSISTENT_ROLES if disposition else ("stage", "custody")
+        for role in roots:
             directories = tuple(item for item in observed.directories if item.role == role)
             require(len(directories) == 1 and directories[0].inode == os.fstat(pins[role][1]).st_ino,
                     "recovery_copy_allocation_unavailable")
@@ -198,6 +214,10 @@ def observe_inventory(acquisition, observed, endpoint, cutover, lease, enrollmen
                 "recovery_copy_allocation_unavailable")
         generations = {}
         for slot in observed.scratches:
+            if disposition:
+                require(slot.mapping is None and slot.directory is None and slot.capture_staging == (),
+                        "recovery_copy_allocation_unavailable")
+                continue
             require(type(slot.mapping) is int and slot.mapping > 0 and slot.directory is not None
                     and slot.directory.role == slot.role
                     and slot.directory.inode == os.fstat(pins[slot.role][1]).st_ino,
@@ -211,13 +231,15 @@ def observe_inventory(acquisition, observed, endpoint, cutover, lease, enrollmen
                 "recovery_copy_allocation_unavailable")
         copies = []
         links = defaultdict(list)
-        for role in sorted(_ROOTS):
+        for role in sorted(roots if disposition else _ROOTS):
             _, fd = pins[role]
             listed = set(os.listdir(fd))
             for name in sorted(listed | {name for root, name in expected if root == role}):
                 if is_projection_temporary(role, name):
                     continue
-                non_copy = _NON_COPY[role]
+                if role == "live" and not _reserved_copy_name(role, name):
+                    continue
+                non_copy = _NON_COPY.get(role, {})
                 if name in NONCE_NAMES or name in non_copy:
                     owner = (0, os.geteuid()) if name == "lost+found" else None
                     info = _lookup(fd, name, directory=non_copy.get(name, False),
@@ -237,7 +259,8 @@ def observe_inventory(acquisition, observed, endpoint, cutover, lease, enrollmen
                     and (len(aliases) == 1 or len(names) == len(aliases) == 2
                          and any(name + ".partial" in names for name in names)),
                     "recovery_copy_alias_ambiguous")
-        _checked_namespace(acquisition, observed.descriptor_session, endpoint, cutover, lease)
+        _checked_namespace(acquisition, observed.descriptor_session, endpoint, cutover, lease,
+                           disposition=disposition)
         return Inventory(tuple(copies), tuple(obligations), observed)
     except (OSError, locks.LockUnavailable) as error:
         raise model.Refused("recovery_copy_inventory_unproved") from error

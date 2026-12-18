@@ -227,36 +227,9 @@ binding = "conservative"
             self.assertTrue(enrolled_host)
         return enrolled
 
-    @contextmanager
-    def supplied_prepare(self):
-        """Test capacity availability and supply the missing qualified envelope."""
-        original = entry._Entry._measure
-        # Record-format fixture nonces stay constant across validation in one
-        # command. They are identifiers, with no authority or secret material.
-        nonces = tuple((role, sha256(role.encode()).hexdigest()) for role in model.ROLES)
-
-        def measure(supervisor, target, acquisition):
-            current = original(supervisor, target, acquisition)
-            attest = current.attest
-
-            def with_preflight(state, lock):
-                result = attest(state, lock)
-                if first_write.stopped_system_identifier(supervisor.session.pins["live"][1]) != self.system_identifier:
-                    raise model.Refused("stopped_source_unproved")
-                for _, fd in supervisor.session.pins.values():
-                    unit = os.fstatvfs(fd).f_frsize
-                    host.require_capacity(fd, host.CapacityDemand(1, 1, unit))
-                ledger = LedgerStore(self.ledger, acquisition)
-                with ledger._document() as document:
-                    unit = os.fstatvfs(document.parent).f_frsize
-                    host.require_capacity(document.parent, host.CapacityDemand(1, 1, unit))
-                proof = model.Attestation(model.Check.PREPARE, model.Actor.SUPERVISOR, "a" * 64)
-                return replace(result, attestations=(*result.attestations, proof), nonces=nonces)
-
-            return replace(current, attest=with_preflight)
-
-        with patch.object(entry._Entry, "_measure", measure):
-            yield
+    def supplied_capacity(self):
+        """The fixture supplies capacity only. A-1 owns the real input."""
+        return patch.object(entry._Entry, "_prepare_capacity_supplied", return_value=True)
 
     @property
     def identifier(self):
@@ -277,8 +250,9 @@ binding = "conservative"
             supervisor._require_configured_live()
             measured = supervisor._measure(target, acquisition)
             measured = supervisor._inventory(target, acquisition, measured).project(measured)
-            return first_write.observe(target, acquisition, measured, self.cfg.socket,
-                                       supervisor.endpoint_locks, supervisor.adapter.projections)
+            stopped = first_write.observe(target, acquisition, measured, self.cfg.socket,
+                                           supervisor.endpoint_locks, supervisor.adapter.projections)
+            return supervisor._prepare_attestation(stopped, acquisition)
 
         return NoncePublisher(supervisor.adapter, supervisor.lock, self.cfg.socket,
                               *supervisor.endpoint_locks, measure)
@@ -416,43 +390,6 @@ binding = "conservative"
             self.assertTrue(enrolled_host)
         self.assertEqual(owner.ready.read_bytes(), marker)
 
-    def policy_witness(self, *, supervisor_first):
-        with ExitStack() as held:
-            supervisor = upgrade._gate_b_upgrade(self.cfg, held)
-            supervisor._bind(disposition_only=not supervisor_first)
-            target = supervisor._target(adapter.Transaction.IN_PROCESS)
-            incident = ("fixture-incident" if supervisor_first else supervisor.owner.manifest.incident.identity)
-
-            def observe(current, acquisition):
-                measured = supervisor._observed(current, acquisition)
-                self.assertIn(host.Status.VIOLATION, measured.policy_statuses)
-                attest = measured.attest
-
-                def proof(state, lock):
-                    evidence = attest(state, lock)
-                    sample = sha256(model._record_bytes((incident, tuple(measured.policy_statuses)))).hexdigest()
-                    policy = model.Attestation(model.Check.POLICY, model.Actor.SUPERVISOR, sample,
-                                               incident=incident)
-                    return replace(evidence, attestations=(*evidence.attestations, policy))
-
-                return replace(measured, attest=proof, policy_incident=incident if supervisor_first else "")
-
-            if supervisor_first:
-                def reported_clean(current, acquisition):
-                    return replace(observe(current, acquisition), policy_statuses=(host.Status.OK,) * 7)
-
-                refused = supervisor.adapter.reconcile_one(target, supervisor.lock, reported_clean)
-                self.assertEqual(refused.reason, "supervisor_policy_sample_unverified")
-                self.assertIsNone(refused.plan)
-            plan = supervisor.adapter.reconcile_one(target, supervisor.lock, observe).plan
-            self.assertIsNotNone(plan)
-            self.assertIs(plan.step.operation, model.Operation.RECORD_POLICY_WITNESS)
-            supervisor.adapter.execute(plan, observe, supervisor.lock)
-        witness, = self.read().policy.records
-        self.assertEqual(witness.data[0], incident)
-        self.assertEqual(len(witness.data), 4 if supervisor_first else 3)
-        return witness
-
     def check_policy_receipt(self, *, supervisor_first):
         owner = self.owner
         self.enroll()
@@ -461,7 +398,18 @@ binding = "conservative"
         if not supervisor_first:
             owner.invoke("policy-check", status=1, reason="core pattern")
             self.assertFalse(owner.ready.exists())
-        witness = self.policy_witness(supervisor_first=supervisor_first)
+        if not supervisor_first:
+            self.assertTrue(owner.read().policy_guard[0])
+            self.assertEqual(owner.read().policy_receipts, ())
+        self.assertEqual(self.command("--reconcile-gate-b"), {"state": "projected"})
+        witness, = self.read().policy.records
+        self.assertEqual(len(witness.data), 4 if supervisor_first else 3)
+        self.assertEqual(self.read().ledger, original.ledger)
+        sample = host.sample_memory_policy(self.paths)
+        expected = dict(domain="upms.gate-b.attestation", version=1, check=model.Check.POLICY.value,
+                        origin="supervisor", instance=self.owner.read().enrollment[0], enrollment=ENROLLMENT,
+                        incident=witness.data[0], affected=witness.data[1], statuses=tuple(sample.values()))
+        self.assertEqual(witness.data[2], sha256(model._record_bytes(expected)).hexdigest())
         self.require_ordinary_hold()
         exact = self.read()
         broken = model._record(witness.kind, 0, (witness.data[0], witness.data[1][:-1], *witness.data[2:]),
@@ -478,8 +426,10 @@ binding = "conservative"
         cut = owner.read()
         self.assertTrue(any(row.tainted for row in cut.current))
         self.assertTrue(cut.policy_guard[0])
-        # The owner-first outcome is a frozen B-0b ordering gap against
-        # R13 r6. Record the surviving receipt independently of the guard.
+        # Owner-first publishes its receipt at guard clear. In both orders
+        # readiness stays withdrawn and ordinary entry stays fenced here.
+        self.assertFalse(owner.ready.exists())
+        self.require_ordinary_hold()
         self.assertEqual(cut.policy_receipts, (receipt,) if supervisor_first else ())
         owner.invoke("project-policy")
         self.assertEqual(owner.read().policy_receipts, (receipt,))
@@ -491,6 +441,7 @@ binding = "conservative"
         self.assertLess(trace.index("persist_generation_taint-manifest-after-parent-sync"),
                         trace.index("clear_policy_guard-manifest-after-rename"))
         self.ledger.write_bytes(original.encode())
+        owner.pattern.write_text("core.%p\n")
         self.require_ordinary_hold()
         self.command("--reconcile-gate-b", status=3, reason="projected_policy_witness_missing")
         owner.invoke("open", installed=True, status=1, reason="projected_policy_witness_missing")
@@ -500,6 +451,51 @@ binding = "conservative"
 
     def test_W04h_RB02_supervisor_first_policy_witness_and_backchecks(self):
         self.check_policy_receipt(supervisor_first=True)
+
+    def test_W24_policy_clean_and_reused_incident_refuse_new_witness(self):
+        self.enroll()
+        before = self.read()
+        self.assertEqual(self.command("--reconcile-gate-b"), {"state": "settled"})
+        self.assertEqual(self.read(), before)
+        self.owner.pattern.write_text("|fixture-pipe\n")
+        self.command("--reconcile-gate-b")
+        witness, = self.read().policy.records
+        self.assertRegex(witness.data[0], "^[0-9a-f]{64}$")
+        self.owner.invoke("project-policy")
+        exact = self.read()
+        incident_bytes = bytes.fromhex(witness.data[0])
+        with patch.object(entry, "secrets", SimpleNamespace(token_bytes=lambda _: incident_bytes)):
+            self.command("--reconcile-gate-b", status=3, reason="supervisor_policy_sample_unverified")
+        self.assertEqual(self.read(), exact)
+        self.assertEqual(self.command("--reconcile-gate-b"), {"state": "projected"})
+        first, second = self.read().policy.records
+        self.assertNotEqual(first.data[0], second.data[0])
+
+    def test_W24_supervisor_first_policy_precedes_readiness_and_scratch_mounts(self):
+        self.enroll()
+        self.owner.ready.write_text("unproved fixture marker\n")
+        self.owner.pattern.write_text("|fixture-pipe\n")
+        pg = Path(self.cfg.pg_data)
+        before = self.read()
+        pg.unlink()
+        pg.symlink_to(self.stage, target_is_directory=True)
+        try:
+            self.command("--reconcile-gate-b", status=3, reason="target_allocation_unproved")
+            self.assertEqual(self.read(), before)
+        finally:
+            pg.unlink()
+            pg.symlink_to(self.live, target_is_directory=True)
+        mountinfo = self.paths.proc / "self/mountinfo"
+        original = mountinfo.read_bytes()
+        mountinfo.write_bytes(original.splitlines(keepends=True)[0])
+        try:
+            self.assertEqual(self.command("--reconcile-gate-b"), {"state": "projected"})
+        finally:
+            mountinfo.write_bytes(original)
+        after = self.read()
+        self.assertEqual(after.ledger, before.ledger)
+        self.assertEqual(len(after.policy.records), 1)
+        self.assertEqual(self.owner.ready.read_text(), "unproved fixture marker\n")
 
     def test_RB02_surviving_generation_serial_with_missing_body(self):
         owner = self.owner
@@ -544,14 +540,53 @@ binding = "conservative"
         pg.unlink()
         pg.symlink_to(self.stage, target_is_directory=True)
         try:
-            self.command(status=3, reason="target_allocation_unproved")
+            with self.supplied_capacity():
+                self.command(status=3, reason="target_allocation_unproved")
             self.hold("target_allocation_unproved", lambda: self._enter_ordinary())
         finally:
             pg.unlink()
             pg.symlink_to(self.live, target_is_directory=True)
-        self.assertEqual((self.read(), self.owner.snapshot_files()), before)
+            self.assertEqual((self.read(), self.owner.snapshot_files()), before)
         with self.ordinary() as enrolled_host:
             self.assertTrue(enrolled_host)
+
+    def test_E23_nonces_are_fresh_and_stable_through_apply(self):
+        self.enroll()
+        enrolled = self.ledger.read_bytes()
+        attempts = []
+        planned = adapter.SupervisorAdapter.plan
+        random_bytes = upgrade.secrets.token_bytes
+
+        def capture_plan(*args, **kwargs):
+            result = planned(*args, **kwargs)
+            if result.action == model.Action.PREPARE:
+                preparation = result.step.after.ledger.records[-1]
+                before = result.step.before
+                directories = (*before.container.directories, *(slot.directory for slot in before.scratches))
+                payload = dict(domain="upms.gate-b.attestation", version=1, check=model.Check.PREPARE.value,
+                               origin="supervisor", instance=before.instance, enrollment=ENROLLMENT,
+                               attempt=preparation.attempt, cut=before.ledger.tail, stopped=True,
+                               system_identifier=self.system_identifier,
+                               allocations=tuple((item.role, item.filesystem, item.protection,
+                                                  item.protection_identity, item.inode, item.inode_generation,
+                                                  item.object_id) for item in directories))
+                proof, = result.preflight
+                self.assertEqual(proof.digest, sha256(model._record_bytes(payload)).hexdigest())
+                attempts.append(preparation)
+            return result
+
+        with (self.supplied_capacity(),
+              patch.object(upgrade, "secrets", SimpleNamespace(token_bytes=unittest.mock.Mock(
+                  wraps=random_bytes))) as source,
+              patch.object(adapter.SupervisorAdapter, "plan", capture_plan)):
+            for _ in range(2):
+                self.command()
+                self.assertEqual(attempts[-1], self.read().ledger.records[-1])
+                self.ledger.write_bytes(enrolled)
+        self.assertEqual([call.args for call in source.token_bytes.call_args_list], [(32,)] * (2 * len(model.ROLES)))
+        left, right = (tuple(bytes.fromhex(binding.nonce) for binding in item.data[1]) for item in attempts)
+        self.assertEqual(len(set(left + right)), 2 * len(model.ROLES))
+        self.assertTrue(all(len(value) == 32 for value in left + right))
 
     def _enter_ordinary(self):
         with self.ordinary():
@@ -563,7 +598,7 @@ binding = "conservative"
 
         self.enroll()
         no_launch(self)
-        with self.supplied_prepare():
+        with self.supplied_capacity():
             self.command()
             for _ in range(4):
                 self.command("--reconcile-gate-b")
@@ -690,7 +725,7 @@ binding = "conservative"
         identifier = self.identifier
         no_launch(self)
         initial = self.ledger.read_bytes()
-        with self.supplied_prepare():
+        with self.supplied_capacity():
             self.command()
             prepared = self.read().ledger.records[-1]
             self.assertEqual(prepared.kind, "prepared")
@@ -743,7 +778,7 @@ binding = "conservative"
     def test_W14_W16_W17_W18_nonce_effects_and_inventory_under_one_reacquired_pin(self):
         self.enroll()
         no_launch(self)
-        with self.supplied_prepare():
+        with self.supplied_capacity():
             self.command()
             prepared = self.read().ledger.records[-1]
             for _ in range(4):
@@ -896,7 +931,7 @@ binding = "conservative"
         self.enroll()
         no_launch(self)
         op = model.Operation
-        with self.supplied_prepare():
+        with self.supplied_capacity():
             self.command()
             for _ in range(4):
                 self.command("--reconcile-gate-b")
@@ -933,7 +968,94 @@ binding = "conservative"
             self.require_ordinary_hold()
 
 
+class DispositionHost(unittest.TestCase):
+    def test_SC1_boot3_projects_exact_disposition_then_owner_publishes_readiness(self):
+        fixture = EnrolledHost()
+        self.addCleanup(fixture.doCleanups)
+        fixture.build_host()
+        fixture.simulate_kernel()
+        owner = fixture.owner
+        fixture.enroll()
+        with fixture.supplied_capacity():
+            fixture.command()
+            for _ in range(4):
+                fixture.command("--reconcile-gate-b")
+        owner.reboot()
+        owner.invoke("open", installed=True)
+        fixture.project_mountinfo()
+
+        # Frozen B-0b has no genuine every-copy/key proof producer. Verify
+        # its refusal and supply only the exact model-authorized owner cut.
+        before = owner.snapshot_files()
+        owner.invoke("disposition", "verify", "1", status=1, reason="positive key and every-copy observation unavailable")
+        self.assertEqual({path: path.read_bytes() for path in before if path != owner.trace},
+                         {path: data for path, data in before.items() if path != owner.trace})
+        role = model.PROFILE_SCRATCH[0]
+        with fixture.supervised() as (supervisor, target, observe):
+            observed = supervisor.adapter.ordinary(target, supervisor.lock, observe).observation
+        proof = model.Attestation(model.Check.DISPOSE, model.Actor.OWNER_TOOL, "b" * 64, role, 1)
+        evidence = model.Evidence(observed, (proof,), owner_line=observed.enrollment,
+                                  lifecycle_lock=model.LockMode.EXCLUSIVE, lifecycle_session="fixture-owner-cut")
+        owner_view = replace(observed, container=model.Container(directories=observed.container.directories))
+        with self.assertRaisesRegex(model.Refused, "^exact_disposition_scope_required$"):
+            model.begin(owner_view, model.Action.DISPOSE, replace(evidence, state=owner_view),
+                        actor=model.Actor.OWNER_TOOL, role=role)
+        step = model.begin(observed, model.Action.DISPOSE, evidence, actor=model.Actor.OWNER_TOOL, role=role)
+        attempt, _, number, tainted, request, removal, incident, digest = step.after.owner_dispositions[-1]
+        generation = model._generation(model._slot(observed, role), number)
+        fields = [ENROLLMENT, attempt, "verify", number, generation.filesystem, "yes" if tainted else "no",
+                  request or "-", removal, incident or "-", digest]
+        private = json.loads(owner.state.read_bytes())
+        private.setdefault("dispositions", []).append(fields)
+        owner.state.write_bytes(model._record_bytes(private) + b"\n")
+        with owner.manifest.open("a") as document:
+            document.write("\t".join(("disposition", *map(str, fields))) + "\n")
+
+        owner.reboot()
+        owner.boot.write_text(owner_fixture.fs_uuid(81) + "\n")
+        fixture.project_mountinfo()
+        self.assertFalse(fixture.mount_rows)
+        self.assertFalse(owner.ready.exists())
+        owner.invoke("open", installed=True, status=1, reason="owner_disposition_fence_missing_or_stale")
+        fixture.project_mountinfo()
+        self.assertEqual(set(fixture.mount_rows), {"instance"})
+        self.assertFalse(owner.ready.exists())
+        before = fixture.read()
+        self.assertEqual(fixture.command("--reconcile-gate-b"), {"state": "projected"})
+        after = fixture.read()
+        self.assertEqual(after.ledger.records[:-1], before.ledger.records)
+        row = after.ledger.records[-1]
+        self.assertEqual((row.kind, row.attempt, *row.data), ("owner_disposition", *step.after.owner_dispositions[-1]))
+        self.assertEqual(after.policy, before.policy)
+        self.assertFalse(owner.ready.exists())
+        fixture.command("--reconcile-gate-b", status=3, reason="boot_owner_proof_required")
+        self.assertEqual(fixture.read(), after)
+        owner.invoke("open", installed=True)
+        fixture.project_mountinfo()
+        self.assertEqual(set(fixture.mount_rows), set(NAMES))
+        self.assertEqual(owner.ready.read_text().splitlines()[0], owner.boot.read_text().strip())
+        self.assertEqual(fixture.read(), after)
+        with host.lifecycle_acquisition(fixture.paths, fixture=True) as acquisition:
+            self.assertEqual(locks.observe_readiness(acquisition).status, "current")
+
+
 class SuppliedCuts(unittest.TestCase):
+    def test_E23_second_attempt_refuses_a_registered_nonce_after_release(self):
+        # RELEASE has no installed producer at M. Use the model's lawful released prefix.
+        state = cases.select(cases.enroll(cases.owner_selected()))
+        for role in model.PROFILE_SCRATCH:
+            state = cases.complete_role(state, role)
+        released = cases.release(state)
+        current = cases.evidence(released)
+        role = model.PROFILE_SCRATCH[0]
+        previous = next(binding for binding in model._history(released.ledger).registrations
+                        if binding.role == role)
+        replay = replace(current, nonces=tuple((name, previous.nonce if name == role else nonce)
+                                              for name, nonce in current.nonces))
+        with self.assertRaisesRegex(model.Refused, "^fresh_registration_nonce_required$"):
+            model.begin(released, model.Action.PREPARE, replay, actor=model.Actor.SUPERVISOR)
+        self.assertEqual(model.begin(released, model.Action.PREPARE, current,
+                                     actor=model.Actor.SUPERVISOR).after.ledger.records[-1].attempt, 2)
     """Model oracles for M controls whose genuine prefixes belong to later stages."""
 
     def test_B67_W05_W06_partial_survival_rescission_loss_and_replay(self):

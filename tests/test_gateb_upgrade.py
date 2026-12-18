@@ -20,6 +20,8 @@ from upms import gateb_lock as locks, gateb_protocol as model, physical_restore,
 from upms import upgrade, upgrade_capture, upgrade_image
 from upms.errors import UpmsError
 from upms.gateb_ledger import Chains
+from upms.gateb_owner_records import ScratchObservation
+from upms.gateb_recovery import observe_disposition_inventory, prospective_copies
 from upms.ids import new_id
 
 from . import test_gateb_adapter as fixture, test_gateb_protocol as cases
@@ -678,6 +680,160 @@ class UpgradeEntry(unittest.TestCase):
     def test_B72_wrong_disposition_scope_holds_before_append(self):
         self.absent_disposition(generation=2)
         self.box._hold("owner_disposition_authorization_missing", lambda: upgrade.reconcile_gate_b(self.cfg))
+
+    def test_B72_readiness_absent_dispatch_refuses_non_disposition_plan(self):
+        self.absent_disposition(generation=1)
+        before = self.stores()
+        step = SimpleNamespace(operation=model.Operation.PROJECT_PREPARED_JOURNAL)
+        plan = SimpleNamespace(step=step)
+        decision = adapter.Reconciliation(model.Outcome.CONTINUE, "project_prepared_journal", plan=plan)
+        with (patch.object(adapter.SupervisorAdapter, "reconcile_one", return_value=decision),
+              patch.object(adapter.SupervisorAdapter, "execute") as execute):
+            self.box._hold(decision.reason, lambda: upgrade.reconcile_gate_b(self.cfg))
+            execute.assert_not_called()
+        self.assertEqual(self.stores(), before)
+
+    def unmap_fixture_scratch(self):
+        tree = self.box.tree
+        block = tree.paths.sys / "block"
+        block.mkdir()
+        (block / "dm-0").symlink_to(tree.mappers["instance"])
+        for name in routing.host.ALLOCATIONS[1:]:
+            (tree.paths.dev / "mapper" / ("upms-" + name)).unlink()
+        tree.mountinfo.write_text(tree.mount_rows[0])
+        return tree, block
+
+    def test_SC1_each_mapping_reader_source_can_independently_prevent_projection(self):
+        self.absent_disposition(generation=1)
+        tree, block = self.unmap_fixture_scratch()
+        mapper = tree.paths.dev / "mapper" / "upms-verify"
+        sysfs = block / "dm-1"
+        observed = self.box.entry._scratch_unmapped
+        before = self.stores()
+        self.assertTrue(observed(tree.paths))
+        for source in ("mapper", "sysfs", "mount", "submount", "unmeasurable", "malformed name", "sysfs loop"):
+            with self.subTest(source=source):
+                dm_name = tree.mappers["verify"] / "dm/name"
+                original = dm_name.read_bytes()
+                if source == "mapper":
+                    mapper.symlink_to(tree.paths.dev / "missing-device")
+                elif source == "mount":
+                    tree.mountinfo.write_text(tree.mount_rows[0] + tree.mount_rows[1])
+                elif source == "submount":
+                    subtree = tree.mount_rows[1].replace("/verify ", "/verify/nested ")
+                    self.assertNotEqual(subtree, tree.mount_rows[1])
+                    tree.mountinfo.write_text(tree.mount_rows[0] + subtree)
+                elif source == "sysfs loop":
+                    sysfs.symlink_to(sysfs)
+                else:
+                    sysfs.symlink_to(tree.mappers["verify"])
+                    if source == "unmeasurable":
+                        dm_name.unlink()
+                    elif source == "malformed name":
+                        dm_name.write_text("broken mapper name\n")
+                try:
+                    self.assertFalse(observed(tree.paths))
+                    with patch.object(adapter.SupervisorAdapter, "execute") as execute:
+                        self.box._hold("target_allocation_unproved", lambda: upgrade.reconcile_gate_b(self.cfg))
+                        execute.assert_not_called()
+                    self.assertEqual(self.stores(), before)
+                finally:
+                    tree.mountinfo.write_text(tree.mount_rows[0])
+                    mapper.unlink(missing_ok=True)
+                    sysfs.unlink(missing_ok=True)
+                    dm_name.write_bytes(original)
+
+    def test_SC1_rechecks_unmapping_during_observation_and_before_append(self):
+        self.absent_disposition(generation=1)
+        self.unmap_fixture_scratch()
+        before = self.stores()
+        module = self.box.entry
+        scan = module.observe_disposition_inventory
+        with (patch.object(module, "_scratch_unmapped", side_effect=(True, False)),
+              patch.object(module, "observe_disposition_inventory", wraps=scan) as inventory):
+            self.box._hold("scratch_mapping_absence_unproved", lambda: upgrade.reconcile_gate_b(self.cfg))
+            inventory.assert_not_called()
+        with (patch.object(module, "_scratch_unmapped", side_effect=(True, True, False)),
+              patch.object(adapter.SupervisorAdapter, "execute") as execute):
+            self.box._hold("scratch_mapping_absence_unproved", lambda: upgrade.reconcile_gate_b(self.cfg))
+            execute.assert_not_called()
+        with patch.object(module, "_scratch_unmapped", side_effect=(True, True, True, False)):
+            self.box._hold("scratch_mapping_absence_unproved", lambda: upgrade.reconcile_gate_b(self.cfg))
+        self.assertEqual(self.stores(), before)
+
+    def test_SC1_instance_scan_keeps_copy_and_blocks_other_effects(self):
+        self.absent_disposition(generation=1)
+        self.unmap_fixture_scratch()
+        before = self.stores()
+        path = self.box.live / ("upms-b8-" + "f" * 64 + "-1.upmsimg")
+        path.write_bytes(b"copy in the wrong instance root")
+        try:
+            self.box._hold("recovery_copy_at_wrong_root", lambda: upgrade.reconcile_gate_b(self.cfg))
+            self.assertEqual(path.read_bytes(), b"copy in the wrong instance root")
+            self.assertEqual(self.stores(), before)
+        finally:
+            path.unlink()
+        prepared = next(row for row in Chains.decode(self.box.ledger.read_bytes()).ledger.records
+                        if row.kind == model.Phase.PREPARED)
+        copy = next(item for item in prospective_copies(self.box.line[1], 1, generations=dict(prepared.data[0]))
+                    if item.kind == "sealed")
+        path = self.box.live.with_name("custody") / copy.name
+        path.write_bytes(b"copy with no reader authorization")
+        try:
+            with_copy = self.stores()
+            self.box._hold("capture_residue_without_authorization", lambda: upgrade.reconcile_gate_b(self.cfg))
+            self.assertEqual(path.read_bytes(), b"copy with no reader authorization")
+            self.assertEqual(self.stores(), with_copy)
+        finally:
+            path.unlink()
+        self.box._hold("readiness_absent", lambda: upgrade.upgrade(self.cfg))
+        self.box._hold("readiness_absent", lambda: upgrade.abandon_prepared(self.cfg))
+        self.assertEqual(self.stores(), before)
+        self.assertEqual(upgrade.reconcile_gate_b(self.cfg), "projected")
+
+    def test_SC1_restricted_observation_requires_configured_live(self):
+        self.absent_disposition(generation=1)
+        self.unmap_fixture_scratch()
+        cfg = SimpleNamespace(**(vars(self.cfg) | {"pg_data": str(self.box.live.with_name("stage"))}))
+        before = self.stores()
+        self.box._hold("target_allocation_unproved", lambda: upgrade.reconcile_gate_b(cfg))
+        self.assertEqual(self.stores(), before)
+
+    def test_SC1_unmounted_disposition_wrong_scope_is_held(self):
+        self.absent_disposition(generation=2)
+        self.unmap_fixture_scratch()
+        before = self.stores()
+        self.box._hold("owner_disposition_authorization_missing", lambda: upgrade.reconcile_gate_b(self.cfg))
+        self.assertEqual(self.stores(), before)
+
+    def test_SC1_restricted_observation_requires_exact_pins_and_unmapped_slots(self):
+        self.absent_disposition(generation=1)
+        scratches = tuple(ScratchObservation(role, None, None) for role in model.PROFILE_SCRATCH)
+
+        def scan(supervisor, observed):
+            return observe_disposition_inventory(supervisor.lock, observed, self.cfg.socket,
+                                                 *supervisor.endpoint_locks, self.box.line[1])
+
+        with ExitStack() as held:
+            supervisor = upgrade._gate_b_upgrade(self.cfg, held)
+            supervisor._bind(disposition_only=True)
+            self.assertEqual(set(supervisor.session.pins), set(model.ROLES))
+            with self.assertRaisesRegex(model.Refused, "^recovery_copy_allocation_unavailable$"):
+                scan(supervisor, supervisor._measure_directories(supervisor.lock, scratches))
+
+        self.unmap_fixture_scratch()
+        with ExitStack() as held:
+            supervisor = upgrade._gate_b_upgrade(self.cfg, held)
+            supervisor._bind(disposition_only=True)
+            measured = supervisor._measure_directories(supervisor.lock, scratches)
+            self.assertEqual(scan(supervisor, measured).capture_residue, ())
+            for slot in (replace(scratches[0], mapping=1), replace(scratches[0], directory=measured.directories[0]),
+                         replace(scratches[0], capture_staging=(1,))):
+                with self.subTest(slot=slot), self.assertRaisesRegex(model.Refused,
+                                                                     "^recovery_copy_allocation_unavailable$"):
+                    scan(supervisor, replace(measured, scratches=(slot, *scratches[1:])))
+            with self.assertRaisesRegex(model.Refused, "^recovery_copy_allocation_unavailable$"):
+                scan(supervisor, replace(measured, directories=measured.directories[1:]))
 
     def test_B72_missing_current_mount_keeps_allocation_observation_held(self):
         self.absent_disposition(generation=1)

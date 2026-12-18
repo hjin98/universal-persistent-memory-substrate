@@ -484,8 +484,9 @@ def _upgrade_observer(entry):
 
     def observe(current, acquisition):
         measured = entry._observed(current, acquisition)
-        return gateb_first_write.observe(current, acquisition, measured, entry.cfg.socket,
-                                         entry.endpoint_locks, entry.adapter.projections)
+        stopped = gateb_first_write.observe(current, acquisition, measured, entry.cfg.socket,
+                                            entry.endpoint_locks, entry.adapter.projections)
+        return entry._prepare_attestation(stopped, acquisition)
 
     return replace(target, live=observe(target, entry.lock).directories[0]), observe
 
@@ -497,7 +498,16 @@ def reconcile_gate_b(cfg, *, hook=None):
         if entry is None:
             raise gateb_entry.refusal("no_owner_authorization")
         try:
-            if gateb_lock.observe_readiness(entry.lock).status == "absent":
+            incident = entry.owner.manifest.incident
+            policy = gateb_entry.host.sample_memory_policy(entry.paths)
+            if incident is not None or gateb_entry.host.Status.VIOLATION in policy.values():
+                target, observe = (entry._owner_policy_observer() if incident is not None
+                                   else entry._supervisor_policy_observer())
+                result = entry.adapter.reconcile_one(target, entry.lock, observe)
+                if (result.plan is not None
+                        and result.plan.step.operation is gateb_protocol.Operation.RECORD_POLICY_WITNESS):
+                    result = entry.adapter.execute(result.plan, observe, entry.lock, point=hit)
+            elif gateb_lock.observe_readiness(entry.lock).status == "absent":
                 result = entry.reconcile(project=True, point=hit)
             else:
                 target, observe = _upgrade_observer(entry)
@@ -544,12 +554,18 @@ def _run_gate_b_upgrade(entry, hit, *, abandon=False):
             identifier = target.live.system_identifier
             if not identifier:
                 raise gateb_entry.refusal("stopped_source_unproved")
+            nonces = tuple((role, secrets.token_bytes(32).hex()) for role in gateb_protocol.ROLES)
 
             def observe_stopped_source(current, acquisition):
                 measured = observe(current, acquisition)
                 if measured.directories[0].system_identifier != current.live.system_identifier:
                     raise gateb_protocol.Refused("stopped_source_unproved")
-                return measured
+                attest = measured.attest
+
+                def with_nonces(state, lock):
+                    return replace(attest(state, lock), nonces=nonces)
+
+                return replace(measured, attest=with_nonces)
 
             plan = adapter.plan(action, target, entry.lock, observe_stopped_source)
             adapter.execute(plan, observe_stopped_source, entry.lock, point=hit)
