@@ -164,10 +164,16 @@ class Enablement(unittest.TestCase):
         owner.state.write_bytes(model._record_bytes(saved) + b"\n")
         intent = "\t".join(("intent", *fields, owner_fixture.BOOT)) + "\n"
         owner.manifest.write_text(owner.manifest.read_text().replace("policy_guard\t", intent + "policy_guard\t"))
-        # S holds in the frozen parser before the transaction gate. O can
-        # still test the exact guard in all three physical observations.
-        with self.assertRaisesRegex(host.HostUnknown, "duplicate or invalid enrollment"):
-            owner.read()
+        manifest = owner.read()
+        self.assertEqual(manifest.enrollment[1], integration.ENROLLMENT)
+        self.assertEqual(manifest.intents, (host.parse_retirement_request(row.encode(), owner_fixture.BOOT),))
+        observe_readiness = locks.observe_readiness
+
+        def check_readiness(acquisition):
+            observation = observe_readiness(acquisition)
+            self.assertEqual(observation.reason, "ready: owner lifecycle or policy incident pending")
+            return observation
+
         for physical in ("usable", "unmounted", "absent"):
             with self.subTest(physical=physical):
                 if physical == "unmounted":
@@ -176,7 +182,11 @@ class Enablement(unittest.TestCase):
                     owner.discard_verify_mapping()
                 fixture.project_mountinfo()
                 before = self.stores(fixture)
-                self.daemon_refuses(fixture, "target_allocation_unproved")
+                with (patch.object(locks, "observe_readiness", side_effect=check_readiness) as readiness,
+                      patch.object(LedgerStore, "compare_and_append") as append):
+                    self.daemon_refuses(fixture, "readiness_unproved", before_postmaster=False)
+                    readiness.assert_called_once()
+                    append.assert_not_called()
                 owner.invoke("open", installed=True, status=1, reason="interrupted_close")
                 owner.invoke("rekey", fields[0], status=1, reason="B-0d")
                 self.assertEqual(self.stores(fixture), before)
@@ -243,15 +253,21 @@ class Enablement(unittest.TestCase):
         done = "\t".join(("done", *fields, owner_fixture.BOOT)) + "\n"
         prefix = "".join(retired if line.startswith("cur\tverify\t") else line for line in manifest)
         owner.manifest.write_text(prefix.replace("policy_guard\t", done + "policy_guard\t"))
-        with self.assertRaisesRegex(host.HostUnknown, "duplicate or invalid enrollment"):
-            owner.read()
+        manifest = owner.read()
+        self.assertEqual(manifest.enrollment[1], integration.ENROLLMENT)
+        self.assertEqual(manifest.completions, (host.parse_retirement_request(row.encode(), owner_fixture.BOOT),))
         path = put(owner.root / "requests" / (request.identity + ".tsv"), row)
         supervisor_path = put(owner.root / ".local/state/upms/retire-requests" / path.name, row)
         for cut in (completed, acknowledged):
             with self.subTest(acknowledged=cut == acknowledged):
                 fixture.ledger.write_bytes(Chains(cut.ledger, cut.policy_log).encode())
                 before = self.stores(fixture)
-                self.daemon_refuses(fixture, "target_allocation_unproved")
+                with (patch.object(entry._Entry, "_require_no_retirement_requests", autospec=True,
+                                   side_effect=entry._Entry._require_no_retirement_requests) as requests,
+                      patch.object(LedgerStore, "compare_and_append") as append):
+                    self.daemon_refuses(fixture, INNER)
+                    requests.assert_called_once()
+                    append.assert_not_called()
                 owner.invoke("open", installed=True, status=1, reason="close completion or successor")
                 if cut == completed:
                     owner.invoke("adopt", status=1, reason="B-0d")
@@ -337,6 +353,32 @@ class Enablement(unittest.TestCase):
         self.assertIn((witness.digest, witness.data[0], "owner_tool"), owner.read().policy_receipts)
         self.assertFalse(owner.ready.exists())
         fixture.require_ordinary_hold()
+
+    def test_W24b_automatic_owner_first_with_clean_supervisor_sample(self):
+        fixture = self.host()
+        owner = fixture.owner
+        original = fixture.read()
+        clean_pattern = owner.pattern.read_bytes()
+        owner.pattern.write_text("|fixture-pipe\n")
+        owner.invoke("policy-check", status=1, reason="core pattern")
+        incident = owner.read().incident
+        self.assertIsNotNone(incident)
+        self.assertFalse(owner.ready.exists())
+        self.assertEqual(fixture.read(), original)
+
+        owner.pattern.write_bytes(clean_pattern)
+        self.assertEqual(set(host.sample_memory_policy(fixture.paths).values()), {host.Status.OK})
+        self.daemon_refuses(fixture, "host_memory_policy_violated")
+        after = fixture.read()
+        self.assertEqual(after.ledger, original.ledger)
+        self.assertEqual(after.policy.records[:-1], original.policy.records)
+        witness = after.policy.records[-1]
+        self.assertEqual(witness.kind, "policy_taint_observed")
+        affected = tuple((f"scratch:{name}", generation) for name, generation in incident.affected)
+        self.assertEqual(witness.data[:2], (incident.identity, affected))
+        self.assertEqual(len(witness.data), 3)
+        self.assertEqual(owner.read().incident, incident)
+        self.assertFalse(owner.ready.exists())
 
     def test_W40_and_OD4_on_separate_never_enrolled_same_boot_setups(self):
         for branch in ("teardown", "unobservable", "od4"):

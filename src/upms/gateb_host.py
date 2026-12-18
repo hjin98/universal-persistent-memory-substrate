@@ -407,15 +407,15 @@ def parse_manifest(raw: bytes) -> Manifest:
         elif revision >= 4 and tag in ("done", "intent"):
             _require(tag == "done" or revision >= 5, "manifest: unexpected intent")
             _require(len(fields) == 8, "manifest: wrong completion field count")
-            request, enrollment, attempt, name, gen, fs, digest, boot = fields
+            request, row_enrollment, attempt, name, gen, fs, digest, boot = fields
             target = completions if tag == "done" else intents
             _require(request not in target, "manifest: duplicate request record")
             if revision >= 5:
                 target[request] = RetirementCompletion(*_request_fields(fields[:7]), _uuid(boot))
             else:
-                _require(all(_REQUEST_ID.fullmatch(value) for value in (request, enrollment, attempt))
+                _require(all(_REQUEST_ID.fullmatch(value) for value in (request, row_enrollment, attempt))
                          and name in ALLOCATIONS[1:] and _DIGEST.fullmatch(digest), "manifest: invalid completion")
-                target[request] = RetirementCompletion(request, enrollment, attempt, name, _positive_number(gen),
+                target[request] = RetirementCompletion(request, row_enrollment, attempt, name, _positive_number(gen),
                                                         _uuid(fs), digest, _uuid(boot))
             continue
         elif revision == 8 and tag == "boot_state":

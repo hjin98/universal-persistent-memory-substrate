@@ -567,6 +567,43 @@ class HostTree(unittest.TestCase):
         put(self.manifest_path, self.manifest_text)
         put(self.marker_path, self.marker_text)
 
+    def test_revision8_request_rows_preserve_manifest_enrollment(self):
+        self.set_revision8()
+        enrollment = ("instance-a", "enrollment-a", "/ledger/a", "a" * 64, "active")
+        line = "\t".join(("enrollment", *enrollment)) + "\n"
+        policy_guard = "policy_guard\tno\t-\n"
+        prefix = self.manifest_text.removesuffix(policy_guard)
+        digest = "b" * 64
+        for tag, filesystem, generation, records in (
+                ("intent", self.uuids["verify"], 2, "intents"),
+                ("done", fs_uuid(80), 1, "completions")):
+            row = "\t".join((tag, "request-a", enrollment[1], "1", "verify", str(generation),
+                             filesystem, digest, BOOT)) + "\n"
+            request = gate.RetirementCompletion("request-a", enrollment[1], "1", "verify",
+                                                generation, filesystem, digest, BOOT)
+            body = prefix if tag == "intent" else prefix.replace("\trestart\t-\t", "\trekey\trequest-a\t")
+            for order, suffix in (("owner", row + policy_guard + line),
+                                  ("tuple-first", policy_guard + line + row)):
+                with self.subTest(tag=tag, order=order):
+                    manifest = gate.parse_manifest((body + suffix).encode())
+                    self.assertEqual(manifest.enrollment, enrollment)
+                    self.assertEqual(getattr(manifest, records), (request,))
+
+    def test_unenrolled_manifest_with_done_row(self):
+        self.set_revision8()
+        filesystem = fs_uuid(80)
+        done = f"done\trequest-a\tprevious-enrollment\t1\tverify\t1\t{filesystem}\t{'b' * 64}\t{BOOT}\n"
+        source = self.manifest_text.replace("\trestart\t-\t", "\trekey\trequest-a\t")
+        for revision, raw in ((8, source.replace("policy_guard\t", done + "policy_guard\t")),
+                              (4, source.split("boot_state\t", 1)[0].replace("format\t8", "format\t4")
+                               .replace("\tyes\tno\tyes\n", "\tyes\tno\n") + done)):
+            with self.subTest(revision=revision):
+                manifest = gate.parse_manifest(raw.encode())
+                self.assertEqual(manifest.revision, revision)
+                self.assertIsNone(manifest.enrollment)
+                self.assertEqual(manifest.completions, (gate.RetirementCompletion(
+                    "request-a", "previous-enrollment", "1", "verify", 1, filesystem, "b" * 64, BOOT),))
+
     def test_W04f_W10a_revision8_marker_survives_pending_and_active(self):
         self.set_revision8()
         baseline = self.manifest_text
