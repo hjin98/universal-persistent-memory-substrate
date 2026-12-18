@@ -675,6 +675,19 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Increment_16c_Gate_B_Implementation_Workplan_Candidate_13_Disposition_2026-12-18.md` | Disposition (Claude) | Both repairs accepted; applied in candidate 14; notes a one-character hash transcription slip in the review. |
 | `UPMS_Increment_16c_Gate_B_Implementation_Workplan_Candidate_14.md` | Workplan (Claude), stages up to B-0d | Candidate 13 with the two repairs only. **Sol: PASS** (below); binds as the workplan for the stages up to B-0d and the L0–L2 checkpoint. |
 | `UPMS_Increment_16c_Gate_B_Implementation_Workplan_Candidate_14_Sol_Review.md` | Review record (GPT-6.2 Sol, cross-family delta confirmation) | **PASS**: both candidate 13 repairs applied exactly; no new defect; candidate 13 hash suffix `…6b165c08` confirmed. |
+| `UPMS_Gate_B_B0c_D1_Operation_Contracts_2026-12-18.md` | B-0c deliverable (GPT-6.2 Sol) | D1 revised against round 11i and 0.42: every operation classified executable, refused-until-B-0d or deferred. Reviewed: PASS with repairs; revision 2 due. |
+| `UPMS_Gate_B_B0c_D2_Owner_Producers_2026-12-18.md` | B-0c deliverable (GPT-6.2 Sol) | Owner records, receipts, serials, boot/open observations. Revision 2 due. |
+| `UPMS_Gate_B_B0c_D3_Entry_Matrix_2026-12-18.md` | B-0c deliverable (GPT-6.2 Sol) | First effect per entry and resumed transaction. Revision 2 due. |
+| `UPMS_Gate_B_B0c_D4_Witness_Table_2026-12-18.md` | B-0c deliverable (GPT-6.2 Sol) | 222 witness rows allocated under R14 with a Successor column. Revision 2 due. |
+| `UPMS_Gate_B_B0c_D5_Reachability_2026-12-18.md` | B-0c deliverable (GPT-6.2 Sol) | Lawful fixture and live trajectories. Revision 2 due. |
+| `UPMS_Gate_B_B0c_D6_Lock_Descriptor_Lifetimes_2026-12-18.md` | B-0c deliverable (GPT-6.2 Sol) | Lock and pin lifetimes; B-0d choices left open. Revision 2 due. |
+| `UPMS_Gate_B_B0c_R13_Interfaces_2026-12-18.md` | B-0c deliverable (GPT-6.2 Sol) | Owner wire formats, adapter API, single lock helper. Revision 2 due (marker, switch, copy names, object identity). |
+| `UPMS_Gate_B_B0c_Producer_Contracts_2026-12-18.md` | B-0c deliverable (GPT-6.2 Sol) | First-write, copy discovery, write-ahead intents, proof reproduction, W17 boundaries. Revision 2 due. |
+| `UPMS_Gate_B_B0c_Exit_Trace_2026-12-18.md` | B-0c deliverable (GPT-6.2 Sol) | Review trace and nine possible SERIOUS CHALLENGES SC-1–SC-9. Revision 2 due. |
+| `UPMS_Gate_B_B0c_Claude_Review_2026-12-18.md` | Review record (Claude agents, cross-family) | **PASS with repairs** (18 repair items). SC-5 confirmed narrowly (L6b, owner OD-7 scope); the other eight resolvable within existing authority; none blocks near-term stages after revision 2. |
+| `UPMS_Gate_B_B0c_Claude_Review_Part_A_Challenges_2026-12-18.md` | Review part (Claude agent) | SC-1–SC-9 verified against model, host, owner tool and 0.42. |
+| `UPMS_Gate_B_B0c_Claude_Review_Part_B_Witness_Allocation_2026-12-18.md` | Review part (Claude agent) | D4, D5 and exit trace: 3 Major, 9 Minor. |
+| `UPMS_Gate_B_B0c_Claude_Review_Part_C_Contracts_Interfaces_2026-12-18.md` | Review part (Claude agent) | D1, D2, D3, D6, R13, producer contracts: 6 Major, 9 Minor. |
 | `UPMS_Gate_B_B0_D1_Operation_Contracts_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | Per-operation contracts: ordering class, authority, producers, refusals, observations. Reviewed (Claude agent): fit with repairs. |
 | `UPMS_Gate_B_B0_D2_Owner_Producers_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | Owner tool chain and owner-record producers; gaps J1–J4. Reviewed (Claude agent): fit with repairs. |
 | `UPMS_Gate_B_B0_D3_Entry_Matrix_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | 35 entries and branches: class, first refusal, actors. Reviewed (Claude agent): fit with repairs. |
