@@ -698,6 +698,12 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Gate_B_B0c_Producer_Contracts_r2_2026-12-18.md` | B-0c revision 2 (GPT-6.2 Sol) | Producer contracts revision 2: scoped pre-START first-write absence. |
 | `UPMS_Gate_B_B0c_Exit_Trace_r2_2026-12-18.md` | B-0c revision 2 (GPT-6.2 Sol) | Exit trace revision 2: SC-5 to owner before L6b; other SCs dispositioned. |
 | `UPMS_Gate_B_B0c_R2_Claude_Delta_Check_2026-12-18.md` | Review record (Claude agent, cross-family delta check) | **PASS with repairs**: all 18 items applied; N1 (outer switch reaches beyond R12), N2 (readiness mapping), N3 (descriptor-session uniqueness) due as sentence-level fixes. |
+| `UPMS_Gate_B_B0c_R13_Interfaces_r3_2026-12-18.md` | B-0c revision 3 (GPT-6.2 Sol) | N1–N3: switch scope, readiness mapping, descriptor sessions. **Current.** |
+| `UPMS_Gate_B_B0c_D1_Operation_Contracts_r3_2026-12-18.md` | B-0c revision 3 (GPT-6.2 Sol) | N1, N3, N5. **Current.** |
+| `UPMS_Gate_B_B0c_D3_Entry_Matrix_r3_2026-12-18.md` | B-0c revision 3 (GPT-6.2 Sol) | N1. **Current.** |
+| `UPMS_Gate_B_B0c_D4_Witness_Table_r3_2026-12-18.md` | B-0c revision 3 (GPT-6.2 Sol) | N1 (G01, W12/E35, G02, ACT). **Current.** |
+| `UPMS_Gate_B_B0c_Exit_Trace_r3_2026-12-18.md` | B-0c revision 3 (GPT-6.2 Sol) | Binds the current package (r3 plus unchanged r2 D2, D5, D6, producer contracts). **Current.** |
+| `UPMS_Gate_B_B0c_R3_Claude_Diff_Confirmation_2026-12-18.md` | Review record (Claude, cross-family diff confirmation) | **B-0c exit met.** N1–N3 and N5 applied exactly; dependent coding (B-0b, B-1, B-2, B-4, B-5a) may begin; B-0d design in parallel. |
 | `UPMS_Gate_B_B0_D1_Operation_Contracts_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | Per-operation contracts: ordering class, authority, producers, refusals, observations. Reviewed (Claude agent): fit with repairs. |
 | `UPMS_Gate_B_B0_D2_Owner_Producers_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | Owner tool chain and owner-record producers; gaps J1–J4. Reviewed (Claude agent): fit with repairs. |
 | `UPMS_Gate_B_B0_D3_Entry_Matrix_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | 35 entries and branches: class, first refusal, actors. Reviewed (Claude agent): fit with repairs. |
