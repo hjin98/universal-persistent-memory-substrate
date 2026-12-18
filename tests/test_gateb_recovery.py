@@ -1,0 +1,290 @@
+"""Isolated recovery-copy producer and namespace tests."""
+
+from contextlib import ExitStack
+from dataclasses import replace
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from tests import test_gateb_protocol as cases
+from upms import gateb_lock as locks, gateb_protocol as p
+from upms import gateb_recovery as r
+from upms.gateb_adapter import HostObservation, SupervisorAdapter
+from upms.gateb_owner_records import ScratchObservation
+
+
+ENROLLMENT = "fixture-enrollment"
+GENERATIONS = dict.fromkeys(p.PROFILE_SCRATCH, 1)
+DESTINATIONS = (("stage", "stage-copy", True), ("scratch:verify", "verification-copy", True),
+                ("scratch:diag", "diagnostic-copy", False))
+
+
+class RecoveryFixture(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(os.umask, os.umask(0o022))
+        self.held = self.enterContext(ExitStack())
+        self.root = Path(self.held.enter_context(tempfile.TemporaryDirectory(prefix="upms-b2-recovery-")))
+        (self.root / "run").mkdir()
+        with locks.acquire(self.root, actor="O", mode="exclusive", fixture=True):
+            pass
+        self.acquisition = self.held.enter_context(locks.acquire(self.root, actor="S", fixture=True))
+        self.endpoint = self.root / "run" / "workspace" / "postgres"
+        self.cutover, self.lease = (self.held.enter_context(
+            locks.acquire(self.endpoint.parent, self.endpoint, actor="S", mode="exclusive", scope=kind))
+            for kind in (".cutover", ".lease"))
+        self.pins = {}
+        for role in p.ROLES:
+            path = self.root / role
+            path.mkdir()
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+            self.held.callback(os.close, fd)
+            self.pins[role] = (path, fd)
+        self.session = self.session_for(self.pins)
+        self.scratches = tuple(ScratchObservation(role, 1, replace(cases.directory(role, 1),
+                                                                  inode=os.fstat(self.pins[role][1]).st_ino))
+                               for role in p.PROFILE_SCRATCH)
+        self.observed = HostObservation(self.session, (), self.scratches, (), (), None, ())
+        self.copies = r.prospective_copies(ENROLLMENT, 2, DESTINATIONS, generations=GENERATIONS)
+        self.final = self.copies[0]
+        self.partial = self.copies[1]
+
+    def session_for(self, pins):
+        return self.held.enter_context(locks.descriptor_session(self.acquisition, pins, lambda *args: True))
+
+    def path(self, copy):
+        return self.pins[copy.role][0] / copy.name
+
+    def inspect(self, obligations=None, **options):
+        observed = self.observed
+        if "session" in options or "scratches" in options:
+            observed = replace(observed, descriptor_session=options.get("session", self.session),
+                               scratches=options.get("scratches", self.scratches))
+        return r.observe_inventory(self.acquisition, observed,
+                                   options.get("endpoint", self.endpoint),
+                                   options.get("cutover", self.cutover), options.get("lease", self.lease),
+                                   options.get("enrollment", ENROLLMENT),
+                                   self.copies if obligations is None else obligations)
+
+    def alias(self, final_fd, *, final_name=None, selected=False):
+        return r.verify_partial_alias(self.acquisition, self.session, self.endpoint, self.cutover, self.lease,
+                                      ENROLLMENT, final_name or self.final.name, final_fd,
+                                      settled_selection=selected)
+
+    def open_final(self):
+        fd = os.open(self.path(self.final), os.O_RDONLY)
+        self.held.callback(os.close, fd)
+        return fd
+
+    def test_W44a_proves_absence_on_all_exact_held_allocations(self):
+        inspected = self.inspect()
+        self.assertEqual(inspected.present, ())
+        self.assertEqual(inspected.custody_view().obligations, self.copies)
+        self.assertFalse(inspected.custody_view().unknown)
+        with self.assertRaisesRegex(p.Refused, "allocation_unavailable"):
+            self.inspect(session=self.session_for({key: value for key, value in self.pins.items()
+                                                  if key != "scratch:verify"}))
+        with self.assertRaisesRegex(p.Refused, "namespace_exclusion"):
+            self.inspect(cutover=self.lease)
+        with self.assertRaisesRegex(p.Refused, "namespace_exclusion"):
+            self.inspect(endpoint=self.endpoint.with_name("elsewhere"))
+        with self.assertRaisesRegex(p.Refused, "allocation_unavailable"):
+            self.inspect(scratches=(replace(self.scratches[0], mapping=2), *self.scratches[1:]))
+
+    def test_W44a_unreadable_scan_and_recreated_root_are_unknown(self):
+        real_list = os.listdir
+
+        def unreadable(fd):
+            if os.path.samestat(os.fstat(fd), os.fstat(self.pins["scratch:diag"][1])):
+                raise PermissionError("fixture source unavailable")
+            return real_list(fd)
+
+        with patch.object(r.os, "listdir", side_effect=unreadable):
+            with self.assertRaisesRegex(p.Refused, "inventory_unproved"):
+                self.inspect()
+        stage = self.pins["stage"][0]
+        stage.rename(stage.with_suffix(".lost"))
+        stage.mkdir()
+        with self.assertRaisesRegex(p.Refused, "inventory_unproved"):
+            self.inspect()
+
+    def test_W44a_checks_expected_names_independent_of_enumeration(self):
+        file = self.path(self.final)
+        file.write_bytes(b"sealed fixture")
+        real_list = os.listdir
+
+        def omit(fd):
+            return [name for name in real_list(fd) if name != self.final.name]
+
+        with patch.object(r.os, "listdir", side_effect=omit):
+            with self.assertRaisesRegex(p.Refused, "inventory_changed"):
+                self.inspect()
+        self.assertEqual(file.read_bytes(), b"sealed fixture")
+
+    def test_W44a_found_attempt_and_legacy_names_project_only_actual_residue(self):
+        for copy in self.copies:
+            if copy.directory:
+                self.path(copy).mkdir()
+            else:
+                self.path(copy).write_bytes(b"copy")
+        legacy = self.pins["custody"][0] / ("upgrade-" + "a" * 26 + ".upmsimg.partial")
+        legacy.write_bytes(b"legacy")
+        unknown = r.prospective_copies(ENROLLMENT, 99, DESTINATIONS, generations=GENERATIONS)[0]
+        self.path(unknown).write_bytes(b"unlisted attempt")
+        foreign = r.prospective_copies("foreign", 2, DESTINATIONS, generations=GENERATIONS)[0]
+        self.path(foreign).write_bytes(b"foreign attempt")
+        inventory = self.inspect()
+        by_name = {copy.name: copy for copy in inventory.present}
+        self.assertEqual(by_name[legacy.name].attempt, 0)
+        self.assertEqual(by_name[foreign.name].attempt, 0)
+        self.assertEqual(by_name[unknown.name].attempt, 99)
+        self.assertEqual(by_name[self.final.name].attempt, 2)
+        self.assertEqual({copy.role for copy in inventory.present if copy.kind == "destination"},
+                         {"stage", "scratch:verify", "scratch:diag"})
+        projected = inventory.project(self.observed)
+        with self.assertRaisesRegex(p.Refused, "observation_changed"):
+            inventory.project(replace(self.observed, scratches=()))
+        self.assertEqual(set(projected.capture_residue),
+                         {(2, copy.name) for copy in self.copies if copy.role == "custody"} |
+                         {(0, legacy.name), (0, foreign.name), (99, unknown.name)})
+        self.assertEqual([slot.capture_staging for slot in projected.scratches], [(), (2,), ()])
+        state = cases.initial()
+        state = replace(state, container=replace(state.container, capture_residue=projected.capture_residue))
+        self.assertEqual(cases.classify(state).reason, "capture_residue_without_authorization")
+        self.assertEqual(self.inspect(enrollment=None).present[0].attempt, 0)
+
+    def test_W44a_r13_exclusion_is_exact_and_role_scoped(self):
+        hidden = ".upms-b1-authority-" + "e" * 24 + ".tmp"
+        marker = ".upms-b1-marker-" + "e" * 24 + ".tmp"
+        (self.pins["custody"][0] / hidden).touch()
+        (self.pins["stage"][0] / marker).touch()
+        self.assertEqual(self.inspect().present, ())
+        for role, name in (("stage", hidden), ("custody", hidden + ".extra"), ("custody", marker)):
+            with self.subTest(role=role, name=name):
+                path = self.pins[role][0] / name
+                path.touch()
+                with self.assertRaisesRegex(p.Refused, "name_unclassifiable"):
+                    self.inspect()
+                path.unlink()
+
+    def test_W44a_wrong_namespace_and_unsafe_or_unreadable_candidate_hold(self):
+        wrong = self.pins["stage"][0] / self.final.name
+        wrong.write_bytes(b"wrong root")
+        with self.assertRaisesRegex(p.Refused, "at_wrong_root"):
+            self.inspect()
+        wrong.unlink()
+        candidate = self.path(self.final)
+        candidate.symlink_to(self.path(self.partial))
+        with self.assertRaisesRegex(p.Refused, "inventory_unproved"):
+            self.inspect()
+        self.assertTrue(candidate.is_symlink())
+        candidate.unlink()
+        candidate.mkdir()
+        with self.assertRaisesRegex(p.Refused, "copy_unreadable"):
+            self.inspect()
+        candidate.rmdir()
+        candidate.write_bytes(b"unreadable")
+        candidate.chmod(0)
+        with self.assertRaisesRegex(p.Refused, "copy_unreadable"):
+            self.inspect()
+
+    def test_W44b_owner_obligations_exist_before_bytes_and_survive_interruption(self):
+        prepared = cases.prepare(cases.enroll(cases.owner_selected()))
+        step = cases.plan(prepared, p.Action.INVENTORY)
+        self.assertEqual(step.after.ledger.records[-1].data, (cases.phase(prepared).digest,
+                         tuple((slot.role, slot.current) for slot in prepared.scratches)))
+        with self.assertRaisesRegex(p.Refused, "prepared_inventory_required"):
+            cases.plan(prepared, p.Action.READER)
+        self.assertEqual(self.inspect().obligations, self.copies)
+        self.path(self.partial).write_bytes(b"interrupted")
+        after = self.inspect()
+        self.assertEqual(after.present, (self.partial,))
+        self.assertEqual(after.obligations, self.copies)
+
+    def test_W44b_requires_every_owner_and_exact_distinct_basenames(self):
+        variants = (
+            (DESTINATIONS[:-1], "owners_incomplete"),
+            (DESTINATIONS + (DESTINATIONS[0],), "destination_ambiguous"),
+            (DESTINATIONS[:-1] + (("scratch:diag", "../elsewhere", False),), "destination_unproved"),
+        )
+        for destinations, reason in variants:
+            with self.subTest(reason=reason), self.assertRaisesRegex(p.Refused, reason):
+                r.prospective_copies(ENROLLMENT, 2, destinations, generations=GENERATIONS)
+        with self.assertRaisesRegex(p.Refused, "attempt_unproved"):
+            r.prospective_copies(ENROLLMENT, True, DESTINATIONS, generations=GENERATIONS)
+        with self.assertRaisesRegex(p.Refused, "generation_unproved"):
+            r.prospective_copies(ENROLLMENT, 2, DESTINATIONS, generations={})
+
+    def test_W46a_W46b_sole_uncertain_and_different_links_keep_both_names(self):
+        original_final = self.path(self.final)
+        original_partial = self.path(self.partial)
+        original_final.write_bytes(b"existing final")
+        held = self.open_final()
+        original_final.rename(original_final.with_suffix(".removed"))
+        original_partial.write_bytes(b"possibly sole copy")
+        with self.assertRaisesRegex(p.Refused, "final_missing"):
+            self.alias(held)
+        self.assertEqual(original_partial.read_bytes(), b"possibly sole copy")
+        with self.assertRaisesRegex(p.Refused, "durability_unproved"):
+            self.alias(None)
+        original_final.write_bytes(b"new final")
+        with self.assertRaisesRegex(p.Refused, "final_identity_changed"):
+            self.alias(held)
+        with self.assertRaisesRegex(p.Refused, "not_redundant"):
+            self.alias(self.open_final())
+        self.assertEqual(original_partial.read_bytes(), b"possibly sole copy")
+
+    def test_W46c_W47a_exact_held_alias_then_selected_hold(self):
+        final = self.path(self.final)
+        partial = self.path(self.partial)
+        final.write_bytes(b"same bytes")
+        with final.open("rb") as content:
+            os.fsync(content.fileno())
+        os.link(final, partial)
+        os.fsync(self.pins["custody"][1])
+        held = self.open_final()
+        self.alias(held)
+        self.assertEqual(set(self.inspect().present), {self.final, self.partial})
+        with self.assertRaisesRegex(p.Refused, "durability_unproved"):
+            self.alias(None)
+        for selected in (True, None):
+            with self.assertRaisesRegex(p.Refused, "held_by_od5"):
+                self.alias(held, selected=selected)
+        self.assertTrue(os.path.samefile(final, partial))
+        self.assertEqual(partial.read_bytes(), b"same bytes")
+        with self.assertRaisesRegex(p.Refused, "final_scope_unproved"):
+            self.alias(held, final_name=self.partial.name)
+
+    def test_W44a_unknown_hardlink_is_not_complete_inventory(self):
+        final = self.path(self.final)
+        final.write_bytes(b"copy")
+        os.link(final, self.root / "undeclared-alias")
+        with self.assertRaisesRegex(p.Refused, "alias_ambiguous"):
+            self.inspect()
+
+    def test_W44c_custody_view_preserves_inventory_and_unknown(self):
+        adapter = SupervisorAdapter(None, lambda target, lock: self.inspect().custody_view())
+        self.path(self.final).write_bytes(b"recovery copy")
+        known = adapter.custody_view(None, self.acquisition)
+        self.assertEqual(known.present, (self.final,))
+        self.assertEqual(known.obligations, self.copies)
+        self.assertFalse(known.unknown)
+        with patch.object(r.os, "listdir", side_effect=PermissionError("unavailable")):
+            unknown = adapter.custody_view(None, self.acquisition)
+        self.assertEqual((unknown.present, unknown.obligations, unknown.unknown), (None, None, True))
+
+    def test_W47d_present_and_prospective_copy_overlap(self):
+        self.path(self.final).write_bytes(b"fixture recovery bytes")
+        inventory = self.inspect(())
+        self.assertEqual(inventory.conflicts("custody", "."), (self.final,))
+        self.assertEqual(inventory.conflicts("custody", "elsewhere"), ())
+        before_bytes = self.inspect()
+        verify = next(item for item in self.copies if item.role == "scratch:verify")
+        self.assertEqual(before_bytes.conflicts(verify.role, verify.name + "/payload", generation=1), (verify,))
+        self.assertEqual(before_bytes.conflicts("scratch:diag", verify.name, generation=1), ())
+        with self.assertRaisesRegex(p.Refused, "removal_generation_unproved"):
+            before_bytes.conflicts(verify.role, verify.name, generation=2)
+        with self.assertRaisesRegex(p.Refused, "removal_scope_unproved"):
+            inventory.conflicts("custody", "../away")
+        self.assertEqual(self.path(self.final).read_bytes(), b"fixture recovery bytes")

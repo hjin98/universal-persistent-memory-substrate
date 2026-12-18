@@ -220,7 +220,13 @@ class Server:
         if re.fullmatch(r"[0-9]+", self.system_identifier) is None:
             raise _refuse("cluster_target_unverified")
 
-    def cluster_identity(self) -> dict:
+    def cluster_identity(self, *, registration=None) -> dict:
+        if registration is not None:
+            self.require_target(self.cfg.pg_data)
+            current = self._control_field("Database system identifier")
+            registration.require_current(self._data, "live", endpoint=self.cfg.socket, system_identifier=current)
+            if current != self.system_identifier:
+                raise _refuse("cluster_target_unverified")
         directory = os.fstat(self._data)
         return {"device": directory.st_dev, "inode": directory.st_ino, "system_identifier": self.system_identifier}
 
@@ -391,7 +397,13 @@ def remove_attempt_files(cfg: config.Config, directory: str) -> None:
     daemon._sync_directory(runtime)
 
 
-def checked_intent(cfg: config.Config, cluster: dict) -> dict | None:
+def checked_intent(cfg: config.Config, cluster: dict, *, registration=None, source=None):
+    if registration is not None:
+        if source is None or source.cfg != cfg:
+            raise _refuse("cluster_target_unverified")
+        source.require_target(cfg.pg_data)
+        current = source._control_field("Database system identifier")
+        return registration.reconcile(source._data, endpoint=cfg.socket, system_identifier=current)
     previous = daemon.read_launch_record(cfg)
     if previous is not None and (
         type(previous.get("version")) is not int or previous.get("version") != 1 or previous.get("cluster") != cluster

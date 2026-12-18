@@ -20,7 +20,7 @@ def path(cfg) -> str:
 
 
 @contextmanager
-def _parent(cfg):
+def _parent(cfg, *, registration=None):
     directory = os.path.dirname(path(cfg))
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -28,13 +28,15 @@ def _parent(cfg):
         if (opened.st_uid != os.geteuid() or stat.S_IMODE(opened.st_mode) & 0o022
                 or not os.path.samestat(opened, os.stat(directory, follow_symlinks=False))):
             raise UpmsError("schema_unsupported", reason="maintenance")
+        if registration is not None:
+            registration.require_current(fd, "custody", endpoint=cfg.socket)
         yield fd, {"device": opened.st_dev, "inode": opened.st_ino}
     finally:
         os.close(fd)
 
 
-def parent_identity(cfg) -> dict:
-    with _parent(cfg) as (_, identity):
+def parent_identity(cfg, *, registration=None) -> dict:
+    with _parent(cfg, registration=registration) as (_, identity):
         return identity
 
 
