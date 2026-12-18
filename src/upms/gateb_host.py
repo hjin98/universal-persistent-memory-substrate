@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import ctypes
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, fields as dataclass_fields, replace
 from datetime import datetime
 from enum import StrEnum
 import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -21,7 +22,8 @@ import stat
 import struct
 import uuid
 
-from upms.gateb_protocol import RETIREMENTS
+from upms import gateb_lock
+from upms.gateb_protocol import Directory, PERSISTENT_ROLES, RETIREMENTS, _record_bytes
 
 ALLOCATIONS = ("instance", "verify", "decompress", "diag")
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -89,6 +91,12 @@ class Manifest:
     openings: tuple[OpeningGeneration, ...] = ()
     intents: tuple[RetirementCompletion, ...] = ()
     incident: PolicyIncident | None = None
+    boot_state: tuple[str, str] | None = None
+    enrollment: tuple[str, ...] | None = None
+    policy_guard: tuple[bool, str] | None = None
+    policy_receipts: tuple[tuple[str, str, str], ...] = ()
+    dispositions: tuple[tuple[str, ...], ...] = ()
+    replacement: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -302,10 +310,22 @@ def parse_retirement_request(raw: bytes, boot_id: str) -> RetirementCompletion:
     return RetirementCompletion(*_request_fields(fields), _uuid(boot_id))
 
 
+def _replacement_directory(obj: dict) -> bool:
+    if (type(obj["inode"]) is not int or obj["inode"] <= 0
+            or type(obj["inode_generation"]) is not int or obj["inode_generation"] < 0
+            or any(type(obj[name]) is not str for name in obj if name not in ("inode", "inode_generation"))):
+        return False
+    return bool(_UUID.fullmatch(obj["filesystem"]) and _DIGEST.fullmatch(obj["object_id"])
+                and obj["protection"] == "luks2" and obj["protection_identity"]
+                and obj["protection_identity"].isprintable()
+                and (not obj["system_identifier"] or re.fullmatch(r"[1-9][0-9]*", obj["system_identifier"]))
+                and not obj["temporary"] and not obj["final"])
+
+
 def parse_manifest(raw: bytes) -> Manifest:
-    """Read whole manifest revisions 3–7 without skipping malformed rows."""
+    """Read whole manifest revisions 3–8 without skipping malformed rows."""
     lines = _lines(raw, "manifest")
-    revision = {"format\t4": 4, "format\t5": 5, "format\t6": 6, "format\t7": 7}.get(lines[0], 3)
+    revision = {"format\t4": 4, "format\t5": 5, "format\t6": 6, "format\t7": 7, "format\t8": 8}.get(lines[0], 3)
     current = {}
     retired = {}
     completions = {}
@@ -313,17 +333,26 @@ def parse_manifest(raw: bytes) -> Manifest:
     openings = {}
     intents = {}
     incident = None
+    boot_state = enrollment = policy_guard = replacement = None
+    receipts, dispositions = {}, {}
     seen_uuids = set()
     backing_paths = set()
     for line in lines[1:] if revision >= 4 else lines:
         tag, *fields = line.split("\t")
+        if revision == 8:
+            numeric = {"cur": (1, 6), "ret": (1,), "opening": (1,), "incident": range(2, len(fields), 2),
+                       "done": (2, 4), "intent": (2, 4), "restore": (0,), "disposition": (1, 3)}
+            for index in numeric.get(tag, ()):
+                if index < len(fields):
+                    value = fields[index].removesuffix("G") if tag == "cur" and index == 6 else fields[index]
+                    _require(str(_number(value)) == value, "manifest: noncanonical decimal number")
         if tag == "cur":
-            expected = 11 if revision == 7 else 10 if revision >= 4 else 8
+            expected = 11 if revision >= 7 else 10 if revision >= 4 else 8
             _require(len(fields) == expected, "manifest: wrong current-row field count")
             name, gen, kind, luks, fs, backing, size, opened = fields[:8]
             preallocated = revision >= 4 and _manifest_flag(fields[8], "preallocation")
             tainted = revision >= 4 and _manifest_flag(fields[9], "taint")
-            metadata_csum = revision == 7 and _manifest_flag(fields[10], "metadata_csum")
+            metadata_csum = revision >= 7 and _manifest_flag(fields[10], "metadata_csum")
             _require(name in ALLOCATIONS and name not in current, "manifest: invalid or duplicate allocation")
             if name == "instance":
                 _require(kind == "luks2", "manifest: instance must be LUKS2")
@@ -369,6 +398,10 @@ def parse_manifest(raw: bytes) -> Manifest:
                      and _REQUEST_ID.fullmatch(fields[0]), "manifest: malformed or duplicate incident")
             affected = tuple((name, _positive_number(gen)) for name, gen in zip(fields[1::2], fields[2::2]))
             _require(len(set(affected)) == len(affected), "manifest: duplicate incident member")
+            if revision == 8:
+                roles = tuple(role for role, _ in affected)
+                _require(roles == tuple(role for role in ALLOCATIONS[1:] if role in roles),
+                         "manifest: invalid or unordered incident roles")
             incident = PolicyIncident(fields[0], affected)
             continue
         elif revision >= 4 and tag in ("done", "intent"):
@@ -384,6 +417,68 @@ def parse_manifest(raw: bytes) -> Manifest:
                          and name in ALLOCATIONS[1:] and _DIGEST.fullmatch(digest), "manifest: invalid completion")
                 target[request] = RetirementCompletion(request, enrollment, attempt, name, _positive_number(gen),
                                                         _uuid(fs), digest, _uuid(boot))
+            continue
+        elif revision == 8 and tag == "boot_state":
+            _require(boot_state is None and len(fields) == 2 and fields[1] in ("ready", "booting"),
+                     "manifest: invalid or duplicate boot state")
+            boot_state = _uuid(fields[0]), fields[1]
+            continue
+        elif revision == 8 and tag == "enrollment":
+            _require(enrollment is None and len(fields) == 5, "manifest: duplicate or invalid enrollment")
+            instance, identity, slot, digest, status = fields
+            _require(all(_REQUEST_ID.fullmatch(value) for value in (instance, identity))
+                     and _absolute_path(slot) != "/" and _DIGEST.fullmatch(digest)
+                     and status in ("pending", "active", "terminal"), "manifest: invalid enrollment scope")
+            enrollment = tuple(fields)
+            continue
+        elif revision == 8 and tag == "policy_guard":
+            _require(policy_guard is None and len(fields) == 2, "manifest: invalid policy guard")
+            active = _manifest_flag(fields[0], "policy guard")
+            _require((_REQUEST_ID.fullmatch(fields[1]) and fields[1] != "-") if active else fields[1] == "-",
+                     "manifest: invalid policy incident identity")
+            policy_guard = active, fields[1]
+            continue
+        elif revision == 8 and tag == "policy_receipt":
+            _require(len(fields) == 3, "manifest: invalid policy receipt")
+            digest, identity, origin = fields
+            _require(_DIGEST.fullmatch(digest) and _REQUEST_ID.fullmatch(identity)
+                     and origin in ("owner_tool", "supervisor") and identity not in receipts
+                     and all(digest != receipt[0] for receipt in receipts.values()),
+                     "manifest: invalid or repeated policy receipt")
+            receipts[identity] = tuple(fields)
+            continue
+        elif revision == 8 and tag == "disposition":
+            _require(len(fields) == 10, "manifest: invalid disposition")
+            enrolled, attempt, role, number, fs, taint, request, removal, incident_id, proof = fields
+            ref = _number(attempt), role, _positive_number(number)
+            _require(ref not in dispositions and role in ALLOCATIONS[1:]
+                     and (enrolled == "-" or _REQUEST_ID.fullmatch(enrolled))
+                     and (request == "-" or _DIGEST.fullmatch(request))
+                     and (removal == "mapping-unavailable" or _DIGEST.fullmatch(removal))
+                     and (incident_id == "-" or _REQUEST_ID.fullmatch(incident_id))
+                     and _DIGEST.fullmatch(proof), "manifest: invalid or duplicate disposition")
+            _uuid(fs)
+            _manifest_flag(taint, "disposition taint")
+            dispositions[ref] = tuple(fields)
+            continue
+        elif revision == 8 and tag == "replacement":
+            _require(replacement is None and len(fields) == 4, "manifest: invalid replacement")
+            enrolled, release, scope, proof = fields
+            try:
+                objects = json.loads(scope)
+                schema = {item.name for item in dataclass_fields(Directory)}
+                _require(type(objects) is list and bool(objects)
+                         and all(type(obj) is dict and obj.keys() == schema for obj in objects)
+                         and _record_bytes(objects).decode("ascii") == scope, "manifest: invalid replacement scope")
+            except (ValueError, TypeError) as error:
+                raise HostUnknown("manifest: invalid replacement scope") from error
+            roles = tuple(obj["role"] for obj in objects)
+            _require(roles == tuple(role for role in PERSISTENT_ROLES if role in roles)
+                     and all(_replacement_directory(obj) for obj in objects),
+                     "manifest: invalid replacement directory")
+            _require(_REQUEST_ID.fullmatch(enrolled) and _DIGEST.fullmatch(release)
+                     and _DIGEST.fullmatch(proof), "manifest: invalid replacement identity")
+            replacement = tuple(fields)
             continue
         elif revision >= 4 and tag == "restore":
             _require(len(fields) == 3, "manifest: wrong restore field count")
@@ -427,9 +522,23 @@ def parse_manifest(raw: bytes) -> Manifest:
                      and item.request_id not in completions, "manifest: close intent binding differs")
         _require(incident is None or all(ref in generations for ref in incident.affected),
                  "manifest: incident generation absent")
+    if revision == 8:
+        _require(boot_state is not None and policy_guard is not None, "manifest: missing boot state or policy guard")
+        _require(not policy_guard[0] or incident is not None and policy_guard[1] == incident.identity,
+                 "manifest: policy guard differs from incident")
+        for (attempt, role, generation), row in dispositions.items():
+            item = retired.get((role, generation))
+            _require(item is not None and item.filesystem_uuid == row[4]
+                     and (row[5] == "yes") == item.tainted
+                     and row[0] == (enrollment[1] if enrollment else "-")
+                     and (attempt != 0 or item.tainted and row[6:8] == ("-", "mapping-unavailable")),
+                     "manifest: disposition differs from generation or enrollment")
+        _require(replacement is None or enrollment is not None and replacement[0] == enrollment[1],
+                 "manifest: replacement enrollment differs")
     return Manifest(tuple(current.values()), tuple(retired.values()), revision,
                     tuple(completions.values()), tuple(restores), tuple(openings.values()),
-                    tuple(intents.values()), incident)
+                    tuple(intents.values()), incident, boot_state, enrollment, policy_guard,
+                    tuple(receipts.values()), tuple(dispositions.values()), replacement)
 
 
 def _owner_file(path: Path) -> bytes:
@@ -637,28 +746,41 @@ def _marker(raw: bytes) -> tuple[str, str, dict[str, tuple[int, str]]]:
     return _uuid(boot), digest, generations
 
 
+def _serials(raw: bytes, manifest: Manifest) -> None:
+    lines = _lines(raw, "serials")
+    _require(lines[0] == "format\t8", "serials: wrong revision")
+    generations = (*manifest.current, *manifest.retired, *manifest.openings)
+    expected = [f"generation_serial\t{name}\t{1 + sum(item.name == name for item in generations)}"
+                for name in ALLOCATIONS[1:]]
+    expected.append(f"restore_serial\t{len(manifest.restores)}")
+    _require(lines[1:] == expected, "serials: generation or restore history missing")
+
+
+@contextmanager
+def lifecycle_acquisition(paths: HostPaths = HostPaths(), *, fixture=False):
+    """Acquire H's lifecycle lock independently of readiness."""
+    with ExitStack() as held:
+        try:
+            acquisition = held.enter_context(gateb_lock.acquire(
+                paths.run.parent, fixture=fixture,
+                verifier=lambda lock, marker: _verify_readiness(paths, lock, marker)))
+        except OSError as error:
+            raise HostUnknown("lifecycle lock unavailable") from error
+        except gateb_lock.LockUnavailable as error:
+            raise HostUnknown(str(error)) from error
+        yield acquisition
+
+
+observe_readiness = gateb_lock.observe_readiness
+
+
 @contextmanager
 def lifecycle_readiness(paths: HostPaths = HostPaths()):
     """Hold the owner's shared lifecycle lock across readiness and caller use."""
-    directory = paths.run / "upms-luks"
-    with ExitStack() as descriptors:
-        try:
-            parent = os.open(directory, _DIRECTORY_FLAGS)
-            descriptors.callback(os.close, parent)
-            info = os.fstat(parent)
-            _require(info.st_uid == 0 and not info.st_mode & 0o022, "untrusted lifecycle lock directory")
-            lock = os.open("lifecycle.lock", _FILE_FLAGS, dir_fd=parent)
-            descriptors.callback(os.close, lock)
-            info = os.fstat(lock)
-            _require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
-                     and stat.S_IMODE(info.st_mode) == 0o644, "untrusted lifecycle lock")
-            fcntl.flock(lock, fcntl.LOCK_SH)
-            visible = (directory / "lifecycle.lock").lstat()
-            _require((info.st_dev, info.st_ino) == (visible.st_dev, visible.st_ino),
-                     "lifecycle lock changed while acquiring it")
-        except OSError as error:
-            raise HostUnknown("lifecycle lock unavailable") from error
-        yield _check_readiness(paths)
+    with lifecycle_acquisition(paths) as acquisition:
+        observation = observe_readiness(acquisition)
+        _require(observation.status == "current", observation.reason or "ready: unreadable owner file (absent)")
+        yield observation.observations
 
 
 def check_readiness(paths: HostPaths = HostPaths()) -> tuple[ChainObservation, ...]:
@@ -667,45 +789,53 @@ def check_readiness(paths: HostPaths = HostPaths()) -> tuple[ChainObservation, .
         return observations
 
 
-def _check_readiness(paths: HostPaths) -> tuple[ChainObservation, ...]:
-    """Check the current-boot marker against every current allocation and live mount."""
+def _verify_readiness(paths, acquisition, marker):
     manifest_path = paths.etc / "upms-luks.d/manifest.tsv"
-    marker_path = paths.run / "upms-luks/ready"
     boot_path = paths.proc / "sys/kernel/random/boot_id"
-    try:
-        current_boot = _uuid(_single_line(boot_path))
-        manifest_raw = _owner_file(manifest_path)
-        ready_raw = _owner_file(marker_path)
-        manifest = parse_manifest(manifest_raw)
-        _require(manifest.revision == 7, "ready: owner manifest revision 7 required")
-        _require(not manifest.restores, "ready: restore hold")
-        _require(manifest.incident is None and not manifest.openings
-                 and all(item.boot_id != current_boot for item in manifest.intents),
-                 "ready: owner lifecycle or policy incident pending")
-        marked_boot, digest, marked = _marker(ready_raw)
+    serial_path = manifest_path.with_name("serials.tsv")
+    current_boot = _uuid(_single_line(boot_path))
+    # Keep the revision 7 marker/digest reader for legacy consumers.
+    manifest_raw = gateb_lock.read_owner_file(acquisition, manifest_path)
+    manifest = parse_manifest(manifest_raw)
+    _require(manifest.revision >= 7, "ready: owner manifest revision 7 required")
+    _require(not manifest.restores, "ready: restore hold")
+    _require(manifest.incident is None and not manifest.openings
+             and not (manifest.intents if manifest.revision == 8 else
+                      any(item.boot_id == current_boot for item in manifest.intents)),
+             "ready: owner lifecycle or policy incident pending")
+    expected = {entry.name: (entry.protection.generation, entry.filesystem_uuid)
+                for entry in manifest.current}
+    _require(expected.keys() == set(ALLOCATIONS), "ready: incomplete manifest")
+    _require(all(entry.preallocated for entry in manifest.current), "ready: unverified preallocation")
+    _require(all(entry.metadata_csum for entry in manifest.current), "ready: unverified metadata_csum")
+    _require(not any(entry.tainted for entry in manifest.current), "ready: tainted current generation")
+    rows = tuple((name, *expected[name]) for name in ALLOCATIONS)
+    if manifest.revision == 7:
+        marked_boot, digest, marked = _marker(marker)
         _require(marked_boot == current_boot, "ready: boot ID mismatch")
-        expected = {entry.name: (entry.protection.generation, entry.filesystem_uuid)
-                    for entry in manifest.current}
-        _require(expected.keys() == set(ALLOCATIONS), "ready: incomplete manifest")
-        _require(all(entry.preallocated for entry in manifest.current), "ready: unverified preallocation")
-        _require(all(entry.metadata_csum for entry in manifest.current), "ready: unverified metadata_csum")
-        _require(not any(entry.tainted for entry in manifest.current), "ready: tainted current generation")
         _require(digest == hashlib.sha256(manifest_raw).hexdigest(), "ready: manifest digest differs")
         _require(marked == expected, "ready: generation set differs from manifest")
+    else:
+        serial_raw = gateb_lock.read_owner_file(acquisition, serial_path)
+        _serials(serial_raw, manifest)
+        _require(manifest.boot_state == (current_boot, "ready"), "ready: boot state differs")
+        _require(marker == gateb_lock.readiness_bytes(current_boot, rows), "ready: generation set differs from manifest")
+    with ExitStack() as descriptors:
         observed = []
-        with ExitStack() as descriptors:
-            for entry in manifest.current:
-                fd = _open_directory(paths.mounts / entry.name)
-                descriptors.callback(os.close, fd)
-                observation, _ = _observe_chain(fd, entry, paths)
-                observed.append(observation)
-            _require(_single_line(boot_path) == current_boot and _owner_file(manifest_path) == manifest_raw
-                     and _owner_file(marker_path) == ready_raw, "ready: publication changed during observation")
-        return tuple(observed)
-    except (OSError, RuntimeError) as error:
-        if isinstance(error, HostUnknown):
-            raise
-        raise HostUnknown("readiness chain is unreadable") from error
+        for entry in manifest.current:
+            fd = _open_directory(paths.mounts / entry.name)
+            descriptors.callback(os.close, fd)
+            physical = entry
+            if manifest.revision == 8:
+                backing = acquisition.root / entry.protection.backing_path.lstrip("/")
+                physical = replace(entry, protection=replace(entry.protection, backing_path=str(backing)))
+            observation, _ = _observe_chain(fd, physical, paths)
+            observed.append(observation)
+        _require(_single_line(boot_path) == current_boot
+                 and gateb_lock.read_owner_file(acquisition, manifest_path) == manifest_raw
+                 and (manifest.revision == 7 or gateb_lock.read_owner_file(acquisition, serial_path) == serial_raw),
+                 "ready: publication changed during observation")
+    return current_boot, rows, observed
 
 
 def _swap_enabled(paths: HostPaths) -> bool:

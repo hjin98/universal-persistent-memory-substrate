@@ -56,7 +56,6 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
-import fcntl
 import json
 import os
 import select
@@ -68,6 +67,7 @@ import sys
 import threading
 import time
 from contextlib import ExitStack, contextmanager
+from pathlib import Path
 from dataclasses import dataclass, field
 
 import psycopg
@@ -75,7 +75,7 @@ import psycopg
 from . import label_index
 from . import embedding
 from . import authz, capture, config, coordination, credentials, crypto, delivery, overview, reads, refsize
-from . import hostcheck, mirror, resources
+from . import gateb_lock, hostcheck, mirror, resources
 from . import archive_ops, backup, canonical, deletion, history, keys, lifecycle, outbox, purge, release, sessions
 from . import reconcile as archive_reconcile
 from . import search as retrieval
@@ -2448,20 +2448,17 @@ def _service_cluster_running(cfg: config.Config) -> bool:
 def runtime_lock(cfg, *, blocking=False, suffix=".lease"):
     """A restoring process and a serving process cannot own the same configured endpoint. Yields the
     lock's descriptor: an upgrade's server inherits it, so the lock lasts while that server lives."""
-    parent = os.path.dirname(cfg.socket)
-    os.makedirs(parent, mode=0o700, exist_ok=True)
-    st = os.lstat(parent)
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
-        raise UpmsError("forbidden", reason="runtime_directory")
-    fd = os.open(cfg.socket + suffix, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    try:
+    endpoint = Path(cfg.socket).absolute()
+    with ExitStack() as held:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            acquisition = held.enter_context(gateb_lock.acquire(
+                endpoint.parent, endpoint, actor="S", mode="exclusive", scope=suffix,
+                blocking=blocking))
         except BlockingIOError:
             raise UpmsError("restore_incomplete", reason="instance_running") from None
-        yield fd
-    finally:
-        os.close(fd)
+        except gateb_lock.LockUnavailable:
+            raise UpmsError("forbidden", reason="runtime_directory") from None
+        yield acquisition._legacy_child_fd()
 
 
 def _bootstrap_lock_key(tenant_id: str) -> int:

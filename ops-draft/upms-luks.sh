@@ -1,62 +1,14 @@
 #!/bin/bash
-# Gate B owner tool, revision 7. Disposable allocations only.
-# Owner setup procedure for a systemd Linux host:
-#   Allow about 24 GiB free on / (or on the filesystem for /var/lib/upms-luks).
-#   Required commands come from bash, Python 3.10+, libc-bin (getent),
-#   cryptsetup, util-linux, e2fsprogs and systemd.
-#   Run swapoff -a and disable the swap line in /etc/fstab.
-#   Set a file kernel.core_pattern or disable apport. Verify the effective pattern.
-#   Boot with nohibernate or otherwise disable hibernation and disable resume.
-#   Disable crash-kernel loading. Keep these settings for every key's lifetime.
-#   sudo install -o root -g root -m 0700 ops-draft/upms-luks.sh /root/upms-luks.sh
-#   sudo bash /root/upms-luks.sh setup --expect-sha256 <reviewed hash> --owner-user <name>
-#   Use the hash supplied by review. Setup installs exactly those verified bytes
-#   at /usr/local/sbin/upms-luks and enables the boot unit for the named account.
-# Other operations (root):
-#   upms-luks open --owner-user NAME
-#   upms-luks rekey REQUEST_ID --owner-user NAME
-#   upms-luks status | restore ALLOCATION
-#   bash /root/upms-luks.sh teardown --owner-user NAME
-# NAME is a non-root account resolved through getent. Its request directory is
-# ~/.local/state/upms/retire-requests, under that account's recorded home.
-# A recorded restore requires independent owner provenance.
-# A supervisor-first incident needs the supervisor's incident projection.
-#
-# For a never-enrolled disposable setup, teardown checks the owner manifest
-# and request history and verifies the roots contain only setup's empty
-# lost+found, with no registration nonce, under lifecycle exclusion.
-# Otherwise teardown requires the existing supervisor permit. The supervisor
-# must measure the disposable scope, retained copies and binding history
-# under lifecycle exclusion and
-# provide a mode-0600 request file teardown.tsv, owned by NAME.
-# Its single tab-separated row is unbound-disposable, challenge ID and manifest
-# SHA-256 from that exact challenge. The tool checks file ownership, challenge,
-# manifest and absence of other requests. The challenge fields are public.
-# Live supervisor measurement and permit production are pending. A hand-written
-# echo of the challenge is only for disposable stub tests. Open can cancel a
-# pending challenge before a permit is accepted. Keep the staged root copy for
-# retries after removal of the installed binary.
-#
-# Successful teardown removes backing files, key, state, published records,
-# installed binary and unit. It leaves the staged source, user-side requests,
-# /run/upms-luks and its lifecycle.lock, and the reusable directories
-# /var/lib/upms-luks, /etc/upms-luks, /etc/upms-luks.d, /mnt/upms and the four
-# allocation mountpoints. It preserves unrelated contents in those directories.
-# The request custodian removes the consumed user-side permit. Setup can then
-# start afresh with a reviewed digest.
-#
-# If setup dies after exclusive backing creation and before saving its inode
-# anchor, retry reports an unadmitted backing. With lifecycle operations stopped,
-# the owner must inspect the saved allocation intent, backing and live mappings.
-# Only after proving the unanchored file belongs to that interrupted disposable
-# setup and has no mapping or needed contents, move it aside out of the store
-# (or remove it), sync the store directory, and retry setup. Otherwise hold it.
+# Gate B owner tool, revision 8.
+# Before setup, stage the reviewed gateb_protocol.py and gateb_lock.py as
+# root-owned mode 0644 in R/usr/local/lib/upms-gateb. The interpreter loads
+# exactly the verified bytes. Setup installs the exact reviewed script bytes.
+# The boot entry is "open". Enrolled close, replacement and teardown are held.
 set -euo pipefail
 ulimit -Sc 0
 ulimit -Hc 0
 exec /usr/bin/python3 -I - "$0" "$@" <<'PYTHON'
 import ctypes
-import fcntl
 import hashlib
 import json
 import os
@@ -68,6 +20,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+from dataclasses import replace
+from types import ModuleType
 from datetime import datetime, timezone
 import uuid
 
@@ -81,9 +35,17 @@ GIB = 4096 if STUB else 1024**3
 ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}")
 OWNER_NAME = re.compile(r"[a-zA-Z0-9_.][a-zA-Z0-9_.-]*")
 DIGEST = re.compile(r"[0-9a-f]{64}")
-RETIREMENTS = {"restart", "abandoned-open", "rekey"}
+RECOVERY_COPY = re.compile(r"upms-b8-([0-9a-f]{64})-([1-9][0-9]*)\.(upmsimg(?:\.partial)?|working|staging)")
+SCRATCH_ROLES = tuple("scratch:" + name for name in SCRATCH)
+GATED = frozenset(("rekey", "retire", "close", "destroy", "withdraw-retirement-readiness",
+                   "close-requested-mapping", "record-request-completion", "retirement-completion",
+                   "remove-acknowledged-request", "publish-retirement-request", "adopt",
+                   "close-dependent-successor", "remove-partial-nonce-temporary"))
+DEFERRED = frozenset(("authorize-reregister", "terminal", "reregister"))
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 CORE_FILE = re.compile(r"/?(?:[A-Za-z0-9_.+-]|%[%cCdDeEfFgGhHiIpPstu])+(?:/(?:[A-Za-z0-9_.+-]|%[%cCdDeEfFgGhHiIpPstu])+)*")
+MODEL_SHA256 = "7b1cad4112846cdb1ab9a2c8835dec96245d00318e35df383efb344f1f2ef2f2"
+LOCK_SHA256 = "9ff25d02bb4ddfb2614c063546e517bca9c087e9454e61065cedcfa8d1107fcf"
 UNIT_NAME = "upms-luks.service"
 UNIT_TEMPLATE = """[Unit]
 Description=UPMS Gate B test allocations (host-managed unlock)
@@ -96,7 +58,6 @@ ExecStart=/usr/local/sbin/upms-luks open{owner}
 [Install]
 WantedBy=multi-user.target
 """
-LEGACY_UNIT = UNIT_TEMPLATE.format(timeout="", owner="").encode()
 
 
 def require(condition, message):
@@ -182,7 +143,7 @@ def sync_dir(path):
         os.close(fd)
 
 
-def atomic(path, data, mode=0o644):
+def atomic(path, data, mode=0o644, *, point=lambda label: None):
     # A stable, root-only work area is used for metadata. Never resume from
     # a temporary file. An acknowledged replacement includes the parent sync.
     fd, temp = tempfile.mkstemp(prefix="." + path.name + ".", dir=path.parent)
@@ -191,9 +152,13 @@ def atomic(path, data, mode=0o644):
             os.fchmod(stream.fileno(), mode)
             stream.write(data)
             stream.flush()
+            point("before-file-sync")
             os.fsync(stream.fileno())
+            point("after-file-sync")
         os.replace(temp, path)
+        point("after-rename")
         sync_dir(path.parent)
+        point("after-parent-sync")
     finally:
         Path(temp).unlink(missing_ok=True)
 
@@ -227,8 +192,10 @@ def core_file_pattern(pattern):
             and pattern.rsplit("/", 1)[-1] not in (".", ".."))
 
 
-def owner_account(name):
+def owner_account(name, root):
     require(OWNER_NAME.fullmatch(name), "invalid --owner-user name")
+    if STUB:
+        return [name, os.getuid(), os.getgid(), str(root)]
     result = subprocess.run(["/usr/bin/getent", "passwd", name], env={"PATH": PATH, "LC_ALL": "C"},
                             stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
     fields = result.stdout.rstrip("\n").split(":")
@@ -260,7 +227,8 @@ class Tool:
         self.dev = root / "dev/mapper"
         self.sys = root / "sys"
         self.manifest = self.pub / "manifest.tsv"
-        self.state_file = self.keys / "owner-v7.json"
+        self.state_file = self.keys / "owner-v8.json"
+        self.serials = self.pub / "serials.tsv"
         self.ready = self.run / "ready"
         self.key = self.keys / "instance.key"
         self.installed = root / "usr/local/sbin/upms-luks"
@@ -285,7 +253,7 @@ class Tool:
         # child if this process is killed during a command.
         result = subprocess.run([executable, *map(str, args)], env=env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                pass_fds=(self.lock_fd,), check=False)
+                                pass_fds=(self.acquisition._legacy_child_fd(),), check=False)
         require(result.returncode in allowed, f"{program} failed ({result.returncode})")
         return result.returncode, result.stdout.decode("utf-8")
 
@@ -293,6 +261,14 @@ class Tool:
         if STUB:
             with (self.root / "trace").open("a") as trace:
                 trace.write(label + "\n")
+            transition = self.root / "switch-off-after"
+            if transition.exists() and transition.read_text().strip() == label:
+                transition.unlink()
+                (self.pub / "gate-b-enable").write_bytes(b"disabled\n")
+            fault = self.root / "sync-fault"
+            if fault.exists() and fault.read_text().strip() == label:
+                fault.unlink()
+                raise OSError("fixture sync fault at " + label)
             trigger = self.root / "kill"
             if trigger.exists():
                 target, remaining = trigger.read_text().split()
@@ -303,136 +279,357 @@ class Tool:
                     trigger.write_text(f"{target} {int(remaining) - 1}\n")
 
     def locked(self, action, args):
-        directory(self.run, 0o755)
-        self.lock_fd = os.open(self.run / "lifecycle.lock",
-                               os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
-        try:
-            info = os.fstat(self.lock_fd)
-            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
-                    and stat.S_IMODE(info.st_mode) == 0o644, "untrusted lifecycle lock")
-            fcntl.flock(self.lock_fd, fcntl.LOCK_EX)
-            if action in ("close", "destroy"):
-                raise ValueError("held: use a request for retirement or the host restart procedure")
-            if action == "status":
-                print("readiness marker present" if self.ready.is_file() else "readiness marker absent")
-                return
-            if STUB and action == "setup":
-                self.store.parent.mkdir(parents=True, exist_ok=True)
-            if action == "teardown" and not self.state_file.exists() and not self.manifest.exists():
-                raise ValueError("no owner manifest; no disposable setup to tear down")
-            self.store_fd = trusted_dir(self.root, self.store, create_last=action == "setup")
-            require(stat.S_IMODE(os.fstat(self.store_fd).st_mode) == 0o700, "unexpected backing store mode")
+        with locks.acquire(self.root, actor="O", mode="exclusive", fixture=STUB,
+                           verifier=self.verify_readiness) as acquisition:
+            self.acquisition = acquisition
+            self.plan_session = acquisition.identity
+            self.fresh_intents = set()
+            self.dir_pins = {}
+            try:
+                self.run_locked(action, args)
+            finally:
+                for fd in self.dir_pins.values():
+                    os.close(fd)
+                if hasattr(self, "store_fd"):
+                    os.close(self.store_fd)
+
+    def run_locked(self, action, args):
+        if action in GATED:
+            raise ValueError("B-0d: protected owner transaction")
+        if action in DEFERRED:
+            raise ValueError("deferred: owner authorization or transition is pending")
+        self.check_legacy_and_public_gate(action)
+        if STUB and action == "setup":
+            self.store.parent.mkdir(parents=True, exist_ok=True)
+        self.store_fd = trusted_dir(self.root, self.store, create_last=action == "setup")
+        require(stat.S_IMODE(os.fstat(self.store_fd).st_mode) == 0o700, "unexpected backing store mode")
+        if action == "setup":
             for path, mode in ((self.keys, 0o700), (self.pub, 0o755), (self.mounts, 0o755)):
-                if action == "setup":
-                    directory(path, mode)
-                else:
-                    require(path.is_dir(), "setup has not initialized the owner directories")
-                    directory(path, mode)
-            require(all(path.name in ("instance.key", self.state_file.name)
-                        or path.name.startswith("." + self.state_file.name + ".") for path in self.keys.iterdir()),
-                    "held: earlier key custody needs explicit owner disposition")
-            self.load(action)
-            if self.account is not None:
-                require(self.state.get("owner_account", self.account) == self.account,
-                        "owner account differs from setup state")
-            if action == "setup":
-                require(self.state.get("install_sha256", args[1]) == args[1], "setup SHA-256 differs from owner state")
-                if self.state.get("install_sha256") is None:
-                    self.state["install_sha256"] = args[1]
-                    self.save("install-digest")
-            if action == "restore":
-                require(not self.state.get("teardown"), "held: disposable teardown is latched")
-                self.restore(args[0])
-                return
-            require(not self.state["restores"], "held: a restore event requires owner provenance")
-            if action == "teardown":
-                self.teardown()
-                return
-            self.check_manifest_custody()
-            require(not self.state.get("teardown"), "held: disposable teardown is latched")
-            if self.state.get("teardown_pending"):
-                require(action == "open", "held: teardown is awaiting the supervisor")
-                # Opening explicitly cancels a pending challenge before a permit
-                # was accepted. A later teardown gets a different challenge.
-                (self.pub / "teardown.tsv").unlink(missing_ok=True)
-                sync_dir(self.pub)
-                del self.state["teardown_pending"]
-                self.save("teardown-canceled")
-            self.resume_policy()
-            if self.state["boot"] == self.boot:
-                require(not any(gen["tainted"] for name in SCRATCH if (gen := self.active(name))),
-                        "held: tainted current or opening generation requires owner resolution")
-            if action in ("setup", "open"):
-                self.open_all(setup=action == "setup")
-            else:
-                self.rekey(args[0])
-        finally:
-            if hasattr(self, "store_fd"):
-                os.close(self.store_fd)
-            os.close(self.lock_fd)
+                directory(path, mode)
+        for path, mode in ((self.keys, 0o700), (self.pub, 0o755), (self.mounts, 0o755)):
+            fd = trusted_dir(self.root, path)
+            try:
+                require(stat.S_IMODE(os.fstat(fd).st_mode) == mode, "unexpected owner directory mode")
+            finally:
+                os.close(fd)
+        self.load(action, args)
+        self.read_config()
+        self.check_history()
+        self.inner_gate(action)
+        if action == "status":
+            print(locks.observe_readiness(self.acquisition).status)
+        elif action == "teardown":
+            self.teardown()
+        elif action == "restore":
+            self.restore(args[0])
+        elif action == "policy-check":
+            self.policy(check_only=False)
+        elif action == "project-policy":
+            self.project_policy()
+        elif action in ("authorize", "activate"):
+            self.enroll(action, args)
+        elif action == "disposition":
+            self.disposition(*args)
+        elif action in ("setup", "open"):
+            self.open_all(setup=action == "setup")
 
-    def load(self, action):
-        if self.state_file.exists():
-            self.state = json.loads(read_regular(self.state_file, os.geteuid(), 0o600))
-            require(self.state["version"] == 7 and self.state["restore_serial"] == len(self.state["restores"]),
-                    "owner state or restore history is incomplete")
-            self.check_store()
+    def check_legacy_and_public_gate(self, action):
+        if self.account is None:
+            self.requests = self.root / "requests" if STUB else None
+        try:
+            raw = locks.read_owner_file(self.acquisition, self.manifest)
+        except FileNotFoundError:
+            raw = None
+        self.public_before = raw
+        if raw is not None:
+            tags = {line.partition(b"\t")[0] for line in raw.splitlines()}
+            require(raw.startswith(b"format\t8\n") and b"bound" not in tags,
+                    "held: legacy manifest or bound custody")
+            if action in ("setup", "open", "teardown", "authorize", "activate", "disposition"):
+                require(b"intent" not in tags, "held: interrupted_close_requires_owner_reconciliation")
+                require(b"done" not in tags, "B-0d: close completion or successor")
+            if action in ("setup", "teardown"):
+                require(b"enrollment" not in tags, "B-0d: enrolled setup or teardown")
+        require(not os.path.lexists(self.keys / "owner-v7.json"), "held: revision 7 owner history")
+
+    def load(self, action, args):
+        try:
+            raw = locks.read_owner_file(self.acquisition, self.state_file, mode=0o600)
+        except FileNotFoundError:
+            require(action == "setup" and self.public_before is None and not self.ready.exists(),
+                    "held: owner history missing")
+            require(not any(self.keys.iterdir()) and not any(self.store.iterdir())
+                    and not self.serials.exists(), "held: earlier backing, key or serial custody")
+            self.state = {
+                "version": 8, "boot": self.boot, "phase": "booting", "installed": False,
+                "store_identity": identity(os.fstat(self.store_fd)), "backings": {}, "preallocated": [],
+                "volumes": {name: [] for name in NAMES}, "requests": {}, "restores": [],
+                "restore_serial": 0, "generation_serials": dict.fromkeys(SCRATCH, 1),
+                "owner_account": self.account, "install_sha256": args[1],
+            }
+            self.read_config()
+            if self.ledger_path:
+                self.state["identity_config"] = [self.instance, self.ledger_path]
+                self.check_history()
+            self.publish_serials("initial-serials")
+            self.publish("setup-state")
             return
-        require(action == "setup", "owner state absent; run setup first")
-        require(not self.ready.exists(), "held: withdraw earlier-version readiness with the owner")
-        self.state = {"version": 7, "boot": None, "phase": "setup", "installed": False,
-                      "disposable": not self.manifest.exists(),
-                      "store_identity": identity(os.fstat(self.store_fd)), "backings": {},
-                      "preallocated": [], "volumes": {name: [] for name in NAMES},
-                      "requests": {}, "restores": [], "restore_serial": 0,
-                      "owner_account": self.account}
-        if self.manifest.exists():
-            self.import_instance()
-        else:
-            require(not self.backing("instance").exists() and not self.key.exists(),
-                    "held: existing instance or key without an admitted manifest")
-        self.save("setup-state")
+        self.state = json.loads(raw)
+        require(self.state["version"] == 8, "held: unsupported owner state")
+        if self.account is None:
+            self.account = self.state["owner_account"]
+            _, self.owner, self.group, home = self.account
+            self.requests = (self.root / "requests" if STUB else
+                             Path(home) / ".local/state/upms/retire-requests")
+        require(self.state["owner_account"] == self.account, "owner account differs from setup state")
+        if action == "setup":
+            require(self.state["install_sha256"] == args[1], "setup SHA-256 differs from owner state")
+        self.check_store()
+        if self.state.get("teardown") and action == "teardown":
+            require(self.state["teardown_boot"] == self.boot, "held: later-boot teardown")
+            return
+        self.check_public()
 
-    def import_instance(self):
-        lines = read_regular(self.manifest, os.geteuid()).decode().splitlines()
-        require(len(lines) == 1, "held: earlier scratch or key custody needs explicit owner disposition")
-        tag, name, gen, kind, luks, fs, backing, size, opened = lines[0].split("\t")
-        require((tag, name, kind, backing, size) ==
-                ("cur", "instance", "luks2", str(self.backing("instance")), "8G")
-                and re.fullmatch(r"[1-9][0-9]{0,18}", gen), "invalid admitted instance row")
-        require(datetime.strptime(opened, "%Y-%m-%dT%H:%M:%SZ").year > 0, "invalid admission date")
-        self.state["backings"]["instance"] = identity(self.backing_stat("instance", pinned=False))
-        self.state["volumes"]["instance"].append({
-            "number": int(gen), "fs": canonical_uuid(fs), "luks": canonical_uuid(luks),
-            "step": "current", "at": opened, "tainted": False,
-        })
+    def check_public(self):
+        serials = locks.read_owner_file(self.acquisition, self.serials)
+        require(serials == self.serial_bytes() and self.state["restore_serial"] == len(self.state["restores"]),
+                "held: generation or restore history missing beneath serial")
+        for name in SCRATCH:
+            require([item["number"] for item in self.state["volumes"][name]]
+                    == list(range(1, self.state["generation_serials"][name])),
+                    "held: generation history missing beneath serial")
+        require(locks.read_owner_file(self.acquisition, self.manifest) == self.manifest_bytes(),
+                "held: manifest differs from the durable owner prefix")
 
     def save(self, label):
-        atomic(self.state_file, (json.dumps(self.state, sort_keys=True) + "\n").encode(), 0o600)
+        self.acquisition.check()
+        raw = canonical(self.state) + b"\n"
+        self.replace_file(self.state_file, raw, label + "-state", mode=0o600)
         self.point(label)
+
+    def replace_file(self, path, raw, label, *, mode=0o644):
+        self.acquisition.check()
+        atomic(path, raw, mode, point=lambda cut: self.point(label + "-" + cut))
+        require(locks.read_owner_file(self.acquisition, path, mode=mode) == raw,
+                "held: publication readback differs")
+        self.point(label)
+
+    def publish(self, label):
+        self.save(label)
+        self.replace_file(self.manifest, self.manifest_bytes(), label + "-manifest")
 
     def withdraw(self, label):
+        self.acquisition.check()
+        self.point(label + "-before-unlink")
         self.ready.unlink(missing_ok=True)
+        self.point(label + "-after-unlink")
         sync_dir(self.run)
+        self.point(label + "-after-parent-sync")
+        require(locks.observe_readiness(self.acquisition).status == "absent",
+                "held: readiness withdrawal unverified")
         self.point(label)
 
-    def policy(self):
-        self.resume_policy()
-        self.withdraw("policy-withdraw")
-        affected = [[f"scratch:{name}", gen["number"]] for name in SCRATCH
-                    if (gen := self.active(name)) is not None and gen["step"] in ("opening", "current")]
-        self.state["policy_sample"] = [uuid.uuid4().hex, affected]
-        self.save("policy-sampling")
-        proc = self.root / "proc"
+    def serial_bytes(self):
+        return encode_rows([("format", 8),
+                            *(("generation_serial", name, number) for name, number in
+                              ((name, self.state["generation_serials"][name]) for name in SCRATCH)),
+                            ("restore_serial", self.state["restore_serial"])])
 
+    def publish_serials(self, label):
+        self.replace_file(self.serials, self.serial_bytes(), label)
+
+    def read_config(self):
+        # Root-provisioned stable identity and external slot. The slot is never
+        # created or inferred by this tool.
+        config = self.pub / "instance.tsv"
+        try:
+            raw = locks.read_owner_file(self.acquisition, config)
+        except FileNotFoundError:
+            require(not self.state.get("enrollment") and not self.state.get("identity_config"),
+                    "held: configured instance or ledger locator missing")
+            self.instance, self.ledger_path = "", ""
+            return
+        self.instance, self.ledger_path = raw.decode("utf-8").removesuffix("\n").split("\t")
+        require(raw == encode_rows([(self.instance, self.ledger_path)]) and ID.fullmatch(self.instance),
+                "held: invalid owner instance configuration")
+        path = Path(self.ledger_path)
+        require(path.is_absolute() and str(path) == self.ledger_path and ".." not in path.parts
+                and path != Path("/") and not path.is_relative_to("/mnt/upms"),
+                "held: external ledger locator required")
+        known = self.state.get("identity_config")
+        require(known is None or known == [self.instance, self.ledger_path], "held: stable owner scope changed")
+
+    def chains(self):
+        if not self.ledger_path:
+            return model.Ledger(), model.Ledger()
+        raw = locks.read_supervisor_file(self.acquisition, self.root / self.ledger_path.lstrip("/"), self.owner)
+        doc = json.loads(raw, object_pairs_hook=unique_object)
+        require(set(doc) == {"ledger", "policy", "ledger_expected_tail", "policy_expected_tail"},
+                "held: incomplete ledger document")
+        def chain(name):
+            require(type(doc[name]) is list, "held: invalid chain")
+            rows = tuple(model.decode_record(canonical(row)) for row in doc[name])
+            result = model.Ledger(rows, doc[name + "_expected_tail"])
+            require(model._valid_chain(result), "held: broken " + name + " chain")
+            return result
+        return chain("ledger"), chain("policy")
+
+    def check_history(self):
+        self.ledger, self.policy_log = self.chains()
+        line = self.state.get("enrollment")
+        rows = self.ledger.records
+        require(not rows or line is not None, "held: owner enrollment line missing")
+        if line is not None:
+            require(line[:3:2] == [self.instance, self.ledger_path]
+                    and (not rows and line[4] == "pending"
+                         or rows and rows[0].kind == "enrolled" and rows[0].data == tuple(line[:4])),
+                    "held: enrollment or ledger binding differs")
+        for row in self.policy_log.records:
+            fields = row.data
+            require(row.kind == "policy_taint_observed" and row.attempt == 0
+                    and len(fields) in (3, 4) and ID.fullmatch(fields[0])
+                    and DIGEST.fullmatch(fields[2])
+                    and (len(fields) == 3 or fields[3] == "supervisor")
+                    and bool(fields[1]) and len(fields[1]) == len(set(fields[1]))
+                    and all(role in SCRATCH_ROLES and type(number) is int and number > 0
+                            for role, number in fields[1]), "held: invalid policy witness")
+        require(len({row.data[0] for row in self.policy_log.records}) == len(self.policy_log.records),
+                "held: duplicate policy witness")
+        for digest, incident, origin in self.state.get("policy_receipts", []):
+            require(any(row.digest == digest and row.data[0] == incident
+                        and origin == ("owner_tool" if len(row.data) == 3 else "supervisor")
+                        for row in self.policy_log.records), "held: projected_policy_witness_missing")
+
+    def owner_dispositions(self):
+        tuples = []
+        line = self.state.get("enrollment")
+        for enrolled, attempt, name, number, fs, taint, request, removal, incident, proof in self.state.get(
+                "dispositions", ()):
+            require(enrolled == (line[1] if line else "-") and name in SCRATCH
+                    and type(attempt) is int and attempt >= 0 and type(number) is int and number > 0
+                    and taint in ("yes", "no") and DIGEST.fullmatch(proof)
+                    and (request == "-" or DIGEST.fullmatch(request))
+                    and (removal == "mapping-unavailable" or DIGEST.fullmatch(removal))
+                    and (incident == "-" or ID.fullmatch(incident)), "held: disposition scope differs")
+            gen = next((item for item in self.state["volumes"][name] if item["number"] == number), None)
+            require(gen and gen["step"] == "retired" and gen["fs"] == fs
+                    and gen["tainted"] == (taint == "yes"), "held: disposition generation differs")
+            require(attempt or (taint, request, removal) == ("yes", "-", "mapping-unavailable"),
+                    "held: unbound disposition scope differs")
+            tuples.append((attempt, "scratch:" + name, number, taint == "yes",
+                           "" if request == "-" else request, removal, "" if incident == "-" else incident, proof))
+        require(len({row[:3] for row in tuples}) == len(tuples), "held: duplicate owner disposition")
+        return tuple(tuples)
+
+    def back_check_owner_records(self):
+        view = self.snapshot(physical=False)
+        reason = model._loss_or_restore(view)
+        require(reason is None, reason)
+        by_digest = {row.digest: row for row in self.ledger.records}
+        for slot in view.scratches:
+            for completion in slot.completions:
+                request = completion.request
+                removal = by_digest.get(request.removal_digest)
+                require(view.enrollment is not None and request.enrollment == view.enrollment.identity
+                        and removal is not None and removal.kind == "scratch_paths_removed"
+                        and removal.attempt == request.attempt
+                        and removal.data[:2] == (request.role, request.generation)
+                        and removal.data[4] == request.filesystem, "held: completion removal scope missing or differs")
+        for attempt, role, number, _, request_digest, removal_digest, _, _ in view.owner_dispositions:
+            fs = model._generation(model._slot(view, role), number).filesystem
+            if request_digest:
+                require(model._request(by_digest[request_digest]).filesystem == fs,
+                        "held: disposition request filesystem differs")
+            if attempt and removal_digest != "mapping-unavailable":
+                require(by_digest[removal_digest].data[4] == fs, "held: disposition removal filesystem differs")
+        for row in self.ledger.records:
+            if row.kind == "retirement_ack":
+                role, request_id, number, successor, boot = row.data
+                slot = model._slot(view, role)
+                require(successor > number and model._generation(slot, successor) is not None
+                        and any((record.request.identity, record.request.generation, record.boot)
+                                == (request_id, number, boot) and record.request.attempt == row.attempt
+                                for record in slot.completions), "held: acknowledged owner completion missing")
+
+    def disposition_proof(self, state, role, number, incident):
+        # Positive every-copy/key provenance has no available real producer at
+        # this exit. In particular a retired UUID or absent mapper is insufficient.
+        return None
+
+    def disposition(self, name, generation):
+        require(name in SCRATCH and re.fullmatch(r"[1-9][0-9]{0,18}", generation),
+                "held: invalid disposition generation")
+        role, number = "scratch:" + name, int(generation)
+        state = self.snapshot()
+        history = model._history(state.ledger)
+        is_bound = dict(model._bound(history)).get(role) == number
+        action = model.Action.DISPOSE if is_bound else model.Action.RESOLVE_UNBOUND
+        scope = {} if is_bound else {"generation": number}
+        def evidence(current):
+            incident = model._taint_incident(current, role, number)
+            proof = self.disposition_proof(current, role, number, incident)
+            require(isinstance(proof, str) and DIGEST.fullmatch(proof),
+                    "current_proof_required: positive key and every-copy observation unavailable")
+            return self.evidence(current, attestations=(
+                model.Attestation(model.Check.DISPOSE, OWNER, proof, role, number, incident),))
+        step = model.begin(state, action, evidence(state), actor=OWNER, role=role, **scope)
+        self.point("plan-" + step.operation.value)
+        after = self.validate(step, evidence=evidence)
+        require(model.begin(state, action, evidence(state), actor=OWNER, role=role, **scope) == step,
+                "held: disposition proof changed before publication")
+        attempt, _, number, taint, request, removal, incident, proof = after.owner_dispositions[-1]
+        item = model._generation(model._slot(after, role), number)
+        self.state.setdefault("dispositions", []).append([
+            state.enrollment.identity if state.enrollment else "-", attempt, name, number, item.filesystem,
+            "yes" if taint else "no", request or "-", removal, incident or "-", proof])
+        self.publish(step.operation.value)
+        require(self.snapshot().owner_dispositions == after.owner_dispositions,
+                "held: disposition readback differs")
+        self.back_check_owner_records()
+        self.point("observe-" + step.operation.value)
+
+    def request_names(self):
+        # An absent supervisor request directory can be established by the
+        # anchored home walk. Unreadability and unsafe paths are held.
+        if STUB:
+            anchor, uid = self.root, os.geteuid()
+        else:
+            anchor, uid = Path(self.account[3]), self.owner
+        try:
+            with locks.trusted_directory(anchor, self.requests, uid) as parent:
+                return set(os.listdir(parent))
+        except FileNotFoundError:
+            return set()
+
+    def inner_gate(self, action):
+        records = self.state["requests"]
+        if action == "status":
+            self.back_check_owner_records()
+            return
+        if action in ("setup", "open", "teardown", "authorize", "activate", "disposition"):
+            if any(item["step"] in ("intent", "closed") for item in records.values()):
+                raise ValueError("held: interrupted_close_requires_owner_reconciliation")
+            if (records or any(row.kind == "retirement_request" for row in self.ledger.records)
+                    or any(name.endswith(".tsv") for name in self.request_names())):
+                raise ValueError("B-0d: retirement or close-dependent successor")
+        if self.state.get("teardown_pending") or os.path.lexists(self.pub / "teardown.tsv"):
+            raise ValueError("B-0d: resumed teardown")
+        if action in ("setup", "teardown"):
+            require(not self.state.get("enrollment") and not self.ledger.records,
+                    "B-0d: enrolled setup or teardown")
+        if self.state.get("teardown"):
+            require(action == "teardown", "B-0d: resumed teardown")
+        if action not in ("status", "restore"):
+            require(not self.state["restores"], "held: owner_restore_pending_provenance")
+
+    def policy_failures(self):
+        proc = self.root / "proc"
         def check(path, predicate):
             try:
                 return predicate(path.read_text())
             except (OSError, UnicodeError):
                 return False
-
-        failures = []
-        for name, path, predicate in (
+        return [name for name, path, predicate in (
             ("active swap", proc / "swaps", lambda text: text.split() ==
              ["Filename", "Type", "Size", "Used", "Priority"]),
             ("resume device", self.sys / "power/resume", lambda text: text == "0:0\n"),
@@ -442,49 +639,93 @@ class Tool:
             ("crash kernel", self.sys / "kernel/kexec_crash_loaded", lambda text: text == "0\n"),
             ("core pattern", proc / "sys/kernel/core_pattern",
              lambda text: text.endswith("\n") and core_file_pattern(text[:-1])),
-        ):
-            if not check(path, predicate):
-                failures.append(name)
-        if failures:
-            print("held: host memory policy violated or unknown (" + ", ".join(failures) + ")", file=sys.stderr)
-            self.resume_policy()
-            raise ValueError("held: correct the failing host memory policy items")
-        del self.state["policy_sample"]
-        self.save("policy-checked")
+        ) if not check(path, predicate)]
 
-    def resume_policy(self):
-        incident = self.state.get("policy_sample")
-        if incident is None:
+    def policy(self, *, check_only=True):
+        require(not self.state.get("sampling"), "held: interrupted owner policy sample")
+        require(not self.state.get("policy_sample"), "held: policy incident requires exact projection")
+        require(not model._pending_supervisor_incident(self.snapshot(physical=False)),
+                "held: supervisor_policy_incident_awaiting_owner_projection")
+        if self.ready.exists() and not check_only:
+            state = self.snapshot()
+            step = model.withdraw_policy_readiness(state, actor=OWNER)
+            self.point("plan-" + step.operation.value)
+            self.validate(step)
+            self.withdraw("policy-withdraw")
+            self.observed(step, self.snapshot())
+        require(not self.ready.exists() or check_only, "held: readiness still visible before sampling")
+        if not check_only:
+            self.state["sampling"] = True
+            self.publish("policy-sampling")
+        failures = self.policy_failures()
+        if failures and check_only and self.ready.exists():
+            self.policy(check_only=False)
             return
-        incident_id, affected = incident
-        self.withdraw("policy-hold-withdraw")
-        if affected:
-            self.publish_manifest()
-            path = self.requests / ("policy-" + incident_id + ".json")
-            try:
-                raw = read_regular(path, self.owner, 0o600)
-            except FileNotFoundError:
-                raise ValueError("held: interrupted or failed policy sample requires a supervisor witness") from None
-            record = json.loads(raw)
-            previous = self.state.get("policy_tail", "0" * 64)
-            require(isinstance(record, list) and len(record) == 6
-                    and record[:3] == ["gateb-record-4", "policy_taint_observed", 0]
-                    and isinstance(record[3], list) and len(record[3]) == 3
-                    and record[3][:2] == incident and isinstance(record[3][2], str)
-                    and DIGEST.fullmatch(record[3][2]) and record[4] == previous
-                    and record[5] == hashlib.sha256(canonical(record[:-1])).hexdigest()
-                    and raw == canonical(record), "held: policy witness binding differs")
-            for role, number in affected:
-                name = role.removeprefix("scratch:")
-                gen = next(gen for gen in self.state["volumes"][name] if gen["number"] == number)
-                if not gen["tainted"]:
-                    gen["tainted"] = True
-                    self.save("taint-" + name)
-                    self.publish_manifest()
-            self.state["policy_tail"] = record[5]
-        del self.state["policy_sample"]
-        self.save("policy-guard-clear")
-        self.publish_manifest()
+        if not check_only:
+            state = self.snapshot(physical=False)
+            if failures and model._policy_affected(state):
+                incident = uuid.uuid4().hex
+                step = model.record_policy_incident(state, incident, model._policy_affected(state), actor=OWNER)
+                self.point("plan-" + step.operation.value)
+                after = self.validate(step, physical=False)
+                self.state.pop("sampling")
+                self.state["policy_sample"] = [incident, [list(pair) for pair in after.policy_uncertain]]
+                self.state["policy_guard"] = True
+                self.publish("policy-incident")
+                self.observed(step, self.snapshot(physical=False))
+            else:
+                self.state.pop("sampling")
+                self.publish("policy-sampled")
+        if failures:
+            raise ValueError("held: host memory policy violated or unknown (" + ", ".join(failures) + ")")
+
+    def project_policy(self):
+        require(not self.state.get("sampling"), "held: interrupted owner policy sample")
+        state = self.snapshot(physical=False)
+        if not self.state.get("policy_sample"):
+            step = model.begin(state, model.Action.PROJECT_POLICY, self.evidence(state), actor=OWNER)
+            witness = next(row for row in state.policy_log.records if row.digest == step.after.policy_projected[-1])
+            require(witness.data[1] == model._policy_affected(state), "held: policy witness affected set differs")
+            self.point("plan-" + step.operation.value)
+            after = self.validate(step, physical=False)
+            self.withdraw("policy-project-withdraw")
+            self.state["policy_sample"] = [after.policy_incident, [list(ref) for ref in after.policy_uncertain]]
+            self.state["policy_guard"] = True
+            self.add_policy_receipt(witness)
+            self.publish("policy-project")
+            self.observed(step, self.snapshot(physical=False))
+        while self.state.get("policy_sample"):
+            state = self.snapshot(physical=False)
+            decision = model.reconcile(state, self.evidence(state))
+            step = decision.step
+            require(step is not None and step.actor is OWNER, decision.reason)
+            self.point("plan-" + step.operation.value)
+            after = self.validate(step, physical=False)
+            op = step.operation.value
+            if op == "persist_generation_taint":
+                before_slot = model._slot(state, step.role)
+                for old, new in zip(before_slot.generations, model._slot(after, step.role).generations):
+                    if not old.tainted and new.tainted:
+                        gen = next(gen for gen in self.state["volumes"][step.role.split(":")[1]]
+                                   if gen["number"] == new.number)
+                        gen["tainted"] = True
+            elif op == "clear_policy_guard":
+                witness = next(row for row in state.policy_log.records if row.data[0] == state.policy_incident)
+                self.add_policy_receipt(witness)
+                self.state["policy_guard"] = False
+            elif op == "finish_policy_invalidation":
+                del self.state["policy_sample"]
+            else:
+                raise ValueError("held: unexpected policy operation")
+            self.publish(op)
+            self.observed(step, self.snapshot(physical=False))
+
+    def add_policy_receipt(self, witness):
+        receipts = self.state.setdefault("policy_receipts", [])
+        origin = "owner_tool" if len(witness.data) == 3 else "supervisor"
+        receipt = [witness.digest, witness.data[0], origin]
+        if receipt not in receipts:
+            receipts.append(receipt)
 
     def check_store(self):
         fd = trusted_dir(self.root, self.store)
@@ -513,15 +754,11 @@ class Tool:
         records = self.state["volumes"][name]
         return records[-1] if records and records[-1]["step"] != "retired" else None
 
-    def reserve(self, name):
-        records = self.state["volumes"][name]
-        generation = {"number": records[-1]["number"] + 1 if records else 1,
-                      "fs": str(uuid.uuid4()), "luks": str(uuid.uuid4()) if name == "instance" else "-",
-                      "step": "reserved", "at": utc(), "tainted": False}
-        records.append(generation)
-        self.save("reserve-" + name)
-        if name in SCRATCH:
-            self.publish_manifest()
+    def reserve_instance(self):
+        generation = {"number": 1, "fs": str(uuid.uuid4()), "luks": str(uuid.uuid4()),
+                      "step": "reserved", "at": utc(), "tainted": False, "boot": self.boot}
+        self.state["volumes"]["instance"].append(generation)
+        self.save("reserve-instance")
         return generation
 
     def preallocation(self, name):
@@ -643,14 +880,22 @@ class Tool:
     def mapped(self, name, generation):
         self.backing_stat(name)
         path = self.mapper(name)
+        require((self.sys / "block").is_dir() and self.dev.is_dir(),
+                "held: mapper namespace unavailable")
         # A missing devnode is not absence if the kernel still lists the name.
-        matches = [dm for dm in (self.sys / "block").glob("dm-*")
-                   if (dm / "dm/name").read_text().strip() == "upms-" + name]
-        if not matches and not path.exists() and not path.is_symlink():
+        matches = [dm for dm in (self.sys / "block").iterdir()
+                   if dm.name.startswith("dm-") and (dm / "dm/name").read_text().strip() == "upms-" + name]
+        try:
+            path.lstat()
+            node_present = True
+        except FileNotFoundError:
+            node_present = False
+        if not matches and not node_present:
             self.mount_state(name)
             return None
-        require(len(matches) == 1 and path.exists() and generation is not None, f"unidentified mapping: {name}")
+        require(len(matches) == 1 and node_present and generation is not None, f"unidentified mapping: {name}")
         dm = matches[0].resolve(strict=True)
+        require(dm.is_relative_to(self.sys.resolve(strict=True)), f"mapper escapes sysfs: {name}")
         device = self.dev_number(path)
         require((self.sys / "dev/block" / device).resolve(strict=True) == dm
                 and (dm / "dev").read_text().strip() == device, f"wrong mapper device: {name}")
@@ -660,6 +905,7 @@ class Tool:
         slaves = list((dm / "slaves").iterdir())
         require(len(slaves) == 1, f"wrong slave count: {name}")
         loop = slaves[0].resolve(strict=True)
+        require(loop.is_relative_to(self.sys.resolve(strict=True)), f"slave escapes sysfs: {name}")
         loop_device = (loop / "dev").read_text().strip()
         require((self.sys / "dev/block" / loop_device).resolve(strict=True) == loop
                 and (loop / "loop/backing_file").read_text().removesuffix("\n") == str(self.backing(name))
@@ -675,69 +921,40 @@ class Tool:
         require(facts.get("TYPE") == "ext4", f"unexpected filesystem type: {name}")
         return facts["UUID"]
 
-    def open_generation(self, name, generation):
-        require(not generation["tainted"], f"held: {name} has an unqualified key history")
+    def make_mapping(self, name, generation, *, format_fs):
+        self.policy()
         path = self.mapper(name)
-        current = generation["step"] == "current"
+        require(self.mapped(name, generation) is None, "held: device appeared before open")
         if name == "instance":
-            self.instance_header(generation)
+            options = ["--type", "luks2", "--key-file", self.key]
+        else:
+            random_path = self.root / "dev/urandom"
+            options = ["--type", "plain", "--cipher", "aes-xts-plain64", "--key-size", "512",
+                       "--key-file", random_path, "--keyfile-size", "64"]
+        self.cmd("cryptsetup", "open", *options, self.backing(name), "upms-" + name)
+        self.point("mapped-" + name)
         device = self.mapped(name, generation)
-        if device is None:
-            if not current:
-                if name in SCRATCH and generation["step"] == "opening":
-                    self.retire(generation, "abandoned-open")
-                    self.save("abandoned-open-" + name)
-                    generation = self.reserve(name)
-                generation.update(step="opening", opening_boot=self.boot)
-                self.save("open-intent-" + name)
-                if name in SCRATCH:
-                    self.publish_manifest()
-                    self.point("open-intent-visible-" + name)
-            else:
-                require(name == "instance", f"held: current scratch mapper absent for {name}")
-            self.policy()
-            if name == "instance":
-                options = ["--type", "luks2", "--key-file", self.key]
-            else:
-                options = ["--type", "plain", "--cipher", "aes-xts-plain64", "--key-size", "512",
-                           "--key-file", "/dev/urandom", "--keyfile-size", "64"]
-            self.cmd("cryptsetup", "open", *options, self.backing(name), "upms-" + name)
-            self.point("mapped-" + name)
-            device = self.mapped(name, generation)
-            require(device is not None, f"mapping did not appear: {name}")
-        mounted = self.mount_state(name, device)
+        require(device is not None and not self.mount_state(name, device), "unverified new mapping")
         fs = self.probe_fs(name)
-        if fs is None:
-            require(generation["step"] == "opening" and generation["opening_boot"] == self.boot
-                    and not mounted, f"held: unrecognized filesystem on {name}")
+        if format_fs and fs is None:
             self.cmd("mkfs.ext4", "-q", "-L", "upms-" + name, "-U", generation["fs"], "-m", "0", path)
             self.sync_file(path)
             self.point("formatted-" + name)
         require(self.probe_fs(name) == generation["fs"], f"wrong filesystem UUID: {name}")
         self.qualify_fs(name, generation)
-        if not mounted:
-            if not current:
-                self.cmd("e2fsck", "-fn", path)
-            target = self.mounts / name
-            directory(target, 0o755)
-            require(not any(target.iterdir()), f"nonempty mount slot: {name}")
-            if not current and not generation.get("mount_intent"):
-                generation["mount_intent"] = True
-                self.save("mount-intent-" + name)
-            self.cmd("mount", "-o", "nodev,nosuid", path, target)
-            self.point("mounted-" + name)
-        require(self.mount_state(name, device), f"mount did not appear: {name}")
-        if not current:
-            target = self.mounts / name
-            os.chown(target, self.owner, self.group)
-            target.chmod(0o700)
-            self.sync_file(target)
-            self.point("mount-root-" + name)
-            generation.update(step="current", at=utc(), metadata_csum=True)
-            self.save("current-" + name)
-        elif not generation.get("metadata_csum"):
-            generation["metadata_csum"] = True
-            self.save("metadata-csum-" + name)
+        if format_fs:
+            self.cmd("e2fsck", "-fn", path)
+        target = self.mounts / name
+        directory(target, 0o755)
+        require(not any(target.iterdir()), f"nonempty mount slot: {name}")
+        if not generation.get("mount_intent"):
+            generation["mount_intent"] = True
+            self.save("mount-intent-" + name)
+        self.cmd("mount", "-o", "nodev,nosuid", path, target)
+        os.chown(target, self.owner, self.group)
+        target.chmod(0o700)
+        self.sync_file(target)
+        self.point("mounted-" + name)
 
     def qualify_fs(self, name, generation):
         _, features = self.cmd("dumpe2fs", "-h", self.mapper(name))
@@ -755,7 +972,7 @@ class Tool:
         observed = self.probe_fs(name)
         require(observed == generation["fs"] or (
             observed is None and not mounted and generation["step"] == "opening"
-            and generation.get("opening_boot") == self.boot
+            and generation.get("boot") == self.boot
         ), f"held: actual generation differs before close: {name}")
         if mounted:
             self.cmd("umount", self.mounts / name)
@@ -767,35 +984,225 @@ class Tool:
         self.point(label + "-closed")
         return True
 
-    def retire(self, generation, reason, request="-"):
-        require(reason in RETIREMENTS and (reason == "rekey") == (request != "-"),
-                "unknown retirement reason or request")
-        generation.update(step="retired", reason=reason, request=request, at=utc())
+    def mapping_observation(self, name, generation):
+        """Verify physical absence as well as the positive usable mapping."""
+        try:
+            device = self.mapped(name, generation)
+            if device is None:
+                return "absent", None
+            if not self.mount_state(name, device) or self.probe_fs(name) != generation["fs"]:
+                return "incomplete", None
+            self.qualify_fs(name, generation)
+            return "usable", self.observe_directory(name, generation, device)
+        except (OSError, ValueError, KeyError):
+            return "ambiguous", None
 
-    def boot_reconcile(self):
-        if self.state["boot"] != self.boot:
-            self.withdraw("boot-withdraw")
-            self.state.update(boot=self.boot, phase="retiring")
-            self.save("boot-intent")
-        if self.state["phase"] != "retiring":
-            return
+    def observe_directory(self, name, generation, device, *, role=None, beneath=None):
+        target = self.mounts / name
+        if beneath:
+            target /= beneath
+        fd = os.open(target, DIR_FLAGS)
+        try:
+            info = os.fstat(fd)
+            if not STUB:
+                require(f"{os.major(info.st_dev)}:{os.minor(info.st_dev)}" == device,
+                        "held: mount descriptor device differs")
+            before = self.dir_pins.get(target)
+            if before is not None:
+                require(identity(info) == identity(os.fstat(before)), "held: pinned directory changed")
+            else:
+                self.dir_pins[target] = os.dup(fd)
+            protection = "luks2" if name == "instance" else "plain-ephemeral"
+            protection_id = generation["luks"] if name == "instance" else generation["fs"]
+            fs = generation["fs"]
+            # These boot/enrollment observations carry no capture-continuity claim.
+            witness = locks.directory_object_id(fs, protection, protection_id, info.st_ino, -1, "")
+            return model.Directory(role or ("scratch:" + name), witness, info.st_ino, fs, protection,
+                                   protection_identity=protection_id)
+        finally:
+            os.close(fd)
+
+    def boot_observations(self):
+        observations = {}
         for name in NAMES:
+            item = self.active(name)
+            earlier = item is not None and item["boot"] != self.boot
+            physical, directory = self.mapping_observation(name, item)
+            if earlier and physical != "absent":
+                raise ValueError("earlier_boot_mapping_present_or_ambiguous")
+            if physical in ("incomplete", "ambiguous"):
+                raise ValueError("unpublished_mapping_unverified")
+            if item and item["step"] == "current" and name in SCRATCH and not earlier:
+                require(physical == "usable", "held: current scratch mapper absent in this boot")
+            if item and item["step"] == "reserved":
+                require(physical == "absent", "unpublished_mapping_unverified")
+            observations[name] = physical, directory
+        return observations
+
+    def persistent(self, instance, observed):
+        if not instance or observed[0] != "usable":
+            return ()
+        device = self.mapped("instance", instance)
+        return tuple(self.observe_directory("instance", instance, device, role=role, beneath=role)
+                     for role in model.PERSISTENT_ROLES)
+
+    def snapshot(self, *, physical=True):
+        self.acquisition.check()
+        require(canonical_uuid((self.root / "proc/sys/kernel/random/boot_id").read_text().strip()) == self.boot,
+                "held: kernel boot identity changed")
+        self.read_config()
+        if self.state_file.exists() and not self.state.get("teardown"):
+            require(locks.read_owner_file(self.acquisition, self.state_file, mode=0o600)
+                    == canonical(self.state) + b"\n", "held: owner state changed after observation")
+            self.check_public()
+        self.check_history()
+        obs = self.boot_observations() if physical else {}
+        persistent = self.persistent(self.active("instance"), obs["instance"]) if obs else ()
+        slots = []
+        for name in SCRATCH:
+            role = "scratch:" + name
             generation = self.active(name)
-            self.close_generation(name, generation, "boot-" + name)
-            if name in SCRATCH and generation is not None:
-                self.retire(generation, "restart")
-                self.save("boot-retire-" + name)
-        self.state["phase"] = "opening"
-        self.save("boot-retired")
+            current = opening = None
+            intent = interrupted = False
+            if generation:
+                number = generation["number"]
+                if generation["step"] == "current":
+                    current = number
+                else:
+                    opening = number, generation["boot"]
+                    intent = generation["step"] == "opening"
+                    interrupted = (intent and name not in self.fresh_intents
+                                   and obs.get(name, ("unknown",))[0] == "absent")
+            directory = obs[name][1] if obs else None
+            records = tuple(model.Generation(item["number"], item.get("reason", ""),
+                                             "" if item.get("request", "-") == "-" else item["request"],
+                                             item["tainted"], item["fs"])
+                            for item in self.state["volumes"][name])
+            completions, close_intents = [], []
+            for saved in self.state["requests"].values():
+                identity_value, enrolled, attempt, target, ordinal, fs, removal = saved["fields"]
+                if target != name:
+                    continue
+                require(ID.fullmatch(identity_value) and ID.fullmatch(enrolled)
+                        and re.fullmatch(r"[1-9][0-9]{0,18}", attempt)
+                        and re.fullmatch(r"[1-9][0-9]{0,18}", ordinal) and DIGEST.fullmatch(removal),
+                        "held: invalid close record")
+                request = model.Request(identity_value, enrolled, int(attempt), role, int(ordinal),
+                                        canonical_uuid(fs), removal)
+                close_intents.append((request.generation, request.identity))
+                if saved["step"] in ("completed", "reported"):
+                    completions.append(model.Completion(request, canonical_uuid(saved["boot"])))
+                records = tuple(replace(item, close_request=request.identity)
+                                if item.number == request.generation else item for item in records)
+            slots.append(model.Scratch(role, records, current, generation["number"] if directory else None,
+                                       directory, self.state["generation_serials"][name], opening, intent,
+                                       interrupted, completions=tuple(completions), close_intents=tuple(close_intents)))
+        marker = locks.observe_readiness(self.acquisition)
+        if marker.status == "unproved":
+            # An earlier-boot marker is never a model absence. Boot classifies
+            # it separately before any attempt to withdraw it.
+            raise ValueError("held: readiness unproved: " + marker.reason)
+        incident, refs = self.state.get("policy_sample", ("", ()))
+        line = self.state.get("enrollment")
+        return model.State(
+            self.instance, self.ledger_path, model.RestoreRule.VIA_TOOL,
+            model.Enrollment(*line) if line else None, self.ledger, model.Container(directories=persistent),
+            tuple(slots), SCRATCH_ROLES, self.boot, marker.projection,
+            self.state["phase"] != "ready" or self.state["boot"] != self.boot,
+            restore_events=tuple(str(row[0]) for row in self.state["restores"]),
+            restore_serial=self.state["restore_serial"], policy_uncertain=tuple(tuple(ref) for ref in refs),
+            policy_guard=self.state.get("policy_guard", False), policy_incident=incident,
+            owner_dispositions=self.owner_dispositions(),
+            policy_log=self.policy_log, policy_projected=tuple(row[0] for row in self.state.get("policy_receipts", [])),
+            resume_interrupted_nonce_registration=True,
+        )
+
+    def evidence(self, state, **kwargs):
+        return model.Evidence(state, lifecycle_lock=model.LockMode.EXCLUSIVE,
+                              lifecycle_session=self.acquisition.identity, **{"attestations": (), **kwargs})
+
+    def boot_evidence(self, state, filesystems):
+        require(not self.policy_failures(), "held: current clean boot policy required")
+        proof = hashlib.sha256(canonical([self.boot, self.state["store_identity"], "boot"])).hexdigest()
+        return self.evidence(state, attestations=(model.Attestation(model.Check.OWNER_CLOSE, OWNER, proof),),
+                             filesystem_ids=filesystems, policy_sample_clean=True)
+
+    def validate(self, step, *, physical=True, evidence=None, opened=None):
+        fresh = self.snapshot(physical=physical)
+        ev = self.evidence(fresh) if evidence is None else evidence(fresh)
+        require(step.actor is OWNER and self.acquisition.actor == "O", "held: wrong owner actor")
+        require(self.plan_session == self.acquisition.identity, "held: owner acquisition changed")
+        self.point("validate-" + step.operation.value)
+        return model.apply(fresh, step, actor=OWNER, evidence=ev, opened=opened)
+
+    def observed(self, step, fresh):
+        self.acquisition.check()
+        # Compare the durable effect's projection at the actual store boundary.
+        op = step.operation.value
+        want = step.after
+        if op == "publish_readiness":
+            require(fresh.readiness == want.readiness and not fresh.booting, "readiness readback differs")
+        elif op in {"authorize_first_enrollment", "activate_enrollment"}:
+            require(fresh.enrollment == want.enrollment, "enrollment readback differs")
+        elif op == "record_owner_restore":
+            require((fresh.restore_events, fresh.restore_serial) == (want.restore_events, want.restore_serial)
+                    and fresh.readiness is None, "restore readback differs")
+        elif op in {"project_supervisor_policy_incident", "persist_generation_taint", "clear_policy_guard",
+                    "finish_policy_invalidation", "record_policy_incident", "withdraw_policy_readiness"}:
+            require((fresh.readiness, fresh.policy_uncertain, fresh.policy_guard, fresh.policy_projected)
+                    == (want.readiness, want.policy_uncertain, want.policy_guard, want.policy_projected),
+                    "policy readback differs")
+            require(tuple(slot.generations for slot in fresh.scratches)
+                    == tuple(slot.generations for slot in want.scratches), "taint readback differs")
+        elif step.role and op != "open_mapping":
+            old = model._slot(want, step.role)
+            new = model._slot(fresh, step.role)
+            require((new.generations, new.generation_serial, new.current, new.opening, new.open_intent)
+                    == (old.generations, old.generation_serial, old.current, old.opening, old.open_intent),
+                    "generation readback differs")
+        self.point("observe-" + op)
+
+    def begin_boot(self, setup):
+        self.policy()
+        # Classify every allocation before withdrawing anything or reserving a
+        # successor. The earlier-boot and close gates precede this function.
+        observed = self.boot_observations()
+        if self.state["boot"] != self.boot:
+            if self.ready.exists():
+                self.withdraw("boot-withdraw")
+            self.state.update(boot=self.boot, phase="booting")
+            self.publish("boot-intent")
+        instance = self.active("instance")
+        if not instance:
+            require(setup and observed["instance"][0] == "absent", "instance provisioning is absent")
+            instance = self.reserve_instance()
+        if observed["instance"][0] == "absent":
+            new = instance["step"] != "current"
+            self.instance_header(instance)
+            if new:
+                instance.update(step="opening", boot=self.boot)
+                self.save("instance-open-intent")
+            self.make_mapping("instance", instance, format_fs=new)
+        if instance["step"] != "current":
+            roots = {}
+            for role in model.PERSISTENT_ROLES:
+                target = self.mounts / "instance" / role
+                directory(target, 0o700)
+                os.chown(target, self.owner, self.group)
+                self.sync_file(target)
+                roots[role] = os.lstat(target).st_ino
+            sync_dir(self.mounts / "instance")
+            self.state["setup_roles"] = roots
+        instance.update(step="current", boot=self.boot, metadata_csum=True)
+        self.publish("instance-current")
 
     def open_all(self, *, setup):
-        if not setup:
-            require(self.state["installed"], "setup has not installed the boot unit")
-        if self.state["boot"] == self.boot and self.state["phase"] == "ready":
-            require(not any(record["step"] != "reported" and record["boot"] == self.boot
-                            for record in self.state["requests"].values()),
-                    "held: retry the exact pending retirement request")
-            self.publish_ready()
+        require(setup or self.state["installed"], "setup has not installed the boot unit")
+        # On an existing boot this is also the first-effect gate for interrupted open.
+        if self.state["installed"] or all(name in self.state["backings"] for name in NAMES):
+            self.boot_observations()
+        if not setup and self.state["phase"] == "ready" and self.state["boot"] == self.boot:
+            require(locks.observe_readiness(self.acquisition).status == "current", "held: readiness is unavailable")
             return
         self.policy()
         for name in NAMES:
@@ -803,108 +1210,151 @@ class Tool:
                 self.setup_backing(name)
             else:
                 self.preallocation(name)
-        self.boot_reconcile()
-        for name in NAMES:
-            if self.active(name) is None:
-                self.reserve(name)
-        for name in NAMES:
-            self.open_generation(name, self.active(name))
-        if not self.state["installed"]:
-            # Preserve exact disposable custody if installation is interrupted.
-            self.publish_manifest()
-            self.install()
-        self.state["phase"] = "ready"
-        self.save("boot-settled")
-        self.publish_ready()
+        self.begin_boot(setup)
+        while self.state["phase"] != "ready":
+            state = self.snapshot()
+            filesystems = tuple((slot.role, slot.generation_serial, str(uuid.uuid4())) for slot in state.scratches)
+            evidence = lambda current: self.boot_evidence(current, filesystems)
+            decision = model.reconcile(state, evidence(state))
+            step = decision.step
+            require(step is not None and step.actor is OWNER, decision.reason)
+            if step.operation is model.Operation.PUBLISH_GENERATION:
+                name = step.role.split(":")[1]
+                self.sync_file(self.mounts / name)
+                self.sync_file(self.mapper(name))
+                self.acquisition.check()
+                fresh = self.snapshot()
+                require(model.reconcile(fresh, evidence(fresh)).step == step,
+                        "held: publication inputs changed during sync")
+            self.point("plan-" + step.operation.value)
+            self.apply_boot_step(step, evidence)
 
-    def request(self, request_id):
-        require(ID.fullmatch(request_id) is not None, "invalid request ID")
-        try:
-            data = read_regular(self.requests / (request_id + ".tsv"), self.owner)
-        except FileNotFoundError:
-            return None
-        fields = data.decode("ascii").removesuffix("\n").split("\t")
-        require(data.endswith(b"\n") and len(fields) == 7, "invalid retirement request row")
-        identity, enrollment, attempt, name, number, fs, ledger = fields
-        require(identity == request_id and ID.fullmatch(enrollment) and ID.fullmatch(attempt)
-                and name in SCRATCH and all(re.fullmatch(r"[1-9][0-9]{0,18}", item) for item in (attempt, number))
-                and DIGEST.fullmatch(ledger), "invalid retirement request binding")
-        canonical_uuid(fs)
-        return fields
+    def apply_boot_step(self, step, evidence):
+        op = step.operation.value
+        if op == "publish_readiness":
+            self.validate(step, evidence=evidence)
+            if not self.state["installed"]:
+                self.install()
+            self.state["phase"] = "ready"
+            self.publish("boot-settled")
+            rows = [(name, self.active(name)["number"], self.active(name)["fs"]) for name in NAMES]
+            try:
+                self.replace_file(self.ready, locks.readiness_bytes(self.boot, rows), "ready")
+                self.observed(step, self.snapshot())
+            except (OSError, ValueError):
+                # Abort a publication we can still fence while O holds the
+                # lock. A killed publisher cannot execute this recovery.
+                self.withdraw("ready-publication-failed")
+                raise
+            return
+        require(step.role in SCRATCH_ROLES, "held: owner step is outside independent boot")
+        name = step.role.split(":")[1]
+        item = self.active(name)
+        if op == "open_mapping":
+            # OPEN_MAPPING consumes a post-effect directory. Re-plan the exact
+            # operation against fresh measurements prior to the physical effect.
+            fresh = self.snapshot()
+            require(model.reconcile(fresh, evidence(fresh)).step == step, "held: stale open plan")
+            self.point("validate-open_mapping")
+            self.make_mapping(name, item, format_fs=True)
+            physical, directory = self.mapping_observation(name, item)
+            require(physical == "usable", "opened_mapping_unverified")
+            after = model.apply(fresh, step, actor=OWNER, evidence=evidence(fresh), opened=directory)
+            require(model._slot(self.snapshot(), step.role) == model._slot(after, step.role),
+                    "opened mapping readback differs")
+            self.point("observe-open_mapping")
+            return
+        after = self.validate(step, evidence=evidence)
+        slot = model._slot(after, step.role)
+        if op == "reserve_generation":
+            generation = slot.generations[-1]
+            self.state["generation_serials"][name] = slot.generation_serial
+            self.publish_serials("serial-" + name)
+            self.state["volumes"][name].append({"number": generation.number, "fs": generation.filesystem,
+                                                "luks": "-", "step": "reserved", "at": utc(),
+                                                "boot": self.boot, "tainted": False})
+        elif op == "record_open_intent":
+            item["step"] = "opening"
+            self.fresh_intents.add(name)
+        elif op == "publish_generation":
+            item.update(step="current", at=utc(), metadata_csum=True)
+        elif op in ("record_restart_retirement", "retire_interrupted_open"):
+            item.update(step="retired", reason=slot.generations[-1].retired_by, request="-", at=utc())
+        else:
+            raise ValueError("held: owner operation outside independent boot")
+        self.publish(op + "-" + name)
+        self.observed(step, self.snapshot())
 
-    def rekey(self, request_id):
-        fields = self.request(request_id)
-        saved = self.state["requests"].get(request_id)
-        if saved:
-            require(fields == saved["fields"] or (fields is None and saved["step"] == "reported"),
-                    "held: absent or changed request after close intent")
-            if saved["step"] == "reported" or (saved["step"] == "completed" and saved["boot"] != self.boot):
-                print(json.dumps(saved, sort_keys=True))
-                return
-        require(self.state["boot"] == self.boot and self.state["phase"] == "ready",
-                "held: current boot needs reconciliation")
-        require(fields is not None, "no such retirement request")
-        _, _, _, name, number, fs, _ = fields
-        if not saved:
-            require(not any(item["step"] != "reported" and item["boot"] == self.boot
-                            for item in self.state["requests"].values()), "held: another request owns retirement")
-            require(not any(item["fields"][3] == name and item["step"] == "reported"
-                            and self.request(item["fields"][0]) is not None
-                            for item in self.state["requests"].values()), "held: earlier successor has not been acknowledged")
-            generation = self.active(name)
-            require(generation is not None and generation["step"] == "current" and not generation["tainted"]
-                    and (str(generation["number"]), generation["fs"]) == (number, fs),
-                    "request does not name the actual current generation")
-            device = self.mapped(name, generation)
-            require(device is not None and self.mount_state(name, device) and self.probe_fs(name) == fs,
-                    "requested current mapping and mount are unverified")
-            self.withdraw("request-withdraw")
-            saved = {"fields": fields, "boot": self.boot, "step": "intent"}
-            self.state["requests"][request_id] = saved
-            self.save("close-intent")
-            self.publish_manifest()
-            self.point("close-intent-visible")
-        require(saved["boot"] == self.boot, "held: request interrupted by restart; owner disposition required")
+    def verify_readiness(self, acquisition, marker):
+        require(acquisition is self.acquisition, "held: readiness acquisition differs")
+        self.check_public()
+        require(self.state["boot"] == self.boot and self.state["phase"] == "ready"
+                and not self.state["restores"] and not self.state.get("policy_sample")
+                and not self.state.get("sampling") and not self.state["requests"],
+                "held: owner readiness predicate fails")
+        obs = self.boot_observations()
+        rows = []
+        for name in NAMES:
+            gen = self.active(name)
+            require(gen is not None and obs[name][0] == "usable" and gen["step"] == "current"
+                    and gen.get("metadata_csum") and not gen["tainted"] and name in self.state["preallocated"],
+                    "held: generation not ready")
+            self.preallocation(name)
+            rows.append((name, gen["number"], gen["fs"]))
+        require(marker == locks.readiness_bytes(self.boot, rows), "held: readiness projection differs")
+        return self.boot, rows, ()
+
+    def first_scope(self):
+        # Enrollment starts on the exact independently observed setup-only
+        # roots. No residue is assigned to a past attempt by a filename.
+        require(self.setup_roots_only(), "held: first enrollment allocation scope differs")
+
+    def enroll(self, action, args):
+        require(locks.read_gate_b_switch(self.acquisition), "held: Gate B enrollment switch closed")
+        require(bool(self.ledger_path), "held: known external ledger slot required")
         self.policy()
-        if saved["step"] == "intent":
-            generation = self.active(name)
-            require(generation is not None and (str(generation["number"]), generation["fs"]) == (number, fs)
-                    and not generation["tainted"], "held: close intent no longer matches current generation")
-            require(self.close_generation(name, generation, "request"),
-                    "held: mapping absent without fresh request-specific closure attribution")
-            saved["step"] = "closed"
-            self.save("close-receipt")
-        if saved["step"] == "closed":
-            generation = self.active(name)
-            require(generation is not None and (str(generation["number"]), generation["fs"]) == (number, fs)
-                    and not generation["tainted"] and self.mapped(name, generation) is None,
-                    "held: request-bound closure no longer matches")
-            self.retire(generation, "rekey", request_id)
-            saved["step"] = "completed"
-            self.save("request-completion")
-        self.publish_manifest()
-        if self.active(name) is None:
-            self.reserve(name)
-        self.open_generation(name, self.active(name))
-        saved["step"] = "reported"
-        self.save("request-reportable")
-        self.publish_ready()
-        print(json.dumps(saved, sort_keys=True))
+        state = self.snapshot()
+        identity_value = args[0] if args else state.enrollment.identity if state.enrollment else ""
+        require(ID.fullmatch(identity_value), "held: invalid enrollment identity")
+        digest = hashlib.sha256(canonical(["upms-first-v1", self.instance, self.ledger_path,
+                                          identity_value])).hexdigest()
+        line = model.Enrollment(self.instance, identity_value, self.ledger_path, digest, "pending")
+        def evidence(current):
+            require(locks.read_gate_b_switch(self.acquisition), "held: Gate B enrollment switch closed")
+            require(not self.policy_failures(), "held: enrollment policy changed")
+            self.first_scope()
+            return self.evidence(current, owner_line=line, policy_sample_clean=True,
+                                 attestations=(model.Attestation(model.Check.FIRST, OWNER, digest),))
+        if action == "authorize":
+            step = model.begin(state, model.Action.AUTHORIZE, evidence(state), actor=OWNER)
+        else:
+            decision = model.reconcile(state, evidence(state))
+            step = decision.step
+            require(step and step.operation is model.Operation.ACTIVATE_ENROLLMENT
+                    and state.enrollment == line, "pending_enrollment_unverified")
+        self.point("plan-" + step.operation.value)
+        after = self.validate(step, evidence=evidence)
+        self.state["identity_config"] = [self.instance, self.ledger_path]
+        self.state["enrollment"] = [after.enrollment.instance, after.enrollment.identity,
+                                    after.enrollment.ledger_path, after.enrollment.authorization,
+                                    after.enrollment.status]
+        self.publish(step.operation.value)
+        self.observed(step, self.snapshot())
 
     def manifest_bytes(self):
-        rows = [("format", "7")]
+        rows = [("format", 8), ("boot_state", self.state["boot"], self.state["phase"])]
         for name in NAMES:
             for gen in self.state["volumes"][name]:
                 number = gen["number"]
                 if gen["step"] == "current":
                     rows.append(("cur", name, number, "luks2" if name == "instance" else "plain-ephemeral",
-                                 gen["luks"], gen["fs"], self.backing(name), str(SIZES[name]) + "G", gen["at"],
+                                 gen["luks"], gen["fs"], "/" + str(self.backing(name).relative_to(self.root)), str(SIZES[name]) + "G", gen["at"],
                                  "yes" if name in self.state["preallocated"] else "no",
                                  "yes" if gen["tainted"] else "no",
                                  "yes" if gen.get("metadata_csum") else "no"))
                 elif gen["step"] in ("reserved", "opening") and name in SCRATCH:
                     rows.append(("opening", name, number, gen["fs"],
-                                 gen.get("opening_boot", self.state["boot"]),
+                                 gen["boot"],
                                  "yes" if gen["step"] == "opening" else "no",
                                  "yes" if gen["tainted"] else "no"))
                 elif gen["step"] == "retired":
@@ -920,52 +1370,41 @@ class Tool:
         if incident and incident[1]:
             rows.append(("incident", incident[0], *(item.removeprefix("scratch:") if isinstance(item, str) else item
                                                    for ref in incident[1] for item in ref)))
-        return "".join("\t".join(map(str, row)) + "\n" for row in rows).encode()
-
-    def check_manifest_custody(self):
-        try:
-            raw = read_regular(self.manifest, os.geteuid())
-        except FileNotFoundError:
-            return
-        tags = {line.partition(b"\t")[0] for line in raw.splitlines()}
-        require(not tags.intersection({b"enrollment", b"bound"}),
-                "held: manifest enrollment or bound generation requires its lifecycle owner")
-
-    def publish_manifest(self):
-        self.check_manifest_custody()
-        data = self.manifest_bytes()
-        atomic(self.manifest, data)
-        self.point("manifest")
-        return data
-
-    def publish_ready(self):
-        self.policy()
-        rows = [self.boot]
-        for name in NAMES:
-            generation = self.active(name)
-            self.preallocation(name)
-            require(generation is not None and generation["step"] == "current" and not generation["tainted"],
-                    f"held: incomplete or tainted generation: {name}")
-            device = self.mapped(name, generation)
-            require(device is not None and self.mount_state(name, device) and self.probe_fs(name) == generation["fs"],
-                    f"held: current mapper, mount or UUID differs: {name}")
-            self.qualify_fs(name, generation)
-            require(generation.get("metadata_csum"), f"held: missing owner feature measurement: {name}")
-            rows.append(f"{name} {generation['number']} {generation['fs']}")
-        data = self.publish_manifest()
-        rows.insert(1, "manifest-sha256 " + hashlib.sha256(data).hexdigest())
-        atomic(self.ready, ("\n".join(rows) + "\n").encode())
-        self.point("ready")
+        guard = self.state.get("policy_guard", False)
+        rows.append(("policy_guard", "yes" if guard else "no", incident[0] if guard else "-"))
+        rows.extend(("policy_receipt", *row) for row in self.state.get("policy_receipts", []))
+        if "enrollment" in self.state:
+            rows.append(("enrollment", *self.state["enrollment"]))
+        rows.extend(("disposition", *row) for row in self.state.get("dispositions", ()))
+        return encode_rows(rows)
 
     def restore(self, name):
+        state = self.snapshot()
+        require(not self.state.get("sampling") and not self.state.get("policy_sample"),
+                "held: outstanding policy sampling or incident")
+        require(not state.restore_events, "held: owner_restore_pending_provenance")
+        serial = state.restore_serial + 1
+        step = model.record_restore(state, str(serial), actor=OWNER)
+        self.point("plan-record_owner_restore")
+        self.validate(step)
         self.withdraw("restore-withdraw")
-        prior = self.state["restores"]
-        if not prior or prior[-1][1] != name:
-            self.state["restore_serial"] += 1
-            prior.append([self.state["restore_serial"], name, self.boot])
-            self.save("restore-event")
-        self.publish_manifest()
+        self.state["restore_serial"] = serial
+        self.publish_serials("restore-serial")
+        self.state["restores"].append([serial, name, self.boot])
+        self.publish("restore-event")
+        self.observed(step, self.snapshot())
         print("held: restore event recorded; positive independent owner provenance required")
+
+    def check_copy_names(self, scope, names):
+        for name in names:
+            match = RECOVERY_COPY.fullmatch(name)
+            if name.startswith("upms-b8-"):
+                require(match is not None, "held: unclassifiable recovery-copy name")
+            if match is None:
+                continue
+            extension = match[3]
+            expected = "decompress" if extension == "staging" else "custody"
+            require(scope == expected, "held: recovery-copy name in wrong allocation")
 
     def setup_roots_only(self):
         for name, records in self.state["volumes"].items():
@@ -990,8 +1429,22 @@ class Tool:
                 info = os.fstat(root)
                 if not STUB and f"{os.major(info.st_dev)}:{os.minor(info.st_dev)}" != device:
                     return False
-                if os.listdir(root) != ["lost+found"]:
+                expected = {"lost+found"}
+                if name == "instance" and generation["step"] == "current":
+                    expected.update(model.PERSISTENT_ROLES)
+                names = os.listdir(root)
+                self.check_copy_names(name, names)
+                if set(names) != expected:
                     return False
+                for role in expected - {"lost+found"}:
+                    fd = os.open(role, DIR_FLAGS, dir_fd=root)
+                    try:
+                        names = os.listdir(fd)
+                        self.check_copy_names(role, names)
+                        if names or os.fstat(fd).st_ino != self.state.get("setup_roles", {}).get(role):
+                            return False
+                    finally:
+                        os.close(fd)
                 entry = os.stat("lost+found", dir_fd=root, follow_symlinks=False)
                 if not stat.S_ISDIR(entry.st_mode) or entry.st_uid != os.geteuid() or entry.st_mode & 0o077:
                     return False
@@ -1006,62 +1459,24 @@ class Tool:
         return True
 
     def teardown(self):
-        require(self.state["disposable"] and not self.state.get("policy_sample"),
-                "held: teardown requires an unheld disposable setup")
-        # A unit can exist before the installed flag is durable.
-        unit = self.unit.exists() or self.unit.is_symlink()
+        require(not self.state.get("policy_sample") and not self.state.get("sampling")
+                and not self.state["restores"] and not self.state.get("policy_receipts")
+                and not self.policy_log.records and self.state["boot"] == self.boot,
+                "held: teardown requires an unheld same-boot disposable setup")
+        unit = os.path.lexists(self.unit)
         if unit:
-            require(read_regular(self.unit, os.geteuid(), 0o644) in (
-                LEGACY_UNIT, boot_unit(self.account[0])), "held: boot unit differs from owner tool")
-        if self.installed.exists() or self.installed.is_symlink():
+            require(read_regular(self.unit, os.geteuid(), 0o644) == boot_unit(self.account[0]),
+                    "held: boot unit differs from owner tool")
+        if os.path.lexists(self.installed):
             require(hashlib.sha256(read_regular(self.installed, os.geteuid(), 0o755)).hexdigest()
                     == self.state["install_sha256"], "held: installed binary differs from owner state")
         if not self.state.get("teardown"):
-            try:
-                manifest = read_regular(self.manifest, os.geteuid())
-            except FileNotFoundError:
-                raise ValueError("no owner manifest; resume setup before disposable teardown") from None
-            lines = manifest.splitlines()
-            tags = {line.partition(b"\t")[0] for line in lines}
-            require(lines and lines[0] == b"format\t7"
-                    and tags <= {b"format", b"cur", b"opening", b"ret", b"done", b"intent",
-                                 b"restore", b"incident", b"enrollment", b"bound"},
-                    "held: unrecognized owner manifest")
-            require(not tags.intersection({b"bound", b"restore", b"incident", b"intent"}),
-                    "held: manifest has bound generation, restore, policy, or close intent")
-            requests = set(self.requests.glob("*.tsv"))
-            pending = self.state.get("teardown_pending")
-            if not tags.intersection({b"enrollment", b"done", b"ret"}) and pending is None:
-                # A kill after the state sync may leave only the preceding projection.
-                manifest = self.publish_manifest()
-            never_enrolled = (manifest == self.manifest_bytes()
-                              and b"enrollment" not in tags and b"done" not in tags
-                              and not self.state["requests"] and not requests and pending is None
-                              and not any(self.requests.glob("policy-*.json"))
-                              and not any(gen["tainted"] for volume in self.state["volumes"].values()
-                                          for gen in volume)
-                              and self.setup_roots_only())
-            if never_enrolled:
-                self.withdraw("teardown-withdraw")
-            else:
-                digest = hashlib.sha256(manifest).hexdigest()
-                if pending is None:
-                    self.withdraw("teardown-withdraw")
-                    pending = [uuid.uuid4().hex, digest]
-                    self.state["teardown_pending"] = pending
-                    self.save("teardown-pending")
-                require(pending[1] == digest, "held: manifest differs since teardown fencing")
-                challenge = self.pub / "teardown.tsv"
-                atomic(challenge, ("teardown-challenge\t" + "\t".join(pending) + "\n").encode())
-                try:
-                    permit = read_regular(self.requests / "teardown.tsv", self.owner, 0o600)
-                except FileNotFoundError:
-                    raise ValueError("held: waiting for supervisor unbound disposable authorization") from None
-                require(permit == ("unbound-disposable\t" + "\t".join(pending) + "\n").encode(),
-                        "held: missing current unbound disposable authorization")
-                require(not requests - {self.requests / "teardown.tsv"}, "held: outstanding requests")
-            self.state["teardown"] = True
-            self.state["teardown_unit"] = unit or self.state["installed"]
+            require(not self.request_names()
+                    and not any(item["tainted"] for records in self.state["volumes"].values() for item in records)
+                    and self.setup_roots_only(), "held: setup-only mount or generation scope unverified")
+            self.point("validate-never-enrolled-teardown")
+            self.withdraw("teardown-withdraw")
+            self.state.update(teardown=True, teardown_boot=self.boot, teardown_unit=unit or self.state["installed"])
             self.save("teardown-intent")
         for name in NAMES:
             self.check_store()
@@ -1084,7 +1499,7 @@ class Tool:
         self.point("teardown-unit-removed")
         if unit or self.state.get("teardown_unit", self.state["installed"]):
             self.cmd("systemctl", "daemon-reload")
-        for path in (self.installed, self.key, self.ready, self.manifest, self.pub / "teardown.tsv"):
+        for path in (self.installed, self.key, self.ready, self.manifest, self.serials):
             remove_owner_file(path)
         # Clear the latch last so each earlier cleanup step can retry.
         remove_owner_file(self.state_file)
@@ -1103,6 +1518,30 @@ class Tool:
         self.point("enable-unit")
         self.state["installed"] = True
         self.save("unit-installed")
+
+
+def encode_rows(rows):
+    return "".join("\t".join(map(str, row)) + "\n" for row in rows).encode("utf-8")
+
+
+def unique_object(pairs):
+    result = dict(pairs)
+    require(len(pairs) == len(result), "held: duplicate JSON member")
+    return result
+
+
+def pinned_module(root, name, digest):
+    path = root / "usr/local/lib/upms-gateb"
+    parent = trusted_dir(root, path)
+    try:
+        raw = read_regular(name + ".py", os.geteuid(), 0o644, parent=parent)
+    finally:
+        os.close(parent)
+    require(hashlib.sha256(raw).hexdigest() == digest, "held: " + name + " SHA-256 mismatch")
+    module = ModuleType(name)
+    sys.modules[name] = module
+    exec(compile(raw, str(path / (name + ".py")), "exec"), module.__dict__)
+    return module
 
 
 def main():
@@ -1124,16 +1563,23 @@ def main():
         root = Path("/")
         require(bool(ARGS), "missing owner operation")
         action, *args = ARGS
-    commands = {"setup": 2, "open": 0, "status": 0, "rekey": 1, "restore": 1,
-                "teardown": 0, "close": 0, "destroy": 0}
+    global model, locks, OWNER
+    model = pinned_module(root, "gateb_protocol", MODEL_SHA256)
+    locks = pinned_module(root, "gateb_lock", LOCK_SHA256)
+    OWNER = model.Actor.OWNER_TOOL
+    commands = {"setup": 2, "open": 0, "status": 0, "restore": 1, "teardown": 0,
+                "policy-check": 0, "project-policy": 0, "authorize": 1, "activate": 0,
+                "disposition": 2, **dict.fromkeys(GATED | DEFERRED, 0), "rekey": 1}
     account = None
-    if action in ("setup", "open", "rekey", "teardown"):
+    if action in ("setup", "open", "teardown", "authorize") or args[-2:-1] == ["--owner-user"]:
         require(len(args) >= 2 and args[-2] == "--owner-user", f"{action} requires --owner-user NAME")
-        account = owner_account(args[-1])
+        account = owner_account(args[-1], root)
         args = args[:-2]
     require(action in commands and len(args) == commands[action], "invalid owner operation or argument count")
     if action == "restore":
         require(args[0] in NAMES, "unknown restore allocation")
+    if STUB:
+        (root / "run").mkdir(exist_ok=True)
     tool = Tool(root, account)
     if action == "setup":
         require(args[0] == "--expect-sha256" and DIGEST.fullmatch(args[1]), "setup requires --expect-sha256 HEX")
@@ -1147,8 +1593,9 @@ def main():
     tool.locked(action, args)
 
 
-try:
-    main()
-except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
-    sys.exit("upms-luks: " + str(error))
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
+        sys.exit("upms-luks: " + str(error))
 PYTHON
