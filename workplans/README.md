@@ -704,6 +704,10 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Gate_B_B0c_D4_Witness_Table_r3_2026-12-18.md` | B-0c revision 3 (GPT-6.2 Sol) | N1 (G01, W12/E35, G02, ACT). **Current.** |
 | `UPMS_Gate_B_B0c_Exit_Trace_r3_2026-12-18.md` | B-0c revision 3 (GPT-6.2 Sol) | Binds the current package (r3 plus unchanged r2 D2, D5, D6, producer contracts). **Current.** |
 | `UPMS_Gate_B_B0c_R3_Claude_Diff_Confirmation_2026-12-18.md` | Review record (Claude, cross-family diff confirmation) | **B-0c exit met.** N1–N3 and N5 applied exactly; dependent coding (B-0b, B-1, B-2, B-4, B-5a) may begin; B-0d design in parallel. |
+| `UPMS_Gate_B_B0b_Implementation_Report_2026-12-18.md` | Implementation report (GPT-6.2 Sol) | B-0b at `a68eb9d`: owner tool revision 8, `gateb_lock`, host reader split; 88 fixture + 55 model tests. |
+| `UPMS_Gate_B_B0b_Claude_Review_2026-12-18.md` | Review record (Claude agents, cross-family) | **NO-PASS**, local repairs: policy incident not recorded with readiness absent (Blocker); setup publishes before gate; destructive/key paths untested after host-test rewrite; vacuous kill-cut tests; manifest republish liveness. W04j challenge closed (acceptable). |
+| `UPMS_Gate_B_B0b_Claude_Review_Part_A_Implementation_2026-12-18.md` | Review part (Claude agent) | Implementation, lock helper, daemon lock, durability. |
+| `UPMS_Gate_B_B0b_Claude_Review_Part_B_Tests_Coverage_2026-12-18.md` | Review part (Claude agent) | Tests: 22-method capability transfer, 15 mutants, kill-rerun probes. |
 | `UPMS_Gate_B_B0_D1_Operation_Contracts_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | Per-operation contracts: ordering class, authority, producers, refusals, observations. Reviewed (Claude agent): fit with repairs. |
 | `UPMS_Gate_B_B0_D2_Owner_Producers_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | Owner tool chain and owner-record producers; gaps J1–J4. Reviewed (Claude agent): fit with repairs. |
 | `UPMS_Gate_B_B0_D3_Entry_Matrix_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | 35 entries and branches: class, first refusal, actors. Reviewed (Claude agent): fit with repairs. |
