@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from upms import gateb_lock as lock
 from upms.daemon import runtime_lock
@@ -92,6 +93,34 @@ class LockHelper(unittest.TestCase):
             with self.assertRaisesRegex(lock.LockUnavailable, "owner lifecycle acquisition required"):
                 lock.read_supervisor_file(acquired, path, os.getuid())
 
+    def test_O_private_publication_custody_and_shared_absence(self):
+        directory = self.root / "etc/upms-luks.d"
+        directory.mkdir(parents=True)
+        journal = directory / lock.OWNER_PUBLICATION
+        with self.owner() as acquired:
+            lock.check_owner_publication(acquired, directory)
+            journal.write_bytes(b"private")
+            journal.chmod(0o600)
+            self.assertEqual(lock.read_owner_file(acquired, journal, mode=0o600), b"private")
+            info = journal.stat()
+            fstat = os.fstat
+
+            def different_owner(fd):
+                observed = fstat(fd)
+                if (observed.st_dev, observed.st_ino) != (info.st_dev, info.st_ino):
+                    return observed
+                return SimpleNamespace(st_mode=observed.st_mode, st_nlink=observed.st_nlink,
+                                       st_uid=observed.st_uid + 1)
+
+            with patch.object(lock.os, "fstat", side_effect=different_owner):
+                with self.assertRaisesRegex(lock.LockUnavailable, "untrusted owner file"):
+                    lock.read_owner_file(acquired, journal, mode=0o600)
+        journal.unlink()
+        journal.symlink_to(directory / "absent")
+        with self.observer() as acquired:
+            with self.assertRaisesRegex(lock.LockUnavailable, "owner publication unresolved"):
+                lock.check_owner_publication(acquired, directory)
+
     def test_G01_G02_W10a_installed_switch_is_fail_closed(self):
         path = self.root / "etc/upms-luks.d/gate-b-enable"
         path.parent.mkdir(parents=True)
@@ -143,5 +172,8 @@ class LockHelper(unittest.TestCase):
         os.link(lockfile, alias)
         assert_forbidden()
         alias.unlink()
+        with patch.object(lock._Acquisition, "_legacy_child_fd",
+                          side_effect=lock.LockUnavailable("lock changed while acquired")):
+            assert_forbidden()
         with runtime_lock(cfg) as fd:
             self.assertFalse(os.get_inheritable(fd))

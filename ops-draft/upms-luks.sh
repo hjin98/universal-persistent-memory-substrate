@@ -37,6 +37,19 @@ OWNER_NAME = re.compile(r"[a-zA-Z0-9_.][a-zA-Z0-9_.-]*")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 RECOVERY_COPY = re.compile(r"upms-b8-([0-9a-f]{64})-([1-9][0-9]*)\.(upmsimg(?:\.partial)?|working|staging)")
 SCRATCH_ROLES = tuple("scratch:" + name for name in SCRATCH)
+ROLL_BACK = frozenset((
+    "authorize_first_enrollment", "activate_enrollment", "clear_policy_guard",
+    "finish_policy_invalidation", "owner_disposes_unavailable_scratch",
+    "owner_resolves_unbound_scratch", "boot-settled", "policy-sampled",
+))
+ROLL_FORWARD = frozenset((
+    "setup-state", "boot-intent", "instance-current", "restore-event",
+    "policy-sampling", "policy-incident", "policy-project", "persist_generation_taint",
+    *(f"{op}-{name}" for name in SCRATCH for op in (
+        "reserve_generation", "record_open_intent", "publish_generation",
+        "record_restart_retirement", "retire_interrupted_open")),
+))
+PREFIX_HOLD = "held: manifest differs from the durable owner prefix"
 GATED = frozenset(("rekey", "retire", "close", "destroy", "withdraw-retirement-readiness",
                    "close-requested-mapping", "record-request-completion", "retirement-completion",
                    "remove-acknowledged-request", "publish-retirement-request", "adopt",
@@ -45,7 +58,7 @@ DEFERRED = frozenset(("authorize-reregister", "terminal", "reregister"))
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 CORE_FILE = re.compile(r"/?(?:[A-Za-z0-9_.+-]|%[%cCdDeEfFgGhHiIpPstu])+(?:/(?:[A-Za-z0-9_.+-]|%[%cCdDeEfFgGhHiIpPstu])+)*")
 MODEL_SHA256 = "7b1cad4112846cdb1ab9a2c8835dec96245d00318e35df383efb344f1f2ef2f2"
-LOCK_SHA256 = "70d0772dedd3158d8808904411e940961f4b41d026660e6f00b4f8018e7c8edd"
+LOCK_SHA256 = "329beb486763a8ffb2531866edd5c35af95246a2ae3a43c8243fd7808ec8bb53"
 UNIT_NAME = "upms-luks.service"
 UNIT_TEMPLATE = """[Unit]
 Description=UPMS Gate B test allocations (host-managed unlock)
@@ -113,6 +126,10 @@ def identity(info):
 
 def canonical(data):
     return json.dumps(data, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+
+
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest() if raw is not None else None
 
 
 def create_key(path, point):
@@ -227,6 +244,7 @@ class Tool:
         self.dev = root / "dev/mapper"
         self.sys = root / "sys"
         self.manifest = self.pub / "manifest.tsv"
+        self.journal = self.pub / locks.OWNER_PUBLICATION
         self.state_file = self.keys / "owner-v8.json"
         self.serials = self.pub / "serials.tsv"
         self.ready = self.run / "ready"
@@ -314,6 +332,10 @@ class Tool:
                 require(stat.S_IMODE(os.fstat(fd).st_mode) == mode, "unexpected owner directory mode")
             finally:
                 os.close(fd)
+        if action == "setup":
+            # Persist the names of both metadata directories before relying on
+            # a journal in one to order a rename in the other.
+            sync_dir(self.pub.parent)
         self.load(action, args)
         self.read_config()
         self.check_history()
@@ -368,13 +390,11 @@ class Tool:
         self.inner_gate("setup")
 
     def load(self, action, args):
-        try:
-            raw = locks.read_owner_file(self.acquisition, self.state_file, mode=0o600)
-        except FileNotFoundError:
-            require(action == "setup" and self.public_before is None and not self.ready.exists(),
+        raw = self.read_optional(self.state_file, mode=0o600)
+        journal = self.read_publication()
+        if raw is None:
+            require(action == "setup" and self.public_before is None and not os.path.lexists(self.ready),
                     "held: owner history missing")
-            require(not any(self.keys.iterdir()) and not any(self.store.iterdir())
-                    and not self.serials.exists(), "held: earlier backing, key or serial custody")
             self.state = {
                 "version": 8, "boot": self.boot, "phase": "booting", "installed": False,
                 "store_identity": identity(os.fstat(self.store_fd)), "backings": {}, "preallocated": [],
@@ -382,11 +402,32 @@ class Tool:
                 "restore_serial": 0, "generation_serials": dict.fromkeys(SCRATCH, 1),
                 "owner_account": self.account, "install_sha256": args[1],
             }
+            serial = self.read_optional(self.serials)
+            private_residue = list(self.keys.iterdir())
+            # A killed initial state write may leave a named tempfile. It is
+            # never evidence and is removable only with the exact initial journal.
+            initial_temps = journal is not None and all(
+                re.fullmatch(r"\.owner-v8\.json\.[a-z0-9_]{8}", path.name)
+                and stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600
+                for path in private_residue for info in (path.lstat(),))
+            require((not private_residue or initial_temps) and not any(self.store.iterdir())
+                    and serial in (None, self.serial_bytes()), "held: earlier backing, key or serial custody")
+            if journal is not None:
+                require(journal["operation"] == "setup-state"
+                        and journal["before_manifest"] is None and journal["before_state"] is None
+                        and serial == self.serial_bytes(), PREFIX_HOLD)
+                if private_residue:
+                    remove_owner_file(self.state_file)
+                self.clear_publication()
             self.read_config()
             if self.ledger_path:
                 self.state["identity_config"] = [self.instance, self.ledger_path]
                 self.check_history()
-            self.publish_serials("initial-serials")
+            if serial is None:
+                self.publish_serials("initial-serials")
+            else:
+                sync_dir(self.pub)
             self.publish("setup-state")
             return
         self.state = json.loads(raw, object_pairs_hook=unique_object)
@@ -402,10 +443,13 @@ class Tool:
         self.check_store()
         if self.state.get("teardown") and action == "teardown":
             require(self.state["teardown_boot"] == self.boot, "held: later-boot teardown")
+            require(journal is None, PREFIX_HOLD)
             return
+        if journal is not None:
+            self.recover_publication(raw, journal)
         self.check_public()
 
-    def check_public(self):
+    def check_serials(self):
         try:
             serials = locks.read_owner_file(self.acquisition, self.serials)
         except FileNotFoundError:
@@ -416,11 +460,88 @@ class Tool:
             require([item["number"] for item in self.state["volumes"][name]]
                     == list(range(1, self.state["generation_serials"][name])),
                     "held: generation history missing beneath serial")
+
+    def check_public(self):
+        self.check_serials()
         try:
             manifest = locks.read_owner_file(self.acquisition, self.manifest)
         except FileNotFoundError:
             raise ValueError("held: owner manifest missing") from None
-        require(manifest == self.manifest_bytes(), "held: manifest differs from the durable owner prefix")
+        require(manifest == self.manifest_bytes(), PREFIX_HOLD)
+
+    def read_optional(self, path, *, mode=0o644):
+        try:
+            return locks.read_owner_file(self.acquisition, path, mode=mode)
+        except FileNotFoundError:
+            return None
+
+    def read_publication(self):
+        try:
+            raw = self.read_optional(self.journal, mode=0o600)
+        except (OSError, ValueError):
+            raise ValueError("held: owner publication journal unreadable or untrusted") from None
+        if raw is None:
+            return None
+        try:
+            journal = json.loads(raw, object_pairs_hook=unique_object)
+            operation = journal["operation"]
+            require(set(journal) == {"format", "operation", "before_manifest", "before_state",
+                                     "after_manifest", "after_state", "rollback_state"}
+                    and type(journal["format"]) is int and journal["format"] == 1
+                    and raw == canonical(journal) + b"\n"
+                    and operation in ROLL_FORWARD | ROLL_BACK, "journal format")
+            for name in ("before_manifest", "before_state", "after_manifest", "after_state"):
+                value = journal[name]
+                if operation != "setup-state" or not name.startswith("before_"):
+                    require(isinstance(value, str) and DIGEST.fullmatch(value), "journal digest")
+                else:
+                    require(value is None, "journal initial predecessor")
+            rollback = journal["rollback_state"]
+            if operation in ROLL_BACK:
+                require(isinstance(rollback, str) and digest(rollback.encode("ascii")) == journal["before_state"],
+                        "journal predecessor bytes")
+            else:
+                require(rollback is None, "journal unexpected rollback")
+        except (ValueError, KeyError, TypeError):
+            raise ValueError("held: invalid owner publication journal") from None
+        return journal
+
+    def clear_publication(self):
+        self.acquisition.check()
+        self.point("publication-before-unlink")
+        self.journal.unlink()
+        self.point("publication-after-unlink")
+        sync_dir(self.pub)
+        self.point("publication-after-parent-sync")
+        locks.check_owner_publication(self.acquisition, self.pub)
+
+    def recover_publication(self, raw, journal):
+        self.check_serials()
+        manifest = self.public_before
+        current = digest(manifest)
+        before, after = journal["before_manifest"], journal["after_manifest"]
+        projection = self.manifest_bytes()
+        rollback = journal["rollback_state"]
+        if digest(raw) == journal["before_state"]:
+            # Unapplied publication, or retry after the rollback rename.
+            require(current == before and manifest == projection, PREFIX_HOLD)
+        else:
+            require(digest(raw) == journal["after_state"] and digest(projection) == after
+                    and current in (before, after), PREFIX_HOLD)
+            if rollback is not None and (current != after or before == after):
+                predecessor = rollback.encode("ascii")
+                self.state = json.loads(predecessor, object_pairs_hook=unique_object)
+                self.check_serials()
+                require(digest(self.manifest_bytes()) == before, PREFIX_HOLD)
+                self.replace_file(self.state_file, predecessor, "publication-rollback-state", mode=0o600)
+            elif manifest != projection:
+                # The state rename may have been visible before its parent sync.
+                sync_dir(self.keys)
+                self.replace_file(self.manifest, projection, "publication-forward-manifest")
+        self.check_public()
+        sync_dir(self.keys)
+        sync_dir(self.pub)
+        self.clear_publication()
 
     def save(self, label):
         self.acquisition.check()
@@ -436,8 +557,27 @@ class Tool:
         self.point(label)
 
     def publish(self, label):
+        require(label in ROLL_FORWARD | ROLL_BACK, "held: unclassified owner publication")
+        locks.check_owner_publication(self.acquisition, self.pub)
+        manifest = self.read_optional(self.manifest)
+        predecessor = self.read_optional(self.state_file, mode=0o600)
+        if label == "setup-state":
+            require(manifest is None and predecessor is None, PREFIX_HOLD)
+        else:
+            require(predecessor is not None and manifest is not None, PREFIX_HOLD)
+            previous = json.loads(predecessor, object_pairs_hook=unique_object)
+            require(manifest == self.manifest_bytes(previous), PREFIX_HOLD)
+        # Distinguish repeated attempts even when their public projection is identical.
+        self.state["publication_id"] = uuid.uuid4().hex
+        projection = self.manifest_bytes()
+        journal = {"format": 1, "operation": label,
+                   "before_manifest": digest(manifest), "after_manifest": digest(projection),
+                   "before_state": digest(predecessor), "after_state": digest(canonical(self.state) + b"\n"),
+                   "rollback_state": predecessor.decode("ascii") if label in ROLL_BACK else None}
+        self.replace_file(self.journal, canonical(journal) + b"\n", label + "-journal", mode=0o600)
         self.save(label)
-        self.replace_file(self.manifest, self.manifest_bytes(), label + "-manifest")
+        self.replace_file(self.manifest, projection, label + "-manifest")
+        self.clear_publication()
 
     def withdraw(self, label):
         self.acquisition.check()
@@ -483,7 +623,10 @@ class Tool:
     def chains(self):
         if not self.ledger_path:
             return model.Ledger(), model.Ledger()
-        raw = locks.read_supervisor_file(self.acquisition, self.root / self.ledger_path.lstrip("/"), self.owner)
+        try:
+            raw = locks.read_supervisor_file(self.acquisition, self.root / self.ledger_path.lstrip("/"), self.owner)
+        except (OSError, locks.LockUnavailable):
+            raise ValueError("held: configured external ledger slot unreadable") from None
         doc = json.loads(raw, object_pairs_hook=unique_object)
         require(set(doc) == {"ledger", "policy", "ledger_expected_tail", "policy_expected_tail"},
                 "held: incomplete ledger document")
@@ -1055,9 +1198,20 @@ class Tool:
         for name in NAMES:
             item = self.active(name)
             physical, directory = self.mapping_observation(name, item)
-            if name == "instance" and item and item.get("reopen_boot") == self.boot:
-                require(physical == "absent", "unpublished_mapping_unverified")
-            earlier = item is not None and item["boot"] != self.boot
+            reopening = (name == "instance" and item and item["step"] == "current"
+                         and item.get("reopen_boot") == self.boot and self.state["boot"] == self.boot)
+            if reopening and physical == "usable":
+                self.check_key()
+                info = os.fstat(self.dir_pins[self.mounts / name])
+                require((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) == (self.owner, self.group, 0o700),
+                        "unpublished_mapping_unverified")
+                try:
+                    roots = self.persistent(item, (physical, directory))
+                except (OSError, ValueError):
+                    raise ValueError("unpublished_mapping_unverified") from None
+                require({root.role: root.inode for root in roots} == self.state.get("setup_roles"),
+                        "held: reopened instance role identity differs")
+            earlier = item is not None and item["boot"] != self.boot and not reopening
             if earlier and physical != "absent":
                 raise ValueError("earlier_boot_mapping_present_or_ambiguous")
             if physical in ("incomplete", "ambiguous"):
@@ -1221,6 +1375,9 @@ class Tool:
                 instance["reopen_boot"] = self.boot
                 self.save("instance-reopen-intent")
             self.make_mapping("instance", instance, format_fs=new)
+        elif instance.get("reopen_boot") == self.boot:
+            self.sync_file(self.mounts / "instance")
+            self.boot_observations()
         if instance["step"] != "current":
             roots = {}
             for role in model.PERSISTENT_ROLES:
@@ -1384,15 +1541,17 @@ class Tool:
         self.publish(step.operation.value)
         self.observed(step, self.snapshot())
 
-    def manifest_bytes(self):
-        rows = [("format", 8), ("boot_state", self.state["boot"], self.state["phase"])]
+    def manifest_bytes(self, state=None):
+        if state is None:
+            state = self.state
+        rows = [("format", 8), ("boot_state", state["boot"], state["phase"])]
         for name in NAMES:
-            for gen in self.state["volumes"][name]:
+            for gen in state["volumes"][name]:
                 number = gen["number"]
                 if gen["step"] == "current":
                     rows.append(("cur", name, number, "luks2" if name == "instance" else "plain-ephemeral",
                                  gen["luks"], gen["fs"], "/" + str(self.backing(name).relative_to(self.root)), str(SIZES[name]) + "G", gen["at"],
-                                 "yes" if name in self.state["preallocated"] else "no",
+                                 "yes" if name in state["preallocated"] else "no",
                                  "yes" if gen["tainted"] else "no",
                                  "yes" if gen.get("metadata_csum") else "no"))
                 elif gen["step"] in ("reserved", "opening") and name in SCRATCH:
@@ -1403,22 +1562,22 @@ class Tool:
                 elif gen["step"] == "retired":
                     rows.append(("ret", name, number, gen["fs"], gen["at"], gen["reason"], gen["request"],
                                  "yes" if gen["tainted"] else "no"))
-        for saved in self.state["requests"].values():
+        for saved in state["requests"].values():
             if saved["step"] in ("completed", "reported"):
                 rows.append(("done", *saved["fields"], saved["boot"]))
             else:
                 rows.append(("intent", *saved["fields"], saved["boot"]))
-        rows.extend(("restore", serial, name, boot) for serial, name, boot in self.state["restores"])
-        incident = self.state.get("policy_sample")
+        rows.extend(("restore", serial, name, boot) for serial, name, boot in state["restores"])
+        incident = state.get("policy_sample")
         if incident and incident[1]:
             rows.append(("incident", incident[0], *(item.removeprefix("scratch:") if isinstance(item, str) else item
                                                    for ref in incident[1] for item in ref)))
-        guard = self.state.get("policy_guard", False)
+        guard = state.get("policy_guard", False)
         rows.append(("policy_guard", "yes" if guard else "no", incident[0] if guard else "-"))
-        rows.extend(("policy_receipt", *row) for row in self.state.get("policy_receipts", []))
-        if "enrollment" in self.state:
-            rows.append(("enrollment", *self.state["enrollment"]))
-        rows.extend(("disposition", *row) for row in self.state.get("dispositions", ()))
+        rows.extend(("policy_receipt", *row) for row in state.get("policy_receipts", []))
+        if "enrollment" in state:
+            rows.append(("enrollment", *state["enrollment"]))
+        rows.extend(("disposition", *row) for row in state.get("dispositions", ()))
         return encode_rows(rows)
 
     def restore(self, name):
@@ -1542,7 +1701,7 @@ class Tool:
         self.point("teardown-unit-removed")
         if unit or self.state.get("teardown_unit", self.state["installed"]):
             self.cmd("systemctl", "daemon-reload")
-        for path in (self.installed, self.key, self.ready, self.manifest, self.serials):
+        for path in (self.installed, self.key, self.ready, self.manifest, self.serials, self.journal):
             remove_owner_file(path)
         # Clear the latch last so each earlier cleanup step can retry.
         remove_owner_file(self.state_file)

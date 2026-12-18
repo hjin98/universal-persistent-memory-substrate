@@ -820,6 +820,7 @@ def _verify_readiness(paths, acquisition, marker):
         _require(digest == hashlib.sha256(manifest_raw).hexdigest(), "ready: manifest digest differs")
         _require(marked == expected, "ready: generation set differs from manifest")
     else:
+        gateb_lock.check_owner_publication(acquisition, manifest_path.parent)
         serial_raw = gateb_lock.read_owner_file(acquisition, serial_path)
         _serials(serial_raw, manifest)
         _require(manifest.boot_state == (current_boot, "ready"), "ready: boot state differs")
@@ -839,6 +840,8 @@ def _verify_readiness(paths, acquisition, marker):
                  and gateb_lock.read_owner_file(acquisition, manifest_path) == manifest_raw
                  and (manifest.revision == 7 or gateb_lock.read_owner_file(acquisition, serial_path) == serial_raw),
                  "ready: publication changed during observation")
+        if manifest.revision == 8:
+            gateb_lock.check_owner_publication(acquisition, manifest_path.parent)
     return current_boot, rows, observed
 
 

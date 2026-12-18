@@ -579,6 +579,18 @@ class HostTree(unittest.TestCase):
             self.assertEqual(observed.projection, (BOOT, (("scratch:verify", 2),
                              ("scratch:decompress", 1), ("scratch:diag", 1))))
 
+    def test_revision8_ready_holds_during_unresolved_owner_publication(self):
+        self.set_revision8()
+        journal = put(self.manifest_path.with_name(gate.gateb_lock.OWNER_PUBLICATION), "private")
+        journal.chmod(0o600)
+        for pending in (True, False):
+            with gate.lifecycle_acquisition(self.paths) as lock:
+                observed = gate.observe_readiness(lock)
+            self.assertEqual(observed.status, "unproved" if pending else "current", observed.reason)
+            if pending:
+                self.assertIn("held: owner publication unresolved", observed.reason)
+                journal.unlink()
+
     def test_W03b_W04j_W32b_revision8_marker_tristate_and_loss(self):
         self.set_revision8()
         with gate.lifecycle_acquisition(self.paths) as lock:

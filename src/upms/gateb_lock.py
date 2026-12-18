@@ -15,6 +15,7 @@ PROTOCOL = "upms-flock-v7"
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 ROLES = ("instance", "verify", "decompress", "diag")
+OWNER_PUBLICATION = "publication.json"
 
 
 class LockUnavailable(ValueError):
@@ -145,6 +146,21 @@ def read_owner_file(acquisition, path, *, mode=0o644, group=None):
                              lambda info: _checked_file(info, uid, mode, group),
                              "expected a world-readable root-owned regular file"
                              if mode == 0o644 else "untrusted owner file")
+
+
+def check_owner_publication(acquisition, directory):
+    """Require absence without reading or trusting an O-private journal."""
+    if acquisition._scope != "lifecycle":
+        raise LockUnavailable("lifecycle acquisition required")
+    acquisition.check()
+    with trusted_directory(acquisition.root, directory, acquisition._uid) as parent:
+        try:
+            os.stat(OWNER_PUBLICATION, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise LockUnavailable("held: owner publication unresolved")
+    acquisition.check()
 
 
 def read_supervisor_file(acquisition, path, uid):

@@ -2454,11 +2454,12 @@ def runtime_lock(cfg, *, blocking=False, suffix=".lease"):
             acquisition = held.enter_context(gateb_lock.acquire(
                 endpoint.parent, endpoint, actor="S", mode="exclusive", scope=suffix,
                 blocking=blocking))
+            fd = acquisition._legacy_child_fd()
         except BlockingIOError:
             raise UpmsError("restore_incomplete", reason="instance_running") from None
         except (OSError, gateb_lock.LockUnavailable):
             raise UpmsError("forbidden", reason="runtime_directory") from None
-        yield acquisition._legacy_child_fd()
+        yield fd
 
 
 def _bootstrap_lock_key(tenant_id: str) -> int:

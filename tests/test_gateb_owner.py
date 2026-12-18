@@ -11,8 +11,10 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from upms import gateb_host as host
@@ -213,6 +215,8 @@ NAMES = ("instance", "verify", "decompress", "diag")
 COMMANDS = ("cryptsetup", "findmnt", "fallocate", "blkid", "mkfs.ext4", "e2fsck",
             "dumpe2fs", "mount", "umount", "systemctl")
 KILLED = -signal.SIGKILL
+PUBLISH_CUTS = ("before-file-sync", "after-file-sync", "after-rename", "after-parent-sync")
+RENAMED = ("after-rename", "after-parent-sync")
 FIXTURE_PARENT = Path(os.environ.get("TMPDIR") or "/tmp").resolve()
 
 
@@ -250,6 +254,7 @@ class Owner(unittest.TestCase):
         self.public = self.root / "etc/upms-luks.d"
         self.manifest = self.public / "manifest.tsv"
         self.serials = self.public / "serials.tsv"
+        self.journal = self.public / "publication.json"
         self.state = self.root / "etc/upms-luks/owner-v8.json"
         self.trace = self.root / "trace"
         self.commands = self.root / "commands"
@@ -344,8 +349,14 @@ class Owner(unittest.TestCase):
         return item["fs"]
 
     def snapshot_files(self):
-        return {path: path.read_bytes() for path in (self.manifest, self.serials, self.ready, self.state, self.trace)
+        return {path: path.read_bytes() for path in
+                (self.manifest, self.serials, self.ready, self.state, self.trace, self.journal)
                 if path.exists()}
+
+    def restore_files(self, saved):
+        self.journal.unlink(missing_ok=True)
+        for path, data in saved.items():
+            path.write_bytes(data)
 
     def assert_no_close(self):
         self.assertFalse(any(row.startswith(("cryptsetup close", "umount "))
@@ -608,12 +619,18 @@ class Owner(unittest.TestCase):
         for residue, reason in (
                 ("etc/upms-luks.d/teardown.tsv", "B-0d: resumed teardown"),
                 ("requests/r1.tsv", "B-0d: retirement or close-dependent successor"),
+                ("missing external ledger", "held: configured external ledger slot unreadable"),
+                ("unsafe external ledger", "held: configured external ledger slot unreadable"),
                 ("ledger retirement request", "B-0d: retirement or close-dependent successor"),
                 ("private pending teardown", "B-0d: resumed teardown"),
                 ("private enrollment", "B-0d: enrolled setup or teardown")):
             with self.subTest(residue=residue):
                 self.setUp()
-                if residue == "ledger retirement request":
+                if residue.endswith("external ledger"):
+                    put(self.public / "instance.tsv", "instance-a\t/external/ledger.json\n")
+                    if residue.startswith("unsafe"):
+                        put(self.root / "external/ledger.json", "{}").chmod(0o622)
+                elif residue == "ledger retirement request":
                     self.ledger((model._record("retirement_request", 1, (), model.ZERO),))
                 elif residue.startswith("private "):
                     state = {"version": 8, "requests": {}, "restores": [],
@@ -886,14 +903,13 @@ class Owner(unittest.TestCase):
         cuts = [
             "restore-withdraw-before-unlink", "restore-withdraw-after-unlink",
             "restore-withdraw-after-parent-sync",
-            *(f"{publisher}-{cut}" for publisher in ("restore-serial", "restore-event-state", "restore-event-manifest")
+            *(f"{publisher}-{cut}" for publisher in ("restore-serial", "restore-event-journal", "restore-event-state", "restore-event-manifest")
               for cut in ("before-file-sync", "after-file-sync", "after-rename", "after-parent-sync")),
         ]
         for cut in cuts:
             for fault in (False, True) if cut.endswith(("before-file-sync", "after-rename", "after-unlink")) else (False,):
                 with self.subTest(cut=cut, fault=fault):
-                    for path, content in original.items():
-                        path.write_bytes(content)
+                    self.restore_files(original)
                     if fault:
                         self.invoke("restore", "instance", status=1, reason="fixture sync fault", sync_fault=cut)
                     else:
@@ -903,10 +919,9 @@ class Owner(unittest.TestCase):
                         reason = None
                     elif cut.startswith("restore-withdraw") or cut.startswith("restore-serial") and not committed:
                         reason = "readiness is unavailable"
-                    elif cut.startswith("restore-serial") or cut.startswith("restore-event-state") and not committed:
+                    elif cut.startswith(("restore-serial", "restore-event-journal")) or (
+                            cut.startswith("restore-event-state") and not committed):
                         reason = "history missing beneath serial"
-                    elif cut.startswith("restore-event-state") or not committed:
-                        reason = "manifest differs from the durable owner prefix"
                     else:
                         reason = "owner_restore_pending_provenance"
                     self.assert_torn_or_complete("open", reason, installed=True)
@@ -915,31 +930,34 @@ class Owner(unittest.TestCase):
     def test_W04f_W02_owner_enrollment_cuts_and_independent_readback(self):
         self.ledger()
         self.invoke("setup")
-        put(self.public / "gate-b-enable", "enabled\n")
+        switch = put(self.public / "gate-b-enable", "enabled\n")
         original = self.snapshot_files()
-        for store in ("state", "manifest"):
-            for cut in ("before-file-sync", "after-file-sync", "after-rename", "after-parent-sync"):
+        for store in ("journal", "state", "manifest"):
+            for cut in PUBLISH_CUTS:
                 for fault in (False, True) if cut in ("before-file-sync", "after-rename") else (False,):
-                    with self.subTest(store=store, cut=cut, fault=fault):
-                        for path, data in original.items():
-                            path.write_bytes(data)
-                        label = "authorize_first_enrollment-" + store + "-" + cut
+                    with self.subTest(store=store, cut=cut, sync_error=fault):
+                        self.restore_files(original)
+                        switch.write_text("enabled\n")
+                        label = f"authorize_first_enrollment-{store}-{cut}"
                         if fault:
-                            self.invoke("authorize", "enrollment-a", status=1, reason="fixture sync fault", sync_fault=label)
+                            self.invoke("authorize", "enrollment-a", status=1, reason="fixture sync fault",
+                                        sync_fault=label)
                         else:
                             self.invoke("authorize", "enrollment-a", status=KILLED, cut=label)
+                        switch.write_text("disabled\n")
+                        committed = store == "manifest" and cut in RENAMED
+                        self.assertEqual(self.invoke("status").stdout.strip(), "current")
                         self.assertEqual(self.ready.read_bytes(), original[self.ready])
-                        if store == "manifest" and cut in ("before-file-sync", "after-file-sync"):
-                            self.invoke("status", status=1, reason="manifest differs")
-                        elif store == "state":
-                            self.assertIsNone(self.read().enrollment)
-                            if cut in ("after-rename", "after-parent-sync"):
-                                self.invoke("status", status=1, reason="manifest differs")
-                            else:
-                                self.invoke("status")
-                        else:
+                        self.assertFalse(self.journal.exists())
+                        if committed:
                             self.assertEqual(self.read().enrollment[-1], "pending")
-                            self.assertEqual(self.invoke("status").stdout.strip(), "current")
+                        else:
+                            self.assertIsNone(self.read().enrollment)
+                            self.assertEqual(self.state.read_bytes(), original[self.state])
+                            self.invoke("authorize", "enrollment-a", status=1, reason="switch")
+                            switch.write_text("enabled\n")
+                            self.invoke("authorize", "enrollment-a")
+                            self.assertEqual(self.read().enrollment[-1], "pending")
 
     def test_W04h_owner_first_sampling_and_incident_publication_cuts(self):
         self.invoke("setup")
@@ -949,15 +967,14 @@ class Owner(unittest.TestCase):
             "policy-withdraw-before-unlink", "policy-withdraw-after-unlink", "policy-withdraw-after-parent-sync",
             *(f"{publisher}-{store}-{cut}"
               for publisher in ("policy-sampling", "policy-incident")
-              for store in ("state", "manifest")
+              for store in ("journal", "state", "manifest")
               for cut in ("before-file-sync", "after-file-sync", "after-rename", "after-parent-sync")),
         ]
         for label in labels:
             can_fail = label.endswith(("before-file-sync", "after-rename", "after-unlink"))
             for fail_sync in (False, True) if can_fail else (False,):
                 with self.subTest(label=label, sync_error=fail_sync):
-                    for path, body in original.items():
-                        path.write_bytes(body)
+                    self.restore_files(original)
                     if fail_sync:
                         self.invoke("policy-check", status=1, reason="fixture sync fault", sync_fault=label)
                     else:
@@ -966,12 +983,12 @@ class Owner(unittest.TestCase):
                     committed = label.endswith(("after-rename", "after-parent-sync"))
                     if label.endswith("before-unlink"):
                         reason = None
-                    elif label.startswith("policy-withdraw") or label.startswith("policy-sampling-state") and not committed:
+                    elif label.startswith(("policy-withdraw", "policy-sampling-journal")) or (
+                            label.startswith("policy-sampling-state") and not committed):
                         reason = "readiness is unavailable"
-                    elif label.startswith("policy-sampling") or label.startswith("policy-incident-state") and not committed:
+                    elif label.startswith(("policy-sampling", "policy-incident-journal")) or (
+                            label.startswith("policy-incident-state") and not committed):
                         reason = "interrupted owner policy sample"
-                    elif label.startswith("policy-incident-state") or not committed:
-                        reason = "manifest differs from the durable owner prefix"
                     else:
                         reason = "policy incident requires exact projection"
                     self.assert_torn_or_complete("open", reason, installed=True)
@@ -982,7 +999,7 @@ class Owner(unittest.TestCase):
         publishers = ("serial-verify",
                       *(f"{op}-verify-{store}"
                         for op in ("reserve_generation", "record_open_intent", "publish_generation")
-                        for store in ("state", "manifest")))
+                        for store in ("journal", "state", "manifest")))
         for entry in ("setup", "open"):
             for publisher in publishers:
                 for cut in ("before-file-sync", "after-file-sync", "after-rename", "after-parent-sync"):
@@ -1003,10 +1020,10 @@ class Owner(unittest.TestCase):
             self.invoke(entry, installed=installed, status=KILLED, cut=label)
         self.assertFalse(self.ready.exists())
         renamed = cut in ("after-rename", "after-parent-sync")
-        if publisher == "serial-verify" and renamed or publisher == "reserve_generation-verify-state" and not renamed:
+        if (publisher == "serial-verify" and renamed
+                or publisher == "reserve_generation-verify-journal"
+                or publisher == "reserve_generation-verify-state" and not renamed):
             reason = "history missing beneath serial"
-        elif publisher.endswith("-state") and renamed or publisher.endswith("-manifest") and not renamed:
-            reason = "manifest differs from the durable owner prefix"
         else:
             reason = None
         recorded = json.loads(self.state.read_text())["volumes"]["verify"]
@@ -1014,7 +1031,8 @@ class Owner(unittest.TestCase):
         self.assert_torn_or_complete(entry, reason, installed=installed)
         if reason is None:
             manifest = self.read()
-            abandoned = publisher == "record_open_intent-verify-manifest" and renamed
+            abandoned = publisher == "record_open_intent-verify-manifest" or (
+                publisher == "record_open_intent-verify-state" and renamed)
             verify = next(row for row in manifest.current if row.name == "verify")
             number = verify.protection.generation
             self.assertEqual(number, 1 + installed + abandoned)
@@ -1038,12 +1056,11 @@ class Owner(unittest.TestCase):
         line = self.read().enrollment
         self.ledger((model._record("enrolled", 0, tuple(line[:4]), model.ZERO),))
         original = self.snapshot_files()
-        for store in ("state", "manifest"):
+        for store in ("journal", "state", "manifest"):
             for cut in ("before-file-sync", "after-file-sync", "after-rename", "after-parent-sync"):
                 for fail_sync in (False, True) if cut in ("before-file-sync", "after-rename") else (False,):
                     with self.subTest(store=store, cut=cut, sync_error=fail_sync):
-                        for path, data in original.items():
-                            path.write_bytes(data)
+                        self.restore_files(original)
                         label = "activate_enrollment-" + store + "-" + cut
                         if fail_sync:
                             self.invoke("activate", status=1, reason="fixture sync fault", sync_fault=label)
@@ -1053,11 +1070,13 @@ class Owner(unittest.TestCase):
                         if store == "manifest" and cut.endswith(("rename", "parent-sync")):
                             self.assertEqual(self.read().enrollment[-1], "active")
                             self.assertEqual(self.invoke("status").stdout.strip(), "current")
-                        elif (store == "state") == cut.endswith(("rename", "parent-sync")):
-                            self.invoke("status", status=1, reason="manifest differs")
                         else:
-                            self.assertEqual(self.read().enrollment[-1], "pending")
                             self.assertEqual(self.invoke("status").stdout.strip(), "current")
+                            self.assertEqual(self.read().enrollment[-1], "pending")
+                            self.assertEqual(self.state.read_bytes(), original[self.state])
+                            self.invoke("activate")
+                            self.assertEqual(self.read().enrollment[-1], "active")
+                        self.assertFalse(self.journal.exists())
 
     def test_W04h_policy_guard_receipt_taint_and_clear_publication_cuts(self):
         self.ledger()
@@ -1073,37 +1092,37 @@ class Owner(unittest.TestCase):
             *(f"{publisher}-{store}-{cut}"
               for publisher in ("policy-project", "persist_generation_taint", "clear_policy_guard",
                                 "finish_policy_invalidation")
-              for store in ("state", "manifest")
+              for store in ("journal", "state", "manifest")
               for cut in ("before-file-sync", "after-file-sync", "after-rename", "after-parent-sync")),
         ]
         for label in labels:
             can_fail = label.endswith(("before-file-sync", "after-rename", "after-unlink"))
             for fail_sync in (False, True) if can_fail else (False,):
                 with self.subTest(label=label, sync_error=fail_sync):
-                    for path, body in original.items():
-                        path.write_bytes(body)
+                    self.restore_files(original)
                     if fail_sync:
                         self.invoke("project-policy", status=1, reason="fixture sync fault", sync_fault=label)
                     else:
                         self.invoke("project-policy", status=KILLED, cut=label)
                     renamed = label.endswith(("after-rename", "after-parent-sync"))
-                    if "-state-" in label and renamed or "-manifest-" in label and not renamed:
-                        self.assert_torn_or_complete("open", "manifest differs from the durable owner prefix",
-                                                     installed=True)
-                    else:
-                        pending = label.startswith("policy-project-withdraw") or (
-                            label.startswith("policy-project-state") and not renamed)
-                        finished = label.startswith("finish_policy_invalidation-manifest") and renamed
-                        reason = ("supervisor_policy_incident_awaiting_owner_projection" if pending else
-                                  "readiness is unavailable" if finished else "policy incident requires exact projection")
-                        self.invoke("open", installed=True, status=1, reason=reason)
-                        if not finished:
-                            self.invoke("project-policy")
-                        manifest = self.read()
-                        self.assertEqual(manifest.policy_receipts, ((witness.digest, "incident-a", "supervisor"),))
-                        self.assertEqual(manifest.policy_guard, (False, "-"))
-                        self.assertTrue(all(row.tainted for row in manifest.current if row.name != "instance"))
-                        self.assertFalse(self.ready.exists())
+                    pending = label.startswith(("policy-project-withdraw", "policy-project-journal")) or (
+                        label.startswith("policy-project-state") and not renamed)
+                    finished = label.startswith("finish_policy_invalidation-manifest") and renamed
+                    reason = ("supervisor_policy_incident_awaiting_owner_projection" if pending else
+                              "readiness is unavailable" if finished else "policy incident requires exact projection")
+                    self.invoke("open", installed=True, status=1, reason=reason)
+                    self.assertFalse(self.journal.exists())
+                    if label.startswith("clear_policy_guard") and not (
+                            "-manifest-" in label and renamed):
+                        self.assertEqual(self.read().policy_guard, (True, "incident-a"))
+                        self.assertEqual(self.read().policy_receipts, ((witness.digest, "incident-a", "supervisor"),))
+                    if not finished:
+                        self.invoke("project-policy")
+                    manifest = self.read()
+                    self.assertEqual(manifest.policy_receipts, ((witness.digest, "incident-a", "supervisor"),))
+                    self.assertEqual(manifest.policy_guard, (False, "-"))
+                    self.assertTrue(all(row.tainted for row in manifest.current if row.name != "instance"))
+                    self.assertFalse(self.ready.exists())
                     self.assert_no_close()
 
     def test_W04i_W03b_boot_reservation_serial_cut_blocks_open(self):
@@ -1124,12 +1143,167 @@ class Owner(unittest.TestCase):
         self.manifest.write_text(without_retired)
         self.invoke("status", status=1, reason="manifest differs from the durable owner prefix")
         self.manifest.write_text(original)
+        private = self.state.read_bytes()
+        lost = json.loads(private)
+        lost["volumes"]["verify"].pop(0)
+        self.state.write_text(json.dumps(lost, sort_keys=True, separators=(",", ":")) + "\n")
+        self.manifest.write_text(without_retired)
+        self.invoke("status", status=1, reason="held: generation history missing beneath serial")
+        self.state.write_bytes(private)
+        self.manifest.write_text(original)
         self.serials.unlink()
         self.invoke("status", status=1, reason="owner serial document missing")
 
+    def test_W04i_initial_serials_and_setup_journal_kill_matrix(self):
+        labels = (
+            *(f"{publisher}-{cut}" for publisher in
+              ("initial-serials", "setup-state-journal", "setup-state-state", "setup-state-manifest")
+              for cut in PUBLISH_CUTS),
+            "initial-serials", "publication-before-unlink", "publication-after-unlink",
+            "publication-after-parent-sync",
+        )
+        for label in labels:
+            with self.subTest(label=label):
+                self.setUp()
+                self.invoke("setup", status=KILLED, cut=label)
+                self.assertFalse(self.key.exists())
+                self.assertFalse(any(self.store.iterdir()))
+                had_serials = self.serials.exists()
+                self.assert_torn_or_complete("setup")
+                self.assertFalse(self.journal.exists())
+                if had_serials:
+                    self.assertEqual(self.trace_rows().count("initial-serials-before-file-sync"), 1)
+                self.assertEqual(self.commands.read_text().splitlines().count("cryptsetup luksFormat"), 1)
+                self.assert_no_close()
+
+    def test_W04i_initial_serials_do_not_override_ready_residue(self):
+        self.invoke("setup", status=KILLED, cut="initial-serials-after-parent-sync")
+        self.ready.symlink_to("absent")
+        serials = self.serials.read_bytes()
+        self.invoke("setup", status=1, reason="held: owner history missing")
+        self.assertEqual(self.serials.read_bytes(), serials)
+        self.assertTrue(self.ready.is_symlink())
+        self.assertFalse(self.commands.exists())
+
+    def test_W04i_W04k_replay_is_exact_and_recovery_can_itself_be_interrupted(self):
+        for cut in PUBLISH_CUTS:
+            with self.subTest(recovery="forward", cut=cut):
+                self.setUp()
+                self.invoke("setup", status=KILLED, cut="setup-state-state-after-rename")
+                private = self.state.read_bytes()
+                self.invoke("setup", status=KILLED, cut="publication-forward-manifest-" + cut)
+                self.assertEqual(self.state.read_bytes(), private)
+                self.assert_torn_or_complete("setup")
+                self.assertFalse(self.journal.exists())
+            with self.subTest(recovery="rollback", cut=cut):
+                self.setUp()
+                self.ledger()
+                self.invoke("setup")
+                put(self.public / "gate-b-enable", "enabled\n")
+                prefix = self.state.read_bytes(), self.manifest.read_bytes(), self.ready.read_bytes()
+                self.invoke("authorize", "enrollment-a", status=KILLED,
+                            cut="authorize_first_enrollment-state-after-rename")
+                self.invoke("status", status=KILLED, cut="publication-rollback-state-" + cut)
+                self.assertEqual(self.invoke("status").stdout.strip(), "current")
+                self.assertEqual((self.state.read_bytes(), self.manifest.read_bytes(), self.ready.read_bytes()), prefix)
+                self.assertFalse(self.journal.exists())
+
+    def test_W04h_W04i_W04k_stale_private_and_reverted_manifest_hold(self):
+        self.invoke("setup")
+        original = self.snapshot_files()
+        swaps = self.root / "proc/swaps"
+        clean = swaps.read_text()
+        swaps.write_text(clean + "/fixture-only/active.swap file 1024 0 -2\n")
+        self.invoke("policy-check", status=1, reason="active swap")
+        swaps.write_text(clean)
+        incident = self.manifest.read_bytes()
+        guarded = self.state.read_bytes()
+        self.assertTrue(self.read().policy_guard[0])
+        for side in ("private", "manifest"):
+            with self.subTest(side=side):
+                self.state.write_bytes(original[self.state] if side == "private" else guarded)
+                self.manifest.write_bytes(original[self.manifest] if side == "manifest" else incident)
+                before = self.snapshot_files()
+                self.invoke("status", status=1, reason="manifest differs from the durable owner prefix")
+                self.assertEqual(self.snapshot_files(), before)
+        self.state.write_bytes(original[self.state])
+        self.manifest.write_bytes(incident)
+        self.reboot()
+        self.invoke("open", installed=True, status=1, reason="manifest differs from the durable owner prefix")
+        self.assertEqual(self.manifest.read_bytes(), incident)
+        self.assertFalse(self.ready.exists())
+        self.assert_no_close()
+
+    def test_W04i_W04k_forged_or_mismatched_journal_holds(self):
+        self.ledger()
+        self.invoke("setup")
+        put(self.public / "gate-b-enable", "enabled\n")
+        self.invoke("authorize", "enrollment-a", status=KILLED,
+                    cut="authorize_first_enrollment-state-after-rename")
+        original = self.snapshot_files()
+        journal = json.loads(original[self.journal])
+        for field in ("before_manifest", "after_manifest", "after_state", "wrong mode", "malformed"):
+            with self.subTest(field=field):
+                self.journal.write_bytes(original[self.journal])
+                self.journal.chmod(0o600)
+                reason = "manifest differs from the durable owner prefix"
+                if field == "wrong mode":
+                    self.journal.chmod(0o644)
+                    reason = "owner publication journal unreadable or untrusted"
+                elif field == "malformed":
+                    self.journal.write_bytes(b'{"format":1,"format":1}\n')
+                    reason = "invalid owner publication journal"
+                else:
+                    self.journal.write_text(json.dumps({**journal, field: "a" * 64},
+                                                       sort_keys=True, separators=(",", ":")) + "\n")
+                before = self.snapshot_files()
+                self.invoke("status", status=1, reason=reason)
+                self.assertEqual(self.snapshot_files(), before)
+        self.journal.write_bytes(original[self.journal])
+        tool, _, _ = self.fixture_tool()
+        journal_info = self.journal.stat()
+        fstat = os.fstat
+
+        def wrong_owner(fd):
+            info = fstat(fd)
+            if (info.st_dev, info.st_ino) != (journal_info.st_dev, journal_info.st_ino):
+                return info
+            return SimpleNamespace(st_mode=info.st_mode, st_nlink=info.st_nlink, st_uid=info.st_uid + 1)
+
+        before = self.snapshot_files()
+        with patch.object(os, "fstat", side_effect=wrong_owner):
+            with self.assertRaisesRegex(ValueError, "owner publication journal unreadable or untrusted"):
+                tool.locked("status", [])
+        self.assertEqual(self.snapshot_files(), before)
+        self.assertEqual(self.invoke("status").stdout.strip(), "current")
+        self.assertIsNone(self.read().enrollment)
+
+    def test_W04h_private_latch_clear_requires_committed_publication(self):
+        self.invoke("setup")
+        self.invoke("policy-check", status=KILLED, cut="policy-sampled-manifest-after-parent-sync")
+        self.assertTrue(self.journal.exists())
+        self.assertNotIn("sampling", json.loads(self.state.read_bytes()))
+        self.invoke("open", status=1, reason="interrupted owner policy sample", installed=True)
+        self.assertTrue(json.loads(self.state.read_bytes())["sampling"])
+        self.assertFalse(self.ready.exists())
+        self.assertFalse(self.journal.exists())
+
+    def test_W04i_boot_settled_private_rollback_replans_readiness(self):
+        for publisher, cut in (("journal", "after-rename"), ("state", "after-rename"),
+                               ("manifest", "after-file-sync")):
+            with self.subTest(publisher=publisher):
+                self.setUp()
+                self.invoke("setup", status=KILLED, cut=f"boot-settled-{publisher}-{cut}")
+                self.assertFalse(self.ready.exists())
+                self.assertEqual(self.invoke("status").stdout.strip(), "absent")
+                self.assertEqual(json.loads(self.state.read_bytes())["phase"], "booting")
+                self.assertEqual(self.read().boot_state, (BOOT, "booting"))
+                self.assert_torn_or_complete("setup")
+                self.assert_owner_steps("publish_readiness")
+
     def test_W04i_setup_checkpoint_resume_preserves_key_header_and_backings(self):
         cuts = (
-            ("setup-state-state-after-parent-sync", "owner manifest missing"),
+            ("setup-state-state-after-parent-sync", None),
             ("instance-key-before-publish", None), ("instance-key-synced-unnamed", None),
             ("instance-key-linked", None), ("instance-key", None), ("instance-header", None),
             *((f"backing-created-{name}", f"unadmitted backing after allocation intent: {name}") for name in NAMES),
@@ -1155,7 +1329,7 @@ class Owner(unittest.TestCase):
 
     def test_W04i_installed_boot_reopen_cuts_keep_the_instance_key(self):
         for cut, reason in (("instance-reopen-intent", None), ("mapped-instance", "unpublished_mapping_unverified"),
-                            ("mounted-instance", "unpublished_mapping_unverified"),
+                            ("mounted-instance", None),
                             ("mapped-verify", "unpublished_mapping_unverified"), ("mounted-verify", None)):
             with self.subTest(cut=cut):
                 self.setUp()
@@ -1172,6 +1346,18 @@ class Owner(unittest.TestCase):
                 self.assertEqual((self.key.stat().st_ino, self.key.read_bytes()), key)
                 self.assertEqual(self.commands.read_text().splitlines().count("cryptsetup luksFormat"), 1)
                 self.assert_no_close()
+
+    def test_W04i_same_boot_instance_reopen_refuses_replaced_persistent_role(self):
+        self.invoke("setup")
+        self.reboot()
+        self.invoke("open", installed=True, status=KILLED, cut="mounted-instance")
+        role = self.root / "mnt/upms/instance/live"
+        role.rename(role.with_name("old-live"))
+        role.mkdir(mode=0o700)
+        prefix = self.snapshot_files()
+        self.invoke("open", installed=True, status=1, reason="reopened instance role identity differs")
+        self.assertEqual(self.snapshot_files(), prefix)
+        self.assert_no_close()
 
     def test_W23a_W04h_violations_without_readiness_record_exact_live_set(self):
         clean_swap = "Filename Type Size Used Priority\n"
@@ -1209,12 +1395,20 @@ class Owner(unittest.TestCase):
 
     def test_W02_owner_cli_waits_for_shared_lifecycle_lock(self):
         self.invoke("setup")
+        before = self.trace.read_bytes(), self.commands.read_bytes()
         with self.ready.with_name("lifecycle.lock").open("rb") as held:
             fcntl.flock(held, fcntl.LOCK_SH)
+            info = os.fstat(held.fileno())
+            inode = f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino}"
             with subprocess.Popen(self.boot_entry(), stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
                 try:
-                    with self.assertRaises(subprocess.TimeoutExpired):
-                        proc.communicate(timeout=0.25)
+                    waiter = ["->", "FLOCK", "ADVISORY", "WRITE", str(proc.pid), inode]
+                    deadline = time.monotonic() + 10
+                    while not any(row.split()[1:7] == waiter for row in Path("/proc/locks").read_text().splitlines()):
+                        self.assertIsNone(proc.poll(), "owner exited without waiting for the lifecycle lock")
+                        self.assertLess(time.monotonic(), deadline, "kernel never reported the owner as an exclusive waiter")
+                        time.sleep(0.01)
+                    self.assertEqual((self.trace.read_bytes(), self.commands.read_bytes()), before)
                 finally:
                     fcntl.flock(held, fcntl.LOCK_UN)
                 _, stderr = proc.communicate(timeout=45)
@@ -1404,7 +1598,7 @@ class Owner(unittest.TestCase):
         self.invoke("project-policy", status=1, reason="fixture sync fault",
                     sync_fault="persist_generation_taint-manifest-before-file-sync")
         self.assertFalse(self.ready.exists())
-        self.invoke("open", installed=True, status=1, reason="manifest differs")
+        self.invoke("open", installed=True, status=1, reason="policy incident requires exact projection")
 
     def test_RB02_W32a_P09_supplied_completion_back_check_both_directions(self):
         self.ledger()
@@ -1523,30 +1717,28 @@ tool.locked("disposition", ["verify", "1"])
 """
         command = ["/usr/bin/python3", "-I", "-S", "-c", harness, self.root]
         before = self.snapshot_files()
-        for store in ("state", "manifest"):
-            for cut in ("before-file-sync", "after-file-sync", "after-rename", "after-parent-sync"):
+        for store in ("journal", "state", "manifest"):
+            for cut in PUBLISH_CUTS:
                 with self.subTest(store=store, cut=cut):
-                    for path, data in before.items():
-                        path.write_bytes(data)
+                    self.restore_files(before)
                     put(self.root / "kill", f"owner_resolves_unbound_scratch-{store}-{cut} 1\n")
                     result = subprocess.run(command, capture_output=True, text=True, timeout=45)
                     self.assertEqual(result.returncode, KILLED, result.stderr)
                     self.assertFalse((self.root / "kill").exists())
                     self.assertEqual(self.ready.read_bytes(), marker)
-                    renamed = cut in ("after-rename", "after-parent-sync")
-                    if (store == "state") == renamed:
-                        self.assertFalse(self.read().dispositions)
-                        self.invoke("status", status=1, reason="manifest differs")
-                    elif store == "state":
-                        self.assertFalse(self.read().dispositions)
-                        self.assertEqual(self.invoke("status").stdout.strip(), "current")
-                    else:
+                    self.assertEqual(self.invoke("status").stdout.strip(), "current")
+                    self.assertFalse(self.journal.exists())
+                    committed = store == "manifest" and cut in RENAMED
+                    if committed:
                         self.assertEqual(self.read().dispositions, (("-", "0", "verify", "1", retired.filesystem_uuid,
                                                                    "yes", "-", "mapping-unavailable", "incident-a",
                                                                    "b"*64),))
-                        self.assertEqual(self.invoke("status").stdout.strip(), "current")
-        for path, data in before.items():
-            path.write_bytes(data)
+                    else:
+                        self.assertFalse(self.read().dispositions)
+                        self.assertEqual(self.state.read_bytes(), before[self.state])
+                        self.invoke("disposition", "verify", "1", status=1, reason="positive key and every-copy")
+
+        self.restore_files(before)
         result = subprocess.run(command, capture_output=True, text=True, timeout=45)
         self.assertEqual(result.returncode, 0, result.stderr)
         (disposition,) = self.read().dispositions
