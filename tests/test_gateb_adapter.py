@@ -1,6 +1,7 @@
 """R13 adapter boundary tests. Model fixture histories carry classifier credit."""
 
 from dataclasses import replace
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import tempfile
@@ -129,6 +130,13 @@ class AdapterFixture(unittest.TestCase):
 
     def execute(self, plan, point=None):
         return self.adapter.execute(plan, self.observe, self.acquisition, point=point or self.event_calls.append)
+
+    def store_snapshot(self):
+        docs = (self.projections.authority, self.projections.journal, self.projections.marker)
+        lease = self.path.with_name(self.path.name + ".lease")
+        info = lease.stat() if lease.exists() else None
+        return (self.path.read_bytes(), *(doc.read() for doc in docs),
+                (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, lease.read_bytes()) if info else None)
 
     def write_chains(self, state):
         self.path.write_bytes(Chains(state.ledger, state.policy_log).encode())
@@ -300,11 +308,6 @@ class AdapterFixture(unittest.TestCase):
 
     def test_W23_W24a_policy_violation_and_unproved_readiness(self):
         self.connect()
-        self.policy = (host.Status.VIOLATION, *CLEAN[1:])
-        self.incident = "unproved-ready-sample"
-        put(self.marker, "unproved\n")
-        self.assertEqual(self.next().reason, "readiness_unproved")
-        self.assertEqual(self.path.read_bytes(), EMPTY.encode())
         self.marker.unlink()
         for index in range(len(CLEAN)):
             self.policy = (*CLEAN[:index], host.Status.VIOLATION, *CLEAN[index + 1:])
@@ -324,6 +327,75 @@ class AdapterFixture(unittest.TestCase):
         self.assertEqual(self.next().reason, "supervisor_policy_incident_awaiting_owner_projection")
         with locked(self.root) as lock:
             self.assertEqual(LedgerStore(self.path, lock).read().policy, actual.policy_log)
+
+    def test_W24a_supervisor_witness_precedes_holds(self):
+        self.connect()
+        self.enrolled()
+        good_dirs, before = self.dirs[:], self.store_snapshot()
+        self.assertTrue(self.adapter.ordinary(self.target, self.acquisition, self.observe).admitted)
+        for reason in ("readiness_unproved", "persistent_allocation_not_ready", "generation_history_missing",
+                       "projected_policy_witness_missing", "invalid_authority_projection"):
+            with self.subTest(reason=reason):
+                self.path.write_bytes(before[0])
+                self.dirs[:] = good_dirs
+                self.marker.write_text(self.ready)
+                self.serials.write_text(SERIALS)
+                self.write_peers(s.Projection(None, None, None, None, None))
+                self.seed_manifest(replace(ENROLLMENT, status="active"))
+                if reason == "readiness_unproved":
+                    self.marker.write_text("unproved\n")
+                elif reason == "persistent_allocation_not_ready":
+                    self.dirs[1] = replace(self.dirs[1], filesystem=fs_uuid(8))
+                elif reason == "generation_history_missing":
+                    self.serials.write_text(SERIALS.replace("verify\t2", "verify\t3"))
+                elif reason == "projected_policy_witness_missing":
+                    self.seed_manifest(replace(ENROLLMENT, status="active"), tail=(
+                        f"policy_receipt\t{'b' * 64}\tolder-incident\tsupervisor\npolicy_guard\tno\t-\n"))
+                else:
+                    (self.pins["custody"][0] / "authority").write_bytes(b"not a projection")
+                self.assertEqual(self.next().reason, reason)
+                observed_before = self.store_snapshot()
+                self.policy = (host.Status.VIOLATION, *CLEAN[1:])
+                self.incident = "supervisor-sample"
+                result = self.next()
+                self.assertIs(result.outcome, p.Outcome.CONTINUE)
+                self.assertIs(result.plan.step.operation, p.Operation.RECORD_POLICY_WITNESS)
+                if reason == "readiness_unproved":
+                    self.assertEqual(locks.observe_readiness(self.acquisition).status, "unproved")
+                    self.assertIsNone(result.plan.step.before.readiness)
+                    with patch.object(p, "may_serve", side_effect=AssertionError("passed unproved to admission")):
+                        self.assertEqual(self.adapter.ordinary(self.target, self.acquisition, self.observe).reason,
+                                         "readiness_unproved")
+                    with self.assertRaisesRegex(p.Refused, "readiness_unproved"):
+                        self.plan(p.Action.PREPARE)
+                    self.assertEqual(self.adapter.validate(result.plan, self.observe, self.acquisition),
+                                     result.plan.step.after)
+                self.execute(result.plan)
+                saved = Chains.decode(self.path.read_bytes())
+                row, = saved.policy.records
+                self.assertEqual(row.data, ("supervisor-sample", tuple((role, 1) for role in p.PROFILE_SCRATCH),
+                                            "a" * 64, "supervisor"))
+                self.assertEqual(saved.ledger, Chains.decode(before[0]).ledger)
+                self.assertEqual(self.store_snapshot()[1:], observed_before[1:])
+                self.policy, self.incident = CLEAN, ""
+                held = self.next()
+                self.assertEqual((held.outcome, held.reason), (p.Outcome.HOLD, reason))
+                ordinary = self.adapter.ordinary(self.target, self.acquisition, self.observe)
+                self.assertEqual((ordinary.admitted, ordinary.reason), (False, reason))
+
+    def test_W24a_owner_publication_still_prevents_witness(self):
+        self.connect()
+        self.policy = (host.Status.VIOLATION, *CLEAN[1:])
+        self.incident = "supervisor-sample"
+        plan = self.next().plan
+        put(self.public / "publication.json", "pending\n")
+        before = self.store_snapshot()
+        result = self.next()
+        self.assertIs(result.outcome, p.Outcome.HOLD)
+        self.assertIn("owner publication unresolved", result.reason)
+        with self.assertRaisesRegex(locks.LockUnavailable, "owner publication unresolved"):
+            self.execute(plan)
+        self.assertEqual(self.store_snapshot(), before)
 
     def test_W24b_RB02_receipt_requires_exact_durable_witness(self):
         self.connect()
@@ -464,26 +536,115 @@ class AdapterFixture(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), EMPTY.encode())
         self.assertFalse(self.path.with_name("ledger.json.lease").exists())
 
+    def test_G03_partial_nonce_cleanup_is_held(self):
+        self.connect()
+        state = cases.act(cases.enroll(cases.owner_selected()), p.Action.PREPARE)
+        step = cases.classify(state).step
+        while step.operation is not p.Operation.WRITE_NONCE_TEMPORARY:
+            state = cases.assert_edge(state, step)
+            step = cases.classify(state).step
+        partial = cases.changed_directory(state, step.role, temporary="partial")
+        evidence = replace(cases.evidence(partial), lifecycle_session=self.acquisition.identity)
+        self.assertIs(p.reconcile(partial, evidence).step.operation, p.Operation.REMOVE_PARTIAL_NONCE_TEMPORARY)
+        before = self.store_snapshot()
+        with self.assertRaisesRegex(p.Refused, "protected_transaction_held_by_b0d"):
+            self.adapter._reconcile(self.target, partial, evidence, self.acquisition)
+        self.assertEqual(self.store_snapshot(), before)
+
+    def test_D1_explicit_reconciliation_and_specialized_owner_operation_inventories(self):
+        explicit_s = set("""
+            admit_ordinary_entry first_enrollment prepared rescind_prepared register_copy_obligation
+            verify_image migration_started first_migration_write fence_retained_original
+            select_no_write_original select_forward_original select_corrected_stage
+            verify_scratch_path_removal request_retirement acknowledge_and_adopt_successor
+            verify_image_disposition terminal_seal verify_terminal_accounting positive_release
+            de_enrollment plan_re_registration attest_slot_exchange authorize_capture_reader
+        """.split())
+        explicit_o = set("""
+            authorize_first_enrollment begin_owner_close owner_disposes_unavailable_scratch
+            project_supervisor_policy_incident owner_resolves_unbound_scratch authorize_re_registration
+        """.split())
+        supervisor_store = set("""
+            project_prepared_journal project_prepared_authority install_stage_fence settle_prepared
+            project_migration_started_authority project_migration_started_journal settle_migration_started
+            project_selected_authority project_selected_journal settle_selected project_sealed_authority
+            project_sealed_journal settle_sealed project_released_authority settle_released
+            clear_released_journal clear_released_stage_marker clear_rescinded_journal finish_rescission
+            project_retained_original_intent settle_retained_original_intent begin_nonce_registration
+            resume_nonce_registration mark_registered record_policy_witness project_owner_disposition
+            publish_phase_intent append_phase_intent
+        """.split())
+        supervisor_producer = set("""
+            write_nonce_temporary sync_nonce_temporary remove_partial_nonce_temporary rename_nonce
+            sync_visible_nonce sync_nonce_directory publish_retirement_request remove_acknowledged_request
+        """.split())
+        owner_handoffs = set("""
+            activate_enrollment mark_enrollment_terminal record_restart_retirement retire_interrupted_open
+            reserve_generation record_open_intent open_mapping publish_generation publish_readiness
+            withdraw_retirement_readiness close_requested_mapping record_request_completion
+            persist_generation_taint clear_policy_guard finish_policy_invalidation
+        """.split())
+        specialized_o = {"record_owner_restore", "withdraw_policy_readiness", "record_policy_incident"}
+        reconciled = supervisor_store | supervisor_producer | owner_handoffs | specialized_o
+        self.assertEqual({action.value for action in p.Action}, explicit_s | explicit_o)
+        self.assertEqual(set(p._RECONCILIATION_OPERATIONS), reconciled)
+        self.assertEqual({operation.value for operation in p.Operation}, explicit_s | explicit_o | reconciled)
+        self.assertEqual({p.Operation(operation).value for operation in p._OWNER_OPERATIONS},
+                         explicit_o | owner_handoffs | specialized_o)
+        self.assertEqual(set(p._INTENT_ACTIONS), {p.Action.START, p.Action.ABANDON, p.Action.FORWARD,
+                                                 p.Action.CORRECTED})
+
+        gated_explicit = {"authorize_capture_reader", "verify_scratch_path_removal", "request_retirement",
+                          "begin_owner_close", "acknowledge_and_adopt_successor"}
+        gated_automatic = {"remove_partial_nonce_temporary", "publish_retirement_request",
+                           "remove_acknowledged_request", "withdraw_retirement_readiness",
+                           "close_requested_mapping", "record_request_completion"}
+        self.assertEqual({action.value for action in s._GATED_ACTIONS}, gated_explicit)
+        self.assertEqual({operation.value for operation in s._GATED_OPERATIONS}, gated_explicit | gated_automatic)
+        self.assertEqual({operation.value for operation in s._OWNER_SAFETY},
+                         {"record_restart_retirement", "retire_interrupted_open", "record_owner_restore",
+                          "withdraw_policy_readiness", "persist_generation_taint", "clear_policy_guard",
+                          "finish_policy_invalidation"})
+
+        base = cases.enroll(cases.owner_selected())
+        requested = cases.settle(cases.act(cases.act(cases.select(base), p.Action.REMOVE_PATHS, p.PROFILE_SCRATCH[0]),
+                                          p.Action.REQUEST, p.PROFILE_SCRATCH[0]))
+        self.assertIs(cases.plan(requested, p.Action.CLOSE, p.PROFILE_SCRATCH[0]).operation,
+                      p.Operation.WITHDRAW_RETIREMENT_READINESS)
+        self.assertIs(p.record_restore(base, "1", actor=p.Actor.OWNER_TOOL).operation,
+                      p.Operation.RECORD_OWNER_RESTORE)
+        withdrawn = p.withdraw_policy_readiness(base, actor=p.Actor.OWNER_TOOL)
+        self.assertIs(withdrawn.operation, p.Operation.WITHDRAW_POLICY_READINESS)
+        self.assertIs(p.record_policy_incident(withdrawn.after, "owner-sample", p._policy_affected(base),
+                                               actor=p.Actor.OWNER_TOOL).operation, p.Operation.RECORD_POLICY_INCIDENT)
+        restarted = p.host_restart(requested, 1)
+        for name in ("reserve_generation", "record_open_intent", "open_mapping",
+                     "publish_generation", "publish_readiness", "retire_interrupted_open"):
+            step = p._step(restarted, name, restarted)
+            with self.subTest(close_dependent=name):
+                with self.assertRaisesRegex(p.Refused, "protected_transaction_held_by_b0d"):
+                    s._operation_gate(restarted, step)
+
     def test_G02_allowed_owner_exception_controls_are_handoffs(self):
         self.connect()
-        base = cases.enroll(cases.owner_selected())
-        restarted = p.host_restart(base, 1)
-        measured = replace(cases.evidence(restarted), lifecycle_session=self.acquisition.identity)
+        self.enrolled()
+        self.marker.unlink()
+        put(self.root / "proc/sys/kernel/random/boot_id", fs_uuid(9) + "\n")
+        self.slots = [replace(slot, mapping=None, directory=None) for slot in self.slots]
         reference = replace(self.target, transaction=s.Transaction.RESTART_ACCOUNTING)
         self.switch.write_text("disabled\n")
-        result = self.adapter._reconcile(reference, restarted, measured, self.acquisition)
+        before = self.store_snapshot(), self.manifest.read_bytes()
+        result = self.adapter.reconcile_one(reference, self.acquisition, self.observe)
         self.assertIs(result.owner_step.operation, p.Operation.RECORD_RESTART_RETIREMENT)
         self.assertIs(result.owner_step.actor, p.Actor.OWNER_TOOL)
         self.assertIsNone(result.plan)
-        withdrawn = p.withdraw_policy_readiness(base, actor=p.Actor.OWNER_TOOL)
-        restored = p.record_restore(base, "1", actor=p.Actor.OWNER_TOOL)
-        self.assertIsNone(withdrawn.after.readiness)
-        self.assertEqual(restored.after.restore_serial, 1)
+        self.assertEqual(result.owner_step.after.scratches[0].generations[0].retired_by, "restart")
         # §B0.5 withdrawal and §B7.5 teardown run exclusively at the owner tool.
         for transaction in (s.Transaction.WITHDRAW_READINESS, s.Transaction.NEVER_ENROLLED_TEARDOWN):
             reference = replace(self.target, transaction=transaction)
             self.assertEqual(self.adapter.reconcile_one(reference, self.acquisition, self.observe).reason,
                              "independent_owner_action_required")
+        self.assertEqual((self.store_snapshot(), self.manifest.read_bytes()), before)
 
     def test_W05_W06_W12_prepared_model_entry_prefixes(self):
         clean = cases.enroll(cases.owner_selected())
@@ -600,6 +761,171 @@ class AdapterFixture(unittest.TestCase):
                 self.execute(wrong_actor)
             with self.assertRaisesRegex(p.Refused, "supervisor_lifecycle_session_changed"):
                 self.execute(wrong_session)
+
+    def test_W02_replan_rejects_altered_fields_before_writes(self):
+        self.connect()
+        plan = self.plan(p.Action.ENROLL)
+        self.assertEqual(tuple(proof.check for proof in plan.step.recorded_proofs), (p.Check.FIRST,))
+        after = p._append(plan.step.before, "enrolled", 0, "example", "forged-identity", LOCATOR, FIRST)
+        for fields, reason in (
+            ({"after": after}, "planned_effect_changed"),
+            ({"recorded_proofs": ()}, "planned_effect_changed"),
+            ({"selection_proofs": ("forged-selection-proof",)}, "planned_effect_changed"),
+            ({"role": "stage"}, "wrong_action_scope"),
+        ):
+            with self.subTest(fields=tuple(fields)):
+                before = self.store_snapshot()
+                with self.assertRaisesRegex(p.Refused, reason):
+                    self.execute(replace(plan, step=replace(plan.step, **fields)))
+                self.assertEqual(self.store_snapshot(), before)
+
+        self.enrolled()
+        prepare = self.plan(p.Action.PREPARE)
+        self.assertTrue(prepare.preflight)
+        before = self.store_snapshot()
+        with self.assertRaisesRegex(p.Refused, "registration_preflight_revalidation_required"):
+            self.execute(replace(prepare, preflight=frozenset()))
+        self.assertEqual(self.store_snapshot(), before)
+        self.execute(prepare)
+        projection = self.next().plan
+        before = self.store_snapshot()
+        for altered in (replace(projection, generation=99),
+                        replace(projection, step=replace(projection.step, role="stage"))):
+            with self.assertRaisesRegex(p.Refused, "planned_effect_changed"):
+                self.execute(altered)
+            self.assertEqual(self.store_snapshot(), before)
+
+    def test_W02_replan_refuses_removed_owner_receipt(self):
+        self.connect()
+        self.policy = (host.Status.VIOLATION, *CLEAN[1:])
+        self.incident = "older-sample"
+        row, = self.execute(self.next().plan).policy_log.records
+        receipt = f"policy_receipt\t{row.digest}\tolder-sample\tsupervisor\n"
+        self.rows = "".join(row.replace("\tyes\tno\tyes\n", "\tyes\tyes\tyes\n")
+                            if row.startswith(("cur\tverify\t", "cur\tdecompress\t", "cur\tdiag\t"))
+                            else row for row in self.rows.splitlines(keepends=True))
+        self.seed_manifest(ENROLLMENT, tail=receipt + "policy_guard\tno\t-\n")
+        self.incident = "new-sample"
+        plan = self.next().plan
+        self.assertEqual(plan.step.before.policy_projected, (row.digest,))
+        self.seed_manifest(ENROLLMENT)
+        before = self.store_snapshot()
+        with self.assertRaisesRegex(p.Refused, "supervisor_policy_sample_unverified"):
+            self.execute(plan)
+        self.assertEqual(self.store_snapshot(), before)
+
+    def test_G02_relabelled_plan_hits_execute_and_validate_gates(self):
+        self.connect()
+        plan = self.plan(p.Action.ENROLL)
+        before = self.store_snapshot()
+        held = replace(plan, target=replace(plan.target, transaction=s.Transaction.RETIRE))
+        with self.assertRaisesRegex(p.Refused, "protected_transaction_held_by_b0d"):
+            self.execute(held)
+        self.assertEqual(self.store_snapshot(), before)
+        held = replace(plan, step=replace(plan.step, operation=p.Operation.REMOVE_PARTIAL_NONCE_TEMPORARY))
+        with self.assertRaisesRegex(p.Refused, "protected_transaction_held_by_b0d"):
+            self.adapter.validate(held, self.observe, self.acquisition)
+        self.assertEqual(self.store_snapshot(), before)
+
+    def test_W04_pre_effect_resyncs_visible_ledger_and_projection_peers(self):
+        self.connect()
+        self.enrolled()
+        self.execute(self.plan(p.Action.PREPARE))
+        journal = self.next().plan
+        self.assertIs(journal.step.operation, p.Operation.PROJECT_PREPARED_JOURNAL)
+        prepared = cases.settle(self.actual())
+        real_fsync = os.fsync
+
+        def identity(info):
+            return info.st_dev, info.st_ino
+
+        def check(plan, paths, *, shared=None):
+            expected = tuple(identity(path.stat()) for path in paths)
+            before = self.store_snapshot()
+            for index, fault in enumerate(expected):
+                synced = []
+                previous = None
+
+                def fsync(fd):
+                    nonlocal previous
+                    current = identity(os.fstat(fd))
+                    if current in expected and (current != shared or previous == expected[0]):
+                        synced.append(current)
+                        if current == fault:
+                            raise OSError("fixture re-confirmation sync failed")
+                    previous = current
+                    real_fsync(fd)
+
+                with self.subTest(fault=paths[index].name):
+                    with patch("upms.gateb_ledger.os.fsync", side_effect=fsync):
+                        with self.assertRaisesRegex(OSError, "fixture re-confirmation sync failed"):
+                            self.execute(plan)
+                    self.assertEqual(synced, list(expected[:index + 1]))
+                    self.assertEqual(self.store_snapshot(), before)
+            self.execute(plan)  # The same plan remains valid after successful sync.
+
+        check(journal, (self.path, self.path.parent))
+        self.write_chains(prepared)
+        self.write_peers(s._projection(prepared.container))
+        self.dirs = list(prepared.container.directories)
+        self.slots = [replace(item, directory=slot.directory) for item, slot in zip(self.slots, prepared.scratches)]
+        self.target = replace(self.target, live=self.dirs[0])
+        custody, stage = self.pins["custody"][0], self.pins["stage"][0]
+        # Journal and authority share a parent. Observe the journal separately
+        # from the marker to avoid attributing the authority's parent sync to it.
+        plan = self.plan(p.Action.INVENTORY)
+        check(plan, (custody / "journal", custody, stage / "marker", stage), shared=identity(custody.stat()))
+        self.assertEqual(self.actual().ledger, plan.step.after.ledger)
+
+    def test_W04_adapter_rejects_inconsistent_post_effect_observation(self):
+        self.connect()
+        plan = self.plan(p.Action.ENROLL)
+        real_snapshot = self.adapter._snapshot
+
+        def snapshot(*args, **kwargs):
+            state, evidence, store = real_snapshot(*args, **kwargs)
+            if not kwargs.get("sample_policy", True):
+                state = replace(state, ledger=p.Ledger())
+            return state, evidence, store
+
+        with patch.object(self.adapter, "_snapshot", side_effect=snapshot):
+            with self.assertRaisesRegex(p.Refused, "supervisor_effect_readback_differs"):
+                self.execute(plan)
+        self.assertEqual(self.actual().ledger, plan.step.after.ledger)
+
+    def test_W02_real_projection_parents_match_session_device_and_inode(self):
+        self.connect()
+        for names in (("authority",), ("journal",), ("authority", "journal"), ("marker",)):
+            with self.subTest(names=names), ExitStack() as patches:
+                # Keep the session's valid pin and expose a projection fd with
+                # the same inode number on an independently identified device.
+                substituted = set()
+                for name in names:
+                    doc = getattr(self.projections, name)
+                    fd = os.dup(doc.parent)
+                    substituted.add(fd)
+                    patches.callback(os.close, fd)
+                    patches.enter_context(patch.object(self.projections, name, replace(doc, parent=fd)))
+                real_fstat = os.fstat
+
+                def fstat(observed):
+                    info = real_fstat(observed)
+                    if observed in substituted:
+                        fields = list(info)
+                        fields[2] += 1
+                        return os.stat_result(fields)
+                    return info
+
+                with patch.object(s.os, "fstat", side_effect=fstat):
+                    self.assertEqual(self.next().reason, "projection_directory_pin_does_not_match")
+        self.assertEqual(self.path.read_bytes(), EMPTY.encode())
+
+    def test_W02_scratch_mapping_filesystem_must_match_owner_generation(self):
+        self.connect()
+        self.slots[0] = replace(self.slots[0], directory=replace(self.slots[0].directory,
+                                                               filesystem=fs_uuid(8)))
+        self.assertEqual(self.next().reason, "scratch_mapping_identity_unproved")
+        self.assertEqual(self.path.read_bytes(), EMPTY.encode())
 
     def test_P03_after_intent_sync_withdrawn_proof_stops_before_append(self):
         self.connect()

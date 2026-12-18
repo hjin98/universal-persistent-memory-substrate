@@ -34,16 +34,33 @@ class OwnerRecords:
     instance: str
     ledger_path: str
     manifest: host.Manifest
-    serials: tuple[int, ...]
-    restore_serial: int
-    boot: str
 
-    def scratches(self, observations):
+    def serials(self, acquisition):
+        try:
+            return parse_serials(locks.read_owner_file(acquisition, acquisition.root / "etc/upms-luks.d/serials.tsv"))
+        except FileNotFoundError as error:
+            raise model.Refused("owner_serial_document_missing") from error
+
+    def policy_scope(self):
+        """Only the public current and open-intent bodies define the affected set."""
+        current = {row.name: row.protection.generation for row in self.manifest.current}
+        openings = {row.name: row for row in self.manifest.openings}
+        slots = []
+        for name in locks.ROLES[1:]:
+            opening = openings.get(name)
+            slots.append(model.Scratch(
+                _role(name), (), current.get(name), None, None,
+                opening=None if opening is None else (opening.generation, opening.boot_id),
+                open_intent=opening is not None and opening.intent,
+            ))
+        return tuple(slots)
+
+    def scratches(self, observations, serials, boot):
         manifest = self.manifest
         require(tuple(item.role for item in observations) == model.PROFILE_SCRATCH,
                 "scratch_role_set_missing_or_mismatched")
         slots = []
-        for item, serial in zip(observations, self.serials, strict=True):
+        for item, serial in zip(observations, serials, strict=True):
             name = item.role.removeprefix("scratch:")
             retired = [model.Generation(row.generation, row.reason, row.request_id or "",
                                         row.tainted, row.filesystem_uuid)
@@ -67,14 +84,14 @@ class OwnerRecords:
                              and item.directory.filesystem == generation.filesystem
                              and item.directory.protection == "plain-ephemeral"),
                         "scratch_mapping_identity_unproved")
-                require(manifest.boot_state[0] == self.boot
-                        and (opening is None or opening.boot_id == self.boot),
+                require(manifest.boot_state[0] == boot
+                        and (opening is None or opening.boot_id == boot),
                         "earlier_boot_mapping_present_or_ambiguous")
             else:
                 require(item.directory is None, "scratch_mapping_identity_unproved")
             request = None
             if item.request_row is not None:
-                request = _request(host.parse_retirement_request(item.request_row, self.boot))
+                request = _request(host.parse_retirement_request(item.request_row, boot))
                 require(request.role == item.role, "retirement_request_binding_mismatch")
             if intents:
                 require(request is not None and all(_request(row) == request for row in manifest.intents
@@ -92,11 +109,13 @@ class OwnerRecords:
             ))
         return tuple(slots)
 
-    def policy(self, chain):
+    def policy(self, chain, *, witness_only=False):
         manifest = self.manifest
         rows = {entry.digest: entry for entry in chain.records}
         for digest, identity, origin in manifest.policy_receipts:
             row = rows.get(digest)
+            if row is None and witness_only:
+                continue  # A missing row does not erase the independently surviving receipt.
             require(row is not None, "projected_policy_witness_missing")
             require(row.data[0] == identity
                     and origin == ("owner_tool" if len(row.data) == 3 else "supervisor"),
@@ -159,15 +178,17 @@ def read_owner_records(acquisition):
                 "invalid_external_ledger_locator")
         manifest = host.parse_manifest(locks.read_owner_file(acquisition, public / "manifest.tsv"))
         require(manifest.revision == 8, "owner_revision_8_required")
-        try:
-            serials, restore_serial = parse_serials(locks.read_owner_file(acquisition, public / "serials.tsv"))
-        except FileNotFoundError as error:
-            raise model.Refused("owner_serial_document_missing") from error
-        boot = host._uuid(host._single_line(root / "proc/sys/kernel/random/boot_id"))
     except FileNotFoundError as error:
         raise model.Refused("owner_records_missing") from error
     locks.check_owner_publication(acquisition, public)
     if manifest.enrollment is not None:
         require(manifest.enrollment[0] == instance and manifest.enrollment[2] == ledger,
                 "enrollment_binding_mismatch")
-    return OwnerRecords(instance, ledger, manifest, serials, restore_serial, boot)
+    return OwnerRecords(instance, ledger, manifest)
+
+
+def read_current_boot(acquisition):
+    try:
+        return host._uuid(host._single_line(acquisition.root / "proc/sys/kernel/random/boot_id"))
+    except FileNotFoundError as error:
+        raise model.Refused("owner_records_missing") from error

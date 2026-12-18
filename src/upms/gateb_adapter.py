@@ -8,7 +8,7 @@ from . import gateb_host as host
 from . import gateb_lock as locks
 from . import gateb_protocol as model
 from .gateb_ledger import Chains, LedgerStore, Projection, check_supervisor_lifecycle, require
-from .gateb_owner_records import read_owner_records
+from .gateb_owner_records import read_current_boot, read_owner_records
 
 
 class Transaction(StrEnum):
@@ -181,15 +181,18 @@ def _readiness(acquisition):
     return None
 
 
-def _verify_storage_domains(store, projections, directories):
-    custody, stage = directories[2], directories[1]
-    require(os.fstat(projections.authority.parent).st_ino == custody.inode
-            and os.path.samestat(os.fstat(projections.authority.parent), os.fstat(projections.journal.parent))
-            and os.fstat(projections.marker.parent).st_ino == stage.inode,
-            "projection_directory_pin_does_not_match")
+def _verify_external_filesystem(store, instance_pin):
     with store._document() as ledger:
-        require(_different_filesystems(ledger.parent, projections.authority.parent),
+        require(_different_filesystems(ledger.parent, instance_pin),
                 "external_ledger_filesystem_unproved")
+
+
+def _matches_directory(parent, pins, directory):
+    pin = pins.get(directory.role)
+    if pin is None:
+        return False
+    measured = os.fstat(pin[1])
+    return measured.st_ino == directory.inode and os.path.samestat(os.fstat(parent), measured)
 
 
 def _different_filesystems(ledger, custody):
@@ -203,7 +206,8 @@ class SupervisorAdapter:
         self.projections = projections
         self.custody_observer = custody_observer
 
-    def _snapshot(self, target, acquisition, observe, *, store=None, sample_policy=True):
+    def _snapshot(self, target, acquisition, observe, *, store=None,
+                  allow_policy_witness=False, sample_policy=True):
         check_supervisor_lifecycle(acquisition)
         owner = read_owner_records(acquisition)
         require(target.instance == owner.instance, "enrollment_binding_mismatch")
@@ -213,38 +217,74 @@ class SupervisorAdapter:
             require(store.path == acquisition.root / owner.ledger_path.lstrip("/"), "enrollment_binding_mismatch")
         chains = store.read()
         observed = observe(target, acquisition)
-        revalidate = getattr(observed.descriptor_session, "revalidate", None)
-        require(callable(revalidate), "descriptor_session_unproved")
-        session = revalidate(acquisition)
+        require(isinstance(observed.descriptor_session, locks._DescriptorSession),
+                "descriptor_session_unproved")
+        session = observed.descriptor_session.revalidate(acquisition)
         require(type(session) is int and session > 0, "descriptor_session_unproved")
-        require(tuple(directory.role for directory in observed.directories) == model.PERSISTENT_ROLES
-                and observed.directories[0] == target.live, "target_allocation_unproved")
+        # The B-0b session owns these duplicated pins and revalidates their paths above.
+        pins = observed.descriptor_session._pins
         instance = next((row for row in owner.manifest.current if row.name == "instance"), None)
-        require(instance is not None and all(directory.filesystem == instance.filesystem_uuid
-                                             and directory.protection == "luks2"
-                                             for directory in observed.directories),
-                "persistent_allocation_not_ready")
-        _verify_storage_domains(store, self.projections, observed.directories)
-        projection = self.projections.read()
-        scratches = owner.scratches(observed.scratches)
+        witness_only = (allow_policy_witness and target.transaction is Transaction.IN_PROCESS
+                        and (not sample_policy or bool(observed.policy_incident)))
+
+        def on_instance(directory):
+            return (instance is not None and directory.filesystem == instance.filesystem_uuid
+                    and directory.protection == "luks2")
+
+        if witness_only:
+            # Prove the ledger's storage domain with an instance anchor. The
+            # other allocations and the instance projections are immaterial.
+            instance_pin = next((pins[directory.role][1] for directory in observed.directories
+                                 if directory.role in model.PERSISTENT_ROLES and on_instance(directory)
+                                 and directory.role in pins
+                                 and os.fstat(pins[directory.role][1]).st_ino == directory.inode), None)
+            require(instance_pin is not None, "external_ledger_filesystem_unproved")
+            _verify_external_filesystem(store, instance_pin)
+            # 11i has no unknown-readiness value. This State is private to the
+            # supervisor-witness branch. None carries no observation of absence.
+            readiness = None
+            scratches = owner.policy_scope()
+            boot = owner.manifest.boot_state[0]
+            restore_serial = 0
+            container = model.Container()
+        else:
+            require(tuple(directory.role for directory in observed.directories) == model.PERSISTENT_ROLES
+                    and observed.directories[0] == target.live, "target_allocation_unproved")
+            require(all(on_instance(directory) for directory in observed.directories),
+                    "persistent_allocation_not_ready")
+            _, stage, custody = observed.directories
+            require(_matches_directory(self.projections.authority.parent, pins, custody)
+                    and _matches_directory(self.projections.journal.parent, pins, custody)
+                    and _matches_directory(self.projections.marker.parent, pins, stage),
+                    "projection_directory_pin_does_not_match")
+            _verify_external_filesystem(store, pins["custody"][1])
+            projection = self.projections.read()
+            serials, restore_serial = owner.serials(acquisition)
+            boot = read_current_boot(acquisition)
+            scratches = owner.scratches(observed.scratches, serials, boot)
+            readiness = _readiness(acquisition)
+            container = model.Container(projection.authority, projection.journal, projection.stage_marker,
+                                        projection.retained_intent, observed.directories,
+                                        observed.capture_residue, observed.migration_writes,
+                                        projection.phase_intent)
         line = model.Enrollment(*owner.manifest.enrollment) if owner.manifest.enrollment is not None else None
         state = model.State(
             instance=owner.instance, ledger_path=owner.ledger_path, restore_rule=model.RestoreRule.VIA_TOOL,
-            scratches=scratches, scratch_roles=model.PROFILE_SCRATCH, boot=owner.boot,
+            scratches=scratches, scratch_roles=model.PROFILE_SCRATCH, boot=boot,
             resume_interrupted_nonce_registration=True,
             enrollment=line, ledger=chains.ledger, policy_log=chains.policy,
-            readiness=_readiness(acquisition),
-            booting=owner.manifest.boot_state != (owner.boot, "ready"),
+            readiness=readiness,
+            booting=owner.manifest.boot_state != (boot, "ready"),
             restore_events=tuple(str(event.serial) for event in owner.manifest.restores),
-            restore_serial=owner.restore_serial,
-            owner_dispositions=owner.dispositions(), replacement_authorization=owner.replacement(),
-            descriptor_session=session, nonce_sync=observed.nonce_sync,
-            container=model.Container(projection.authority, projection.journal, projection.stage_marker,
-                                      projection.retained_intent, observed.directories,
-                                      observed.capture_residue, observed.migration_writes,
-                                      projection.phase_intent),
-            **owner.policy(chains.policy),
+            restore_serial=restore_serial,
+            owner_dispositions=() if witness_only else owner.dispositions(),
+            replacement_authorization=None if witness_only else owner.replacement(),
+            descriptor_session=session, nonce_sync=None if witness_only else observed.nonce_sync,
+            container=container, **owner.policy(chains.policy, witness_only=witness_only),
         )
+        if witness_only and not sample_policy:
+            acquisition.check()
+            return state, None, store
         evidence = observed.attest(state, acquisition)
         require(evidence.state == state and evidence.lifecycle_lock is model.LockMode.SHARED
                 and evidence.lifecycle_session == acquisition.identity, "stale_producer_evidence")
@@ -253,10 +293,12 @@ class SupervisorAdapter:
                 "host_policy_observation_incomplete")
         clean = all(value is host.Status.OK for value in observed.policy_statuses)
         evidence = replace(evidence, owner_line=line, policy_sample_clean=clean)
-        evidence = _discard_earlier_attempt_proofs(state, evidence)
+        if not witness_only:
+            evidence = _discard_earlier_attempt_proofs(state, evidence)
         if sample_policy and observed.policy_incident:
             require(any(value is host.Status.VIOLATION for value in observed.policy_statuses),
                     "supervisor_policy_sample_unverified")
+        if witness_only and sample_policy:
             state = model.sample_supervisor_policy_violation(state, observed.policy_incident, evidence)
             evidence = replace(evidence, state=state)
         acquisition.check()
@@ -291,6 +333,9 @@ class SupervisorAdapter:
     def _reconcile(self, target, state, evidence, acquisition):
         decision = model.reconcile(state, evidence)
         step = decision.step
+        if state.policy_sample is not None:
+            require(step is not None and step.operation is model.Operation.RECORD_POLICY_WITNESS
+                    and step.actor is model.Actor.SUPERVISOR, decision.reason)
         if target.transaction in _OWNER_EXCEPTIONS:
             require(step is not None and target.transaction == Transaction.RESTART_ACCOUNTING
                     and step.operation is model.Operation.RECORD_RESTART_RETIREMENT,
@@ -308,7 +353,8 @@ class SupervisorAdapter:
     def reconcile_one(self, target, acquisition, observed_inputs):
         try:
             _transaction_gate(target)
-            state, evidence, _ = self._snapshot(target, acquisition, observed_inputs)
+            state, evidence, _ = self._snapshot(target, acquisition, observed_inputs,
+                                                allow_policy_witness=True)
             return self._reconcile(target, state, evidence, acquisition)
         except (OSError, host.HostUnknown, ValueError) as error:
             return Reconciliation(model.Outcome.HOLD, str(error))
@@ -316,6 +362,9 @@ class SupervisorAdapter:
     def _validate(self, planned, state, evidence, acquisition):
         step = planned.step
         _operation_gate(state, step)
+        if state.policy_sample is not None:
+            require(step.operation is model.Operation.RECORD_POLICY_WITNESS and planned.action is None,
+                    "planned_effect_changed")
         if step.operation is not model.Operation.RECORD_POLICY_WITNESS:
             _switch(acquisition, state, planned.action is model.Action.ENROLL)
         require(step.actor is model.Actor.SUPERVISOR, "wrong_actor")
@@ -325,6 +374,7 @@ class SupervisorAdapter:
         if planned.action is None:
             result = self._reconcile(planned.target, state, evidence, acquisition)
             require(result.plan is not None, result.reason)
+            require(result.plan.generation == planned.generation, "planned_effect_changed")
             current = result.plan.step
         else:
             require(planned.action not in _GATED_ACTIONS, "protected_transaction_held_by_b0d")
@@ -337,28 +387,33 @@ class SupervisorAdapter:
 
     def validate(self, step, fresh_observed_inputs, acquisition):
         _transaction_gate(step.target)
-        state, evidence, _ = self._snapshot(step.target, acquisition, fresh_observed_inputs)
+        state, evidence, _ = self._snapshot(step.target, acquisition, fresh_observed_inputs,
+                                            allow_policy_witness=step.step.before.policy_sample is not None)
         return self._validate(step, state, evidence, acquisition)
 
     def execute(self, planned, fresh_observed_inputs, acquisition, *, point=lambda _: None):
         """Revalidate under serialization, publish one effect, then independently observe."""
         _transaction_gate(planned.target)
-        state, evidence, store = self._snapshot(planned.target, acquisition, fresh_observed_inputs)
+        witness_only = planned.step.before.policy_sample is not None
+        state, evidence, store = self._snapshot(planned.target, acquisition, fresh_observed_inputs,
+                                               allow_policy_witness=witness_only)
         predicted = self._validate(planned, state, evidence, acquisition)
         require(predicted.ledger != state.ledger or predicted.policy_log != state.policy_log
                 or _projection(predicted.container) != _projection(state.container),
                 "effect_requires_later_producer")
         with store.serialize() as lease:
-            state, evidence, _ = self._snapshot(planned.target, acquisition, fresh_observed_inputs, store=store)
+            state, evidence, _ = self._snapshot(planned.target, acquisition, fresh_observed_inputs,
+                                                store=store, allow_policy_witness=witness_only)
             self._validate(planned, state, evidence, acquisition)
             old = _projection(state.container)
             store.confirm_durable(Chains(state.ledger, state.policy_log))
             if planned.step.operation == model.Operation.APPEND_PHASE_INTENT:
                 self.projections.confirm_intent(old)
                 point("phase-intent-confirmed-durable")
-            else:
+            elif not witness_only:
                 self.projections.confirm(old)
-            state, evidence, _ = self._snapshot(planned.target, acquisition, fresh_observed_inputs, store=store)
+            state, evidence, _ = self._snapshot(planned.target, acquisition, fresh_observed_inputs,
+                                                store=store, allow_policy_witness=witness_only)
             after = self._validate(planned, state, evidence, acquisition)
             new = _projection(after.container)
             if state.ledger != after.ledger or state.policy_log != after.policy_log:
@@ -377,7 +432,7 @@ class SupervisorAdapter:
             else:
                 raise model.Refused("effect_requires_later_producer")
             actual, _, _ = self._snapshot(planned.target, acquisition, fresh_observed_inputs,
-                                          store=store, sample_policy=False)
+                                          store=store, allow_policy_witness=witness_only, sample_policy=False)
             require(actual.ledger == after.ledger and actual.policy_log == after.policy_log
                     and _projection(actual.container) == new, "supervisor_effect_readback_differs")
             return actual

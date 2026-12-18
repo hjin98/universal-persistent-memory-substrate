@@ -10,11 +10,13 @@ import signal
 import tempfile
 from threading import Barrier
 import unittest
+from unittest.mock import patch
 
 from tests import test_gateb_protocol as cases
 from upms import gateb_lock as locks
 from upms import gateb_protocol as p
-from upms.gateb_ledger import Chains, Document, LedgerStore, Projection, Projections, _authority
+from upms.gateb_ledger import (Chains, Document, LedgerStore, Projection, Projections,
+                               _authority, is_projection_temporary)
 
 
 CUTS = ("before-file-sync", "after-file-sync", "after-rename", "after-parent-sync")
@@ -307,7 +309,7 @@ class StoreFixture(unittest.TestCase):
                                 self.projections.publish(before, after, lambda _: None)
                         self.assertEqual(self.projections.read(), after)
 
-    def test_RB01_reloading_earlier_whole_versions_preserves_actual_model_outcomes(self):
+    def test_RB01_reloading_earlier_whole_versions_preserves_peer_state(self):
         detected = set()
         for state in principals():
             rows = state.ledger.records
@@ -319,12 +321,25 @@ class StoreFixture(unittest.TestCase):
                 rolled = replace(state, ledger=disk.ledger, policy_log=disk.policy)
                 expected = p.rollback_ledger_document(state, ledger=old, policy_log=state.policy_log)
                 self.assertEqual(rolled, expected)
-                self.assertEqual(cases.classify(rolled), cases.classify(expected))
                 detected.add(cases.classify(rolled).reason)
         self.assertIn("expected_enrollment_missing", detected)
         self.assertIn("phase_intent_prefix_unproved", detected)
         self.assertIn("retirement_request_binding_mismatch", detected)
         self.assertIn("settled_protocol_state", detected)
+
+    def test_RB01_unprojected_policy_rollback_matches_crash_before_witness(self):
+        prior = cases.enroll(cases.owner_selected())
+        sampled = cases.supervisor_sample(prior, "failed-sample")
+        witnessed = cases.assert_edge(sampled, cases.classify(sampled).step)
+        self.assertEqual(cases.classify(witnessed).reason,
+                         "supervisor_policy_incident_awaiting_owner_projection")
+        self.assertFalse(cases.serves(witnessed))
+        rolled = self.verify_rollback(witnessed, prior)
+        crash_before = p.process_crash(sampled)
+        self.assertEqual(p.process_crash(rolled), crash_before)
+        decision = cases.classify(rolled)
+        self.assertEqual((decision.outcome, decision.reason), (p.Outcome.PROCEED, "settled_protocol_state"))
+        self.assertTrue(cases.serves(rolled))
 
     def test_whole_document_codec_rejects_noncanonical_and_malformed_policy_rows(self):
         self.path.write_bytes(EMPTY.encode() + b"\n")
@@ -360,6 +375,47 @@ class StoreFixture(unittest.TestCase):
             doc.publish(None, proposed, touched.append)
         self.assertEqual(touched, [])
         self.assertEqual(doc.read(), current)
+
+    def test_W04_document_refuses_inconsistent_post_rename_readback(self):
+        document = self.projections.journal
+        proposed = p._record_bytes("a" * 64)
+        published = False
+        real_read = Document.read
+
+        def point(label):
+            nonlocal published
+            if label == "journal-after-parent-sync":
+                published = True
+
+        def read(current):
+            if published:
+                return p._record_bytes("b" * 64)
+            return real_read(current)
+
+        with patch.object(Document, "read", read):
+            with self.assertRaisesRegex(p.Refused, "readback_journal_differs"):
+                document.publish(None, proposed, point)
+        self.assertEqual(document.read(), proposed)
+
+    def test_pre_rename_kill_leaves_only_role_scoped_publisher_temporary(self):
+        empty = Projection(None, None, None, None, None)
+        for role, name, value in (
+            ("custody", "authority", replace(empty, authority="a" * 64)),
+            ("custody", "journal", replace(empty, journal="a" * 64)),
+            ("stage", "marker", replace(empty, stage_marker=1)),
+        ):
+            with self.subTest(role=role, publisher=name):
+                before = set(self.external.iterdir())
+                self.kill(lambda: self.projections.publish(empty, value, die_at(f"{name}-after-file-sync")))
+                temp, = set(self.external.iterdir()) - before
+                self.assertTrue(is_projection_temporary(role, temp.name))
+                self.assertFalse(is_projection_temporary("stage" if role == "custody" else "custody", temp.name))
+                self.assertFalse(is_projection_temporary(role, temp.name + ".extra"))
+                self.assertFalse(is_projection_temporary(role, f"upms-b8-{'a' * 64}-1.upmsimg.partial"))
+                self.assertEqual(self.projections.read(), empty)
+                self.projections.publish(empty, value, lambda _: None)
+                self.assertEqual(self.projections.read(), value)
+                self.seed_peers(empty)
 
     def verify_rollback(self, state, earlier, reason=None):
         self.seed(Chains(earlier.ledger, earlier.policy_log))

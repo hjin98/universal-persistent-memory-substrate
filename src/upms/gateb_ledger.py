@@ -15,6 +15,17 @@ from . import gateb_protocol as model
 DIGEST = re.compile(r"[0-9a-f]{64}")
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}")
 READ_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+_TEMP_PREFIX = ".upms-b1-"
+_PROJECTION_TEMPORARIES = {
+    "custody": re.compile(r"\.upms-b1-(?:authority|journal)-[0-9a-f]{24}\.tmp"),
+    "stage": re.compile(r"\.upms-b1-marker-[0-9a-f]{24}\.tmp"),
+}
+
+
+def is_projection_temporary(role, name):
+    """B-2 may omit this exact publisher name at its declared persistent root."""
+    grammar = _PROJECTION_TEMPORARIES.get(role)
+    return grammar is not None and grammar.fullmatch(name) is not None
 
 
 def require(condition, reason):
@@ -174,7 +185,7 @@ class Document:
             os.unlink(self.name, dir_fd=self.parent)
             cut("after-unlink")
         else:
-            temp = f".{self.name}.{secrets.token_hex(12)}"
+            temp = f"{_TEMP_PREFIX}{self.publisher}-{secrets.token_hex(12)}.tmp"
             fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
                          0o600, dir_fd=self.parent)
             try:
