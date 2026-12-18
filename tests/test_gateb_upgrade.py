@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import signal
 import struct
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -45,20 +46,48 @@ def write_control(path):
 
 def no_launch(test):
     gate = SimpleNamespace(active=True)
+    directory = test.enterContext(tempfile.TemporaryDirectory(prefix="upms-no-launch-"))
+    attempts = Path(directory) / "attempts"
+
+    def refuse(name):
+        with attempts.open("a") as log:
+            log.write(f"{name}\n")
+        raise AssertionError(f"launch reached: {name}")
+
+    def check_attempts():
+        gate.active = False
+        if attempts.exists():
+            test.fail(f"launch attempts: {attempts.read_text().splitlines()}")
 
     def prohibit_exec(event, _):
         if gate.active and event in ("subprocess.Popen", "os.posix_spawn", "os.exec", "os.system"):
-            raise AssertionError(f"launch reached: {event}")
+            refuse(event)
 
     sys.addaudithook(prohibit_exec)
-    test.addCleanup(setattr, gate, "active", False)
+    test.addCleanup(check_attempts)
     for owner, names in (
         (upgrade.Server, ("launch", "admit", "_control_field")),
         (daemon, ("pg_start", "pg_status")),
         (upgrade_capture, ("_restore_database",)),
     ):
         for name in names:
-            test.enterContext(patch.object(owner, name, side_effect=AssertionError(f"launch path reached: {name}")))
+            test.enterContext(patch.object(owner, name, side_effect=lambda *_, name=name, **__: refuse(name)))
+
+
+class LaunchGuard(unittest.TestCase):
+    def test_swallowed_launch_attempt_fails_in_cleanup(self):
+        def attempt():
+            no_launch(probe)
+            try:
+                subprocess.run([sys.executable, "-c", "raise SystemExit(98)"], check=True)
+            except Exception:
+                pass
+
+        probe = unittest.FunctionTestCase(attempt)
+        result = probe.run()
+        self.assertEqual(result.testsRun, 1)
+        self.assertEqual(len(result.failures), 1)
+        self.assertIn("launch attempts: ['subprocess.Popen']", result.failures[0][1])
 
 
 def kill_at(test, run, point):
@@ -215,6 +244,33 @@ class FirstWrite(unittest.TestCase):
         box.write_chains(newer)
         result = box.adapter.reconcile_one(box.target, box.acquisition, lambda *_: old)
         self.assertEqual(result.reason, "first_write_observation_changed")
+
+    def test_FW01_stage_fence_projection_without_settled_row_is_unknown(self):
+        rows = self.prepared.ledger.records
+        end = next(index for index, row in enumerate(rows) if row.kind == "prepared_settled")
+        raw = replace(self.prepared, ledger=model.Ledger(rows[:end], rows[end - 1].digest))
+        self.snapshot(raw)
+        observed = self.produce()
+        self.assertIsNone(observed.migration_writes)
+
+    def test_FW01_second_attempt_after_never_started_release_is_unknown(self):
+        first = self.phase(self.prepared, model.Action.ABANDON)
+        for role in model.PROFILE_SCRATCH:
+            first = cases.complete_role(first, role)
+        released = cases.release(first)
+        second = cases.prepare(released)
+        self.assertEqual(cases.phase(second).attempt, 2)
+        self.assertFalse(any(row.kind in (model.Phase.STARTED, "migration_write")
+                             for row in second.ledger.records))
+        self.snapshot(second)
+        self.assertIsNone(self.produce().migration_writes)
+
+    def test_FW01_namespace_loss_after_target_recheck_is_unknown(self):
+        namespace = producer._checked_namespace
+        pins = namespace(self.box.acquisition, self.box.session, self.endpoint, *self.endpoints)
+        with patch.object(producer, "_checked_namespace",
+                          side_effect=(pins, model.Refused("recovery_copy_namespace_exclusion_unproved"))):
+            self.assertIsNone(self.produce().migration_writes)
 
     def test_FW01_foreign_or_unauthorized_capture_residue_is_unknown(self):
         box = self.box
@@ -445,6 +501,65 @@ class UpgradeEntry(unittest.TestCase):
 
         return patch.object(self.box.entry._Entry, "_measure", measured)
 
+    def stores(self):
+        box = self.box
+        instance = box.live.parent
+        parents = (box.ledger.parent, box.tree.manifest_path.parent, box.tree.marker_path.parent,
+                   instance / "custody", instance / "stage")
+        return {path: path.read_bytes() for parent in parents for path in parent.iterdir() if path.is_file()}
+
+    def assert_stopped_source_hold(self):
+        saved = self.stores()
+        with self.supply_prepare():
+            self.box._hold("stopped_source_unproved", lambda: upgrade.upgrade(self.cfg))
+        self.assertEqual(self.stores(), saved)
+
+    def test_E23_prepare_requires_control_file(self):
+        (self.box.live / "global/pg_control").unlink()
+        self.assert_stopped_source_hold()
+
+    def test_E23_prepare_requires_pid_file_absence(self):
+        (self.box.live / "postmaster.pid").touch()
+        self.assert_stopped_source_hold()
+
+    def test_E23_prepare_requires_stopped_control_state(self):
+        (self.box.live / "global/pg_control").write_bytes(control_record(state=6))
+        self.assert_stopped_source_hold()
+
+    def test_E23_prepare_pid_appears_during_measurement(self):
+        read = producer._read
+
+        def read_with_late_pid(*args):
+            raw = read(*args)
+            if args[1] == "pg_control":
+                (self.box.live / "postmaster.pid").touch()
+            return raw
+
+        # Check the first measurement itself. A later PID check on a different
+        # observation also sees the file and would mask loss of the second check.
+        with self.enterContext(ExitStack()) as held:
+            entry = upgrade._gate_b_upgrade(self.cfg, held)
+            with patch.object(producer, "_read", side_effect=read_with_late_pid):
+                target, _ = upgrade._upgrade_observer(entry)
+            self.assertEqual(target.live.system_identifier, "")
+        pid = self.box.live / "postmaster.pid"
+        self.assertTrue(pid.exists())
+        pid.unlink()
+        with patch.object(producer, "_read", side_effect=read_with_late_pid):
+            self.assert_stopped_source_hold()
+
+    def test_E23_prepare_rechecks_identifier_after_planning(self):
+        plan = adapter.SupervisorAdapter.plan
+
+        def change_after_plan(*args, **kwargs):
+            planned = plan(*args, **kwargs)
+            self.assertEqual(planned.target.live.system_identifier, str(SYSTEM_IDENTIFIER))
+            (self.box.live / "global/pg_control").write_bytes(control_record(identifier=SYSTEM_IDENTIFIER + 1))
+            return planned
+
+        with patch.object(adapter.SupervisorAdapter, "plan", change_after_plan):
+            self.assert_stopped_source_hold()
+
     def test_E23_prepare_kill_then_exact_projections_and_early_launch_hold(self):
         cfg = self.cfg
         with self.supply_prepare():
@@ -489,6 +604,34 @@ class UpgradeEntry(unittest.TestCase):
         self.assertEqual(rows[-1].kind, "inventory")
         self.assertEqual(rows[-1].data, (cases.phase(prepared).digest, cases.phase(prepared).data[0]))
         self.box._hold("protected_transaction_held_by_b0d", lambda: upgrade.upgrade(self.cfg))
+
+    def test_E25_abandon_at_raw_prepared_selects_rescind(self):
+        with self.supply_prepare():
+            upgrade.upgrade(self.cfg)
+            before = self.stores()
+            self.box._hold("irreversible_or_unproved_preparation", lambda: upgrade.abandon_prepared(self.cfg))
+        self.assertEqual(self.stores(), before)
+
+    def test_E23_capture_retry_surfaces_existing_hold(self):
+        with self.supply_prepare():
+            upgrade.upgrade(self.cfg)
+        before = self.stores()
+        current = adapter.Reconciliation(model.Outcome.HOLD, "first_write_observation_changed")
+        with patch.object(adapter.SupervisorAdapter, "reconcile_one", return_value=current):
+            self.box._hold(current.reason, lambda: upgrade.upgrade(self.cfg))
+        self.assertEqual(self.stores(), before)
+
+    def test_reconcile_with_readiness_only_executes_projection_operations(self):
+        before = self.stores()
+        # A planned supervisor policy witness is distinct from the operations
+        # this entry may execute. Isolate the dispatch from its policy producer.
+        policy = SimpleNamespace(step=SimpleNamespace(operation=model.Operation.RECORD_POLICY_WITNESS))
+        current = adapter.Reconciliation(model.Outcome.CONTINUE, "record_policy_witness", plan=policy)
+        with (patch.object(adapter.SupervisorAdapter, "reconcile_one", return_value=current),
+              patch.object(adapter.SupervisorAdapter, "execute") as execute):
+            self.box._hold(current.reason, lambda: upgrade.reconcile_gate_b(self.cfg))
+            execute.assert_not_called()
+        self.assertEqual(self.stores(), before)
 
     def absent_disposition(self, *, generation):
         cfg, box = self.cfg, self.box
@@ -541,6 +684,97 @@ class UpgradeEntry(unittest.TestCase):
         tree = self.box.tree
         tree.mountinfo.write_text("".join(tree.mount_rows[:-1]))
         self.box._hold("target_allocation_unproved", lambda: upgrade.reconcile_gate_b(self.cfg))
+
+    def test_B72_owner_manifest_scope_and_features(self):
+        self.absent_disposition(generation=1)
+        manifest = self.box.tree.manifest_path
+        original = manifest.read_text().splitlines(keepends=True)
+        for cut, reason in (
+            ("pending", "active_enrollment_required"),
+            ("missing allocation", "recovery_copy_allocation_unavailable"),
+            ("preallocation", "target_allocation_unproved"),
+            ("metadata checksum", "target_allocation_unproved"),
+        ):
+            with self.subTest(cut=cut):
+                rows = original.copy()
+                if cut == "pending":
+                    line = next(index for index, row in enumerate(rows) if row.startswith("enrollment\t"))
+                    rows[line] = rows[line].replace("\tactive\n", "\tpending\n")
+                else:
+                    line = next(index for index, row in enumerate(rows) if row.startswith("cur\tdiag\t"))
+                    if cut == "missing allocation":
+                        del rows[line]
+                    else:
+                        fields = rows[line].rstrip("\n").split("\t")
+                        fields[9 if cut == "preallocation" else 11] = "no"
+                        rows[line] = "\t".join(fields) + "\n"
+                manifest.write_text("".join(rows))
+                before = self.stores()
+                self.box._hold(reason, lambda: upgrade.reconcile_gate_b(self.cfg))
+                self.assertEqual(self.stores(), before)
+
+    def test_B72_owner_or_readiness_changes_during_pin_measurement(self):
+        self.absent_disposition(generation=1)
+        manifest = self.box.tree.manifest_path
+        readiness = self.box.tree.marker_path
+        before = self.stores()
+        for cut in ("readiness", "owner"):
+            with self.subTest(cut=cut), ExitStack() as held:
+                entry, _ = held.enter_context(self.box.entry.route(self.cfg))
+                path = readiness if cut == "readiness" else manifest
+                original = path.read_bytes() if path.exists() else None
+                path.write_bytes(b"readiness appeared\n" if cut == "readiness" else
+                                 original.replace(b"\tactive\n", b"\tpending\n"))
+                try:
+                    with self.assertRaisesRegex(model.Refused, "^readiness_unproved$"):
+                        entry._bind(disposition_only=True)
+                finally:
+                    if original is None:
+                        path.unlink()
+                    else:
+                        path.write_bytes(original)
+        self.assertEqual(self.stores(), before)
+
+    def test_B72_persistent_roles_must_observe_one_chain(self):
+        self.absent_disposition(generation=1)
+        observe = routing.host._observe_chain
+
+        def different_stage(fd, record, paths):
+            chain, *rest = observe(fd, record, paths)
+            if Path(os.readlink(f"/proc/self/fd/{fd}")).name == "stage":
+                chain = replace(chain, filesystem_uuid=routing.host_fixture.fs_uuid(91))
+            return chain, *rest
+
+        before = self.stores()
+        with (patch.object(routing.host, "_observe_chain", side_effect=different_stage),
+              patch.object(locks, "descriptor_session", wraps=locks.descriptor_session) as bind_session):
+            self.box._hold("target_allocation_unproved", lambda: upgrade.reconcile_gate_b(self.cfg))
+            bind_session.assert_not_called()
+        self.assertEqual(self.stores(), before)
+
+    def test_B72_rechecks_chain_identity_between_bind_and_append(self):
+        self.absent_disposition(generation=1)
+        observe = routing.host._observe_chain
+        execute = adapter.SupervisorAdapter.execute
+        remounted = False
+
+        def observe_remount(*args):
+            chain, *rest = observe(*args)
+            if remounted:
+                chain = replace(chain, filesystem_uuid=routing.host_fixture.fs_uuid(91))
+            return chain, *rest
+
+        def execute_after_remount(*args, **kwargs):
+            nonlocal remounted
+            remounted = True
+            return execute(*args, **kwargs)
+
+        before = self.stores()
+        with (patch.object(routing.host, "_observe_chain", side_effect=observe_remount),
+              patch.object(adapter.SupervisorAdapter, "execute", execute_after_remount)):
+            self.box._hold("target_allocation_unproved", lambda: upgrade.reconcile_gate_b(self.cfg))
+        self.assertTrue(remounted)
+        self.assertEqual(self.stores(), before)
 
 
 class ImageRefusals(unittest.TestCase):

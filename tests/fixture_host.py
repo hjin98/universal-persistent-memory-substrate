@@ -1,8 +1,11 @@
 """Set up the isolated host shared by one test launcher and its children."""
 
-from pathlib import Path
+import atexit
 import os
+from pathlib import Path
 import shutil
+import sys
+import tempfile
 
 from .gateb_site import sitecustomize
 
@@ -21,11 +24,24 @@ def make_site(directory):
 
 
 def bind(directory):
+    if root := getattr(sys, "_upms_fixture_bound", None):
+        return root
     root, site = make_site(directory)
+    site = site.absolute()
     os.environ["UPMS_FIXTURE_SITE"] = str(site)
-    os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, (str(site), os.environ.get("PYTHONPATH"))))
+    inherited = os.environ.get("PYTHONPATH")
+    entries = [] if inherited is None else [os.path.abspath(path) for path in inherited.split(os.pathsep)]
+    os.environ["PYTHONPATH"] = os.pathsep.join((str(site), *entries))
     sitecustomize.install(root)
-    return root
+    return root.absolute()
+
+
+def ensure_bound():
+    if root := getattr(sys, "_upms_fixture_bound", None):
+        return root
+    directory = tempfile.TemporaryDirectory(prefix="upms-host-")
+    atexit.register(directory.cleanup)
+    return bind(directory.name)
 
 
 def isolated_entry(source, module):

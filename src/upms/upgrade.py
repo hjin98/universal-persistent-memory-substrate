@@ -540,6 +540,20 @@ def _run_gate_b_upgrade(entry, hit, *, abandon=False):
             action = Action.ABANDON
         elif not abandon and history.head is not None and history.head.kind == gateb_protocol.Phase.PREPARED:
             action = Action.INVENTORY if history.fact("inventory") is None else Action.READER
+        if action is Action.PREPARE:
+            identifier = target.live.system_identifier
+            if not identifier:
+                raise gateb_entry.refusal("stopped_source_unproved")
+
+            def observe_stopped_source(current, acquisition):
+                measured = observe(current, acquisition)
+                if measured.directories[0].system_identifier != current.live.system_identifier:
+                    raise gateb_protocol.Refused("stopped_source_unproved")
+                return measured
+
+            plan = adapter.plan(action, target, entry.lock, observe_stopped_source)
+            adapter.execute(plan, observe_stopped_source, entry.lock, point=hit)
+            return
         plan = adapter.plan(action, target, entry.lock, observe)
         adapter.execute(plan, observe, entry.lock, point=hit)
     except gateb_protocol.Refused as error:

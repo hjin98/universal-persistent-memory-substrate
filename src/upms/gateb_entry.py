@@ -268,13 +268,16 @@ class _Entry:
         return observe_inventory(acquisition, measured, self.cfg.socket, *self.endpoint_locks,
                                  self.owner.manifest.enrollment[1])
 
-    def _observed(self, target, acquisition):
+    def _require_configured_live(self):
         if self.cfg is None or self.endpoint_locks is None:
             raise model.Refused("recovery_copy_namespace_exclusion_unproved")
         # This consumer owns the configured live endpoint. Merely overlapping
         # an allocation is enough for a launch refusal but grants no admission.
         if not os.path.samestat(os.stat(self.cfg.pg_data), os.fstat(self.session.pins["live"][1])):
             raise model.Refused("target_allocation_unproved")
+
+    def _observed(self, target, acquisition):
+        self._require_configured_live()
         measured = NoncePublisher(self.adapter, acquisition, Path(self.cfg.socket), *self.endpoint_locks,
                                   self._measure).observed_inputs(target, acquisition)
         return self._inventory(target, acquisition, measured).project(measured)
