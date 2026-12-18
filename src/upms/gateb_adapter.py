@@ -299,6 +299,8 @@ class SupervisorAdapter:
             require(any(value is host.Status.VIOLATION for value in observed.policy_statuses),
                     "supervisor_policy_sample_unverified")
         if witness_only and sample_policy:
+            require(all(identity != observed.policy_incident for _, identity, _ in owner.manifest.policy_receipts),
+                    "supervisor_policy_sample_unverified")
             state = model.sample_supervisor_policy_violation(state, observed.policy_incident, evidence)
             evidence = replace(evidence, state=state)
         acquisition.check()

@@ -36,6 +36,8 @@ class OwnerRecords:
     manifest: host.Manifest
 
     def serials(self, acquisition):
+        # The shared lifecycle acquisition excludes owner publication even
+        # after the configuration and manifest publication bracket closes.
         try:
             return parse_serials(locks.read_owner_file(acquisition, acquisition.root / "etc/upms-luks.d/serials.tsv"))
         except FileNotFoundError as error:

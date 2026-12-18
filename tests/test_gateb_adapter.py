@@ -420,6 +420,111 @@ class AdapterFixture(unittest.TestCase):
         self.path.write_bytes(Chains(actual.ledger, p.Ledger()).encode())
         self.assertEqual(self.next().reason, "projected_policy_witness_missing")
 
+    def witness_fixture(self):
+        self.connect()
+        self.policy = (host.Status.VIOLATION, *CLEAN[1:])
+        self.incident = "supervisor-sample"
+
+    def assert_witness_refused(self, reason, plan=None):
+        before = self.store_snapshot()
+        held = self.next()
+        self.assertEqual((held.outcome, held.reason, held.plan), (p.Outcome.HOLD, reason, None))
+        if plan is not None:
+            with self.assertRaisesRegex(ValueError, reason):
+                self.execute(plan)
+        self.assertEqual(self.store_snapshot(), before)
+
+    def test_W24a_witness_uses_manifest_current_and_only_intended_openings(self):
+        self.witness_fixture()
+        self.rows = "".join(line for line in self.rows.splitlines(keepends=True)
+                            if not line.startswith(("cur\tverify\t", "cur\tdecompress\t")))
+        self.rows += (f"opening\tverify\t1\t{fs_uuid(1)}\t{BOOT}\tyes\tno\n"
+                      f"opening\tdecompress\t1\t{fs_uuid(2)}\t{BOOT}\tno\tno\n")
+        self.seed_manifest()
+        self.slots[:] = [replace(slot, mapping=7, directory=None) for slot in self.slots]
+        before = self.store_snapshot()
+        plan = self.next().plan
+        self.assertEqual(plan.step.before.policy_sample[1], (("scratch:verify", 1), ("scratch:diag", 1)))
+        self.assertEqual(self.store_snapshot(), before)
+
+    def test_W24a_witness_refuses_open_owner_incident_and_clean_sample(self):
+        self.witness_fixture()
+        plan = self.next().plan
+        refs = "\t".join(f"{role}\t1" for role in locks.ROLES[1:])
+        self.seed_manifest(tail=f"incident\towner-sample\t{refs}\npolicy_guard\tyes\towner-sample\n")
+        self.assert_witness_refused("supervisor_policy_sample_unverified", plan)
+        self.seed_manifest()
+        self.policy = CLEAN
+        self.assert_witness_refused("supervisor_policy_sample_unverified", plan)
+
+    def test_W24a_witness_refuses_unproved_external_anchor(self):
+        self.witness_fixture()
+        plan = self.next().plan
+        with patch.object(s, "_different_filesystems", return_value=False):
+            self.assert_witness_refused("external_ledger_filesystem_unproved", plan)
+        original = self.dirs[:]
+        for changes in ({"inode": 0}, {"filesystem": fs_uuid(8)}):
+            with self.subTest(changes=changes):
+                self.dirs[:] = [replace(directory, **changes) for directory in original]
+                self.assert_witness_refused("external_ledger_filesystem_unproved", plan)
+
+    def test_W24a_witness_refuses_lost_non_anchor_pin(self):
+        self.witness_fixture()
+        plan = self.next().plan
+        stage = self.pins["stage"][0]
+        stage.rename(stage.with_name("displaced"))
+        stage.mkdir()
+        before = self.store_snapshot_without_documents()
+        result = self.next()
+        self.assertEqual((result.outcome, result.reason),
+                         (p.Outcome.HOLD, "directory path no longer resolves to its pin"))
+        with self.assertRaisesRegex(locks.LockUnavailable, "descriptor session ended"):
+            self.execute(plan)
+        self.assertEqual(self.store_snapshot_without_documents(), before)
+
+    def store_snapshot_without_documents(self):
+        """Measure the original projection paths directly after their session fails."""
+        lease = self.path.with_name(self.path.name + ".lease")
+        info = lease.stat() if lease.exists() else None
+        paths = (self.path, self.pins["custody"][0] / "authority", self.pins["custody"][0] / "journal",
+                 self.pins["stage"][0].with_name("displaced") / "marker")
+        return (*(path.read_bytes() if path.exists() else None for path in paths),
+                (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, lease.read_bytes()) if info else None)
+
+    def test_W24a_witness_refuses_misbound_receipt(self):
+        self.witness_fixture()
+        recorded = self.execute(self.next().plan)
+        row, = recorded.policy_log.records
+        self.incident = "next-incident"
+        for identity, origin in (("wrong", "supervisor"), (row.data[0], "owner_tool")):
+            with self.subTest(identity=identity, origin=origin):
+                self.seed_manifest(tail=f"policy_receipt\t{row.digest}\t{identity}\t{origin}\npolicy_guard\tno\t-\n")
+                self.assert_witness_refused("policy_receipt_binding_mismatch")
+
+    def test_W24a_witness_refuses_receipted_identity_after_lone_rollback(self):
+        self.witness_fixture()
+        original = self.next().plan
+        recorded = self.execute(original)
+        row, = recorded.policy_log.records
+        self.seed_manifest(tail=f"policy_receipt\t{row.digest}\t{self.incident}\tsupervisor\npolicy_guard\tno\t-\n")
+        self.path.write_bytes(EMPTY.encode())
+        incident = self.incident
+        self.incident = ""
+        self.assert_witness_refused("projected_policy_witness_missing")
+        self.incident = incident
+        self.assert_witness_refused("supervisor_policy_sample_unverified", original)
+        self.incident = ""
+        self.assert_witness_refused("projected_policy_witness_missing")
+
+    def test_W24a_witness_plan_tampering_refuses_before_lease(self):
+        self.witness_fixture()
+        plan = self.next().plan
+        before = self.store_snapshot()
+        forged = replace(plan, step=replace(plan.step, after=plan.step.before))
+        with self.assertRaisesRegex(p.Refused, "planned_effect_changed"):
+            self.execute(forged)
+        self.assertEqual(self.store_snapshot(), before)
+
     def test_I01_I02_exact_intent_write_order_and_rollback(self):
         self.connect()
         self.prepared_classifier()

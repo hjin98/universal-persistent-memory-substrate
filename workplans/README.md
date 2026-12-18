@@ -720,6 +720,9 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Gate_B_B0c_R13_Interfaces_r4_2026-12-18.md` | B-0c R13 revision 4 (GPT-6.2 Sol) | Supervisor-first policy witness from a restricted 11i observation with readiness unused; resolves B-1 SC-1. |
 | `UPMS_Gate_B_B1_Implementation_Report_r2_2026-12-18.md` | Implementation report r2 (GPT-6.2 Sol) | B-1 revision 2: R13 r4 witness branch; MJ-1 and MN-1–MN-9 repairs; 122 tests; 41/44 mutants killed. |
 | `UPMS_Gate_B_B1_R2_Claude_Delta_Review_2026-12-18.md` | Delta review (Claude agent, cross-family) | No SERIOUS CHALLENGE. R13 r4 **PASS with text repairs** (T-1–T-4); B-1 r2 **PASS with repairs**: witness-branch negative tests (MJ-A), incident-reuse guard (MN-A). |
+| `UPMS_Gate_B_B0c_R13_Interfaces_r5_2026-12-18.md` | B-0c R13 revision 5 (GPT-6.2 Sol) | Text repairs T-1–T-4: receipt-bound incident reuse, all pins revalidate, witness state local, B-1 temporaries excluded from discovery. Current R13. |
+| `UPMS_Gate_B_B1_Implementation_Report_r3_2026-12-18.md` | Implementation report r3 (GPT-6.2 Sol) | B-1 revision 3: witness-precondition negative tests (MJ-A), incident-reuse guard (MN-A). |
+| `UPMS_Gate_B_B1_R3_Claude_Check_and_Exit_2026-12-18.md` | Check record (Claude, cross-family) | **PASS; B-1 exit met** in fixtures; R13 r5 accepted as B-0c interface text. |
 | `UPMS_Gate_B_B0_D1_Operation_Contracts_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | Per-operation contracts: ordering class, authority, producers, refusals, observations. Reviewed (Claude agent): fit with repairs. |
 | `UPMS_Gate_B_B0_D2_Owner_Producers_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | Owner tool chain and owner-record producers; gaps J1–J4. Reviewed (Claude agent): fit with repairs. |
 | `UPMS_Gate_B_B0_D3_Entry_Matrix_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | 35 entries and branches: class, first refusal, actors. Reviewed (Claude agent): fit with repairs. |
