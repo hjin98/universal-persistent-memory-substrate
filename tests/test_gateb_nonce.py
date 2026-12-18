@@ -1,6 +1,6 @@
 """Fixture filesystem effects with supplied 11i attempt histories."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 import errno
 import os
@@ -13,13 +13,13 @@ from tests import test_gateb_adapter as b1
 from tests import test_gateb_protocol as cases
 from upms import gateb_adapter as adapter
 from upms import gateb_lock as locks, gateb_nonce as n, gateb_protocol as p
-from upms import upgrade, upgrade_custody
+from upms import gateb_recovery as recovery, upgrade, upgrade_custody
 from upms.errors import UpmsError
 from upms.gateb_ledger import Chains, LedgerStore
 from upms.gateb_owner_records import read_owner_records
 
 
-NAMES = {role: (".fixture-nonce", ".fixture-nonce.tmp") for role in p.ROLES}
+NAMES = {role: (".upms-nonce", ".upms-nonce.tmp") for role in p.ROLES}
 
 
 class NonceFixture(unittest.TestCase):
@@ -116,6 +116,98 @@ class NonceFixture(unittest.TestCase):
         self.effect(p.Operation.RESUME_NONCE_REGISTRATION)
         self.finish_live(temporary=False)
         self.assertIs(self.decision().plan.step.operation, p.Operation.BEGIN_NONCE_REGISTRATION)
+
+    def test_W04e_same_bytes_new_temporary_inode_requires_resync(self):
+        value = self.begin()
+        self.effect(p.Operation.WRITE_NONCE_TEMPORARY)
+        self.effect(p.Operation.SYNC_NONCE_TEMPORARY)
+        path = self.path(temporary=True)
+        old = path.with_name(path.name + ".old")
+        path.rename(old)
+        self.file_prefix(value)
+        self.assertNotEqual(old.stat().st_ino, path.stat().st_ino)
+        self.effect(p.Operation.SYNC_NONCE_TEMPORARY)
+        self.effect(p.Operation.RENAME_NONCE)
+        self.finish_live(temporary=False)
+        self.assertEqual(self.path().read_bytes(), value)
+
+    def test_W44a_actual_registration_and_projection_files_leave_inventory_absent(self):
+        self.begin()
+        self.finish_live()
+        self.effect(p.Operation.BEGIN_NONCE_REGISTRATION)
+        self.effect(p.Operation.WRITE_NONCE_TEMPORARY)
+        observed = self.publisher.observed_inputs(self.fx.target, self.fx.acquisition)
+        self.assertIn(self.path(), tuple(self.fx.pins["live"][0].iterdir()))
+        self.assertTrue(self.path(role="stage", temporary=True).is_file())
+        inventory = recovery.observe_inventory(self.fx.acquisition, observed, self.endpoint,
+                                                self.cutover, self.lease, None)
+        self.assertEqual(inventory.present, ())
+        self.assertFalse(inventory.custody_view().unknown)
+
+    def test_nonce_rejects_reserved_recovery_and_projection_names(self):
+        for name in ("upms-b8-" + "a" * 64 + "-1.upmsimg", "upms-b8-incomplete",
+                     "upgrade-incomplete", ".upms-b1-authority-" + "0" * 24 + ".tmp",
+                     ".upms-b1-unknown"):
+            for names in ((name, NAMES["custody"][1]), (NAMES["custody"][0], name)):
+                with self.subTest(names=names), self.assertRaisesRegex(p.Refused, "nonce_names_unverified"):
+                    self.new_publisher({**NAMES, "custody": names})
+
+    def test_nonce_rechecks_descriptor_session_between_validation_and_effect(self):
+        self.begin()
+        plan = self.decision().plan
+        # Emulate session replacement at the publisher's last check after the adapter returned.
+        revalidate = self.fx.session.revalidate
+        current = revalidate(self.fx.acquisition)
+        changed = False
+
+        def validate(*args):
+            nonlocal changed
+            if checked.call_count == 3:
+                changed = True
+
+        def revalidate_session(acquisition):
+            value = revalidate(acquisition)
+            return current + 1 if changed else value
+
+        with (patch.object(self.fx.adapter, "validate", side_effect=validate) as checked,
+              patch.object(self.fx.session, "revalidate", side_effect=revalidate_session)):
+            with self.assertRaisesRegex(p.Refused, "nonce_pin_unproved"):
+                self.publisher.execute(plan)
+        self.assertFalse(self.path(temporary=True).exists())
+        self.finish_live()
+
+    def test_nonce_writer_lost_before_effect_holds_and_can_retry(self):
+        self.begin()
+        serialize = LedgerStore.serialize
+
+        @contextmanager
+        def interrupted(store):
+            with serialize(store) as writer:
+                with patch.object(writer, "check", side_effect=locks.LockUnavailable("fixture writer lost")):
+                    yield writer
+
+        with patch.object(LedgerStore, "serialize", interrupted):
+            with self.assertRaisesRegex(locks.LockUnavailable, "fixture writer lost"):
+                self.effect(p.Operation.WRITE_NONCE_TEMPORARY)
+        self.assertFalse(self.path(temporary=True).exists())
+        self.finish_live()
+
+    def test_nonce_rejects_object_change_during_read(self):
+        value = self.begin()
+        self.effect(p.Operation.WRITE_NONCE_TEMPORARY)
+        path = self.path(temporary=True)
+        pread = os.pread
+
+        def replaced(fd, size, offset):
+            raw = pread(fd, size, offset)
+            if raw == value:
+                path.rename(path.with_name(path.name + ".old"))
+                self.file_prefix(value)
+            return raw
+
+        with patch.object(n.os, "pread", side_effect=replaced):
+            self.assertEqual(self.decision().reason, "registration_nonce_path_changed")
+        self.finish_live(create=False)
 
     def test_W17e_same_boot_fresh_lifecycle_needs_its_own_sync_receipts(self):
         self.begin()

@@ -836,7 +836,11 @@ def _restore_work(cfg, scratch):
     from .daemon import require_no_launch_record, runtime_lock
 
     if scratch:
-        with _test_work(cfg) as work:
+        with contextlib.ExitStack() as job:
+            with runtime_lock(cfg, suffix=".cutover"):
+                require_no_launch_record(cfg, allow_missing_directory=True)
+                work = job.enter_context(_test_work(cfg))
+            # The legacy test-job lock now protects the isolated work directory.
             yield work
         return
     # Upgrade and daemon startup acquire this lock before the runtime lease.

@@ -11,7 +11,7 @@ from . import gateb_protocol as model
 from .gateb_adapter import Target, _projection
 from .gateb_ledger import Chains, LedgerStore, READ_FILE, require
 from .gateb_owner_records import read_owner_records
-from .gateb_recovery import _basename, _checked_namespace
+from .gateb_recovery import NONCE_NAMES, _checked_namespace, _reserved_copy_name
 
 
 _PHYSICAL = frozenset((model.Operation.WRITE_NONCE_TEMPORARY, model.Operation.SYNC_NONCE_TEMPORARY,
@@ -92,21 +92,23 @@ class RegisteredAllocation:
 class NoncePublisher:
     """Join the B-1 validator to actual nonce I/O under held exclusion.
 
-    The scope owner supplies fixed final and temporary basenames for each
+    R13 fixes the final and temporary basenames for each
     measured role. The publisher cannot plan an effect or install that route.
     Each receipt belongs to this publisher, one acquisition and one intent.
     """
 
-    def __init__(self, adapter, acquisition, endpoint, cutover, lease, observe, paths):
+    def __init__(self, adapter, acquisition, endpoint, cutover, lease, observe, paths=None):
         self.adapter = adapter
         self.acquisition = acquisition
         self.endpoint = Path(endpoint)
         self.cutover = cutover
         self.lease = lease
         self.observe = observe
-        self.paths = dict(paths)
+        self.paths = dict.fromkeys(model.ROLES, NONCE_NAMES) if paths is None else dict(paths)
         require(set(self.paths) == set(model.ROLES)
-                and all(_basename(final) and _basename(temporary) and final != temporary
+                and all(type(final) is str and type(temporary) is str
+                    and not _reserved_copy_name(role, final) and not _reserved_copy_name(role, temporary)
+                    and (final, temporary) == NONCE_NAMES
                     for role, (final, temporary) in self.paths.items()), "registration_nonce_names_unverified")
         self._receipt = None
         self._pid = os.getpid()
@@ -185,9 +187,12 @@ class NoncePublisher:
             after = model._directory(step.after, step.role)
             row = next(item for item in reversed(step.before.ledger.records)
                        if item.kind == "nonce_registration_intent" and item.data[0] == step.role)
+            nonce = (after.temporary if step.operation in
+                     (model.Operation.WRITE_NONCE_TEMPORARY, model.Operation.SYNC_NONCE_TEMPORARY) else after.final)
+            require(nonce == row.data[1], "registration_nonce_plan_differs")
             final, temporary = self.paths[step.role]
             self._receipt = None
-            affected = self._perform(fd, step.operation, final, temporary, row.data[1], point)
+            affected = self._perform(fd, step.operation, final, temporary, nonce, point)
             actual = self.observed_inputs(plan.target, self.acquisition)
             obtained = (next(item for item in actual.directories if item.role == step.role)
                         if step.role in model.PERSISTENT_ROLES else

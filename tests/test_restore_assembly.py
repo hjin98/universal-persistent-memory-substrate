@@ -24,7 +24,7 @@ import psycopg
 import upms
 
 from upms import archive, backup, bootstrap, config, credentials, daemon, delivery, disable_marker
-from upms import authz, deletion, physical_restore, recovery_log, refsize, restore, restore_command
+from upms import authz, deletion, physical_restore, recovery_log, refsize, restore, restore_command, upgrade_custody
 from upms.cli import init
 from upms.client import Client
 from upms.errors import UpmsError, restore_diagnostic
@@ -161,17 +161,103 @@ class RestoreLogic(unittest.TestCase):
                     finally:
                         record.unlink()
 
-    def test_archive_test_restore_does_not_sweep_or_require_a_clear_live_journal(self):
+    def test_archive_test_restore_checks_maintenance_before_any_test_root_or_sweep(self):
         with tempfile.TemporaryDirectory() as root:
             cfg = make_config(root, "fixture")
             data = Path(cfg.data_dir)
             data.mkdir()
-            (data / daemon.LAUNCH_RECORD).write_text("pending")
+            test_root = restore_command._test_root(data)
+            journal = data / daemon.LAUNCH_RECORD
+            custody = Path(upgrade_custody.path(cfg))
+            records = journal, journal.with_name(journal.name + ".tmp"), custody, custody.with_name(custody.name + ".tmp")
+            for record in records:
+                with self.subTest(record=record.name):
+                    record.write_text("pending")
+                    with (self.assertRaises(UpmsError) as held,
+                          restore_command._restore_work(cfg, True)):
+                        self.fail("test restore started with pending maintenance")
+                    self.assertEqual(held.exception.fields["reason"], "maintenance")
+                    self.assertFalse(test_root.exists())
+                    self.assertEqual(record.read_text(), "pending")
+                    record.unlink()
+            test_root.mkdir(mode=0o700)
+            abandoned = test_root / "job-abandoned"
+            abandoned.mkdir()
+            journal.write_text("pending")
+            with self.assertRaises(UpmsError), restore_command._restore_work(cfg, True):
+                self.fail("test restore swept before admission")
+            self.assertTrue(abandoned.exists())
+            journal.unlink()
+            sweep_test_jobs = restore_command._sweep_test_jobs
+
+            def sweep_with_cutover(*args):
+                with self.assertRaises(UpmsError) as busy, daemon.runtime_lock(cfg, suffix=".cutover"):
+                    self.fail("test restore released cutover before its pre-run sweep")
+                self.assertEqual(busy.exception.fields["reason"], "instance_running")
+                return sweep_test_jobs(*args)
+
             with (patch.object(restore_command, "sweep_staging") as sweep,
+                  patch.object(restore_command, "_sweep_test_jobs", side_effect=sweep_with_cutover),
+                  patch.object(daemon, "pg_running", return_value=False),
                   restore_command._restore_work(cfg, True) as work):
                 self.assertTrue(Path(work).is_dir())
-                self.assertIsNotNone(daemon.read_launch_record(cfg))
+                self.assertFalse(abandoned.exists())
+                with daemon.runtime_lock(cfg, suffix=".cutover"):
+                    self.assertTrue(Path(work).is_dir())
+            self.assertFalse(Path(work).exists())
             sweep.assert_not_called()
+
+    def test_direct_restore_job_refuses_maintenance_before_scratch_setup(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        with tempfile.TemporaryDirectory() as root:
+            cfg = make_config(root, "fixture")
+            data = Path(cfg.data_dir)
+            data.mkdir()
+            record = data / daemon.LAUNCH_RECORD
+            record.write_text("pending")
+            stderr = StringIO()
+            with (patch.object(daemon.config, "load", return_value=cfg),
+                  patch.object(daemon, "disable_dumps"),
+                  patch.object(restore_command, "_run_archive", return_value={"ok": True}) as load,
+                  patch.object(restore_command, "_sweep_test_jobs") as sweep,
+                  redirect_stderr(stderr)):
+                self.assertEqual(daemon.main(["--config", "fixture", "--restore-job",
+                                             "--test", "--archive", "fixture", "--kit", "fixture"]), 1)
+                self.assertIn("maintenance", stderr.getvalue())
+                self.assertFalse(restore_command._test_root(data).exists())
+                sweep.assert_not_called()
+                load.assert_not_called()
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires a forked fixture restore")
+    def test_killed_test_restore_retains_job_until_next_admitted_sweep(self):
+        with tempfile.TemporaryDirectory() as root:
+            cfg = make_config(root, "fixture")
+            data = Path(cfg.data_dir)
+            data.mkdir()
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    with restore_command._restore_work(cfg, True):
+                        os.kill(os.getpid(), signal.SIGKILL)
+                finally:
+                    os._exit(2)
+            _, result = os.waitpid(pid, 0)
+            self.assertEqual(os.waitstatus_to_exitcode(result), -signal.SIGKILL)
+            test_root = restore_command._test_root(data)
+            job, = test_root.glob("job-*")
+            record = data / daemon.LAUNCH_RECORD
+            record.write_text("pending")
+            with self.assertRaises(UpmsError) as held, restore_command._restore_work(cfg, True):
+                self.fail("restart bypassed maintenance")
+            self.assertEqual(held.exception.fields["reason"], "maintenance")
+            self.assertTrue(job.is_dir())
+            record.unlink()
+            with restore_command._restore_work(cfg, True) as work:
+                self.assertFalse(job.exists())
+                self.assertTrue(Path(work).is_dir())
+            self.assertEqual(list(test_root.glob("job-*")), [])
 
     def test_ordinary_exchange_refuses_a_source_version_stage(self):
         with tempfile.TemporaryDirectory() as root:

@@ -14,15 +14,33 @@ from .gateb_ledger import check_supervisor_lifecycle, is_projection_temporary, r
 from .ids import is_id
 
 
-_NAME = re.compile(r"upms-b8-([0-9a-f]{64})-([1-9][0-9]*)(\.upmsimg\.partial|\.upmsimg|\.working|\.staging)")
 _FORMS = {
-    ".upmsimg": ("custody", "sealed"),
-    ".upmsimg.partial": ("custody", "partial"),
-    ".working": ("custody", "working"),
-    ".staging": ("scratch:decompress", "staging"),
+    ".upmsimg": ("custody", "sealed", False),
+    ".upmsimg.partial": ("custody", "partial", False),
+    ".working": ("custody", "working", False),
+    ".staging": ("scratch:decompress", "staging", True),
+    ".verify": ("scratch:verify", "destination", True),
+    ".stage": ("stage", "destination", True),
+    ".diag": ("scratch:diag", "destination", False),
 }
-_OTHER_OWNERS = frozenset(("stage", "scratch:verify", "scratch:diag"))
-_ROOTS = _OTHER_OWNERS | {"custody", "scratch:decompress"}
+_SUFFIXES = "|".join(map(re.escape, _FORMS))
+_NAME = re.compile(r"upms-b8-([0-9a-f]{64})-([1-9][0-9]*)(" + _SUFFIXES + ")")
+_ROOTS = frozenset(role for role, _, _ in _FORMS.values())
+NONCE_NAMES = (".upms-nonce", ".upms-nonce.tmp")
+_STAGE_DIRECTORIES = (
+    "base", "global", "pg_commit_ts", "pg_dynshmem", "pg_logical", "pg_multixact", "pg_notify",
+    "pg_replslot", "pg_serial", "pg_snapshots", "pg_stat", "pg_stat_tmp", "pg_subtrans", "pg_tblspc",
+    "pg_twophase", "pg_wal", "pg_xact",
+)
+_NON_COPY = {
+    "custody": dict.fromkeys(("authority", "journal"), False),
+    "stage": {
+        **dict.fromkeys(_STAGE_DIRECTORIES, True),
+        **dict.fromkeys(("marker", "PG_VERSION", "pg_hba.conf", "pg_ident.conf", "postgresql.auto.conf",
+                         "postgresql.conf", "postmaster.opts"), False),
+    },
+    **{role: {"lost+found": True} for role in model.PROFILE_SCRATCH},
+}
 _READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 
 
@@ -75,27 +93,20 @@ def _basename(name):
     return type(name) is str and name not in ("", ".", "..") and "/" not in name and "\0" not in name
 
 
-def prospective_copies(enrollment, attempt, destinations, *, generations):
-    """Derive the copy-owner obligations that precede the first writer.
+def _reserved_copy_name(role, name):
+    return (bool(_NAME.fullmatch(name)) or name.startswith(("upms-b8-", "upgrade-", ".upms-b1-"))
+            or is_projection_temporary(role, name))
 
-    The three additional copy owners supply their exact names. The caller
-    still needs the durable model INVENTORY record before admitting a writer.
-    """
+
+def prospective_copies(enrollment, attempt, *, generations):
+    """Derive all copy-owner paths from the owner line and INVENTORY scope."""
     require(type(attempt) is int and attempt > 0, "recovery_copy_attempt_unproved")
     require(tuple(generations) == model.PROFILE_SCRATCH
             and all(type(number) is int and number > 0 for number in generations.values()),
             "recovery_copy_generation_unproved")
     stem = f"upms-b8-{_tag(enrollment)}-{attempt}"
-    names = tuple(destinations)
-    require({role for role, _, _ in names} == _OTHER_OWNERS, "recovery_copy_owners_incomplete")
-    require(all(_basename(name) and not is_projection_temporary(role, name)
-                and not name.startswith(("upms-b8-", "upgrade-")) and type(directory) is bool
-                for role, name, directory in names),
-            "recovery_copy_destination_unproved")
-    require(len(names) == len({(role, name) for role, name, _ in names}), "recovery_copy_destination_ambiguous")
-    return tuple(Copy(role, stem + suffix, kind, attempt, kind == "staging", generations.get(role))
-                 for suffix, (role, kind) in _FORMS.items()) + tuple(
-        Copy(role, name, "destination", attempt, directory, generations.get(role)) for role, name, directory in names)
+    return tuple(Copy(role, stem + suffix, kind, attempt, directory, generations.get(role))
+                 for suffix, (role, kind, directory) in _FORMS.items())
 
 
 def _checked_namespace(acquisition, descriptor_session, endpoint, cutover, lease):
@@ -117,29 +128,36 @@ def _checked_namespace(acquisition, descriptor_session, endpoint, cutover, lease
     return pins
 
 
-def _classify(role, name, tag, obligations):
+def _classify(role, name, tag):
     matched = _NAME.fullmatch(name)
     if matched:
         found, ordinal, suffix = matched.groups()
-        expected_role, kind = _FORMS[suffix]
+        expected_role, kind, directory = _FORMS[suffix]
         require(role == expected_role, "recovery_copy_at_wrong_root")
         # int() can refuse an overlong decimal; preserve that as a producer hold.
         try:
             attempt = int(ordinal)
         except ValueError as error:
             raise model.Refused("recovery_copy_name_unclassifiable") from error
-        return Copy(role, name, kind, attempt if found == tag else 0, kind == "staging")
+        return Copy(role, name, kind, attempt if found == tag else 0, directory)
     if name.startswith("upgrade-"):
         base = name.removeprefix("upgrade-").removesuffix(".partial")
         if base.endswith(".upmsimg") and is_id(base.removesuffix(".upmsimg")):
             require(role == "custody", "recovery_copy_at_wrong_root")
             kind = "legacy-partial" if name.endswith(".partial") else "legacy-sealed"
             return Copy(role, name, kind, 0)
-    require((role, name) in obligations, "recovery_copy_name_unclassifiable")
-    return obligations[role, name]
+    raise model.Refused("recovery_copy_name_unclassifiable")
 
 
-def _lookup(fd, name, *, directory):
+def _check_obligation(copy, tag):
+    require(_basename(copy.name) and copy.name not in NONCE_NAMES and _NAME.fullmatch(copy.name),
+            "recovery_copy_destination_unproved")
+    measured = _classify(copy.role, copy.name, tag)
+    require(measured.attempt > 0 and replace(measured, generation=copy.generation) == copy,
+            "recovery_copy_destination_unproved")
+
+
+def _lookup(fd, name, *, directory, empty=False, owner=None):
     flags = _READ | (os.O_DIRECTORY if directory else 0)
     try:
         opened = os.open(name, flags, dir_fd=fd)
@@ -151,9 +169,11 @@ def _lookup(fd, name, *, directory):
         info = os.fstat(opened)
         expected_type = stat.S_ISDIR if directory else stat.S_ISREG
         require(expected_type(info.st_mode) and info.st_dev == os.fstat(fd).st_dev and info.st_nlink > 0
-                and info.st_uid == os.geteuid() and bool(info.st_mode & stat.S_IRUSR)
+                and info.st_uid in ((os.geteuid(),) if owner is None else owner) and bool(info.st_mode & stat.S_IRUSR)
                 and not info.st_mode & 0o022 and (not directory or bool(info.st_mode & stat.S_IXUSR)),
                 "recovery_copy_unreadable")
+        if empty:
+            require(not os.listdir(opened), "recovery_copy_name_unclassifiable")
         require(os.path.samestat(info, os.stat(name, dir_fd=fd, follow_symlinks=False)),
                 "recovery_copy_identity_changed")
         return info
@@ -170,6 +190,10 @@ def observe_inventory(acquisition, observed, endpoint, cutover, lease, enrollmen
     try:
         tag = _tag(enrollment) if enrollment is not None else None
         pins = _checked_namespace(acquisition, observed.descriptor_session, endpoint, cutover, lease)
+        for role in ("stage", "custody"):
+            directories = tuple(item for item in observed.directories if item.role == role)
+            require(len(directories) == 1 and directories[0].inode == os.fstat(pins[role][1]).st_ino,
+                    "recovery_copy_allocation_unavailable")
         require(tuple(slot.role for slot in observed.scratches) == model.PROFILE_SCRATCH,
                 "recovery_copy_allocation_unavailable")
         generations = {}
@@ -181,8 +205,8 @@ def observe_inventory(acquisition, observed, endpoint, cutover, lease, enrollmen
             generations[slot.role] = slot.mapping
         expected = {(copy.role, copy.name): copy for copy in obligations}
         require(len(expected) == len(obligations), "recovery_copy_destination_ambiguous")
-        require(all(role in _ROOTS and _basename(name) and not is_projection_temporary(role, name)
-                    for role, name in expected), "recovery_copy_destination_unproved")
+        for copy in obligations:
+            _check_obligation(copy, tag)
         require(all(generations.get(copy.role) == copy.generation for copy in obligations),
                 "recovery_copy_allocation_unavailable")
         copies = []
@@ -193,7 +217,14 @@ def observe_inventory(acquisition, observed, endpoint, cutover, lease, enrollmen
             for name in sorted(listed | {name for root, name in expected if root == role}):
                 if is_projection_temporary(role, name):
                     continue
-                copy = _classify(role, name, tag, expected)
+                non_copy = _NON_COPY[role]
+                if name in NONCE_NAMES or name in non_copy:
+                    owner = (0, os.geteuid()) if name == "lost+found" else None
+                    info = _lookup(fd, name, directory=non_copy.get(name, False),
+                                   empty=name in ("lost+found", "pg_tblspc"), owner=owner)
+                    require(info is not None, "recovery_copy_inventory_changed")
+                    continue
+                copy = _classify(role, name, tag)
                 info = _lookup(fd, name, directory=copy.directory)
                 require((info is not None) == (name in listed), "recovery_copy_inventory_changed")
                 if info is not None:
@@ -222,7 +253,7 @@ def verify_partial_alias(acquisition, descriptor_session, endpoint, cutover, lea
     require(settled_selection is False, "recovery_copy_removal_held_by_od5")
     require(durable_final_fd is not None, "recovery_copy_final_durability_unproved")
     require(_basename(final_name), "recovery_copy_name_unclassifiable")
-    copy = _classify("custody", final_name, _tag(enrollment), {})
+    copy = _classify("custody", final_name, _tag(enrollment))
     require(copy.kind == "sealed" and copy.attempt > 0, "recovery_copy_final_scope_unproved")
     try:
         pins = _checked_namespace(acquisition, descriptor_session, endpoint, cutover, lease)
