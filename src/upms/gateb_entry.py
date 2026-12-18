@@ -15,7 +15,7 @@ import stat
 from . import gateb_host as host, gateb_lock as locks, gateb_protocol as model
 from .errors import UpmsError
 from .gateb_adapter import HostObservation, SupervisorAdapter, Target, Transaction
-from .gateb_ledger import Document, LedgerStore, Projections
+from .gateb_ledger import Chains, Document, LedgerStore, Projections
 from .gateb_nonce import NoncePublisher
 from .gateb_owner_records import ScratchObservation, read_owner_records
 from .gateb_recovery import observe_disposition_inventory, observe_inventory
@@ -28,6 +28,9 @@ _PROJECTIONS = frozenset({
 
 _endpoint_scope = ContextVar("gate_b_endpoint_scope", default=None)
 _POLICY_PROBES = ("swap", "resume", "hibernation", "crash_kernel", "core_pattern", "dumpable", "core_limit")
+_NONCE_BYTES = 32
+# gateb_lock issues randbits(256) + 1. Size future rows at its maximum width.
+_MAX_DESCRIPTOR_SESSION = 2**256
 
 
 def _attestation(check, instance, enrollment, *, incident="", **payload):
@@ -38,6 +41,66 @@ def _attestation(check, instance, enrollment, *, incident="", **payload):
         content["incident"] = incident
     return model.Attestation(check, origin, sha256(model._record_bytes(content)).hexdigest(),
                              incident=incident)
+
+
+def _prepare_file_sizes(state, history, head, attempt, directories):
+    """Bound the next uninterrupted pre-launch route using the actual codecs."""
+    digest = model.ZERO  # Every record predecessor and digest has this width.
+    files = dict.fromkeys(("instance", *model.PROFILE_SCRATCH), ())
+    reserve = []
+    if head is None:
+        generations = model._current_set(state.scratches)
+        bindings = tuple(
+            next((old for old in reversed(history.registrations)
+                  if old.role == item.role and model._aid_location(item, old)),
+                 model.Binding(item.role, item.protection, item.filesystem, item.inode,
+                               item.object_id, "00" * _NONCE_BYTES, item.system_identifier,
+                               item.inode_generation, _MAX_DESCRIPTOR_SESSION, item.protection_identity))
+            for item in directories)
+        reserve.append((model.Phase.PREPARED, (generations, bindings)))
+    else:
+        generations, bindings = head.data
+    if head is None or history.fact("prepared_settled") is None:
+        reserve.append(("prepared_settled", (digest,)))
+        # B-1 writes one temporary per projection. The final replaces that
+        # temporary, while the other projection files can all coexist.
+        for raw, current in (
+            (model._record_bytes(digest), head is not None and state.container.journal == head.digest),
+            (model._record_bytes(dict(authority=digest, phase_intent=None, retained_intent=None)),
+             head is not None and state.container.authority == head.digest),
+            (model._record_bytes(attempt), head is not None and state.container.stage_marker == attempt),
+        ):
+            if not current:
+                files["instance"] += (len(raw),)
+    for binding in bindings:
+        if binding in history.registrations:
+            continue
+        role = binding.role
+        if head is None or history.scratch_fact("nonce_registration_intent", role) is None or role in model.PERSISTENT_ROLES:
+            reserve.append(("nonce_registration_intent", (role, binding.nonce, digest, _MAX_DESCRIPTOR_SESSION)))
+        reserve.append(("registered", (binding,)))
+        allocation = "instance" if role in model.PERSISTENT_ROLES else role
+        files[allocation] += (_NONCE_BYTES,)
+    reserve.append(("inventory", (digest, generations)))
+    # Each append rewrites both chains and the two expected tails as a single
+    # file. The largest replacement coexists with the currently visible file.
+    ledger_bytes = len(Chains(state.ledger, state.policy_log).encode())
+    ledger_bytes += sum(1 + len(model.encode_record(model._record(kind, attempt, data, digest)))
+                        for kind, data in reserve)
+    files["external_ledger"] = (ledger_bytes,)
+    return files
+
+
+def _require_prepare_capacity(fd, sizes):
+    block_size = os.fstatvfs(fd).f_frsize
+    if type(block_size) is not int or block_size <= 0:
+        raise host.HostUnknown("capacity: invalid allocation unit")
+    # Round each file independently. Keep a fragment for each new directory
+    # entry as well as the file's contents and its inode.
+    blocks = sum((size + block_size - 1) // block_size + 1 for size in sizes)
+    demand = host.CapacityDemand(blocks, len(sizes), block_size)
+    host.require_capacity(fd, demand)
+    return demand.blocks, demand.inodes, demand.block_size
 
 
 @contextmanager
@@ -319,13 +382,27 @@ class _Entry:
             raise model.Refused("scratch_mapping_absence_unproved")
         return result
 
-    def _prepare_capacity_supplied(self):
-        """Capacity seam. The installed producer holds pending Q-1 and A-1."""
-        return False
+    def _prepare_capacity(self, state, history, head, attempt, directories, session, acquisition):
+        files = _prepare_file_sizes(state, history, head, attempt, directories)
+        store = LedgerStore(acquisition.root / state.ledger_path.lstrip("/"), acquisition)
+        try:
+            with store._document() as ledger:
+                ledger.check()
+                pins = session.pins
+                descriptors = {"instance": pins["custody"][1],
+                               **{role: pins[role][1] for role in model.PROFILE_SCRATCH},
+                               "external_ledger": ledger.parent}
+                capacity = tuple((name, *_require_prepare_capacity(fd, files[name]))
+                                 for name, fd in descriptors.items())
+                ledger.check()
+                session.revalidate(acquisition)
+                return capacity
+        except (OSError, host.HostUnknown, host.CapacityBoundExceeded):
+            raise model.Refused("prepare_capacity_unproved") from None
 
-    def _prepare_attestation(self, measured, acquisition):
+    def _prepare_attestation(self, measured, acquisition, *, preparing=False):
         live = measured.directories[0]
-        if not live.system_identifier or not self._prepare_capacity_supplied():
+        if not live.system_identifier:
             return measured
         session = measured.descriptor_session
         attested_session = session.revalidate(acquisition)
@@ -337,18 +414,34 @@ class _Entry:
                 return evidence
             if lock is not acquisition or state.descriptor_session != attested_session:
                 raise model.Refused("stale_producer_evidence")
-            prepared = model._history(state.ledger).head
-            if prepared is not None and prepared.kind == model.Phase.PREPARED:
+            history = model._history(state.ledger)
+            prepared = history.head
+            if not preparing and prepared is not None and prepared.kind == model.Phase.PREPARED:
+                if history.canceled is not None or history.fact("inventory") is not None:
+                    return evidence
+                if history.fact("prepared_settled") is None:
+                    return evidence
+                binding = next((item for item in prepared.data[1] if item not in history.registrations
+                                and not model._finished(history, item.role)), None)
+                if binding is None:
+                    return evidence
+                intent = model._registration_intent(history, binding)
+                if intent is not None and intent.data[-1] == attested_session:
+                    return evidence
                 attempt = prepared.attempt
-            else:
+            elif preparing and (prepared is None or prepared.kind == model.Phase.RELEASED):
+                prepared = None
                 attempt = 1 + max((row.attempt for row in state.ledger.records
                                    if row.kind == model.Phase.PREPARED), default=0)
+            else:
+                return evidence
             directories = (*measured.directories, *(slot.directory for slot in measured.scratches))
+            capacity = self._prepare_capacity(state, history, prepared, attempt, directories, session, acquisition)
             allocations = tuple((item.role, item.filesystem, item.protection, item.protection_identity,
                                  item.inode, item.inode_generation, item.object_id) for item in directories)
             proof = _attestation(model.Check.PREPARE, state.instance, state.enrollment.identity,
                                  attempt=attempt, cut=state.ledger.tail, allocations=allocations,
-                                 system_identifier=live.system_identifier, stopped=True)
+                                 system_identifier=live.system_identifier, stopped=True, capacity=capacity)
             return replace(evidence, attestations=(*evidence.attestations, proof))
 
         return replace(measured, attest=with_prepare)

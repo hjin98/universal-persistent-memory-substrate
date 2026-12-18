@@ -482,11 +482,11 @@ def _upgrade_observer(entry):
     entry._bind()
     target = Target(entry.owner.instance, entry._directory("live"))
 
-    def observe(current, acquisition):
+    def observe(current, acquisition, *, preparing=False):
         measured = entry._observed(current, acquisition)
         stopped = gateb_first_write.observe(current, acquisition, measured, entry.cfg.socket,
                                             entry.endpoint_locks, entry.adapter.projections)
-        return entry._prepare_attestation(stopped, acquisition)
+        return entry._prepare_attestation(stopped, acquisition, preparing=preparing)
 
     return replace(target, live=observe(target, entry.lock).directories[0]), observe
 
@@ -557,7 +557,7 @@ def _run_gate_b_upgrade(entry, hit, *, abandon=False):
             nonces = tuple((role, secrets.token_bytes(32).hex()) for role in gateb_protocol.ROLES)
 
             def observe_stopped_source(current, acquisition):
-                measured = observe(current, acquisition)
+                measured = observe(current, acquisition, preparing=True)
                 if measured.directories[0].system_identifier != current.live.system_identifier:
                     raise gateb_protocol.Refused("stopped_source_unproved")
                 attest = measured.attest

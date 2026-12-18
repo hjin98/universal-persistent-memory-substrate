@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
+import errno
 from hashlib import sha256
 from io import StringIO
 import json
@@ -117,6 +118,7 @@ binding = "conservative"
 
     def simulate_kernel(self):
         original_acquire = locks.acquire
+        self.inode_generations = {}
 
         def acquire(root, *args, **kwargs):
             if root == self.root:
@@ -153,6 +155,11 @@ binding = "conservative"
             return (Path(os.readlink(f"/proc/self/fd/{ledger}")) == self.ledger.parent
                     and role(allocation) == "instance")
 
+        def generation(fd):
+            info = os.fstat(fd)
+            return host.DirectoryObjectWitness("ext4-inode-generation",
+                                               self.inode_generations.get(info.st_ino, 123))
+
         for owner, name, implementation in (
             (locks, "acquire", acquire),
             (entry, "_paths", lambda: self.paths),
@@ -160,7 +167,7 @@ binding = "conservative"
             (host, "_source_stat", source_stat),
             (host, "_mount_id", lambda fd, _: 100 + NAMES.index(role(fd))),
             (host, "_ext4_uuid", fs_uuid),
-            (host, "directory_object_witness", lambda _: host.DirectoryObjectWitness("ext4-inode-generation", 123)),
+            (host, "directory_object_witness", generation),
             (host, "_dumpable", lambda: False),
             (host, "_core_limit_is_nonzero", lambda: False),
             (adapter, "_different_filesystems", different_filesystems),
@@ -179,6 +186,144 @@ binding = "conservative"
 
     def read(self):
         return Chains.decode(self.ledger.read_bytes())
+
+    def preparation_stores(self):
+        files = [self.ledger, self.custody / "authority", self.custody / "journal", self.stage / "marker"]
+        for role in (self.live, self.stage, self.custody, *(self.paths.mounts / name for name in NAMES[1:])):
+            files.extend(role / name for name in NONCE_NAMES)
+        return {path: path.read_bytes() if path.exists() else None for path in files}
+
+    def restore_preparation_stores(self, saved):
+        for path, raw in saved.items():
+            if raw is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(raw)
+                path.chmod(0o600)
+        for folder in (self.ledger.parent, self.custody, self.stage):
+            for temporary in folder.glob(".upms-b1-*.tmp"):
+                temporary.unlink()
+
+    def check_replacement_cuts(self, invoke, publisher, path, *, active_fence=True):
+        baseline = self.preparation_stores()
+        self.addCleanup(self.restore_preparation_stores, baseline)
+        owner = self.owner.snapshot_files()
+        fsync = os.fsync
+        for cut in owner_fixture.PUBLISH_CUTS:
+            for fault in (False, True) if cut in ("before-file-sync", "after-rename") else (False,):
+                with self.subTest(publisher=publisher, cut=cut, fault=fault):
+                    label = f"{publisher}-{cut}"
+                    try:
+                        if fault:
+                            armed = False
+
+                            def arm(point):
+                                nonlocal armed
+                                armed = point == label
+
+                            def fail_sync(fd):
+                                if armed:
+                                    raise OSError(errno.EIO, "fixture publication sync fault")
+                                return fsync(fd)
+
+                            with patch.object(os, "fsync", fail_sync):
+                                self.hold("target_allocation_unproved", lambda: invoke(arm))
+                            self.assertTrue(armed)
+                        else:
+                            kill_at(self, invoke, label)
+                        after = self.preparation_stores()
+                        visible = cut in owner_fixture.RENAMED
+                        self.assertEqual(after[path] != baseline[path], visible)
+                        self.assertEqual({k: v for k, v in after.items() if k != path},
+                                         {k: v for k, v in baseline.items() if k != path})
+                        self.assertEqual(self.owner.snapshot_files(), owner)
+                        if active_fence or visible:
+                            self.require_ordinary_hold()
+                        else:
+                            with self.ordinary() as enrolled:
+                                self.assertTrue(enrolled)
+                    finally:
+                        self.restore_preparation_stores(baseline)
+
+    def test_W04a_d_prelaunch_replacement_kills_and_sync_faults(self):
+        self.enroll()
+        no_launch(self)
+        prepare = lambda hit: upgrade.upgrade(self.cfg, hook=hit)
+        project = lambda hit: upgrade.reconcile_gate_b(self.cfg, hook=hit)
+        for invoke, publisher, path in (
+            (prepare, "ledger", self.ledger),
+            (project, "journal", self.custody / "journal"),
+            (project, "authority", self.custody / "authority"),
+            (project, "marker", self.stage / "marker"),
+            (project, "ledger", self.ledger),
+        ):
+            self.check_replacement_cuts(invoke, publisher, path, active_fence=invoke is project)
+            invoke(lambda _: None)
+        self.assertEqual(self.read().ledger.records[-1].kind, "prepared_settled")
+
+    def test_W04e_enrolled_nonce_file_rename_and_parent_cuts(self):
+        self.enroll()
+        no_launch(self)
+        self.command()
+        for _ in range(4):
+            self.command("--reconcile-gate-b")
+        before = self.preparation_stores()
+        final, temporary = (self.live / name for name in NONCE_NAMES)
+        op = model.Operation
+        sync = os.fsync
+
+        def publish(point, fault=None):
+            with self.supervised() as (supervisor, target, _):
+                nonce = self.nonce_publisher(supervisor)
+                for operation in (op.BEGIN_NONCE_REGISTRATION, op.WRITE_NONCE_TEMPORARY,
+                                  op.SYNC_NONCE_TEMPORARY, op.RENAME_NONCE,
+                                  op.SYNC_VISIBLE_NONCE, op.SYNC_NONCE_DIRECTORY):
+                    measured = nonce.observed_inputs(target, supervisor.lock)
+                    target = replace(target, live=measured.directories[0])
+                    plan = supervisor.adapter.reconcile_one(target, supervisor.lock, nonce.observed_inputs).plan
+                    self.assertIs(plan.step.operation, operation)
+                    if operation not in _PHYSICAL:
+                        supervisor.adapter.execute(plan, nonce.observed_inputs, supervisor.lock)
+                        continue
+                    if fault is None or fault[0] is not operation:
+                        nonce.execute(plan, point=point)
+                        continue
+
+                    def fail(fd):
+                        if os.path.samestat(os.fstat(fd), fault[1].stat()):
+                            raise OSError(errno.EIO, "fixture nonce sync fault")
+                        return sync(fd)
+
+                    with patch.object(os, "fsync", fail), self.assertRaisesRegex(OSError, "fixture nonce sync fault"):
+                        nonce.execute(plan, point=point)
+                    return
+
+        for cut, visible, length in (
+            ("nonce-before-write", temporary, 0),
+            ("nonce-written", temporary, 32),
+            ("nonce-temporary-synced", temporary, 32),
+            ("nonce-renamed", final, 32),
+            ("nonce-final-synced", final, 32),
+            ("nonce-parent-synced", final, 32),
+        ):
+            with self.subTest(cut=cut):
+                try:
+                    kill_at(self, publish, cut)
+                    self.assertEqual(visible.stat().st_size, length)
+                    self.assertEqual(sum(path.exists() for path in (final, temporary)), 1)
+                    self.assertEqual(self.read().ledger.records[-1].kind, "nonce_registration_intent")
+                    self.require_ordinary_hold()
+                finally:
+                    self.restore_preparation_stores(before)
+        for operation, path in ((op.SYNC_NONCE_TEMPORARY, temporary), (op.SYNC_VISIBLE_NONCE, final),
+                                (op.SYNC_NONCE_DIRECTORY, self.live)):
+            with self.subTest(sync_fault=operation):
+                try:
+                    publish(lambda _: None, (operation, path))
+                    self.assertEqual(self.read().ledger.records[-1].kind, "nonce_registration_intent")
+                    self.require_ordinary_hold()
+                finally:
+                    self.restore_preparation_stores(before)
 
     def ordinary(self):
         return entry.admit_direct(self.cfg, adapter.Transaction.IN_PROCESS)
@@ -227,10 +372,6 @@ binding = "conservative"
             self.assertTrue(enrolled_host)
         return enrolled
 
-    def supplied_capacity(self):
-        """The fixture supplies capacity only. A-1 owns the real input."""
-        return patch.object(entry._Entry, "_prepare_capacity_supplied", return_value=True)
-
     @property
     def identifier(self):
         with ExitStack() as held:
@@ -256,6 +397,43 @@ binding = "conservative"
 
         return NoncePublisher(supervisor.adapter, supervisor.lock, self.cfg.socket,
                               *supervisor.endpoint_locks, measure)
+
+    def check_recreated_live(self, binding):
+        prefix = self.preparation_stores()
+        original = self.live.with_name("w18-original-live")
+        self.live.rename(original)
+        try:
+            self.live.mkdir(mode=0o700)
+            (self.live / "global").mkdir(mode=0o700)
+            (self.live / "pg").symlink_to(".", target_is_directory=True)
+            for name in ("PG_VERSION", "global/pg_control", *NONCE_NAMES):
+                source = original / name
+                if source.exists():
+                    destination = self.live / name
+                    destination.write_bytes(source.read_bytes())
+                    destination.chmod(0o600)
+            inode = self.live.stat().st_ino
+            self.assertNotEqual(inode, binding.inode)
+            for generation in (binding.inode_generation, binding.inode_generation + 1):
+                with self.subTest(recreated_inode=inode, generation=generation):
+                    self.inode_generations[inode] = generation
+                    with self.supervised() as (supervisor, target, observe):
+                        self.assertEqual(target.live.inode, inode)
+                        self.assertEqual(target.live.inode_generation, generation)
+                        self.assertEqual(target.live.system_identifier, binding.system_identifier)
+                        self.assertEqual(target.live.filesystem, binding.filesystem)
+                        self.assertEqual(target.live.final, (prefix[self.live / NONCE_NAMES[0]] or b"").hex())
+                        result = supervisor.adapter.reconcile_one(target, supervisor.lock, observe)
+                        self.assertEqual(result.reason, "directory_continuity_unproved")
+                        self.assertIsNone(result.plan)
+                        self.assertEqual(self.preparation_stores(), prefix)
+            self.inode_generations.pop(inode)
+        finally:
+            for name in ("PG_VERSION", "global/pg_control", "pg", *NONCE_NAMES):
+                (self.live / name).unlink(missing_ok=True)
+            (self.live / "global").rmdir()
+            self.live.rmdir()
+            original.rename(self.live)
 
     def test_W10_P04_W04f_real_FIRST_and_missing_or_changed_enrollment(self):
         self.command("--enroll", status=3, reason="no_owner_authorization")
@@ -389,6 +567,95 @@ binding = "conservative"
         with self.ordinary() as enrolled_host:
             self.assertTrue(enrolled_host)
         self.assertEqual(owner.ready.read_bytes(), marker)
+
+    def test_W04f_pending_and_active_owner_manifest_and_unlink_cuts(self):
+        owner = self.owner
+        ready = owner.ready.read_bytes()
+        for action, args, operation, from_status, to_status in (
+            ("authorize", (ENROLLMENT,), "authorize_first_enrollment", None, "pending"),
+            ("activate", (), "activate_enrollment", "pending", "active"),
+        ):
+            original = owner.snapshot_files()
+            ledger = self.ledger.read_bytes()
+            labels = tuple(f"{operation}-manifest-{cut}" for cut in owner_fixture.PUBLISH_CUTS)
+            labels += ("publication-before-unlink", "publication-after-unlink", "publication-after-parent-sync")
+            for label in labels:
+                faults = (False, True) if label.endswith(("before-file-sync", "after-rename", "after-unlink")) else (False,)
+                for fault in faults:
+                    with self.subTest(action=action, cut=label, sync_fault=fault):
+                        owner.restore_files(original)
+                        owner.invoke(action, *args, status=1 if fault else owner_fixture.KILLED,
+                                     **({"sync_fault": label, "reason": "fixture sync fault"} if fault else {"cut": label}))
+                        self.assertEqual(owner.ready.read_bytes(), ready)
+                        self.assertEqual(self.ledger.read_bytes(), ledger)
+                        if owner.journal.exists():
+                            self.hold("target_allocation_unproved", self._enter_ordinary)
+                        owner.invoke("status")
+                        line = owner.read().enrollment
+                        committed = label.startswith("publication-") or label.endswith(owner_fixture.RENAMED)
+                        self.assertEqual(None if line is None else line[-1], to_status if committed else from_status)
+                        self.assertFalse(owner.journal.exists())
+            owner.restore_files(original)
+            owner.invoke(action, *args)
+            if action == "authorize":
+                self.assertEqual(self.command("--enroll"), {"state": "enrollment_recorded"})
+        with self.ordinary() as enrolled:
+            self.assertTrue(enrolled)
+
+    def test_W04h_enrolled_policy_withdrawal_and_publication_cuts(self):
+        self.enroll()
+        owner = self.owner
+        owner.pattern.write_text("|fixture-pipe\n")
+        prefix = owner.snapshot_files()
+        ledger = self.ledger.read_bytes()
+        withdraw = ("before-unlink", "after-unlink", "after-parent-sync")
+        for label in (*(f"policy-withdraw-{cut}" for cut in withdraw),
+                      *(f"policy-incident-manifest-{cut}" for cut in owner_fixture.PUBLISH_CUTS)):
+            for fault in (False, True) if label.endswith(("after-unlink", "before-file-sync", "after-rename")) else (False,):
+                with self.subTest(order="owner-first", cut=label, sync_fault=fault):
+                    owner.restore_files(prefix)
+                    owner.invoke("policy-check", status=1 if fault else owner_fixture.KILLED,
+                                 **({"sync_fault": label, "reason": "fixture sync fault"} if fault else {"cut": label}))
+                    self.assertEqual(owner.ready.exists(), label.endswith("before-unlink"))
+                    self.assertEqual(self.ledger.read_bytes(), ledger)
+                    self.require_ordinary_hold()
+        owner.restore_files(prefix)
+        self.check_replacement_cuts(lambda hit: upgrade.reconcile_gate_b(self.cfg, hook=hit),
+                                    "ledger", self.ledger)
+        self.assertEqual(self.command("--reconcile-gate-b"), {"state": "projected"})
+        policy = self.ledger.read_bytes()
+        for label in (*(f"policy-project-withdraw-{cut}" for cut in withdraw),
+                      *(f"{publisher}-manifest-{cut}" for publisher in
+                        ("policy-project", "persist_generation_taint", "clear_policy_guard",
+                         "finish_policy_invalidation")
+                        for cut in owner_fixture.PUBLISH_CUTS)):
+            for fault in (False, True) if label.endswith(("after-unlink", "before-file-sync", "after-rename")) else (False,):
+                with self.subTest(order="supervisor-first", cut=label, sync_fault=fault):
+                    owner.restore_files(prefix)
+                    owner.invoke("project-policy", status=1 if fault else owner_fixture.KILLED,
+                                 **({"sync_fault": label, "reason": "fixture sync fault"} if fault else {"cut": label}))
+                    self.assertEqual(owner.ready.exists(), label.endswith("before-unlink"))
+                    self.assertEqual(self.ledger.read_bytes(), policy)
+                    self.require_ordinary_hold()
+        owner.restore_files(prefix)
+        self.ledger.write_bytes(ledger)
+        owner.invoke("policy-check", status=1, reason="core pattern")
+        self.assertFalse(owner.ready.exists())
+        owner_first = owner.snapshot_files()
+        self.assertEqual(self.command("--reconcile-gate-b"), {"state": "projected"})
+        policy = self.ledger.read_bytes()
+        for publisher in ("persist_generation_taint", "clear_policy_guard", "finish_policy_invalidation"):
+            for cut in owner_fixture.PUBLISH_CUTS:
+                for fault in (False, True) if cut in ("before-file-sync", "after-rename") else (False,):
+                    label = f"{publisher}-manifest-{cut}"
+                    with self.subTest(order="owner-first projection", cut=label, sync_fault=fault):
+                        owner.restore_files(owner_first)
+                        owner.invoke("project-policy", status=1 if fault else owner_fixture.KILLED,
+                                     **({"sync_fault": label, "reason": "fixture sync fault"}
+                                        if fault else {"cut": label}))
+                        self.assertFalse(owner.ready.exists())
+                        self.assertEqual(self.ledger.read_bytes(), policy)
+                        self.require_ordinary_hold()
 
     def check_policy_receipt(self, *, supervisor_first):
         owner = self.owner
@@ -535,13 +802,13 @@ binding = "conservative"
         self.enroll()
         no_launch(self)
         before = self.read(), self.owner.snapshot_files()
-        self.command(status=3, reason="stopped_source_unproved")
+        with patch.object(host, "require_capacity", side_effect=host.HostUnknown("fixture statvfs unavailable")):
+            self.command(status=3, reason="prepare_capacity_unproved")
         pg = Path(self.cfg.pg_data)
         pg.unlink()
         pg.symlink_to(self.stage, target_is_directory=True)
         try:
-            with self.supplied_capacity():
-                self.command(status=3, reason="target_allocation_unproved")
+            self.command(status=3, reason="target_allocation_unproved")
             self.hold("target_allocation_unproved", lambda: self._enter_ordinary())
         finally:
             pg.unlink()
@@ -554,8 +821,14 @@ binding = "conservative"
         self.enroll()
         enrolled = self.ledger.read_bytes()
         attempts = []
+        demands = {}
         planned = adapter.SupervisorAdapter.plan
         random_bytes = upgrade.secrets.token_bytes
+        require_capacity = host.require_capacity
+
+        def record_capacity(fd, demand):
+            demands[Path(os.readlink(f"/proc/self/fd/{fd}"))] = demand
+            return require_capacity(fd, demand)
 
         def capture_plan(*args, **kwargs):
             result = planned(*args, **kwargs)
@@ -563,10 +836,14 @@ binding = "conservative"
                 preparation = result.step.after.ledger.records[-1]
                 before = result.step.before
                 directories = (*before.container.directories, *(slot.directory for slot in before.scratches))
+                paths = (self.custody, *(self.paths.mounts / name for name in NAMES[1:]), self.ledger.parent)
+                capacity = tuple((name, demands[path].blocks, demands[path].inodes, demands[path].block_size)
+                                 for name, path in zip(("instance", *model.PROFILE_SCRATCH, "external_ledger"),
+                                                       paths, strict=True))
                 payload = dict(domain="upms.gate-b.attestation", version=1, check=model.Check.PREPARE.value,
                                origin="supervisor", instance=before.instance, enrollment=ENROLLMENT,
                                attempt=preparation.attempt, cut=before.ledger.tail, stopped=True,
-                               system_identifier=self.system_identifier,
+                               system_identifier=self.system_identifier, capacity=capacity,
                                allocations=tuple((item.role, item.filesystem, item.protection,
                                                   item.protection_identity, item.inode, item.inode_generation,
                                                   item.object_id) for item in directories))
@@ -575,11 +852,12 @@ binding = "conservative"
                 attempts.append(preparation)
             return result
 
-        with (self.supplied_capacity(),
-              patch.object(upgrade, "secrets", SimpleNamespace(token_bytes=unittest.mock.Mock(
+        with (patch.object(upgrade, "secrets", SimpleNamespace(token_bytes=unittest.mock.Mock(
                   wraps=random_bytes))) as source,
+              patch.object(host, "require_capacity", record_capacity),
               patch.object(adapter.SupervisorAdapter, "plan", capture_plan)):
             for _ in range(2):
+                demands.clear()
                 self.command()
                 self.assertEqual(attempts[-1], self.read().ledger.records[-1])
                 self.ledger.write_bytes(enrolled)
@@ -598,10 +876,9 @@ binding = "conservative"
 
         self.enroll()
         no_launch(self)
-        with self.supplied_capacity():
-            self.command()
-            for _ in range(4):
-                self.command("--reconcile-gate-b")
+        self.command()
+        for _ in range(4):
+            self.command("--reconcile-gate-b")
         self.command("--abandon-prepared", status=3, reason="current_proof_required")
         before = self.read(), self.owner.manifest.read_bytes()
         calls = set()
@@ -636,8 +913,10 @@ binding = "conservative"
                 run()
             return error.exception.fields["reason"]
 
+        stage_sweep = restore_command.sweep_staging
         with (patch.object(daemon, "disable_dumps"), patch.object(daemon, "_run_instance", side_effect=first_effect),
               patch.object(worker, "disable_dumps"), patch.object(worker, "Guard", side_effect=first_effect),
+              patch.object(restore_command, "sweep_staging", side_effect=first_effect),
               patch.object(daemon.psycopg, "connect", side_effect=first_effect)):
             for running, reason in ((False, "protected_transaction_held_by_b0d"),
                                     (True, "directory_continuity_unproved")):
@@ -655,7 +934,7 @@ binding = "conservative"
                 for lane in ("ordinary", "sweep"):
                     self.assertFalse(worker._serve_lane(cfg, lane))
                 for id_, run in (
-                    ("E03", lambda: restore_command.sweep_staging(cfg)),
+                    ("E03", lambda: stage_sweep(cfg)),
                     ("E04/E12", lambda: restore_command.sweep_test_jobs(cfg)),
                     ("E05", lambda: daemon.Daemon.restore_opened(service, {"state": "open"})),
                     ("E16", lambda: restore_command.cleanup_retired(cfg)),
@@ -694,6 +973,14 @@ binding = "conservative"
                         first_effect()
                 self.assertEqual(refused(restore), "protected_transaction_held_by_b0d")
 
+            # E15 enters under the ordinary transaction before intake
+            # dispatch. Exercise this separately from the launch refusals.
+            def ordinary_restore():
+                with restore_command._restore_work(cfg, False, transaction=adapter.Transaction.IN_PROCESS):
+                    first_effect()
+
+            self.assertEqual(refused(ordinary_restore), "directory_continuity_unproved")
+
             def overlapping_distinct():
                 alternate = replace(cfg, data_dir=str(self.root / "alternate"))
                 with restore_command._restore_work(alternate, False, distinct=True, extra=(self.live,)):
@@ -720,252 +1007,442 @@ binding = "conservative"
         self.assertFalse(calls)
         self.assertEqual((self.read(), self.owner.manifest.read_bytes()), before)
 
+    def test_W12_early_entries_hold_at_each_prepared_projection_cut(self):
+        from upms import restore_command
+
+        self.enroll()
+        no_launch(self)
+        self.command()
+
+        def first_effect(*args, **kwargs):
+            self.fail("crossed the prepared admission fence")
+
+        def restore(scratch, transaction):
+            with restore_command._restore_work(self.cfg, scratch, transaction=transaction):
+                first_effect()
+
+        def refused_calls(label):
+            saved = self.preparation_stores(), self.owner.snapshot_files()
+            with self.subTest(cut=label):
+                self.require_ordinary_hold()
+                for name, call in (
+                    ("E03", lambda: restore_command.sweep_staging(self.cfg)),
+                    ("E04/E12", lambda: restore_command.sweep_test_jobs(self.cfg)),
+                    ("E08/E09", lambda: restore(False, adapter.Transaction.LAUNCH)),
+                    ("E11", lambda: restore(True, adapter.Transaction.LAUNCH)),
+                    ("E15", lambda: restore(False, adapter.Transaction.IN_PROCESS)),
+                    ("E16", lambda: restore_command.cleanup_retired(self.cfg)),
+                ):
+                    with self.subTest(entry=name), self.assertRaises(UpmsError):
+                        call()
+                self.assertEqual((self.preparation_stores(), self.owner.snapshot_files()), saved)
+
+        with (patch.object(restore_command, "_test_work", side_effect=first_effect),
+              patch.object(restore_command.tempfile, "TemporaryDirectory", side_effect=first_effect)):
+            for label in ("raw PREPARED", "L+J", "L+J+A", "stage fenced"):
+                refused_calls(label)
+                self.command("--reconcile-gate-b")
+            settled = self.preparation_stores()
+            journal = self.custody / "journal"
+            try:
+                journal.unlink()
+                refused_calls("missing settled journal")
+                journal.write_bytes(model._record_bytes("f" * 64))
+                refused_calls("stale settled journal")
+            finally:
+                self.restore_preparation_stores(settled)
+            changed = self.stage.stat().st_ino
+            self.inode_generations[changed] = 124
+            try:
+                refused_calls("changed stage inode generation")
+            finally:
+                self.inode_generations.pop(changed)
+
     def test_E23_W04_W12_RB01_prepared_cli_and_projection_observations(self):
         self.enroll()
         identifier = self.identifier
         no_launch(self)
         initial = self.ledger.read_bytes()
-        with self.supplied_capacity():
-            self.command()
-            prepared = self.read().ledger.records[-1]
-            self.assertEqual(prepared.kind, "prepared")
-            self.assertEqual(prepared.data[1][0].system_identifier, identifier)
-            self.require_ordinary_hold()
-            journal, authority, marker = (self.custody / "journal", self.custody / "authority",
-                                          self.stage / "marker")
-            kill_at(self, lambda hit: upgrade.reconcile_gate_b(self.cfg, hook=hit), "journal-after-rename")
-            self.assertEqual(journal.read_bytes(), model._record_bytes(prepared.digest))
-            self.assertFalse(authority.exists())
-            self.assertFalse(marker.exists())
-            self.require_ordinary_hold()
-            for seen in ({journal, authority}, {journal, authority, marker}):
-                self.assertEqual(self.command("--reconcile-gate-b"), {"state": "projected"})
-                self.assertEqual({file for file in (journal, authority, marker) if file.exists()}, seen)
-                self.require_ordinary_hold()
+        self.command()
+        prepared = self.read().ledger.records[-1]
+        self.assertEqual(prepared.kind, "prepared")
+        self.assertEqual(prepared.data[1][0].system_identifier, identifier)
+        self.require_ordinary_hold()
+        journal, authority, marker = (self.custody / "journal", self.custody / "authority",
+                                      self.stage / "marker")
+        kill_at(self, lambda hit: upgrade.reconcile_gate_b(self.cfg, hook=hit), "journal-after-rename")
+        self.assertEqual(journal.read_bytes(), model._record_bytes(prepared.digest))
+        self.assertFalse(authority.exists())
+        self.assertFalse(marker.exists())
+        self.require_ordinary_hold()
+        for seen in ({journal, authority}, {journal, authority, marker}):
             self.assertEqual(self.command("--reconcile-gate-b"), {"state": "projected"})
+            self.assertEqual({file for file in (journal, authority, marker) if file.exists()}, seen)
             self.require_ordinary_hold()
-            current = self.ledger.read_bytes()
-            self.assertEqual(self.read().ledger.records[-1].kind, "prepared_settled")
+        self.assertEqual(self.command("--reconcile-gate-b"), {"state": "projected"})
+        self.require_ordinary_hold()
+        current = self.ledger.read_bytes()
+        self.assertEqual(self.read().ledger.records[-1].kind, "prepared_settled")
+        with self.supervised() as (supervisor, target, observe):
+            self.assertEqual(observe(target, supervisor.lock).migration_writes, ())
+            self.assertEqual(supervisor.adapter.reconcile_one(target, supervisor.lock, observe).plan.step.operation,
+                             model.Operation.BEGIN_NONCE_REGISTRATION)
+        self.ledger.write_bytes(initial)
+        try:
+            self.require_ordinary_hold()
             with self.supervised() as (supervisor, target, observe):
-                self.assertEqual(observe(target, supervisor.lock).migration_writes, ())
-                self.assertEqual(supervisor.adapter.reconcile_one(target, supervisor.lock, observe).plan.step.operation,
-                                 model.Operation.BEGIN_NONCE_REGISTRATION)
-            self.ledger.write_bytes(initial)
-            try:
-                self.require_ordinary_hold()
-                with self.supervised() as (supervisor, target, observe):
-                    self.assertIsNone(observe(target, supervisor.lock).migration_writes)
-                    decision = supervisor.adapter.reconcile_one(target, supervisor.lock, observe)
-                    self.assertEqual(decision.reason, "custody_residue_without_attempt")
-            finally:
-                self.ledger.write_bytes(current)
-            stem = prospective_copies(ENROLLMENT, 1, generations=dict(prepared.data[0]))
-            copy = next(item for item in stem if item.role == "custody")
-            path = self.custody / copy.name
-            path.write_bytes(b"fixture-only copy marker")
-            try:
-                with self.supervised() as (supervisor, target, observe):
-                    measured = observe(target, supervisor.lock)
-                    self.assertTrue(measured.capture_residue)
-                    self.assertIsNone(measured.migration_writes)
-                self.require_ordinary_hold()
-                self.assertEqual(path.read_bytes(), b"fixture-only copy marker")
-            finally:
-                path.unlink()
-            self.hold("protected_transaction_held_by_b0d",
-                      lambda: upgrade_capture.capture_prepared(SimpleNamespace(cfg=self.cfg), {}))
+                self.assertIsNone(observe(target, supervisor.lock).migration_writes)
+                decision = supervisor.adapter.reconcile_one(target, supervisor.lock, observe)
+                self.assertEqual(decision.reason, "custody_residue_without_attempt")
+        finally:
+            self.ledger.write_bytes(current)
+        stem = prospective_copies(ENROLLMENT, 1, generations=dict(prepared.data[0]))
+        copy = next(item for item in stem if item.role == "custody")
+        path = self.custody / copy.name
+        path.write_bytes(b"fixture-only copy marker")
+        try:
+            with self.supervised() as (supervisor, target, observe):
+                measured = observe(target, supervisor.lock)
+                self.assertTrue(measured.capture_residue)
+                self.assertIsNone(measured.migration_writes)
+            self.require_ordinary_hold()
+            self.assertEqual(path.read_bytes(), b"fixture-only copy marker")
+        finally:
+            path.unlink()
+        self.hold("protected_transaction_held_by_b0d",
+                  lambda: upgrade_capture.capture_prepared(SimpleNamespace(cfg=self.cfg), {}))
 
     def test_W14_W16_W17_W18_nonce_effects_and_inventory_under_one_reacquired_pin(self):
         self.enroll()
         no_launch(self)
-        with self.supplied_capacity():
-            self.command()
-            prepared = self.read().ledger.records[-1]
-            for _ in range(4):
-                self.command("--reconcile-gate-b")
-            with self.supervised() as (supervisor, base, _):
-                register = self.nonce_publisher(supervisor)
-                session = supervisor.session.revalidate(supervisor.lock)
-                self.assertNotEqual(session, prepared.data[1][0].descriptor_session)
+        roots = (self.live, self.stage, self.custody, *(self.paths.mounts / name for name in NAMES[1:]))
+        for generation, root in enumerate(roots, 201):
+            self.inode_generations[root.stat().st_ino] = generation
+        self.command()
+        prepared = self.read().ledger.records[-1]
+        self.assertEqual([binding.inode_generation for binding in prepared.data[1]], list(range(201, 207)))
+        for _ in range(4):
+            self.command("--reconcile-gate-b")
+        with ExitStack() as acquisitions:
+            supervisor, base, _ = acquisitions.enter_context(self.supervised())
+            register = self.nonce_publisher(supervisor)
+            session = supervisor.session.revalidate(supervisor.lock)
+            self.assertNotEqual(session, prepared.data[1][0].descriptor_session)
 
-                def fresh():
-                    measured = register.observed_inputs(base, supervisor.lock)
-                    self.assertEqual(measured.migration_writes, ())
-                    self.assertIs(measured.descriptor_session, supervisor.session)
-                    return replace(base, live=measured.directories[0])
+            def fresh():
+                measured = register.observed_inputs(base, supervisor.lock)
+                self.assertEqual(measured.migration_writes, ())
+                self.assertIs(measured.descriptor_session, supervisor.session)
+                return replace(base, live=measured.directories[0])
 
+            target = fresh()
+
+            def decide():
+                return supervisor.adapter.reconcile_one(target, supervisor.lock, register.observed_inputs)
+
+            def exclusive_is_blocked():
+                with self.assertRaises(BlockingIOError):
+                    with locks.acquire(self.root, actor="O", mode="exclusive", blocking=False):
+                        self.fail("owner ran while the supervisor held lifecycle exclusion")
+
+            def effect(operation, plan=None):
+                nonlocal target
+                plan = plan or decide().plan
+                self.assertIs(plan.step.operation, operation)
+                cuts = []
+
+                def point(name):
+                    exclusive_is_blocked()
+                    cuts.append(name)
+
+                if operation in _PHYSICAL:
+                    sync = os.fsync
+                    synced = []
+
+                    def trace_sync(fd):
+                        identity = os.fstat(fd)
+                        sync(fd)
+                        synced.append(identity)
+
+                    with patch.object(os, "fsync", side_effect=trace_sync):
+                        readback = register.execute(plan, point=point)
+                    target = replace(base, live=readback.directories[0])
+                    role_path = self.root / supervisor.session.pins[plan.step.role][0]
+                    synced_path = {
+                        model.Operation.SYNC_NONCE_TEMPORARY: role_path / NONCE_NAMES[1],
+                        model.Operation.SYNC_VISIBLE_NONCE: role_path / NONCE_NAMES[0],
+                        model.Operation.SYNC_NONCE_DIRECTORY: role_path,
+                    }.get(operation)
+                    if synced_path is not None:
+                        self.assertTrue(os.path.samestat(synced[-1], synced_path.stat()), cuts)
+                else:
+                    readback = supervisor.adapter.execute(plan, register.observed_inputs, supervisor.lock, point=point)
+                    target = replace(base, live=readback.container.directories[0])
+                self.assertTrue(cuts, operation)
+                admission = supervisor.adapter.ordinary(target, supervisor.lock, register.observed_inputs)
+                self.assertFalse(admission.admitted)
+                return cuts
+
+            # The complete live temporary is synced before rename. A
+            # visible final nonce cannot stand in for the two final syncs.
+            op = model.Operation
+            first_intent = decide().plan
+            before = self.preparation_stores()
+            with patch.object(host, "require_capacity", side_effect=host.HostUnknown("fixture availability lost")):
+                self.assertEqual(decide().reason, "prepare_capacity_unproved")
+                with self.assertRaisesRegex(model.Refused, "^prepare_capacity_unproved$"):
+                    supervisor.adapter.execute(first_intent, register.observed_inputs, supervisor.lock)
+            self.assertEqual(self.preparation_stores(), before)
+            live_inode = self.live.stat().st_ino
+            self.inode_generations[live_inode] += 1
+            try:
+                target = replace(base, live=register.observed_inputs(base, supervisor.lock).directories[0])
+                self.assertEqual(decide().reason, "directory_continuity_unproved")
+            finally:
+                self.inode_generations[live_inode] -= 1
                 target = fresh()
-
-                def decide():
-                    return supervisor.adapter.reconcile_one(target, supervisor.lock, register.observed_inputs)
-
-                def exclusive_is_blocked():
-                    with self.assertRaises(BlockingIOError):
-                        with locks.acquire(self.root, actor="O", mode="exclusive", blocking=False):
-                            self.fail("owner ran while the supervisor held lifecycle exclusion")
-
-                def effect(operation, plan=None):
-                    nonlocal target
-                    plan = plan or decide().plan
-                    self.assertIs(plan.step.operation, operation)
-                    cuts = []
-
-                    def point(name):
-                        exclusive_is_blocked()
-                        cuts.append(name)
-
-                    if operation in _PHYSICAL:
-                        sync = os.fsync
-                        synced = []
-
-                        def trace_sync(fd):
-                            identity = os.fstat(fd)
-                            sync(fd)
-                            synced.append(identity)
-
-                        with patch.object(os, "fsync", side_effect=trace_sync):
-                            readback = register.execute(plan, point=point)
-                        target = replace(base, live=readback.directories[0])
-                        role_path = self.root / supervisor.session.pins[plan.step.role][0]
-                        synced_path = {
-                            model.Operation.SYNC_NONCE_TEMPORARY: role_path / NONCE_NAMES[1],
-                            model.Operation.SYNC_VISIBLE_NONCE: role_path / NONCE_NAMES[0],
-                            model.Operation.SYNC_NONCE_DIRECTORY: role_path,
-                        }.get(operation)
-                        if synced_path is not None:
-                            self.assertTrue(os.path.samestat(synced[-1], synced_path.stat()), cuts)
-                    else:
-                        readback = supervisor.adapter.execute(plan, register.observed_inputs, supervisor.lock, point=point)
-                        target = replace(base, live=readback.container.directories[0])
-                    self.assertTrue(cuts, operation)
-                    admission = supervisor.adapter.ordinary(target, supervisor.lock, register.observed_inputs)
-                    self.assertFalse(admission.admitted)
-                    return cuts
-
-                # The complete live temporary is synced before rename. A
-                # visible final nonce cannot stand in for the two final syncs.
-                op = model.Operation
-                effect(op.BEGIN_NONCE_REGISTRATION)
-                self.assertEqual(decide().plan.step.operation, op.WRITE_NONCE_TEMPORARY)
-                final, temporary = (self.live / name for name in NONCE_NAMES)
-                temporary.write_bytes(bytes.fromhex(prepared.data[1][0].nonce)[:9])
-                temporary.chmod(0o600)
-                target = fresh()
-                partial = decide()
-                self.assertEqual(partial.reason, "protected_transaction_held_by_b0d")
-                self.assertEqual(temporary.stat().st_size, 9)
-                temporary.unlink()
-                target = fresh()
-                for names, reason in (((temporary,), "unexpected_nonce_temporary"),
-                                      ((final,), "unexpected_nonce_file"),
-                                      ((final, temporary), "unexpected_nonce_file")):
-                    with self.subTest(unexpected=[path.name for path in names]):
+            self.assertEqual(self.preparation_stores(), before)
+            effect(op.BEGIN_NONCE_REGISTRATION)
+            self.assertEqual(decide().plan.step.operation, op.WRITE_NONCE_TEMPORARY)
+            final, temporary = (self.live / name for name in NONCE_NAMES)
+            temporary.write_bytes(bytes.fromhex(prepared.data[1][0].nonce)[:9])
+            temporary.chmod(0o600)
+            target = fresh()
+            partial = decide()
+            self.assertEqual(partial.reason, "protected_transaction_held_by_b0d")
+            self.assertEqual(temporary.stat().st_size, 9)
+            temporary.unlink()
+            target = fresh()
+            for names, reason in (((temporary,), "unexpected_nonce_temporary"),
+                                  ((final,), "unexpected_nonce_file"),
+                                  ((final, temporary), "unexpected_nonce_file")):
+                with self.subTest(unexpected=[path.name for path in names]):
+                    for path in names:
+                        path.write_bytes(b"X" * 32)
+                        path.chmod(0o600)
+                    try:
+                        target = fresh()
+                        refused = decide()
+                        self.assertEqual(refused.reason, reason)
+                        self.assertIsNone(refused.plan)
+                    finally:
                         for path in names:
-                            path.write_bytes(b"X" * 32)
-                            path.chmod(0o600)
-                        try:
-                            target = fresh()
-                            refused = decide()
-                            self.assertEqual(refused.reason, reason)
-                            self.assertIsNone(refused.plan)
-                        finally:
-                            for path in names:
-                                path.unlink()
-                            target = fresh()
+                            path.unlink()
+                        target = fresh()
 
-                operations = (op.WRITE_NONCE_TEMPORARY, op.SYNC_NONCE_TEMPORARY, op.RENAME_NONCE,
-                              op.SYNC_VISIBLE_NONCE, op.SYNC_NONCE_DIRECTORY, op.MARK_REGISTERED)
+            operations = (op.WRITE_NONCE_TEMPORARY, op.SYNC_NONCE_TEMPORARY, op.RENAME_NONCE,
+                          op.SYNC_VISIBLE_NONCE, op.SYNC_NONCE_DIRECTORY, op.MARK_REGISTERED)
+            for operation in operations:
+                effect(operation)
+
+            registration = RegisteredAllocation(register, fresh(), prepared.data[1][0])
+            live_fd = os.open(self.cfg.pg_data, os.O_DIRECTORY)
+            try:
+                current = registration.require_current(live_fd, "live", endpoint=self.cfg.socket,
+                                                       system_identifier=self.system_identifier)
+                self.assertEqual(current.live.inode, os.fstat(live_fd).st_ino)
+                with self.assertRaisesRegex(model.Refused, "^directory_continuity_unproved$"):
+                    registration.require_current(supervisor.session.pins["stage"][1], "live",
+                                                 endpoint=self.cfg.socket,
+                                                 system_identifier=self.system_identifier)
+            finally:
+                os.close(live_fd)
+            raw = final.read_bytes()
+            wrong_slot = roots[3] / NONCE_NAMES[0]
+            wrong_slot.write_bytes(raw)
+            wrong_slot.chmod(0o600)
+            try:
+                measured = register.observed_inputs(base, supervisor.lock)
+                self.assertEqual(measured.scratches[0].directory.final, raw.hex())
+                self.assertNotEqual(measured.scratches[0].directory.filesystem, prepared.data[1][0].filesystem)
+                self.assertIsNone(decide().plan)
+                self.assertEqual(wrong_slot.read_bytes(), raw)
+            finally:
+                wrong_slot.unlink()
+            for label, replacement in (("deleted", None), ("changed", b"X" * 32), ("extra", raw)):
+                with self.subTest(nonce=label):
+                    if label == "extra":
+                        temporary.write_bytes(replacement)
+                        temporary.chmod(0o600)
+                    elif replacement is None:
+                        final.unlink()
+                    else:
+                        final.write_bytes(replacement)
+                    try:
+                        target = fresh()
+                        result = decide()
+                        self.assertEqual(result.reason, "registered_nonce_missing_or_unverified")
+                        self.assertIsNone(result.plan)
+                    finally:
+                        temporary.unlink(missing_ok=True)
+                        final.write_bytes(raw)
+                        final.chmod(0o600)
+                        target = fresh()
+
+            for role in model.PERSISTENT_ROLES[1:]:
+                next_plan = decide().plan
+                self.assertEqual(next_plan.step.role, role)
+                effect(op.BEGIN_NONCE_REGISTRATION, next_plan)
                 for operation in operations:
                     effect(operation)
-
-                registration = RegisteredAllocation(register, fresh(), prepared.data[1][0])
-                live_fd = os.open(self.cfg.pg_data, os.O_DIRECTORY)
-                try:
-                    current = registration.require_current(live_fd, "live", endpoint=self.cfg.socket,
-                                                           system_identifier=self.system_identifier)
-                    self.assertEqual(current.live.inode, os.fstat(live_fd).st_ino)
-                    with self.assertRaisesRegex(model.Refused, "^directory_continuity_unproved$"):
-                        registration.require_current(supervisor.session.pins["stage"][1], "live",
-                                                     endpoint=self.cfg.socket,
-                                                     system_identifier=self.system_identifier)
-                finally:
-                    os.close(live_fd)
-                raw = final.read_bytes()
-                for label, replacement in (("deleted", None), ("changed", b"X" * 32), ("extra", raw)):
-                    with self.subTest(nonce=label):
-                        if label == "extra":
-                            temporary.write_bytes(replacement)
-                            temporary.chmod(0o600)
-                        elif replacement is None:
-                            final.unlink()
-                        else:
-                            final.write_bytes(replacement)
-                        try:
-                            target = fresh()
-                            result = decide()
-                            self.assertEqual(result.reason, "registered_nonce_missing_or_unverified")
-                            self.assertIsNone(result.plan)
-                        finally:
-                            temporary.unlink(missing_ok=True)
-                            final.write_bytes(raw)
-                            final.chmod(0o600)
-                            target = fresh()
-
-                for role in model.ROLES[1:]:
-                    next_plan = decide().plan
-                    self.assertEqual(next_plan.step.role, role)
-                    effect(op.BEGIN_NONCE_REGISTRATION, next_plan)
-                    for operation in operations:
-                        effect(operation)
-                self.assertEqual(decide().outcome, model.Outcome.PROCEED)
-                self.assertEqual(sum(row.kind == "registered" for row in self.read().ledger.records), len(model.ROLES))
-                plan = supervisor.adapter.plan(model.Action.INVENTORY, target, supervisor.lock, register.observed_inputs)
-                effect(op.REGISTER_COPY_OBLIGATION, plan)
-            inventory = self.read().ledger.records[-1]
-            self.assertEqual((inventory.kind, inventory.data), ("inventory", (prepared.digest, prepared.data[0])))
-            self.command(status=3, reason="protected_transaction_held_by_b0d")
-            self.require_ordinary_hold()
-            self.assertEqual(self.read().ledger.records[-1], inventory)
+            self.assertEqual(decide().plan.step.role, model.PROFILE_SCRATCH[0])
+            acquisitions.close()
+            supervisor, base, _ = acquisitions.enter_context(self.supervised())
+            register = self.nonce_publisher(supervisor)
+            target = fresh()
+            self.assertEqual(decide().plan.step.role, model.PROFILE_SCRATCH[0])
+            for role in model.PROFILE_SCRATCH:
+                next_plan = decide().plan
+                self.assertEqual(next_plan.step.role, role)
+                effect(op.BEGIN_NONCE_REGISTRATION, next_plan)
+                if role == model.PROFILE_SCRATCH[0]:
+                    scratch_exposed = self.preparation_stores()
+                for operation in operations:
+                    effect(operation)
+            self.assertEqual(decide().outcome, model.Outcome.PROCEED)
+            self.assertEqual(sum(row.kind == "registered" for row in self.read().ledger.records), len(model.ROLES))
+        # The public command reacquires its own exclusion and reads the
+        # actual registration stores before appending INVENTORY.
+        self.command()
+        inventory = self.read().ledger.records[-1]
+        self.assertEqual((inventory.kind, inventory.data), ("inventory", (prepared.digest, prepared.data[0])))
+        self.command(status=3, reason="protected_transaction_held_by_b0d")
+        self.require_ordinary_hold()
+        self.assertEqual(self.read().ledger.records[-1], inventory)
+        self.check_recreated_live(prepared.data[1][0])
+        completed = self.preparation_stores()
+        try:
+            self.restore_preparation_stores(scratch_exposed)
+            with self.supervised() as (supervisor, target, observe):
+                interrupted = supervisor.adapter.reconcile_one(target, supervisor.lock, observe)
+                self.assertEqual(interrupted.reason, "interrupted_scratch_registration_descriptor_lost")
+                self.assertIsNone(interrupted.plan)
+            self.assertEqual(self.preparation_stores(), scratch_exposed)
+        finally:
+            self.restore_preparation_stores(completed)
 
     def test_W14c_W16_W17e_reacquisition_discards_visible_nonce_receipt(self):
         self.enroll()
         no_launch(self)
         op = model.Operation
-        with self.supplied_capacity():
-            self.command()
-            for _ in range(4):
-                self.command("--reconcile-gate-b")
+        self.command()
+        binding = self.read().ledger.records[-1].data[1][0]
+        for _ in range(4):
+            self.command("--reconcile-gate-b")
 
-            with self.supervised() as (supervisor, target, _):
-                first = self.nonce_publisher(supervisor)
-                for operation in (op.BEGIN_NONCE_REGISTRATION, op.WRITE_NONCE_TEMPORARY,
-                                  op.SYNC_NONCE_TEMPORARY, op.RENAME_NONCE,
-                                  op.SYNC_VISIBLE_NONCE, op.SYNC_NONCE_DIRECTORY, op.MARK_REGISTERED):
-                    current = first.observed_inputs(target, supervisor.lock)
-                    live = replace(target, live=current.directories[0])
-                    plan = supervisor.adapter.reconcile_one(live, supervisor.lock, first.observed_inputs).plan
-                    self.assertIs(plan.step.operation, operation)
-                    if operation in _PHYSICAL:
-                        first.execute(plan)
-                    elif operation != op.MARK_REGISTERED:
-                        supervisor.adapter.execute(plan, first.observed_inputs, supervisor.lock)
-                stale = plan
-            self.assertEqual(self.read().ledger.records[-1].kind, "nonce_registration_intent")
-            with self.supervised() as (supervisor, target, _):
-                fresh = self.nonce_publisher(supervisor)
-                self.assertNotEqual(supervisor.lock.identity, stale.step.lifecycle_session)
-                with self.assertRaisesRegex(model.Refused, "^supervisor_lifecycle_session_changed$"):
-                    supervisor.adapter.execute(stale, fresh.observed_inputs, supervisor.lock)
-                for operation in (op.RESUME_NONCE_REGISTRATION, op.SYNC_VISIBLE_NONCE, op.SYNC_NONCE_DIRECTORY,
-                                  op.MARK_REGISTERED):
-                    plan = supervisor.adapter.reconcile_one(target, supervisor.lock, fresh.observed_inputs).plan
-                    self.assertIs(plan.step.operation, operation)
-                    if operation in _PHYSICAL:
-                        fresh.execute(plan)
-                    else:
-                        supervisor.adapter.execute(plan, fresh.observed_inputs, supervisor.lock)
-            self.assertEqual(self.read().ledger.records[-1].kind, "registered")
-            self.require_ordinary_hold()
+        with self.supervised() as (supervisor, target, _):
+            first = self.nonce_publisher(supervisor)
+            for operation in (op.BEGIN_NONCE_REGISTRATION, op.WRITE_NONCE_TEMPORARY,
+                              op.SYNC_NONCE_TEMPORARY, op.RENAME_NONCE,
+                              op.SYNC_VISIBLE_NONCE, op.SYNC_NONCE_DIRECTORY, op.MARK_REGISTERED):
+                current = first.observed_inputs(target, supervisor.lock)
+                live = replace(target, live=current.directories[0])
+                plan = supervisor.adapter.reconcile_one(live, supervisor.lock, first.observed_inputs).plan
+                self.assertIs(plan.step.operation, operation)
+                if operation in _PHYSICAL:
+                    first.execute(plan)
+                elif operation != op.MARK_REGISTERED:
+                    supervisor.adapter.execute(plan, first.observed_inputs, supervisor.lock)
+            stale = plan
+            moved = self.live.with_name("w18-renamed-live")
+            original = self.live.stat()
+            self.live.rename(moved)
+            try:
+                self.assertTrue(os.path.samestat(original, moved.stat()))
+                self.live.mkdir(mode=0o700)
+                try:
+                    with self.assertRaisesRegex(locks.LockUnavailable, "^directory path no longer resolves to its pin$"):
+                        supervisor.session.revalidate(supervisor.lock)
+                finally:
+                    self.live.rmdir()
+            finally:
+                moved.rename(self.live)
+        self.assertEqual(self.read().ledger.records[-1].kind, "nonce_registration_intent")
+        self.check_recreated_live(binding)
+        with self.supervised() as (supervisor, target, _):
+            fresh = self.nonce_publisher(supervisor)
+            self.assertNotEqual(supervisor.lock.identity, stale.step.lifecycle_session)
+            with self.assertRaisesRegex(model.Refused, "^supervisor_lifecycle_session_changed$"):
+                supervisor.adapter.execute(stale, fresh.observed_inputs, supervisor.lock)
+            for operation in (op.RESUME_NONCE_REGISTRATION, op.SYNC_VISIBLE_NONCE, op.SYNC_NONCE_DIRECTORY,
+                              op.MARK_REGISTERED):
+                plan = supervisor.adapter.reconcile_one(target, supervisor.lock, fresh.observed_inputs).plan
+                self.assertIs(plan.step.operation, operation)
+                if operation is op.RESUME_NONCE_REGISTRATION:
+                    before = self.preparation_stores()
+                    with patch.object(host, "require_capacity", side_effect=host.HostUnknown("fixture shortage")):
+                        with self.assertRaisesRegex(model.Refused, "^prepare_capacity_unproved$"):
+                            supervisor.adapter.execute(plan, fresh.observed_inputs, supervisor.lock)
+                    self.assertEqual(self.preparation_stores(), before)
+                if operation in _PHYSICAL:
+                    fresh.execute(plan)
+                else:
+                    supervisor.adapter.execute(plan, fresh.observed_inputs, supervisor.lock)
+        self.assertEqual(self.read().ledger.records[-1].kind, "registered")
+        self.require_ordinary_hold()
+
+
+class BootReadinessHost(unittest.TestCase):
+    def test_W04j_enrolled_boot_readiness_marker_cuts(self):
+        fixture = EnrolledHost()
+        self.addCleanup(fixture.doCleanups)
+        fixture.build_host()
+        fixture.simulate_kernel()
+        fixture.enroll()
+        owner = fixture.owner
+        ledger = fixture.ledger.read_bytes()
+        owner.reboot()
+        owner.invoke("open", installed=True, status=owner_fixture.KILLED, cut="plan-publish_readiness")
+        fixture.project_mountinfo()
+        self.assertEqual(owner.read().boot_state[-1], "booting")
+        self.assertFalse(owner.ready.exists())
+        prefix = owner.snapshot_files()
+        for cut, fault, visible in (
+            *((f"ready-{cut}", None, cut in owner_fixture.RENAMED) for cut in owner_fixture.PUBLISH_CUTS),
+            (None, "ready-before-file-sync", False),
+            (None, "ready-after-rename", False),
+            ("ready-publication-failed-before-unlink", "ready-after-rename", True),
+            ("ready-publication-failed-after-unlink", "ready-after-rename", False),
+            ("ready-publication-failed-after-parent-sync", "ready-after-rename", False),
+        ):
+            with self.subTest(cut=cut, sync_fault=fault):
+                owner.ready.unlink(missing_ok=True)
+                owner.restore_files(prefix)
+                owner.invoke("open", installed=True, status=owner_fixture.KILLED if cut else 1,
+                             reason="fixture sync fault" if not cut else "", cut=cut, sync_fault=fault)
+                self.assertEqual(owner.ready.exists(), visible)
+                self.assertEqual(owner.read().boot_state[-1], "ready")
+                self.assertEqual(fixture.ledger.read_bytes(), ledger)
+                if visible:
+                    self.assertIn("boot-settled-manifest-after-parent-sync", owner.trace_rows())
+                    with fixture.ordinary() as enrolled:
+                        self.assertTrue(enrolled)
+                else:
+                    fixture.require_ordinary_hold()
+        owner.ready.unlink(missing_ok=True)
+        owner.restore_files(prefix)
+        tool, _, _ = owner.fixture_tool()
+        point = tool.point
+        faults = ("ready-after-rename", "ready-publication-failed-after-unlink")
+        hits = []
+
+        def fault(label):
+            if label in faults:
+                hits.append(label)
+                put(fixture.root / "sync-fault", label + "\n")
+            point(label)
+
+        tool.point = fault
+        with self.assertRaisesRegex(OSError, "fixture sync fault at ready-publication-failed-after-unlink"):
+            tool.locked("open", [])
+        self.assertEqual(tuple(hits), faults)
+        self.assertFalse(owner.ready.exists())
+        self.assertEqual(fixture.ledger.read_bytes(), ledger)
+        fixture.require_ordinary_hold()
+        owner.restore_files(prefix)
+        owner.invoke("open", installed=True)
+        with fixture.ordinary() as enrolled:
+            self.assertTrue(enrolled)
 
 
 class DispositionHost(unittest.TestCase):
@@ -976,10 +1453,9 @@ class DispositionHost(unittest.TestCase):
         fixture.simulate_kernel()
         owner = fixture.owner
         fixture.enroll()
-        with fixture.supplied_capacity():
-            fixture.command()
-            for _ in range(4):
-                fixture.command("--reconcile-gate-b")
+        fixture.command()
+        for _ in range(4):
+            fixture.command("--reconcile-gate-b")
         owner.reboot()
         owner.invoke("open", installed=True)
         fixture.project_mountinfo()
@@ -992,7 +1468,13 @@ class DispositionHost(unittest.TestCase):
                          {path: data for path, data in before.items() if path != owner.trace})
         role = model.PROFILE_SCRATCH[0]
         with fixture.supervised() as (supervisor, target, observe):
-            observed = supervisor.adapter.ordinary(target, supervisor.lock, observe).observation
+            admission = supervisor.adapter.ordinary(target, supervisor.lock, observe)
+            self.assertEqual(admission.reason, "bound_scratch_requires_explicit_disposition")
+            observed = admission.observation
+            generation = model._slot(observed, role)
+            prepared = model._history(observed.ledger).head
+            self.assertGreater(generation.current, dict(prepared.data[0])[role])
+            self.assertNotEqual(generation.directory.filesystem, prepared.data[1][3].filesystem)
         proof = model.Attestation(model.Check.DISPOSE, model.Actor.OWNER_TOOL, "b" * 64, role, 1)
         evidence = model.Evidence(observed, (proof,), owner_line=observed.enrollment,
                                   lifecycle_lock=model.LockMode.EXCLUSIVE, lifecycle_session="fixture-owner-cut")
@@ -1016,7 +1498,34 @@ class DispositionHost(unittest.TestCase):
         fixture.project_mountinfo()
         self.assertFalse(fixture.mount_rows)
         self.assertFalse(owner.ready.exists())
+        before_open = owner.snapshot_files()
         owner.invoke("open", installed=True, status=1, reason="owner_disposition_fence_missing_or_stale")
+        after_open = owner.snapshot_files()
+        self.assertEqual(after_open.keys(), before_open.keys())
+        self.assertEqual(after_open[owner.serials], before_open[owner.serials])
+        self.assertNotIn(owner.ready, after_open)
+        self.assertNotIn(owner.journal, after_open)
+        boot = owner.boot.read_text().strip()
+        previous_state = json.loads(before_open[owner.state])
+        previous_state.update(boot=boot, phase="booting")
+        for current in previous_state["volumes"]["instance"]:
+            if current["step"] == "current":
+                current["boot"] = boot
+        opened_state = json.loads(after_open[owner.state])
+        publication = opened_state.pop("publication_id")
+        self.assertRegex(publication, r"^[0-9a-f]{32}$")
+        self.assertNotEqual(publication, previous_state.pop("publication_id"))
+        self.assertEqual(opened_state.pop("publication_operation"), ["instance-current", "forward"])
+        del previous_state["publication_operation"]
+        self.assertEqual(opened_state, previous_state)
+        # W04i publishes boot intent and the exact reopened instance row.
+        # Everything else, including disposition and all scratch rows, is byte-equal.
+        self.assertEqual(
+            [row for row in before_open[owner.manifest].splitlines() if not row.startswith(b"boot_state\t")],
+            [row for row in after_open[owner.manifest].splitlines() if not row.startswith(b"boot_state\t")],
+        )
+        self.assertEqual(owner.read().boot_state, (boot, "booting"))
+        self.assertIn("instance-current-manifest-after-parent-sync", owner.trace_rows())
         fixture.project_mountinfo()
         self.assertEqual(set(fixture.mount_rows), {"instance"})
         self.assertFalse(owner.ready.exists())

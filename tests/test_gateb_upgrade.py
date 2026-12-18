@@ -16,12 +16,13 @@ import unittest
 from unittest.mock import patch
 
 from upms import archive, daemon, gateb_adapter as adapter, gateb_first_write as producer
+from upms import gateb_entry, gateb_host as host
 from upms import gateb_lock as locks, gateb_protocol as model, physical_restore, restore_command
 from upms import upgrade, upgrade_capture, upgrade_image
 from upms.errors import UpmsError
-from upms.gateb_ledger import Chains
+from upms.gateb_ledger import Chains, LedgerStore, _authority
 from upms.gateb_owner_records import ScratchObservation
-from upms.gateb_recovery import observe_disposition_inventory, prospective_copies
+from upms.gateb_recovery import NONCE_NAMES, observe_disposition_inventory, prospective_copies
 from upms.ids import new_id
 
 from . import test_gateb_adapter as fixture, test_gateb_protocol as cases
@@ -490,30 +491,140 @@ class UpgradeEntry(unittest.TestCase):
 
         self.enterContext(patch.object(routing.host, "_ext4_uuid", side_effect=fixture_uuid))
 
-    def supply_prepare(self):
-        measure = self.box.entry._Entry._measure
+    def test_E23_capacity_held_before_any_effect_at_plan_and_apply(self):
+        saved = self.stores()
+        statvfs = os.fstatvfs
+        plan = adapter.SupervisorAdapter.plan
+        require = host.require_capacity
+        demands = {}
 
-        def measured(entry, target, acquisition):
-            current = measure(entry, target, acquisition)
+        def capture(fd, demand):
+            demands[Path(os.readlink(f"/proc/self/fd/{fd}"))] = demand
+            return require(fd, demand)
 
-            def attest(state, lock):
-                return replace(cases.evidence(state), lifecycle_session=lock.identity)
+        class PlannedOnly(Exception):
+            pass
 
-            return replace(current, attest=attest)
+        def stop_after_plan(*args, **kwargs):
+            plan(*args, **kwargs)
+            raise PlannedOnly
 
-        return patch.object(self.box.entry._Entry, "_measure", measured)
+        with (patch.object(host, "require_capacity", capture),
+              patch.object(adapter.SupervisorAdapter, "plan", stop_after_plan),
+              self.assertRaises(PlannedOnly)):
+            upgrade.upgrade(self.cfg)
+        instance = self.box.live.parent / "custody"
+        scratch = tuple(self.box.tree.paths.mounts / role.removeprefix("scratch:")
+                        for role in model.PROFILE_SCRATCH)
+        ledger = self.box.ledger.parent
+        self.assertEqual(set(demands), {instance, *scratch, ledger})
+        self.assertEqual([demands[path].inodes for path in (instance, *scratch, ledger)], [6, 1, 1, 1, 1])
+        self.assertGreater(demands[ledger].blocks * demands[ledger].block_size, self.box.ledger.stat().st_size)
+        self.assertEqual(self.stores(), saved)
+
+        for path, counter, timing in (
+            *((path, counter, "plan") for path in (instance, *scratch, ledger)
+              for counter in ("f_bavail", "f_favail")),
+            (ledger, "f_bavail", "apply"),
+            (instance, "f_favail", "apply"),
+            (scratch[0], "unreadable", "plan"),
+            (ledger, "bad_unit", "plan"),
+        ):
+            with self.subTest(path=path.name, counter=counter, timing=timing):
+                planned = []
+
+                def ordinary_plan(*args, **kwargs):
+                    result = plan(*args, **kwargs)
+                    planned.append(result)
+                    return result
+
+                def capacity(fd):
+                    measured = statvfs(fd)
+                    if (Path(os.readlink(f"/proc/self/fd/{fd}")) != path
+                            or timing == "apply" and not planned):
+                        return measured
+                    if counter == "unreadable":
+                        raise OSError("fixture statvfs failure")
+                    counters = {name: getattr(measured, name) for name in
+                                ("f_frsize", "f_bavail", "f_bfree", "f_blocks", "f_favail", "f_ffree", "f_files")}
+                    if counter == "bad_unit":
+                        counters["f_frsize"] = 0
+                    elif counter == "f_bavail":
+                        counters[counter] = demands[path].blocks - 1
+                    else:
+                        counters[counter] = demands[path].inodes - 1
+                    return SimpleNamespace(**counters)
+
+                points = []
+                with (patch.object(os, "fstatvfs", capacity),
+                      patch.object(adapter.SupervisorAdapter, "plan", ordinary_plan)):
+                    self.box._hold("prepare_capacity_unproved", lambda: upgrade.upgrade(self.cfg, hook=points.append))
+                self.assertEqual(bool(planned), timing == "apply")
+                self.assertEqual(points, [])
+                self.assertEqual(self.stores(), saved)
+
+    def test_E23_prepare_attestation_requires_actual_acquisition_and_descriptor_session(self):
+        with ExitStack() as held:
+            entry = upgrade._gate_b_upgrade(self.cfg, held)
+            target, observe = upgrade._upgrade_observer(entry)
+            state = entry.adapter.ordinary(target, entry.lock, observe).observation
+            wrapped = observe(target, entry.lock, preparing=True).attest
+            self.assertTrue(any(proof.check is model.Check.PREPARE
+                                for proof in wrapped(state, entry.lock).attestations))
+            for current, acquisition in (
+                (state, SimpleNamespace(identity=entry.lock.identity)),
+                (replace(state, descriptor_session=state.descriptor_session + 1), entry.lock),
+            ):
+                with self.subTest(lock_changed=acquisition is not entry.lock):
+                    with self.assertRaisesRegex(model.Refused, "^stale_producer_evidence$"):
+                        wrapped(current, acquisition)
+
+    def test_E23_late_capacity_loss_after_ledger_confirmation_precedes_publish(self):
+        # The installed ENROLL append opens this lease before active PREPARE.
+        # Reproduce that exclusion state for this isolated active-line fixture.
+        with ExitStack() as held:
+            entry = upgrade._gate_b_upgrade(self.cfg, held)
+            held.enter_context(LedgerStore(self.box.ledger, entry.lock).serialize())
+        before = self.stores()
+        confirm = LedgerStore.confirm_durable
+        require = host.require_capacity
+        confirmed = False
+
+        def confirm_then_lose_space(store, chains):
+            nonlocal confirmed
+            confirm(store, chains)
+            confirmed = True
+
+        def capacity(fd, demand):
+            if confirmed and Path(os.readlink(f"/proc/self/fd/{fd}")) == self.box.ledger.parent:
+                raise host.CapacityBoundExceeded(host.Availability(demand.blocks - 1, demand.inodes,
+                                                                   demand.block_size), demand)
+            return require(fd, demand)
+
+        cuts = []
+        with (patch.object(LedgerStore, "confirm_durable", confirm_then_lose_space),
+              patch.object(host, "require_capacity", capacity)):
+            self.box._hold("prepare_capacity_unproved", lambda: upgrade.upgrade(self.cfg, hook=cuts.append))
+        self.assertTrue(confirmed)
+        self.assertEqual(cuts, [])
+        self.assertEqual(self.stores(), before)
 
     def stores(self):
         box = self.box
         instance = box.live.parent
         parents = (box.ledger.parent, box.tree.manifest_path.parent, box.tree.marker_path.parent,
                    instance / "custody", instance / "stage")
-        return {path: path.read_bytes() for parent in parents for path in parent.iterdir() if path.is_file()}
+        stores = {path: path.read_bytes() for parent in parents for path in parent.iterdir() if path.is_file()}
+        for parent in (box.live, *(box.tree.paths.mounts / role.removeprefix("scratch:")
+                                   for role in model.PROFILE_SCRATCH)):
+            for name in NONCE_NAMES:
+                path = parent / name
+                stores[path] = path.read_bytes() if path.exists() else None
+        return stores
 
     def assert_stopped_source_hold(self):
         saved = self.stores()
-        with self.supply_prepare():
-            self.box._hold("stopped_source_unproved", lambda: upgrade.upgrade(self.cfg))
+        self.box._hold("stopped_source_unproved", lambda: upgrade.upgrade(self.cfg))
         self.assertEqual(self.stores(), saved)
 
     def test_E23_prepare_requires_control_file(self):
@@ -564,15 +675,14 @@ class UpgradeEntry(unittest.TestCase):
 
     def test_E23_prepare_kill_then_exact_projections_and_early_launch_hold(self):
         cfg = self.cfg
-        with self.supply_prepare():
-            kill_at(self, lambda hit: upgrade.upgrade(cfg, hook=hit), "ledger-after-rename")
-            ledger = Chains.decode(self.box.ledger.read_bytes()).ledger
-            self.assertEqual([row.kind for row in ledger.records], ["enrolled", "prepared"])
-            self.assertEqual(ledger.records[-1].data[1][0].system_identifier, str(SYSTEM_IDENTIFIER))
-            kill_at(self, lambda hit: upgrade.reconcile_gate_b(cfg, hook=hit), "journal-after-rename")
-            self.assertEqual(upgrade.reconcile_gate_b(cfg), "projected")
-            self.assertEqual(upgrade.reconcile_gate_b(cfg), "projected")
-            self.assertEqual(upgrade.reconcile_gate_b(cfg), "projected")
+        kill_at(self, lambda hit: upgrade.upgrade(cfg, hook=hit), "ledger-after-rename")
+        ledger = Chains.decode(self.box.ledger.read_bytes()).ledger
+        self.assertEqual([row.kind for row in ledger.records], ["enrolled", "prepared"])
+        self.assertEqual(ledger.records[-1].data[1][0].system_identifier, str(SYSTEM_IDENTIFIER))
+        kill_at(self, lambda hit: upgrade.reconcile_gate_b(cfg, hook=hit), "journal-after-rename")
+        self.assertEqual(upgrade.reconcile_gate_b(cfg), "projected")
+        self.assertEqual(upgrade.reconcile_gate_b(cfg), "projected")
+        self.assertEqual(upgrade.reconcile_gate_b(cfg), "projected")
         rows = Chains.decode(self.box.ledger.read_bytes()).ledger.records
         self.assertEqual([row.kind for row in rows], ["enrolled", "prepared", "prepared_settled"])
         self.box._hold("current_proof_required", lambda: upgrade.abandon_prepared(cfg))
@@ -608,15 +718,16 @@ class UpgradeEntry(unittest.TestCase):
         self.box._hold("protected_transaction_held_by_b0d", lambda: upgrade.upgrade(self.cfg))
 
     def test_E25_abandon_at_raw_prepared_selects_rescind(self):
-        with self.supply_prepare():
-            upgrade.upgrade(self.cfg)
-            before = self.stores()
-            self.box._hold("irreversible_or_unproved_preparation", lambda: upgrade.abandon_prepared(self.cfg))
+        upgrade.upgrade(self.cfg)
+        before = self.stores()
+        original_plan = adapter.SupervisorAdapter.plan
+        with patch.object(adapter.SupervisorAdapter, "plan", autospec=True, side_effect=original_plan) as plan:
+            self.box._hold("current_proof_required", lambda: upgrade.abandon_prepared(self.cfg))
+            self.assertIs(plan.call_args.args[1], model.Action.RESCIND)
         self.assertEqual(self.stores(), before)
 
     def test_E23_capture_retry_surfaces_existing_hold(self):
-        with self.supply_prepare():
-            upgrade.upgrade(self.cfg)
+        upgrade.upgrade(self.cfg)
         before = self.stores()
         current = adapter.Reconciliation(model.Outcome.HOLD, "first_write_observation_changed")
         with patch.object(adapter.SupervisorAdapter, "reconcile_one", return_value=current):
@@ -632,6 +743,20 @@ class UpgradeEntry(unittest.TestCase):
         with (patch.object(adapter.SupervisorAdapter, "reconcile_one", return_value=current),
               patch.object(adapter.SupervisorAdapter, "execute") as execute):
             self.box._hold(current.reason, lambda: upgrade.reconcile_gate_b(self.cfg))
+            execute.assert_not_called()
+        self.assertEqual(self.stores(), before)
+
+    def test_policy_dispatch_refuses_non_witness_plan(self):
+        before = self.stores()
+        wrong = SimpleNamespace(step=SimpleNamespace(operation=model.Operation.PROJECT_OWNER_DISPOSITION))
+        current = adapter.Reconciliation(model.Outcome.CONTINUE, "project_owner_disposition", plan=wrong)
+        sample = dict.fromkeys(gateb_entry._POLICY_PROBES, host.Status.OK)
+        sample["core_pattern"] = host.Status.VIOLATION
+        with (patch.object(host, "sample_memory_policy", return_value=sample),
+              patch.object(adapter.SupervisorAdapter, "reconcile_one", return_value=current) as reconcile,
+              patch.object(adapter.SupervisorAdapter, "execute") as execute):
+            self.box._hold(current.reason, lambda: upgrade.reconcile_gate_b(self.cfg))
+            self.assertEqual(reconcile.call_args.args[2].__name__, "observe")
             execute.assert_not_called()
         self.assertEqual(self.stores(), before)
 
@@ -931,6 +1056,28 @@ class UpgradeEntry(unittest.TestCase):
             self.box._hold("target_allocation_unproved", lambda: upgrade.reconcile_gate_b(self.cfg))
         self.assertTrue(remounted)
         self.assertEqual(self.stores(), before)
+
+
+class PrepareCapacity(unittest.TestCase):
+    def test_E23_ledger_reserve_covers_the_encoded_inventory_cut(self):
+        state = cases.enroll(cases.initial())
+        # Use the widest descriptor identity and actual 64-hex-digit object
+        # identifiers so the modeled completion is the same encoded width
+        # as the reserve. This is a codec oracle, separate from host checks.
+        state = replace(state, descriptor_session=2**256)
+        for role in model.ROLES:
+            state = cases.changed_directory(state, role, object_id=sha256(role.encode()).hexdigest())
+        directories = tuple(model._directory(state, role) for role in model.ROLES)
+        complete = cases.act(cases.prepare(state), model.Action.INVENTORY)
+        self.assertEqual(complete.ledger.records[-1].kind, "inventory")
+        sizes = gateb_entry._prepare_file_sizes(state, model._history(state.ledger), None, 1, directories)
+        self.assertEqual(sizes["external_ledger"], (len(Chains(complete.ledger, complete.policy_log).encode()),))
+        projection = adapter._projection(complete.container)
+        self.assertCountEqual(sizes["instance"], (32, 32, 32, len(_authority(projection)),
+                                                len(model._record_bytes(projection.journal)),
+                                                len(model._record_bytes(projection.stage_marker))))
+        for role in model.PROFILE_SCRATCH:
+            self.assertEqual(sizes[role], (32,))
 
 
 class ImageRefusals(unittest.TestCase):
