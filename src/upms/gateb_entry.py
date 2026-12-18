@@ -82,22 +82,27 @@ def _prepare_file_sizes(state, history, head, attempt, directories):
         allocation = "instance" if role in model.PERSISTENT_ROLES else role
         files[allocation] += (_NONCE_BYTES,)
     reserve.append(("inventory", (digest, generations)))
-    # Each append rewrites both chains and the two expected tails as a single
-    # file. The largest replacement coexists with the currently visible file.
-    ledger_bytes = len(Chains(state.ledger, state.policy_log).encode())
-    ledger_bytes += sum(1 + len(model.encode_record(model._record(kind, attempt, data, digest)))
-                        for kind, data in reserve)
-    files["external_ledger"] = (ledger_bytes,)
-    return files
+    # At the final append, both the visible predecessor and the replacement
+    # are at their largest. The sampled free space already excludes the prefix.
+    visible_bytes = len(Chains(state.ledger, state.policy_log).encode())
+    appended_bytes = [1 + len(model.encode_record(model._record(kind, attempt, data, digest)))
+                      for kind, data in reserve]
+    predecessor_bytes = visible_bytes + sum(appended_bytes[:-1])
+    files["external_ledger"] = (predecessor_bytes + appended_bytes[-1],)
+    return files, (visible_bytes, predecessor_bytes)
 
 
-def _require_prepare_capacity(fd, sizes):
+def _require_prepare_capacity(fd, sizes, *, growing_predecessor=None):
     block_size = os.fstatvfs(fd).f_frsize
     if type(block_size) is not int or block_size <= 0:
         raise host.HostUnknown("capacity: invalid allocation unit")
     # Round each file independently. Keep a fragment for each new directory
     # entry as well as the file's contents and its inode.
     blocks = sum((size + block_size - 1) // block_size + 1 for size in sizes)
+    if growing_predecessor is not None:
+        visible_bytes, predecessor_bytes = growing_predecessor
+        blocks += ((predecessor_bytes + block_size - 1) // block_size
+                   - (visible_bytes + block_size - 1) // block_size)
     demand = host.CapacityDemand(blocks, len(sizes), block_size)
     host.require_capacity(fd, demand)
     return demand.blocks, demand.inodes, demand.block_size
@@ -383,22 +388,25 @@ class _Entry:
         return result
 
     def _prepare_capacity(self, state, history, head, attempt, directories, session, acquisition):
-        files = _prepare_file_sizes(state, history, head, attempt, directories)
+        files, ledger_predecessor = _prepare_file_sizes(state, history, head, attempt, directories)
         store = LedgerStore(acquisition.root / state.ledger_path.lstrip("/"), acquisition)
-        try:
-            with store._document() as ledger:
-                ledger.check()
-                pins = session.pins
-                descriptors = {"instance": pins["custody"][1],
-                               **{role: pins[role][1] for role in model.PROFILE_SCRATCH},
-                               "external_ledger": ledger.parent}
-                capacity = tuple((name, *_require_prepare_capacity(fd, files[name]))
-                                 for name, fd in descriptors.items())
-                ledger.check()
-                session.revalidate(acquisition)
-                return capacity
-        except (OSError, host.HostUnknown, host.CapacityBoundExceeded):
-            raise model.Refused("prepare_capacity_unproved") from None
+        with store._document() as ledger:
+            ledger.check()
+            pins = session.pins
+            descriptors = {"instance": pins["custody"][1],
+                           **{role: pins[role][1] for role in model.PROFILE_SCRATCH},
+                           "external_ledger": ledger.parent}
+            try:
+                capacity = tuple(
+                    (name, *_require_prepare_capacity(
+                        fd, files[name], growing_predecessor=ledger_predecessor if name == "external_ledger" else None))
+                    for name, fd in descriptors.items()
+                )
+            except (OSError, host.HostUnknown, host.CapacityBoundExceeded):
+                raise model.Refused("prepare_capacity_unproved") from None
+            ledger.check()
+            session.revalidate(acquisition)
+            return capacity
 
     def _prepare_attestation(self, measured, acquisition, *, preparing=False):
         live = measured.directories[0]

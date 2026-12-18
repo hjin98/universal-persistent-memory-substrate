@@ -1,9 +1,11 @@
 """Gate B-5a isolated producer, adapter and pre-import refusals."""
 
 from contextlib import ExitStack
+from copy import copy
 from dataclasses import replace
 from hashlib import sha256
 from io import BytesIO
+from math import ceil
 import os
 from pathlib import Path
 import signal
@@ -25,6 +27,7 @@ from upms.gateb_owner_records import ScratchObservation
 from upms.gateb_recovery import NONCE_NAMES, observe_disposition_inventory, prospective_copies
 from upms.ids import new_id
 
+from . import FIXTURE_ROOT
 from . import test_gateb_adapter as fixture, test_gateb_protocol as cases
 from . import test_gateb_routing as routing
 
@@ -572,7 +575,7 @@ class UpgradeEntry(unittest.TestCase):
             self.assertTrue(any(proof.check is model.Check.PREPARE
                                 for proof in wrapped(state, entry.lock).attestations))
             for current, acquisition in (
-                (state, SimpleNamespace(identity=entry.lock.identity)),
+                (state, copy(entry.lock)),
                 (replace(state, descriptor_session=state.descriptor_session + 1), entry.lock),
             ):
                 with self.subTest(lock_changed=acquisition is not entry.lock):
@@ -608,6 +611,36 @@ class UpgradeEntry(unittest.TestCase):
         self.assertTrue(confirmed)
         self.assertEqual(cuts, [])
         self.assertEqual(self.stores(), before)
+
+    def test_E23_capacity_path_loss_refuses_as_target_allocation_unproved(self):
+        require = host.require_capacity
+        ledger_parent = self.box.ledger.parent
+        for path in (self.box.live, ledger_parent):
+            with self.subTest(path=path.name):
+                before = self.stores()
+                displaced = path.with_name(path.name + "-displaced")
+                cuts = []
+                lost = []
+
+                def sample_then_displace(fd, demand):
+                    availability = require(fd, demand)
+                    if Path(os.readlink(f"/proc/self/fd/{fd}")) == ledger_parent:
+                        path.rename(displaced)
+                        lost.append(path)
+                    return availability
+
+                def prepare():
+                    try:
+                        upgrade.upgrade(self.cfg, hook=cuts.append)
+                    finally:
+                        if displaced.exists():
+                            displaced.rename(path)
+
+                with patch.object(host, "require_capacity", sample_then_displace):
+                    self.box._hold("target_allocation_unproved", prepare)
+                self.assertEqual(lost, [path])
+                self.assertEqual(cuts, [])
+                self.assertEqual(self.stores(), before)
 
     def stores(self):
         box = self.box
@@ -1059,25 +1092,132 @@ class UpgradeEntry(unittest.TestCase):
 
 
 class PrepareCapacity(unittest.TestCase):
-    def test_E23_ledger_reserve_covers_the_encoded_inventory_cut(self):
-        state = cases.enroll(cases.initial())
-        # Use the widest descriptor identity and actual 64-hex-digit object
-        # identifiers so the modeled completion is the same encoded width
-        # as the reserve. This is a codec oracle, separate from host checks.
-        state = replace(state, descriptor_session=2**256)
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=FIXTURE_ROOT, prefix="prepare-capacity-")))
+        self.fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, self.fd)
+
+    def wide_enrolled_prefix(self, *, renew=False):
+        # Match the max-width codec reserve, including on the new session of
+        # the renewal case. The modeled old and new session IDs are distinct.
+        state = cases.enroll(cases.owner_selected() if renew else cases.initial())
+        state = replace(state, descriptor_session=2**256 - int(renew))
         for role in model.ROLES:
             state = cases.changed_directory(state, role, object_id=sha256(role.encode()).hexdigest())
+        return state
+
+    def sizes(self, state):
+        history = model._history(state.ledger)
         directories = tuple(model._directory(state, role) for role in model.ROLES)
+        return gateb_entry._prepare_file_sizes(state, history, history.head, 1, directories)
+
+    def encoded_prefixes(self, state, complete):
+        rows = complete.ledger.records
+        self.assertEqual(rows[:len(state.ledger.records)], state.ledger.records)
+        self.assertEqual(rows[-1].kind, "inventory")
+        self.assertEqual(complete.policy_log, state.policy_log)
+        return [len(Chains(model.Ledger(rows[:count], rows[count - 1].digest), complete.policy_log).encode())
+                for count in range(len(state.ledger.records), len(rows) + 1)]
+
+    def counters(self, unit, *, available=100, inodes=100):
+        return SimpleNamespace(
+            f_frsize=unit, f_bavail=available, f_bfree=100, f_blocks=100,
+            f_favail=inodes, f_ffree=100, f_files=100)
+
+    def test_E23_ledger_reserve_covers_every_encoded_append_peak(self):
+        state = self.wide_enrolled_prefix()
         complete = cases.act(cases.prepare(state), model.Action.INVENTORY)
-        self.assertEqual(complete.ledger.records[-1].kind, "inventory")
-        sizes = gateb_entry._prepare_file_sizes(state, model._history(state.ledger), None, 1, directories)
-        self.assertEqual(sizes["external_ledger"], (len(Chains(complete.ledger, complete.policy_log).encode()),))
+        lengths = self.encoded_prefixes(state, complete)
+        sizes, predecessor = self.sizes(state)
+        self.assertEqual(sizes["external_ledger"], (lengths[-1],))
+        self.assertEqual(predecessor, (lengths[0], lengths[-2]))
         projection = adapter._projection(complete.container)
-        self.assertCountEqual(sizes["instance"], (32, 32, 32, len(_authority(projection)),
-                                                len(model._record_bytes(projection.journal)),
-                                                len(model._record_bytes(projection.stage_marker))))
-        for role in model.PROFILE_SCRATCH:
-            self.assertEqual(sizes[role], (32,))
+        expected_files = {
+            "instance": (32, 32, 32, len(_authority(projection)), len(model._record_bytes(projection.journal)),
+                         len(model._record_bytes(projection.stage_marker))),
+            **dict.fromkeys(model.PROFILE_SCRATCH, (32,)),
+        }
+        self.assertEqual(set(sizes), {*expected_files, "external_ledger"})
+        for allocation, payloads in expected_files.items():
+            self.assertCountEqual(sizes[allocation], payloads)
+        first = len(state.ledger.records)
+        for unit in (4096, 512):
+            with patch.object(os, "fstatvfs", return_value=self.counters(unit)):
+                for allocation, payloads in expected_files.items():
+                    with self.subTest(unit=unit, allocation=allocation):
+                        expected = sum(ceil(size / unit) for size in payloads) + len(payloads)
+                        self.assertEqual(gateb_entry._require_prepare_capacity(self.fd, sizes[allocation]),
+                                         (expected, len(payloads), unit))
+                demand = gateb_entry._require_prepare_capacity(self.fd, sizes["external_ledger"],
+                                                                growing_predecessor=predecessor)
+            peaks = []
+            for row, before, after in zip(complete.ledger.records[first:], lengths, lengths[1:]):
+                with self.subTest(unit=unit, row=row.kind, tail=row.digest):
+                    peak = ceil(before / unit) + ceil(after / unit) - ceil(lengths[0] / unit)
+                    peaks.append(peak)
+                    self.assertGreaterEqual(demand[0], peak + 1)
+            self.assertEqual(demand, (max(peaks) + 1, 1, unit))
+
+    def test_E23_ledger_capacity_refuses_one_fragment_below_encoded_peak(self):
+        state = self.wide_enrolled_prefix()
+        complete = cases.act(cases.prepare(state), model.Action.INVENTORY)
+        initial, *_, before_inventory, final = self.encoded_prefixes(state, complete)
+        unit = 4096
+        payload_peak = ceil(before_inventory / unit) + ceil(final / unit) - ceil(initial / unit)
+        peak_with_namespace = payload_peak + 1
+
+        self.addCleanup(os.umask, os.umask(0o022))
+        (self.root / "run").mkdir()
+        with locks.acquire(self.root, actor="O", mode="exclusive", fixture=True):
+            pass
+        acquisition = self.enterContext(locks.acquire(self.root, actor="S", fixture=True))
+        ledger_path = self.root / state.ledger_path
+        ledger_path.write_bytes(Chains(state.ledger, state.policy_log).encode())
+        allocation = self.root / "allocation"
+        allocation.mkdir()
+        allocation_fd = os.open(allocation, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, allocation_fd)
+        pins = dict.fromkeys(("custody", *model.PROFILE_SCRATCH), (allocation, allocation_fd))
+        session = self.enterContext(locks.descriptor_session(acquisition, pins, lambda *_: True))
+        entry = gateb_entry._Entry(None, None, acquisition, None, None, None)
+        directories = tuple(model._directory(state, role) for role in model.ROLES)
+        ledger_parent = os.fstat(self.fd)
+
+        def capacity_at(available):
+            def statvfs(fd):
+                if os.path.samestat(ledger_parent, os.fstat(fd)):
+                    return self.counters(unit, available=available, inodes=1)
+                return self.counters(unit)
+
+            with patch.object(os, "fstatvfs", statvfs):
+                return entry._prepare_capacity(state, model._history(state.ledger), None, 1,
+                                               directories, session, acquisition)
+
+        for available in (payload_peak - 1, peak_with_namespace - 1):
+            with (self.subTest(available=available),
+                  self.assertRaisesRegex(model.Refused, "^prepare_capacity_unproved$")):
+                capacity_at(available)
+        self.assertEqual(capacity_at(peak_with_namespace)[-1], ("external_ledger", peak_with_namespace, 1, unit))
+        self.assertEqual(ledger_path.read_bytes(), Chains(state.ledger, state.policy_log).encode())
+
+    def test_W14c_ledger_reserve_includes_encoded_persistent_intent_renewal(self):
+        prepared = cases.act(self.wide_enrolled_prefix(renew=True), model.Action.PREPARE)
+        while cases.classify(prepared).step.operation != model.Operation.BEGIN_NONCE_REGISTRATION:
+            prepared = cases.assert_edge(prepared, cases.classify(prepared).step)
+        exposed = cases.assert_edge(prepared, cases.classify(prepared).step)
+        old_intent = exposed.ledger.records[-1]
+        restarted = model.process_crash(exposed)
+        step = cases.classify(restarted).step
+        self.assertEqual((step.operation, step.role), (model.Operation.RESUME_NONCE_REGISTRATION, "live"))
+        resumed = cases.assert_edge(restarted, step)
+        renewed_intent = resumed.ledger.records[-1]
+        self.assertEqual((old_intent.kind, renewed_intent.kind), ("nonce_registration_intent",) * 2)
+        self.assertNotEqual(old_intent.data[-1], renewed_intent.data[-1])
+        complete = cases.act(cases.settle(resumed), model.Action.INVENTORY)
+        lengths = self.encoded_prefixes(restarted, complete)
+        sizes, predecessor = self.sizes(restarted)
+        self.assertEqual(sizes["external_ledger"], (lengths[-1],))
+        self.assertEqual(predecessor, (lengths[0], lengths[-2]))
 
 
 class ImageRefusals(unittest.TestCase):

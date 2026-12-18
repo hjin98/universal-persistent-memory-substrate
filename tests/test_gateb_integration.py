@@ -33,7 +33,7 @@ NAMES = owner_fixture.NAMES
 
 
 class EnrolledHost(unittest.TestCase):
-    """Exercise branches on one fixture host with restored starting stores."""
+    """Share the starting stores. Reboot cases build a separate host like BootReadinessHost."""
 
     @classmethod
     def setUpClass(cls):
