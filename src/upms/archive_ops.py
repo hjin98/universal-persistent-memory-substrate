@@ -11,7 +11,7 @@ from time import monotonic
 
 import psycopg
 
-from . import archive, backup, backup_worker, crypto, disable_marker, keys, reconcile
+from . import archive, backup, backup_worker, crypto, disable_marker, gateb_entry, keys, reconcile
 from .errors import UpmsError
 
 SHUTDOWN_SECONDS = 120
@@ -134,6 +134,7 @@ class ArchiveOperations:
                              allocation_bytes=cfg.allocation_bytes, build_seconds=remaining, hook=self.hook,
                              check=self.check if controlled else None)
 
+    @gateb_entry.guarded(lambda self, *args, **kwargs: self.instance.cfg, gateb_entry.Transaction.LAUNCH)
     def run(self, targets=None):
         if not self.busy.acquire(blocking=False):
             raise UpmsError("archive_failed", reason="target_unavailable", detail="archive_in_progress")
@@ -146,6 +147,11 @@ class ArchiveOperations:
             self.busy.release()
 
     def reconcile(self, owner, restore_id, targets, none):
+        with gateb_entry.admit(self.instance.cfg, gateb_entry.Transaction.IN_PROCESS if none
+                              else gateb_entry.Transaction.LAUNCH):
+            return self._reconcile(owner, restore_id, targets, none)
+
+    def _reconcile(self, owner, restore_id, targets, none):
         if not self.busy.acquire(blocking=False):
             raise UpmsError("archive_failed", reason="target_unavailable", detail="archive_in_progress")
         try:
@@ -155,6 +161,7 @@ class ArchiveOperations:
         finally:
             self.busy.release()
 
+    @gateb_entry.guarded(lambda self: self.instance.cfg, gateb_entry.Transaction.LAUNCH)
     def tick(self):
         if self.closing.is_set():
             return
@@ -183,6 +190,7 @@ class ArchiveOperations:
             finally:
                 self.busy.release()
 
+    @gateb_entry.guarded(lambda self: self.instance.cfg, gateb_entry.Transaction.LAUNCH)
     def publish_disable_markers(self):
         """Try each target from the switching revisions, separately from commit acknowledgements.
 
@@ -294,6 +302,11 @@ class ArchiveOperations:
         return None if refusal is None else {"reason": refusal[0], "retry_at": reconcile.utc(refusal[1])}
 
     def inventory(self, *, rescan=False):
+        with gateb_entry.admit(self.instance.cfg, gateb_entry.Transaction.LAUNCH if rescan
+                              else gateb_entry.Transaction.IN_PROCESS):
+            return self._inventory(rescan=rescan)
+
+    def _inventory(self, *, rescan):
         writer = self.writer()
         scans = []
         if rescan:
@@ -346,6 +359,7 @@ class ArchiveOperations:
                 result["replica_copies"] = Repository.inventory(conn, writer.tenant_id)
             return result
 
+    @gateb_entry.guarded(lambda self, *args, **kwargs: self.instance.cfg)
     def rotate(self, scope, *, due_only=False):
         with self.rotation:
             inst = self.instance
@@ -362,6 +376,7 @@ class ArchiveOperations:
             except crypto.KmsUnavailable:
                 raise UpmsError("payload_unavailable", reason="kms") from None
 
+    @gateb_entry.guarded(lambda self: self.instance.cfg)
     def rotate_due(self):
         if self.closing.is_set():
             return
@@ -373,6 +388,7 @@ class ArchiveOperations:
             self.rotate(scope, due_only=True)
         keys.reclaim_scope_wrappers(inst.committer)
 
+    @gateb_entry.guarded(lambda self, *args, **kwargs: self.instance.cfg, gateb_entry.Transaction.LAUNCH)
     def orderly_shutdown(self, timeout=None):
         """Keep the listener live during the final archive, and bound the wait."""
         self.closing.set()

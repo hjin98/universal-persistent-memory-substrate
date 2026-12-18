@@ -40,9 +40,11 @@ from contextlib import ExitStack, contextmanager
 
 import psycopg
 
-from . import config, daemon, restore, upgrade_custody
+from . import config, daemon, gateb_entry, restore, upgrade_custody
 from .db import migrate
 from .errors import UpmsError
+from .gateb_adapter import Reconciliation, Transaction
+from .gateb_protocol import Action, Outcome
 from .ids import new_id
 
 START_SECONDS = 60
@@ -401,9 +403,12 @@ def checked_intent(cfg: config.Config, cluster: dict, *, registration=None, sour
     if registration is not None:
         if source is None or source.cfg != cfg:
             raise _refuse("cluster_target_unverified")
-        source.require_target(cfg.pg_data)
-        current = source._control_field("Database system identifier")
-        return registration.reconcile(source._data, endpoint=cfg.socket, system_identifier=current)
+        # The lower legacy consumer uses a PostgreSQL status child. The
+        # enrolled upgrade entry reconciles in-process through gateb_entry.
+        with gateb_entry.admit(cfg, Transaction.LAUNCH):
+            source.require_target(cfg.pg_data)
+            current = source._control_field("Database system identifier")
+            return registration.reconcile(source._data, endpoint=cfg.socket, system_identifier=current)
     previous = daemon.read_launch_record(cfg)
     if previous is not None and (
         type(previous.get("version")) is not int or previous.get("version") != 1 or previous.get("cluster") != cluster
@@ -452,6 +457,47 @@ def take_upgrade_lease(cfg: config.Config, stack: ExitStack) -> int:
     return lease
 
 
+def _gate_b_upgrade(cfg, stack):
+    entry, _ = stack.enter_context(gateb_entry.route(cfg))
+    if entry is not None:
+        try:
+            cutover = stack.enter_context(daemon.runtime_acquisition(cfg, suffix=".cutover"))
+            lease = stack.enter_context(daemon.runtime_acquisition(cfg))
+        except UpmsError as error:
+            if error.fields.get("reason") != "instance_running":
+                raise
+            raise _refuse("instance_busy") from None
+        entry.endpoint_locks = cutover, lease
+    return entry
+
+
+def enroll(cfg, *, hook=None):
+    with ExitStack() as stack:
+        entry = _gate_b_upgrade(cfg, stack)
+        if entry is None:
+            raise gateb_entry.refusal("no_owner_authorization")
+        entry.action(Action.ENROLL, point=hook or (lambda _: None))
+
+
+def reconcile_gate_b(cfg, *, hook=None):
+    with ExitStack() as stack:
+        entry = _gate_b_upgrade(cfg, stack)
+        if entry is None:
+            raise gateb_entry.refusal("no_owner_authorization")
+        result = entry.reconcile(project=True, point=hook or (lambda _: None))
+        if isinstance(result, Reconciliation):
+            if result.outcome != Outcome.PROCEED:
+                raise gateb_entry.refusal(result.reason)
+            return "settled"
+        return "projected"
+
+
+def _require_no_capture_retry(previous):
+    if isinstance(previous, Reconciliation):
+        reason = previous.reason if previous.outcome != Outcome.PROCEED else "protected_transaction_held_by_b0d"
+        raise gateb_entry.refusal(reason)
+
+
 def _prepare_image_attempt(cfg: config.Config, server: Server, *, profile_digest: str, hit) -> dict:
     """Sync the prepared pair before any private image reader can launch.
 
@@ -497,6 +543,10 @@ def abandon_prepared(cfg: config.Config) -> None:
     Their separate, copy-aware retirement transition is still held.
     """
     with ExitStack() as stack:
+        entry = _gate_b_upgrade(cfg, stack)
+        if entry is not None:
+            entry.action(Action.RESCIND)
+            return
         stack.enter_context(child_reaping())
         lease = take_upgrade_lease(cfg, stack)
         stack.enter_context(libpq_defaults_cleared())
@@ -504,6 +554,7 @@ def abandon_prepared(cfg: config.Config) -> None:
         stack.callback(server.close)
         server.pin_stopped_cluster()
         intent = checked_intent(cfg, server.cluster_identity())
+        _require_no_capture_retry(intent)
         if intent is None:
             raise _refuse("no_prepared_attempt")
         if intent["phase"] != "prepared":
@@ -530,6 +581,13 @@ def upgrade(cfg: config.Config, *, hook=None) -> migrate.Report:
     """Validate an existing instance under maintenance custody; see the module text."""
     hit = hook or (lambda name: None)
     with ExitStack() as stack:
+        entry = _gate_b_upgrade(cfg, stack)
+        if entry is not None:
+            current = entry.reconcile()
+            if current.outcome != Outcome.PROCEED:
+                _require_no_capture_retry(current)
+            entry.action(Action.PREPARE, point=hit)
+            return migrate.Report()
         stack.enter_context(child_reaping())
         lease = take_upgrade_lease(cfg, stack)
         stack.enter_context(libpq_defaults_cleared())
@@ -538,6 +596,7 @@ def upgrade(cfg: config.Config, *, hook=None) -> migrate.Report:
         server.admit()
         cluster = server.cluster_identity()
         previous = checked_intent(cfg, cluster)
+        _require_no_capture_retry(previous)
         if previous is not None and previous["phase"] == "migration_started":
             raise UpmsError("schema_unsupported", reason="recovery_profile_unavailable")
         intent = {"version": 1, "cluster": cluster, "directory": os.path.basename(server.directory),

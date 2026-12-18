@@ -75,7 +75,7 @@ import psycopg
 from . import label_index
 from . import embedding
 from . import authz, capture, config, coordination, credentials, crypto, delivery, overview, reads, refsize
-from . import gateb_lock, hostcheck, mirror, resources
+from . import gateb_entry, gateb_lock, hostcheck, mirror, resources
 from . import archive_ops, backup, canonical, deletion, history, keys, lifecycle, outbox, purge, release, sessions
 from . import reconcile as archive_reconcile
 from . import search as retrieval
@@ -500,6 +500,10 @@ class Connection:
     # -------------------------------------------------- hello
     def hello(self, frame: dict) -> dict:
         """Authenticate both credentials, or ``unauthenticated`` and nothing else."""
+        with gateb_entry.admit(self.daemon.instance.cfg):
+            return self._admitted_hello(frame)
+
+    def _admitted_hello(self, frame):
         inst = self.daemon.instance
         inst.require_serving()          # before any credential or canonical read (F-S16CM3-01)
         if frame.get("op") == "indexer_hello":
@@ -1984,7 +1988,17 @@ class Daemon:
                 return {"id": rid, "error": "restore_incomplete", "reason": "replacing_instance"}
             self._active_requests += 1
         try:
-            return conn.handle(frame)
+            op = frame.get("op")
+            args = frame.get("args")
+            launch = (op in ("backup_run", "restore_repair_payloads", "restore_prepare_live")
+                      or op == "backup_reconcile" and (not isinstance(args, dict) or args.get("none") is not True)
+                      or op == "backup_inventory" and isinstance(args, dict) and args.get("rescan") is True)
+            transaction = (gateb_entry.Transaction.LAUNCH if launch else gateb_entry.Transaction.IN_PROCESS)
+            try:
+                with gateb_entry.admit(self.instance.cfg, transaction):
+                    return conn.handle(frame)
+            except UpmsError as error:
+                return {"id": rid, **error.to_dict()}
         finally:
             with self._admission:
                 self._active_requests -= 1
@@ -2052,8 +2066,11 @@ class Daemon:
             if self.instance.fenced.is_set():
                 break
             try:
-                self.instance.require_serving(registry=False)
-            except UpmsError:
+                with gateb_entry.admit(self.instance.cfg):
+                    self.instance.require_serving(registry=False)
+            except UpmsError as error:
+                if error.code == "schema_unsupported":
+                    break
                 if self._stop.is_set() or not self.instance.fenced.is_set():
                     return                       # stopping: the session was released, not lost
                 break
@@ -2063,11 +2080,13 @@ class Daemon:
         self.exit_status = FENCED_EXIT
         self.shutdown()
 
+    @gateb_entry.guarded(lambda self, result: self.instance.cfg)
     def restore_opened(self, result):
         if result["state"] == "open":
             self.instance.start()
             self.start_workers()
 
+    @gateb_entry.guarded(lambda self: self.instance.cfg)
     def start_workers(self):
         self.recheck_configuration()
         _log("serving", configured=self._configured)
@@ -2093,10 +2112,12 @@ class Daemon:
         while not self._stop.wait(0.5):
             try:
                 inst = self.instance
-                deferred_language.run_once(inst.index_jobs, self.processing, inst.failpoints.hit)
+                with gateb_entry.admit(inst.cfg):
+                    deferred_language.run_once(inst.index_jobs, self.processing, inst.failpoints.hit)
             except (psycopg.Error, UpmsError) as error:
                 _log("language_detection_deferred", kind=type(error).__name__)
 
+    @gateb_entry.guarded(lambda self: self.instance.cfg)
     def _embed_labels_once(self):
         inst = self.instance
         return label_index.run_once(inst.committer, inst.committer.label_model, self.processing,
@@ -2112,7 +2133,11 @@ class Daemon:
     def _monitor_disk(self) -> None:
         prior = None
         while not self._stop.is_set():
-            self.instance.committer.disk.refresh()
+            try:
+                with gateb_entry.admit(self.instance.cfg):
+                    self.instance.committer.disk.refresh()
+            except UpmsError:
+                return
             state = self.instance.committer.disk.status()["state"]
             if state != prior:
                 _log("disk_admission", state=state)
@@ -2127,7 +2152,8 @@ class Daemon:
         while not self._stop.wait(0.25):
             try:
                 inst = self.instance
-                with psycopg.connect(inst.core_conninfo, autocommit=True) as conn:
+                with (gateb_entry.admit(inst.cfg),
+                      psycopg.connect(inst.core_conninfo, autocommit=True) as conn):
                     self.processing.purge_scopes(purge.held_scopes(conn, inst.cfg.tenant))
                     inst.purge.tick()
                     self.processing.purge_scopes(purge.held_scopes(conn, inst.cfg.tenant))
@@ -2139,7 +2165,8 @@ class Daemon:
     def _refresh_segments(self):
         while not self._stop.wait(1):
             try:
-                self.instance.index_jobs.refresh_segments()
+                with gateb_entry.admit(self.instance.cfg):
+                    self.instance.index_jobs.refresh_segments()
             except (UpmsError, psycopg.Error) as error:
                 _log("segment_refresh_retry", kind=type(error).__name__)
 
@@ -2150,12 +2177,14 @@ class Daemon:
         declaration_cursor = None
         while not self._stop.wait(0.25):
             try:
-                self.instance.index_outbox.drain_ready(128)
+                with gateb_entry.admit(self.instance.cfg):
+                    self.instance.index_outbox.drain_ready(128)
             except (Blocked, UpmsError, psycopg.Error) as error:
                 _log("index_delivery_retry", kind=type(error).__name__)
             try:
-                self.instance.projection.run(limit=128)
-                declaration_cursor = referents.backfill(self.instance.committer, declaration_cursor)
+                with gateb_entry.admit(self.instance.cfg):
+                    self.instance.projection.run(limit=128)
+                    declaration_cursor = referents.backfill(self.instance.committer, declaration_cursor)
             except (Blocked, UpmsError, psycopg.Error) as error:
                 _log("projection_retry", kind=type(error).__name__)
                 if self._stop.wait(1):
@@ -2164,15 +2193,17 @@ class Daemon:
     def _expire_staging(self) -> None:
         while not self._stop.wait(STAGING_EXPIRY_SECONDS // 12):
             try:
-                capture.expire_uncommitted(self.instance.committer, self.instance.store)
-                lifecycle.expire_stages(self.instance.logged)
-            except (OSError, psycopg.Error) as error:
+                with gateb_entry.admit(self.instance.cfg):
+                    capture.expire_uncommitted(self.instance.committer, self.instance.store)
+                    lifecycle.expire_stages(self.instance.logged)
+            except (OSError, UpmsError, psycopg.Error) as error:
                 _log("staging_cleanup_failed", kind=type(error).__name__)
 
     def _retry_replica(self):
         while not self._stop.wait(1):
             try:
-                self.instance.retry_replica()
+                with gateb_entry.admit(self.instance.cfg):
+                    self.instance.retry_replica()
             except (CopyUnavailable, crypto.KmsUnavailable, UpmsError, psycopg.Error) as error:
                 _log("replica_retry", kind=type(error).__name__)
             except LogError:
@@ -2195,7 +2226,8 @@ class Daemon:
         while not self._stop.is_set():
             if self.configured() and not replica.startup_replay:
                 try:
-                    replica.backups.tick(self.instance)
+                    with gateb_entry.admit(self.instance.cfg, gateb_entry.Transaction.LAUNCH):
+                        replica.backups.tick(self.instance)
                 except Exception as error:
                     _log("replica_backup_retry", kind=type(error).__name__)
             self._stop.wait(15)
@@ -2445,15 +2477,25 @@ def _service_cluster_running(cfg: config.Config) -> bool:
 
 
 @contextmanager
-def runtime_lock(cfg, *, blocking=False, suffix=".lease"):
-    """A restoring process and a serving process cannot own the same configured endpoint. Yields the
-    lock's descriptor: an upgrade's server inherits it, so the lock lasts while that server lives."""
+def runtime_acquisition(cfg, *, blocking=False, suffix=".lease"):
     endpoint = Path(cfg.socket).absolute()
     with ExitStack() as held:
         try:
             acquisition = held.enter_context(gateb_lock.acquire(
                 endpoint.parent, endpoint, actor="S", mode="exclusive", scope=suffix,
                 blocking=blocking))
+        except BlockingIOError:
+            raise UpmsError("restore_incomplete", reason="instance_running") from None
+        except (OSError, gateb_lock.LockUnavailable):
+            raise UpmsError("forbidden", reason="runtime_directory") from None
+        yield acquisition
+
+
+@contextmanager
+def runtime_lock(cfg, *, blocking=False, suffix=".lease"):
+    """The configured endpoint lease, passed to legacy children where required."""
+    with runtime_acquisition(cfg, blocking=blocking, suffix=suffix) as acquisition:
+        try:
             fd = acquisition._legacy_child_fd()
         except BlockingIOError:
             raise UpmsError("restore_incomplete", reason="instance_running") from None
@@ -2558,11 +2600,18 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         with ExitStack() as running:
-            with runtime_lock(cfg, suffix=".cutover"):
-                running.enter_context(runtime_lock(cfg))
-                postgres_running = _service_cluster_running(cfg)
-                sweep_staging(cfg)
-                sweep_test_jobs(cfg)
+            with runtime_acquisition(cfg, suffix=".cutover") as cutover:
+                lease = running.enter_context(runtime_acquisition(cfg))
+                entry, _ = running.enter_context(gateb_entry.route(cfg, endpoint_locks=(cutover, lease)))
+                if entry is None:
+                    postgres_running = _service_cluster_running(cfg)
+                    sweep_staging(cfg)
+                    sweep_test_jobs(cfg)
+                else:
+                    postgres_running = _enrolled_postmaster(cfg)
+                    entry.ordinary(gateb_entry.Transaction.IN_PROCESS if postgres_running
+                                   else gateb_entry.Transaction.LAUNCH)
+                    require_no_launch_record(cfg)
             return _run_instance(cfg, args, postgres_running=postgres_running)
     except (LogError, CopyUnavailable) as error:
         print(f"upmsd: startup_refused code={restore_diagnostic(log_refusal(error))}", file=sys.stderr, flush=True)
@@ -2570,6 +2619,30 @@ def main(argv: list[str] | None = None) -> int:
     except UpmsError as error:
         print(f"upmsd: startup_refused code={restore_diagnostic(error)}", file=sys.stderr, flush=True)
         return 3
+
+
+def _enrolled_postmaster(cfg):
+    """Classify attachment without starting a PostgreSQL status child."""
+    try:
+        fd = os.open(os.path.join(cfg.pg_data, "postmaster.pid"),
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        raise gateb_entry.refusal("target_allocation_unproved") from None
+    with os.fdopen(fd, "rb") as pidfile:
+        info = os.fstat(pidfile.fileno())
+        if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid():
+            lines = pidfile.read(4096).splitlines()
+            try:
+                pid = int(lines[0])
+                if (pid > 1 and os.fsdecode(lines[4]) == cfg.pg_socket_dir
+                        and os.path.samefile(f"/proc/{pid}/cwd", cfg.pg_data)
+                        and os.path.samefile(os.fsdecode(lines[1]), cfg.pg_data)):
+                    return True
+            except (IndexError, OSError, ValueError):
+                pass
+    raise gateb_entry.refusal("target_allocation_unproved")
 
 
 def _run_instance(cfg, args, *, postgres_running):

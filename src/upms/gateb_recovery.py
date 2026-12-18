@@ -123,7 +123,7 @@ def _checked_namespace(acquisition, descriptor_session, endpoint, cutover, lease
     require(isinstance(descriptor_session, locks._DescriptorSession), "descriptor_session_unproved")
     descriptor_session.revalidate(acquisition)
     # The B-0b helper owns the revalidated duplicates. Reuse those exact pins.
-    pins = descriptor_session._pins
+    pins = descriptor_session.pins
     require(_ROOTS <= pins.keys(), "recovery_copy_allocation_unavailable")
     return pins
 

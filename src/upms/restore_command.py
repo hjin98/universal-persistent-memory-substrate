@@ -21,7 +21,7 @@ import time
 
 import psycopg
 
-from . import archive, backup, backup_worker, credentials, crypto, delivery, recovery_log, restore
+from . import archive, backup, backup_worker, credentials, crypto, delivery, gateb_entry, recovery_log, restore
 from .client import Client
 from .errors import UpmsError, restore_diagnostic
 from .ids import is_id, new_id
@@ -187,6 +187,7 @@ def wait_for_recovery(cfg, admin, *, timeout=_RECOVERY_WAIT_SECONDS):
     raise UpmsError("restore_incomplete", step="load", reason=reason, recovery=diagnosis)
 
 
+@gateb_entry.guarded(lambda instance, *args, **kwargs: instance.cfg, gateb_entry.Transaction.LAUNCH)
 def guard_archive(instance, signing_public, owner):
     """Write and read back a local archive, before allowing the serving process to exit."""
     cfg = instance.cfg
@@ -354,6 +355,7 @@ def _read_kit(cfg, args):
     return kit
 
 
+@gateb_entry.guarded(lambda instance, **kwargs: instance.cfg, gateb_entry.Transaction.LAUNCH)
 def repair_payloads(instance, *, archive_name, kit_path, recovery_key):
     """Verify the whole archive and every selected digest before publishing any object."""
     cfg = instance.cfg
@@ -578,6 +580,8 @@ def restore_custody(data_dir):
     return custody
 
 
+@gateb_entry.guarded(lambda cfg, *args, **kwargs: cfg, gateb_entry.Transaction.LAUNCH,
+                    paths=lambda cfg, old, **kwargs: (old, kwargs.get("cluster_dir")))
 def _remove_stage(cfg, old, *, cluster_dir=None):
     from .daemon import pg_running, pg_stop
 
@@ -599,6 +603,7 @@ def _remove_stage(cfg, old, *, cluster_dir=None):
             raise UpmsError("restore_incomplete", reason="restore_staging_cleanup")
 
 
+@gateb_entry.guarded(lambda cfg: cfg, gateb_entry.Transaction.LAUNCH)
 def cleanup_retired(cfg):
     """Only an archive-first exchange authorizes removing the replaced cluster."""
     data = Path(cfg.data_dir)
@@ -616,6 +621,7 @@ def cleanup_retired(cfg):
     _sync_directory(data)
 
 
+@gateb_entry.guarded(lambda cfg: cfg, gateb_entry.Transaction.LAUNCH)
 def sweep_staging(cfg):
     data = Path(cfg.data_dir)
     retired = _retired(data)
@@ -647,6 +653,7 @@ def _publish(stage, cfg, replacing, identity, *, archived=False):
         cleanup_retired(cfg)
 
 
+@gateb_entry.guarded(lambda cfg, staging: cfg, gateb_entry.Transaction.LAUNCH)
 def _discard_stage(cfg, staging):
     if staging.is_dir():
         retired = _retired(Path(cfg.data_dir))
@@ -741,6 +748,10 @@ def _run_archive(cfg, args, work, hook):
             except UpmsError as error:
                 if error.fields.get("reason") != "instance_running":
                     raise
+                if not os.path.lexists(cfg.data_dir):
+                    with gateb_entry.route(cfg, distinct=True) as (_, enrolled_host):
+                        if enrolled_host:
+                            raise gateb_entry.refusal("distinct_target_unproved")
                 guard = _stop_live(cfg, source, args)
                 stack.enter_context(runtime_lock(cfg, blocking=True))
             replacing = Path(cfg.data_dir).exists()
@@ -808,6 +819,7 @@ def _sweep_test_jobs(cfg, root):
         _remove_stage(cfg, job, cluster_dir=job / "data")
 
 
+@gateb_entry.guarded(lambda cfg: cfg, gateb_entry.Transaction.LAUNCH)
 def sweep_test_jobs(cfg):
     root = _test_root(Path(cfg.data_dir))
     with checked("prepare", "test_restore_directory"):
@@ -822,7 +834,9 @@ def _test_work(cfg):
     root = _test_root(Path(cfg.data_dir))
     root.mkdir(mode=0o700, exist_ok=True)
     _test_root_exists(root)
-    with _test_lock(root, blocking=True):
+    with _test_lock(root, blocking=False) as acquired:
+        if not acquired:
+            raise UpmsError("restore_incomplete", reason="test_restore_running")
         _sweep_test_jobs(cfg, root)
         work = Path(tempfile.mkdtemp(prefix="job-", dir=root))
         try:
@@ -832,11 +846,12 @@ def _test_work(cfg):
 
 
 @contextlib.contextmanager
-def _restore_work(cfg, scratch):
+def _restore_work(cfg, scratch, *, distinct=False, transaction=gateb_entry.Transaction.LAUNCH, extra=()):
     from .daemon import require_no_launch_record, runtime_lock
 
     if scratch:
         with contextlib.ExitStack() as job:
+            job.enter_context(gateb_entry.admit(cfg, transaction, extra=(_test_root(Path(cfg.data_dir)), *extra)))
             with runtime_lock(cfg, suffix=".cutover"):
                 require_no_launch_record(cfg, allow_missing_directory=True)
                 work = job.enter_context(_test_work(cfg))
@@ -845,12 +860,25 @@ def _restore_work(cfg, scratch):
         return
     # Upgrade and daemon startup acquire this lock before the runtime lease.
     # A journal cannot appear between ordinary admission and replacement.
-    with runtime_lock(cfg, suffix=".cutover"):
+    data = Path(cfg.data_dir)
+    distinct = distinct and not os.path.lexists(data)
+    with (gateb_entry.admit(cfg, transaction, distinct=distinct, extra=(data.parent, *extra)) as enrolled_host,
+          runtime_lock(cfg, suffix=".cutover")):
+        if distinct and enrolled_host:
+            # Verify an idle endpoint before housekeeping. The cutover
+            # remains held through the restore's actual lease acquisition.
+            with runtime_lock(cfg):
+                pass
         require_no_launch_record(cfg, allow_missing_directory=True)
         sweep_staging(cfg)
-        data = Path(cfg.data_dir)
         with tempfile.TemporaryDirectory(prefix=f".{data.name}.restore-work-", dir=data.parent) as work:
             yield work
+
+
+def configured_inputs(args):
+    """Explicit filesystem inputs to restore, separate from the archive ID."""
+    return tuple(Path(value).absolute() for value in (
+        args.kit, args.replica_log, args.source, args.kms, args.mirror, args.credentials_from) if value is not None)
 
 
 def main(cfg, argv):
@@ -862,11 +890,18 @@ def main(cfg, argv):
     hook = delivery.Failpoints.parse(os.environ.get("UPMS_TEST_FAILPOINTS"),
                                     log=lambda name: _log("failpoint", name=name)).hit
     try:
+        archive = (args.archive and args.kit and args.source is None
+                   and args.fault_class in (None, "machine_loss", "corruption"))
+        physical = args.fault_class in ("node_loss", "site_loss", "corruption") and not args.test
+        transaction = (gateb_entry.Transaction.LAUNCH if archive or physical or args.test
+                       else gateb_entry.Transaction.IN_PROCESS)
+        distinct = bool(not args.test and (archive or physical))
         with (checked("prepare", "working_directory"),
-              _restore_work(cfg, args.test) as work):
-            if args.archive and args.kit and args.source is None and args.fault_class in (None, "machine_loss", "corruption"):
+              _restore_work(cfg, args.test, distinct=distinct, transaction=transaction,
+                            extra=configured_inputs(args)) as work):
+            if archive:
                 result = _run_archive(cfg, args, work, hook)
-            elif args.fault_class in ("node_loss", "site_loss", "corruption") and not args.test:
+            elif physical:
                 from .physical_restore import run
 
                 result = run(cfg, args, work, hook)

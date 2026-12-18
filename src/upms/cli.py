@@ -45,7 +45,7 @@ from datetime import datetime, timedelta, timezone
 
 import psycopg
 
-from . import bootstrap, capture, config, credentials, egress, hostcheck
+from . import bootstrap, capture, config, credentials, egress, gateb_entry, hostcheck
 from .client import Client
 from .db import migrate
 from .errors import UpmsError
@@ -65,6 +65,14 @@ def init(*, data_dir: str, config_dir: str, runtime_dir: str, pg_bin: str, datab
          allocation_bytes: int = config.DEFAULT_ALLOCATION, embedding_model_dir: str | None = None) -> str:
     """Provision a new instance; returns the configuration file's path."""
     data_dir, config_dir, runtime_dir = (os.path.abspath(p) for p in (data_dir, config_dir, runtime_dir))
+    with gateb_entry.admit(transaction=gateb_entry.Transaction.LAUNCH, extra=(data_dir, config_dir, runtime_dir)):
+        return _initialize(data_dir=data_dir, config_dir=config_dir, runtime_dir=runtime_dir, pg_bin=pg_bin,
+                           database=database, quota_bytes=quota_bytes, binding=binding,
+                           allocation_bytes=allocation_bytes, embedding_model_dir=embedding_model_dir)
+
+
+def _initialize(*, data_dir, config_dir, runtime_dir, pg_bin, database, quota_bytes, binding,
+                allocation_bytes, embedding_model_dir):
     for p in (data_dir, config_dir, runtime_dir):
         _new_dir(p)
     os.mkdir(os.path.join(config_dir, "backup"), 0o700)
@@ -376,6 +384,15 @@ def _restore_args(sub):
 
 
 def _restore_job(config_path, args):
+    from .restore_command import configured_inputs
+
+    cfg = config.load(config_path)
+    extra = configured_inputs(args)
+    with gateb_entry.admit(cfg, gateb_entry.Transaction.LAUNCH, extra=extra):
+        return _spawn_restore_job(config_path, args)
+
+
+def _spawn_restore_job(config_path, args):
     command = [sys.executable, "-m", "upms.daemon", "--config", config_path, "--restore-job"]
     fields = ("archive", "kit", "recovery_key", "reason", "replica_log", "fault_class", "source", "kms",
               "mirror", "credentials_from", "physical_id")
@@ -493,7 +510,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--pg-bin", default=os.path.dirname(sys.executable))
     p.add_argument("--embedding-model-dir")
     upgrade_parser = sub.add_parser("upgrade", help="apply pending schema migrations with the instance stopped")
-    upgrade_parser.add_argument("--abandon-prepared", action="store_true",
+    upgrade_action = upgrade_parser.add_mutually_exclusive_group()
+    upgrade_action.add_argument("--enroll", action="store_true", help="record a pending owner-authorized enrollment")
+    upgrade_action.add_argument("--reconcile-gate-b", action="store_true",
+                                help="reconcile one permitted Gate B preparation projection")
+    upgrade_action.add_argument("--abandon-prepared", action="store_true",
                                 help="retire an interrupted attempt that never enabled migration writes")
     p = sub.add_parser("add")
     p.add_argument("text", nargs="?")
@@ -593,6 +614,9 @@ def main(argv: list[str] | None = None) -> int:
         try:
             path = init(data_dir=a.data_dir or data_dir, config_dir=a.config_dir or config_dir,
                         runtime_dir=a.runtime_dir or runtime_dir, pg_bin=a.pg_bin, **model)
+        except UpmsError as error:
+            print(f"upms: initialization refused: {json.dumps(error.to_dict(), sort_keys=True)}", file=sys.stderr)
+            return 1
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             print(f"upms: initialization failed: {type(error).__name__}", file=sys.stderr)
             return 1
@@ -615,6 +639,13 @@ def main(argv: list[str] | None = None) -> int:
             hook = Failpoints.parse(armed, log=lambda name: print(f"upms: failpoint {name}", file=sys.stderr,
                                                                   flush=True)).hit
         try:
+            if a.enroll:
+                upgrade.enroll(cfg, hook=hook)
+                print(json.dumps({"state": "enrollment_recorded"}))
+                return 0
+            if a.reconcile_gate_b:
+                print(json.dumps({"state": upgrade.reconcile_gate_b(cfg, hook=hook)}))
+                return 0
             if a.abandon_prepared:
                 upgrade.abandon_prepared(cfg)
                 print(json.dumps({"state": "prepared_retired"}))
@@ -633,7 +664,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if a.cmd == "restore" and a.action in (None, "test"):
             return _restore_job(config_path, a)
-        with _client(cfg) as cl:
+        with gateb_entry.admit(cfg), _client(cfg) as cl:
             greeting = getattr(cl, "hello", None)
             if isinstance(greeting, dict):
                 for finding in greeting.get("hostcheck_notices", []):

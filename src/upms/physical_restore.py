@@ -17,7 +17,7 @@ import pyrage
 from pyrage import x25519
 from cryptography.exceptions import InvalidTag
 
-from . import archive, credentials, crypto, mirror, replica_backup, restore, restore_command as command
+from . import archive, credentials, crypto, gateb_entry, mirror, replica_backup, restore, restore_command as command
 from .capture import parse_payload_ref
 from .db import migrate
 from .errors import UpmsError
@@ -270,6 +270,8 @@ def _inventory(cfg, cut):
         committer.close()
 
 
+@gateb_entry.guarded(lambda cfg, *args, **kwargs: cfg, gateb_entry.Transaction.LAUNCH,
+                    paths=lambda cfg, args, *rest, **kwargs: command.configured_inputs(args) if args is not None else ())
 def run(cfg, args, work, hook):
     from .daemon import pg_running, runtime_lock
 

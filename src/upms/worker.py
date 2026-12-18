@@ -16,7 +16,7 @@ from threading import Condition, Event, Lock, Thread
 
 import psycopg
 
-from . import config, credentials, daemon, e2, embedding, index, lexical, restore, similarity, upgrade_custody
+from . import config, credentials, daemon, e2, embedding, gateb_entry, index, lexical, restore, similarity, upgrade_custody
 from .client import IndexClient
 from .db import migrate
 from .errors import UpmsError
@@ -437,26 +437,29 @@ class Worker:
 def _serve_lane(cfg, lane, stop=None, model=None, hook=None, guard=None):
     store = None
     try:
-        places = credentials.CredentialPlaces(cfg.owner_dir, cfg.service_dir)
-        store = ObjectStore(cfg.objects)
+        with gateb_entry.admit(cfg):
+            places = credentials.CredentialPlaces(cfg.owner_dir, cfg.service_dir)
+            store = ObjectStore(cfg.objects)
         while True:
             success, worked = True, False
             try:
-                if guard is not None:
-                    guard.check()
-                with IndexClient(cfg.socket, places) as client:
-                    worker = Worker(cfg.tenant, cfg.worker_conninfo(), store, client,
-                                    admit_staging=True, model=model, hook=hook, guard=guard)
-                    response = client.call("index_schedule", lane=lane)
-                    for job in response["work"]:
-                        if guard is not None:
-                            guard.check()
-                        try:
-                            worked |= worker.run_scheduled(**job, lane=lane) is not None
-                        except UpmsError as error:
-                            if error.fields.get("reason") != "index_not_due":
-                                print(f"upms-worker: index_job_refused {error.code}", file=sys.stderr)
-                                success = False
+                with gateb_entry.admit(cfg):
+                    if guard is not None:
+                        guard.check()
+                    with IndexClient(cfg.socket, places) as client:
+                        worker = Worker(cfg.tenant, cfg.worker_conninfo(), store, client,
+                                        admit_staging=True, model=model, hook=hook, guard=guard)
+                        response = client.call("index_schedule", lane=lane)
+                        for job in response["work"]:
+                            try:
+                                with gateb_entry.admit(cfg):
+                                    if guard is not None:
+                                        guard.check()
+                                    worked |= worker.run_scheduled(**job, lane=lane) is not None
+                            except UpmsError as error:
+                                if error.fields.get("reason") != "index_not_due":
+                                    print(f"upms-worker: index_job_refused {error.code}", file=sys.stderr)
+                                    success = False
             except (OSError, psycopg.Error, UpmsError) as error:
                 print(f"upms-worker: connection_unavailable {type(error).__name__}", file=sys.stderr)
                 success = False
@@ -496,13 +499,14 @@ def main(argv: list[str] | None = None) -> int:
             hook = Failpoints.parse(armed, log=lambda name: print(f"upms-worker: failpoint {name}",
                                                                 file=sys.stderr, flush=True)).hit
         try:
-            upgrade_custody.require_absent(cfg)
-            restore.require_no_source_stage(cfg.data_dir)
-            launch = daemon.read_launch_record(cfg)
-            if launch is not None and (type(launch.get("version")) is not int or launch["version"] != 1
-                                       or "attempt" in launch):
-                raise UpmsError("schema_unsupported", reason="maintenance")
-            guard = Guard(cfg.worker_conninfo())       # before any other database session (M4)
+            with gateb_entry.admit(cfg, gateb_entry.Transaction.LAUNCH):
+                upgrade_custody.require_absent(cfg)
+                restore.require_no_source_stage(cfg.data_dir)
+                launch = daemon.read_launch_record(cfg)
+                if launch is not None and (type(launch.get("version")) is not int or launch["version"] != 1
+                                           or "attempt" in launch):
+                    raise UpmsError("schema_unsupported", reason="maintenance")
+                guard = Guard(cfg.worker_conninfo())       # before any other database session (M4)
         except UpmsError as error:
             print(f"upms-worker: startup_refused code={error.code} reason={error.fields.get('reason')}",
                   file=sys.stderr, flush=True)

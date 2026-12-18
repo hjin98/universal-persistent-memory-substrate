@@ -9,6 +9,7 @@ import shlex
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -813,12 +814,119 @@ class Owner(unittest.TestCase):
             self.assert_first_refuses(args, "pg_control checksum")
         finally:
             control.write_bytes(original)
+        for offset, value, reason in (
+                (16, 6, "pg_control is not DB_SHUTDOWNED"),
+                (8, 1700, "pg_control version or layout differs")):
+            with self.subTest(action=args[0], field=offset):
+                changed = bytearray(original)
+                struct.pack_into("=I", changed, offset, value)
+                crc = 0xffffffff
+                for byte in changed[:288]:
+                    crc ^= byte
+                    for _ in range(8):
+                        crc = (crc >> 1) ^ (0x82f63b78 if crc & 1 else 0)
+                struct.pack_into("=I", changed, 288, crc ^ 0xffffffff)
+                control.write_bytes(changed)
+                try:
+                    self.assertFalse(pid.exists())
+                    self.assert_first_refuses(args, reason)
+                finally:
+                    control.write_bytes(original)
+        control.write_bytes(original[:4096])
+        try:
+            self.assert_first_refuses(args, "pg_control size")
+        finally:
+            control.write_bytes(original)
+        alias = self.root / "control-fixture"
+        os.link(control, alias)
+        try:
+            self.assert_first_refuses(args, "unreadable stopped-source pg_control")
+        finally:
+            alias.unlink()
+        control.rename(alias)
+        control.symlink_to(alias)
+        try:
+            self.assert_first_refuses(args, "unreadable stopped-source pg_control")
+        finally:
+            control.unlink()
+            alias.rename(control)
         version = live / "PG_VERSION"
         version.write_text("17\n")
         try:
             self.assert_first_refuses(args, "PostgreSQL version differs")
         finally:
             version.write_text("16\n")
+
+    def test_W10a_control_file_requires_service_uid(self):
+        live = self.stopped_live_fixture()
+        tool, _, _ = self.fixture_tool()
+        observe_file = tool.first_scope.__func__.__globals__["stopped_source_file"]
+        fd = os.open(live / "global", os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        self.assertEqual(len(observe_file(fd, "pg_control", os.getuid(), 8192)), 8192)
+        with self.assertRaisesRegex(ValueError, "unreadable stopped-source pg_control"):
+            observe_file(fd, "pg_control", os.getuid() + 1, 8192)
+
+    def test_W10a_role_mode_and_symlink_refuse_with_setup_identity(self):
+        self.ledger()
+        self.invoke("setup")
+        put(self.public / "gate-b-enable", "enabled\n")
+        instance = self.root / "mnt/upms/instance"
+        args = ("authorize", "enrollment-a")
+        for role in model.PERSISTENT_ROLES:
+            with self.subTest(role=role):
+                path = instance / role
+                inode = path.stat().st_ino
+                path.chmod(0o755)
+                try:
+                    self.assertEqual(path.stat().st_ino, inode)
+                    self.assert_first_refuses(args, f"held: unaccounted setup role content or identity: {role}")
+                finally:
+                    path.chmod(0o700)
+        live = instance / "live"
+        saved = self.root / "live-original"
+        live.rename(saved)
+        live.symlink_to(saved, target_is_directory=True)
+        try:
+            self.assert_first_refuses(args, "held: unaccounted setup role content or identity: live")
+        finally:
+            live.unlink()
+            saved.rename(live)
+        self.invoke(*args)
+
+    def test_W10a_role_generation_refuses_reused_inode(self):
+        self.ledger()
+        self.invoke("setup")
+        put(self.public / "gate-b-enable", "enabled\n")
+        live = self.root / "mnt/upms/instance/live"
+        setup = json.loads(self.state.read_bytes())
+        generation = setup["setup_role_generations"]["live"]
+        if generation is None:
+            self.skipTest("fixture filesystem lacks FS_IOC_GETVERSION")
+        inode = live.stat().st_ino
+        self.assertEqual(setup["setup_roles"]["live"], inode)
+        fd = os.open(live, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            value = bytearray(4)
+            self.assertEqual(fcntl.ioctl(fd, 0x80087601, value), 0)
+        finally:
+            os.close(fd)
+        self.assertEqual(generation, struct.unpack("=I", value)[0])
+        ioctl = fcntl.ioctl
+
+        def recycled(fd, request, buffer):
+            if request == 0x80087601 and os.fstat(fd).st_ino == inode:
+                struct.pack_into("=I", buffer, 0, generation ^ 1)
+                return 0
+            return ioctl(fd, request, buffer)
+
+        tool, _, _ = self.fixture_tool()
+        before = self.snapshot_files()
+        with patch.object(fcntl, "ioctl", side_effect=recycled):
+            with self.assertRaisesRegex(ValueError, "held: unaccounted setup role content or identity: live"):
+                tool.locked("authorize", ["enrollment-a"])
+        self.assertEqual(self.snapshot_files(), before)
+        self.invoke("authorize", "enrollment-a")
 
     def check_first_scope_residue(self, args, live):
         stem = "upms-b8-" + "a" * 64 + "-1"
@@ -879,6 +987,15 @@ class Owner(unittest.TestCase):
             self.assertEqual((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)),
                              (os.getuid(), os.getgid(), 0o700))
             self.assertEqual(list(lost.iterdir()), [])
+        tool, _, _ = self.fixture_tool()
+        namespace = tool.check_setup_roots.__func__.__globals__
+        fd = os.open(mounts / "verify/lost+found", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with patch.dict(namespace, STUB=False), patch.object(os, "fchown") as change_owner:
+                namespace["own_formatter_directory"](fd, os.getuid(), os.getgid())
+                change_owner.assert_called_once_with(fd, os.getuid(), os.getgid())
+        finally:
+            os.close(fd)
         # The previous layout can still be torn down, but FIRST cannot
         # admit an unreadable scratch directory for the inventory producer.
         os.setxattr(mounts / "verify/lost+found", "user.stub_uid_gid", b"0:0")
@@ -890,6 +1007,23 @@ class Owner(unittest.TestCase):
         self.invoke("setup", status=1, reason="nonempty formatter lost+found: verify")
         self.assertFalse(self.ready.exists())
         self.assertEqual((self.root / "mnt/upms/verify/lost+found/recovered").read_text(), "fixture residue")
+
+    def test_W44a_instance_formatter_directory_stays_root_owned(self):
+        self.ledger()
+        self.invoke("setup")
+        put(self.public / "gate-b-enable", "enabled\n")
+        lost = self.root / "mnt/upms/instance/lost+found"
+        self.assertEqual(os.getxattr(lost, "user.stub_uid_gid"), b"0:0")
+        with self.subTest("service-owned"):
+            os.setxattr(lost, "user.stub_uid_gid", f"{os.getuid()}:{os.getgid()}".encode())
+            self.assert_first_refuses(("authorize", "enrollment-a"), "untrusted lost+found: instance")
+            self.assert_teardown_held("untrusted lost+found: instance")
+        with self.subTest("wrong formatter group"):
+            os.setxattr(lost, "user.stub_uid_gid", b"0:1")
+            self.assert_first_refuses(("authorize", "enrollment-a"), "untrusted lost+found: instance")
+            self.assert_teardown_held("untrusted lost+found: instance")
+        os.setxattr(lost, "user.stub_uid_gid", b"0:0")
+        self.invoke("teardown")
 
     def discard_verify_mapping(self):
         self.unmount_observation("verify")

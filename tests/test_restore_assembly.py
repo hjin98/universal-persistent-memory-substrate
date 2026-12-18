@@ -259,6 +259,33 @@ class RestoreLogic(unittest.TestCase):
                 self.assertTrue(Path(work).is_dir())
             self.assertEqual(list(test_root.glob("job-*")), [])
 
+    def test_second_test_restore_refuses_busy_and_releases_cutover(self):
+        with tempfile.TemporaryDirectory() as root:
+            cfg = make_config(root, "fixture")
+            Path(cfg.data_dir).mkdir()
+            result = []
+            finished = threading.Event()
+
+            def second_restore():
+                try:
+                    with restore_command._restore_work(cfg, True):
+                        result.append("entered")
+                except UpmsError as error:
+                    result.append(error.fields.get("reason"))
+                finally:
+                    finished.set()
+
+            with restore_command._restore_work(cfg, True) as job:
+                second = threading.Thread(target=second_restore)
+                second.start()
+                try:
+                    self.assertTrue(finished.wait(3), "second test restore waited in the cutover window")
+                    self.assertEqual(result, ["test_restore_running"])
+                    with daemon.runtime_lock(cfg, suffix=".cutover"):
+                        self.assertTrue(Path(job).is_dir())
+                finally:
+                    self.addCleanup(second.join, 5)
+
     def test_ordinary_exchange_refuses_a_source_version_stage(self):
         with tempfile.TemporaryDirectory() as root:
             cfg = make_config(root, "fixture")

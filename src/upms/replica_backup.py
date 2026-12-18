@@ -25,7 +25,7 @@ from psycopg.types.range import Range
 import pyrage
 from pyrage import x25519
 
-from . import archive, canonical, mirror
+from . import archive, canonical, gateb_entry, mirror
 from .capture import parse_payload_ref
 from .errors import UpmsError
 from .ids import is_id, new_id
@@ -219,6 +219,7 @@ class Repository:
         self.last_failure = None
         self._base_retry_at = self._retry_rewrite = None
 
+    @gateb_entry.guarded(lambda self, instance: instance.cfg, gateb_entry.Transaction.LAUNCH)
     def tick(self, instance):
         try:
             self._tick(instance)

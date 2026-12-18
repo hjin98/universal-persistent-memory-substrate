@@ -15,7 +15,7 @@ import time
 import psycopg
 from psycopg import sql
 
-from . import archive, backup, canonical, crypto, restore, upgrade, upgrade_custody, upgrade_image, upgrade_log
+from . import archive, backup, canonical, crypto, gateb_entry, restore, upgrade, upgrade_custody, upgrade_image, upgrade_log
 from .committer import Committer, derive_request_key
 from .db import migrate
 from .errors import UpmsError
@@ -196,6 +196,7 @@ class _Dump:
         return os.read(self.stream.fileno(), limit)
 
 
+@gateb_entry.guarded(lambda server, *args, **kwargs: server.cfg, gateb_entry.Transaction.LAUNCH)
 def capture_prepared(server: upgrade.Server, record: dict, *, anchor, selected: archive.Validated,
                      archive_name: str, store: ObjectStore, reader: Committer, kit: archive.Kit,
                      attested_source_build: str, maximum_bytes: int, hit) -> Captured:
@@ -366,6 +367,9 @@ def _restore_database(stage, pg_bin: str, image: archive._Range) -> None:
                 pg.kill()
 
 
+@gateb_entry.guarded(lambda cfg, *args, **kwargs: cfg, gateb_entry.Transaction.LAUNCH,
+                    paths=lambda *args, **kwargs: (kwargs.get("stage_keys"),
+                                                   getattr(kwargs.get("stage_store"), "root", None)))
 def verify_prepared(cfg, record: dict, captured: Captured, *, kit: archive.Kit, scratch,
                     stage, anchor, selected: archive.Validated, archive_name: str,
                     stage_keys: str, stage_store: ObjectStore, maximum_bytes: int) -> None:

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Gate B owner tool, format 8 (B-0b implementation revision 5).
+# Gate B owner tool, format 8 (B-0b implementation revision 6).
 # Before setup, stage the reviewed gateb_protocol.py and gateb_lock.py as
 # root-owned mode 0644 in R/usr/local/lib/upms-gateb. The interpreter loads
 # exactly the verified bytes. Setup installs the exact reviewed script bytes.
@@ -9,6 +9,8 @@ ulimit -Sc 0
 ulimit -Hc 0
 exec /usr/bin/python3 -I -S - "$0" "$@" <<'PYTHON'
 import ctypes
+import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -63,6 +65,7 @@ GATED = frozenset(("rekey", "retire", "close", "destroy", "withdraw-retirement-r
 DEFERRED = frozenset(("authorize-reregister", "terminal", "reregister"))
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+FS_IOC_GETVERSION = 0x80087601  # ext4 on Linux x86-64 returns a native u32
 CORE_FILE = re.compile(r"/?(?:[A-Za-z0-9_.+-]|%[%cCdDeEfFgGhHiIpPstu])+(?:/(?:[A-Za-z0-9_.+-]|%[%cCdDeEfFgGhHiIpPstu])+)*")
 MODEL_SHA256 = "7b1cad4112846cdb1ab9a2c8835dec96245d00318e35df383efb344f1f2ef2f2"
 LOCK_SHA256 = "94b25b6bce81285be7138477097b8aa8e4a41b8a446c4c1ef6dfce29fcdba8f9"
@@ -214,6 +217,25 @@ def core_file_pattern(pattern):
     return (CORE_FILE.fullmatch(pattern) is not None
             and (pattern.startswith("/") or "/" not in pattern)
             and pattern.rsplit("/", 1)[-1] not in (".", ".."))
+
+
+def directory_generation(fd):
+    value = bytearray(4)
+    try:
+        require(fcntl.ioctl(fd, FS_IOC_GETVERSION, value) == 0,
+                "held: invalid role inode generation reply")
+    except OSError as error:
+        if STUB and error.errno in (errno.ENOTTY, errno.EOPNOTSUPP, errno.ENOSYS):
+            return None
+        raise ValueError("held: role inode generation unavailable") from error
+    return struct.unpack("=I", value)[0]
+
+
+def own_formatter_directory(fd, uid, gid):
+    if STUB:
+        os.setxattr(fd, "user.stub_uid_gid", f"{uid}:{gid}".encode())
+    else:
+        os.fchown(fd, uid, gid)
 
 
 def stopped_source_file(parent, name, owner, size):
@@ -1248,10 +1270,8 @@ class Tool:
                 lost = os.open("lost+found", DIR_FLAGS, dir_fd=mounted_fd)
                 try:
                     require(not os.listdir(lost), f"held: nonempty formatter lost+found: {name}")
-                    os.fchown(lost, self.owner, self.group)
+                    own_formatter_directory(lost, self.owner, self.group)
                     os.fchmod(lost, 0o700)
-                    if STUB:
-                        os.setxattr(lost, "user.stub_uid_gid", f"{self.owner}:{self.group}".encode())
                     os.fsync(lost)
                 finally:
                     os.close(lost)
@@ -1307,7 +1327,12 @@ class Tool:
         target = self.mounts / name
         if beneath:
             target /= beneath
-        fd = os.open(target, DIR_FLAGS)
+        try:
+            fd = os.open(target, DIR_FLAGS)
+        except OSError:
+            if beneath is None:
+                raise
+            raise ValueError(f"held: unaccounted setup role content or identity: {beneath}") from None
         try:
             info = os.fstat(fd)
             if not STUB:
@@ -1515,14 +1540,21 @@ class Tool:
             self.boot_observations()
         if instance["step"] != "current":
             roots = {}
+            generations = {}
             for role in model.PERSISTENT_ROLES:
                 target = self.mounts / "instance" / role
                 directory(target, 0o700)
                 os.chown(target, self.owner, self.group)
-                self.sync_file(target)
-                roots[role] = os.lstat(target).st_ino
+                fd = os.open(target, DIR_FLAGS)
+                try:
+                    os.fsync(fd)
+                    roots[role] = os.fstat(fd).st_ino
+                    generations[role] = directory_generation(fd)
+                finally:
+                    os.close(fd)
             sync_dir(self.mounts / "instance")
             self.state["setup_roles"] = roots
+            self.state["setup_role_generations"] = generations
         instance.update(step="current", boot=self.boot, metadata_csum=True)
         instance.pop("reopen_boot", None)
         self.publish("instance-current")
@@ -1773,17 +1805,25 @@ class Tool:
                 self.check_copy_names(name, names)
                 require(set(names) == expected, f"held: unaccounted setup root content: {name}")
                 for role in expected - {"lost+found"}:
-                    fd = os.open(role, DIR_FLAGS, dir_fd=root)
+                    reason = f"held: unaccounted setup role content or identity: {role}"
+                    try:
+                        fd = os.open(role, DIR_FLAGS, dir_fd=root)
+                    except OSError:
+                        raise ValueError(reason) from None
                     try:
                         names = os.listdir(fd)
                         self.check_copy_names(role, names)
                         info = os.fstat(fd)
                         require((not names or (first and role == "live"))
-                                and info.st_ino == self.state.get("setup_roles", {}).get(role),
-                                f"held: unaccounted setup role content or identity: {role}")
+                                and info.st_ino == self.state.get("setup_roles", {}).get(role), reason)
                         if first:
                             require(identity(info) == identity(os.fstat(self.dir_pins[self.mounts / name / role])),
                                     f"held: pinned setup role changed: {role}")
+                            require((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode))
+                                    == (self.owner, self.group, 0o700), reason)
+                            generation_at_setup = self.state.get("setup_role_generations", {}).get(role)
+                            if generation_at_setup is not None:
+                                require(directory_generation(fd) == generation_at_setup, reason)
                         if first and role == "live" and names:
                             require(not any(entry in ("authority", "journal", "marker")
                                             or entry.startswith((".upms-nonce", ".upms-b1-"))
@@ -1804,7 +1844,7 @@ class Tool:
                         uid, gid = map(int, os.getxattr(lost, "user.stub_uid_gid").split(b":"))
                     else:
                         uid, gid = info.st_uid, info.st_gid
-                    formatter_owned = uid == os.geteuid() if not STUB else uid == 0
+                    formatter_owned = uid == (0 if STUB else os.geteuid()) and (name != "instance" or gid == 0)
                     service_owned = (name in SCRATCH and (uid, gid) == (self.owner, self.group)
                                      and stat.S_IMODE(info.st_mode) == 0o700)
                     require(service_owned or (formatter_owned and (name == "instance" or not first)),

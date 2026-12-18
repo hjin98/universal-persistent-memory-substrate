@@ -93,7 +93,7 @@ from typing import Callable, Protocol
 import psycopg
 from psycopg.types.json import Jsonb
 
-from . import archive, crypto, disable_marker
+from . import archive, crypto, disable_marker, gateb_entry
 from .committer import Txn
 from .errors import UpmsError
 from .ids import is_id, new_id
@@ -1137,6 +1137,8 @@ class Writer:
 
     # ------------------------------------------------------------ cleanup of abandoned copies
 
+    @gateb_entry.guarded(paths=lambda self, c, target, **kwargs: (
+        self.staging_root, getattr(target, "storage_dir", None)))
     def _remove_claimed(self, c: dict, target: Target, *, reason: str, attempt: str | None,
                         retention="unknown") -> None:
         """Delete the names this copy has claimed **and owns**, verify the deletion by listing, and
@@ -1179,6 +1181,8 @@ class Writer:
         else:
             self._transition(c, "failed", may_exist=False, claimed=[], failure=reason, attempt=attempt)
 
+    @gateb_entry.guarded(paths=lambda self, cfg_target, target: (
+        self.staging_root, getattr(target, "storage_dir", None)))
     def recover(self, cfg_target: dict, target: Target) -> list[str]:
         """Clean up after interrupted or failed publications, then apply the copy policy.
 
@@ -1508,6 +1512,8 @@ class Writer:
                 out.append((t, None, "target_unavailable"))
         return out
 
+    @gateb_entry.guarded(transaction=gateb_entry.Transaction.LAUNCH,
+                         paths=lambda self, **kwargs: (self.staging_root, self.rclone_config))
     def run(self, *, targets: list[str] | None = None) -> list[Outcome]:
         """``upms backup run [--target ⟨t⟩]``: build one archive and publish it to every due target,
         under the tenant's archive lock.

@@ -10,7 +10,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from . import reconcile
-from . import authz, canonical, capture, graph, reads, release, tokens
+from . import authz, canonical, capture, gateb_entry, graph, reads, release, tokens
 from .committer import request_ref
 from .delivery import CLASS_LIMITS, DATA_NOTICE, Content, NothingFits, render
 from .errors import UpmsError
@@ -734,6 +734,7 @@ class Operation:
             _block(txn, deletion_id, principal, state["units"], entry["position"], scope=state["scope_id"])
 
 
+@gateb_entry.guarded(paths=lambda ops, *args, **kwargs: (ops.committer.data_dir,))
 def finish(ops, deletion_id, *, timeout=release.BARRIER_DEADLINE_SECONDS):
     """A committed restriction is pending until its durable log decision and its whole fence."""
     committer = ops.committer

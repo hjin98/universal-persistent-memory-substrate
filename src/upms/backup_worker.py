@@ -12,7 +12,7 @@ import sys
 import threading
 from contextlib import contextmanager
 
-from . import egress
+from . import egress, gateb_entry
 from . import archive, backup, disable_marker
 from .errors import UpmsError
 from .process import disable_dumps
@@ -96,6 +96,14 @@ class Remote:
 
 @contextmanager
 def start(config, tenant, lock_fd, *, rclone="rclone", restore_reader=False):
+    with gateb_entry.admit(transaction=gateb_entry.Transaction.LAUNCH,
+                          extra=(os.path.dirname(config),), require_existing=True):
+        with _start(config, tenant, lock_fd, rclone=rclone, restore_reader=restore_reader) as session:
+            yield session
+
+
+@contextmanager
+def _start(config, tenant, lock_fd, *, rclone, restore_reader):
     parent, child = socket.socketpair()
     with parent, child:
         try:
@@ -228,6 +236,16 @@ def main(argv=None):
     parser.add_argument("--rclone", required=True)
     parser.add_argument("--restore-reader", action="store_true")
     args = parser.parse_args(argv)
+    try:
+        with gateb_entry.admit(transaction=gateb_entry.Transaction.LAUNCH,
+                              extra=(os.path.dirname(args.config),), require_existing=True):
+            return _run(args)
+    except UpmsError as error:
+        print(f"upms-backup: refused {error.fields.get('reason', error.code)}", file=sys.stderr)
+        return 3
+
+
+def _run(args):
     disable_dumps()
     egress.join_backup_role()
     os.set_inheritable(args.lock_fd, False)

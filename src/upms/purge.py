@@ -9,7 +9,7 @@ import psycopg
 from cryptography.exceptions import InvalidTag
 from psycopg.types.json import Jsonb
 
-from . import archive, crypto, deletion, e2, index, keys, lexical, similarity
+from . import archive, crypto, deletion, e2, gateb_entry, index, keys, lexical, similarity
 from . import mirror
 from .errors import UpmsError
 from .ids import new_id
@@ -377,6 +377,7 @@ class Controller:
             raise Unfinished
         return None
 
+    @gateb_entry.guarded(paths=lambda self: (self.committer.data_dir,))
     def tick(self):
         """Process schedules and at most one catalogued segment per tick."""
         from .reads import read_snapshot
