@@ -790,6 +790,9 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Gate_B_W25_Continuity_Log_Template_2026-12-19.md` | W25 continuity log template (GPT-6.2 Sol) | Running key-continuity record from L0 to closeout. |
 | `UPMS_Gate_B_L0_Kit_R1_Claude_Review_2026-12-19.md` | Review record (Claude, cross-family) | L0 kit PASS with repairs; SC-1 (which W23 refusals L0 shows live) to the owner; host needs the nohibernate boot option. |
 | `UPMS_Owner_Decision_Gate_B_L0_SC1_Live_Refusals_2026-12-19.md` | Owner decision record | SC-1 option (i): L0 takes the clean live sample; W23 refusals earn fixture credit at L0; live refusals move to B-3 and L3. |
+| `UPMS_Gate_B_L0_Owner_Run_Sheet_r2_2026-12-19.md` | L0 owner run sheet revision 2 (GPT-6.2 Sol) | Runs from an exact `git archive` export with a hash manifest. Current run sheet; use with the owner binding note. |
+| `UPMS_Gate_B_L0_Policy_Qualification_Record_Template_r2_2026-12-19.md` | L0 record template revision 2 (GPT-6.2 Sol) | Adds expected-versus-observed hashes, host ID and raw readings. Current template. |
+| `UPMS_Gate_B_L0_Kit_R2_Claude_Delta_Check_2026-12-19.md` | Delta check (Claude, cross-family) | L0 kit r2 PASS with repairs; ready after the nohibernate reboot with the binding note (N1); parser differences have no L0/L1 consequence. |
 | `UPMS_Gate_B_B0_D1_Operation_Contracts_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | Per-operation contracts: ordering class, authority, producers, refusals, observations. Reviewed (Claude agent): fit with repairs. |
 | `UPMS_Gate_B_B0_D2_Owner_Producers_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | Owner tool chain and owner-record producers; gaps J1–J4. Reviewed (Claude agent): fit with repairs. |
 | `UPMS_Gate_B_B0_D3_Entry_Matrix_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | 35 entries and branches: class, first refusal, actors. Reviewed (Claude agent): fit with repairs. |
