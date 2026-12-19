@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import stat
 from threading import RLock
+from types import MappingProxyType
+from typing import Mapping
 
 from .gateb_b0d_lock import Held, acquire, allocation, component, identity, require, require_no_pending_close
 from .gateb_lock import trusted_directory
@@ -95,11 +97,13 @@ def empty_parent(parent):
 
 @dataclass(frozen=True)
 class Birth:
+    """Creation input. The native backend must use a verified absolute executable."""
+
     flags: int
     cgroup_fd: int
     cwd_fd: int
     pipes: tuple[int, int, int]
-    paths: tuple[str, ...]
+    paths: Mapping[str, str]
 
 
 class Supervisor:
@@ -110,6 +114,7 @@ class Supervisor:
         self.cutover = cutover
         self.parent = parent
         self._transition = RLock()
+        self._launch_held = False
         self._locks = ExitStack()
         cutover.require_active()
         try:
@@ -135,38 +140,49 @@ class Supervisor:
             del _SUPERVISORS[self.lifecycle.identity]
 
     def launch(self, *, boot, attempt, reachable, cwd_role, pipes, key_absent, create, check_child):
-        """The creation boundary accepts only an attempt placement and pinned inputs."""
+        """Verify first access to each role in the child's view while exclusion holds."""
         self.cutover.require_active()
         require(self.lifecycle, self.fixture, "lifecycle", actor="S", mode="shared")
-        with self._transition, ExitStack() as stack:
-            self.lifecycle.check()
-            if key_absent() is not True:
-                raise Held("b0d_live_recovery_key")
-            stack.enter_context(acquire(self.fixture, scope="launch-barrier", actor="S", mode="shared"))
-            group = self.parent.attempt(boot, attempt)
-            stack.callback(group.close)
-            for target in sorted({allocation(role) for role in reachable}):
-                stack.enter_context(acquire(self.fixture, scope="use", target=target, actor="S", mode="shared"))
-            for role, pin in reachable.items():
-                if pin.fixture is not self.fixture or pin.path != self.fixture.root / "alloc" / component(role):
+        with self._transition:
+            with ExitStack() as stack:
+                self.lifecycle.check()
+                self.require_launch_healthy()
+                if key_absent() is not True:
+                    raise Held("b0d_live_recovery_key")
+                stack.enter_context(acquire(self.fixture, scope="launch-barrier", actor="S", mode="shared"))
+                group = self.parent.attempt(boot, attempt)
+                stack.callback(group.close)
+                reachable = MappingProxyType(dict(reachable))
+                for target in sorted({allocation(role) for role in reachable}):
+                    stack.enter_context(acquire(self.fixture, scope="use", target=target, actor="S", mode="shared"))
+                for role, pin in reachable.items():
+                    if pin.fixture is not self.fixture or pin.path != self.fixture.root / "alloc" / component(role):
+                        raise Held("b0d_pin_unproved")
+                    pin.check()
+                if cwd_role not in reachable:
                     raise Held("b0d_pin_unproved")
-                pin.check()
-            if cwd_role not in reachable:
-                raise Held("b0d_pin_unproved")
-            cwd = reachable[cwd_role]
-            paths = tuple(os.path.relpath(pin.path, cwd.path) for pin in reachable.values())
-            if (len(pipes) != 3 or len(set(pipes)) != 3
-                    or any(fd < 3 or not stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in pipes)):
-                raise Held("b0d_pipe_unproved")
-            group.check()
-            self.lifecycle.check()
-            try:
-                # The backend must place at creation. There is no child-side placement path.
-                child = create(Birth(CLONE_INTO_CGROUP, group.fd, cwd.fd, pipes, paths))
-            except OSError as error:
-                raise Held("b0d_placement_unproved") from error
-            if type(child) is not int or child <= 0:
-                raise Held("b0d_placement_unproved")
-            if not check_child(child, cwd, tuple(reachable.values())):
-                raise Held("b0d_postlaunch_identity_unproved")
+                cwd = reachable[cwd_role]
+                paths = MappingProxyType({role: os.path.relpath(pin.path, cwd.path)
+                                          for role, pin in reachable.items()})
+                if (len(pipes) != 3 or len(set(pipes)) != 3
+                        or any(fd < 3 or not stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in pipes)):
+                    raise Held("b0d_pipe_unproved")
+                group.check()
+                self.lifecycle.check()
+                try:
+                    # The backend must place at creation. There is no child-side placement path.
+                    child = create(Birth(CLONE_INTO_CGROUP, group.fd, cwd.fd, pipes, paths))
+                except OSError as error:
+                    raise Held("b0d_placement_unproved") from error
+                # Once creation returns, keep the hold unless the entire check passes.
+                self._launch_held = True
+                if type(child) is not int or child <= 0:
+                    raise Held("b0d_placement_unproved")
+                if check_child(child, cwd, reachable) is not True:
+                    raise Held("b0d_postlaunch_identity_unproved")
+            self._launch_held = False
             return child
+
+    def require_launch_healthy(self):
+        if self._launch_held:
+            raise Held("b0d_postlaunch_hold")

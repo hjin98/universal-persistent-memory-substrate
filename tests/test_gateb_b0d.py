@@ -1,6 +1,7 @@
 """Unenrolled mechanism witnesses. Kernel and owner fixture seams are explicit."""
 
 import ctypes
+import errno
 import fcntl
 from dataclasses import replace
 from functools import lru_cache
@@ -8,6 +9,7 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -31,6 +33,8 @@ CUTS = (
     "before_mapper_close", "after_mapper_close", "before_attribution",
     "before_result_file_sync", "before_result_parent_sync", "after_result_sync",
 )
+RETIREMENT_CUTS = ("after_completion", "before_fence_unlink", "after_fence_unlink",
+                   "after_fence_parent_sync", "after_fence_readback")
 
 
 class Interrupted(Exception):
@@ -38,10 +42,11 @@ class Interrupted(Exception):
 
 
 @lru_cache
-def request_state():
-    state = selected(enroll(initial()))
+def request_state(role=ROLE, state=None):
+    if state is None:
+        state = selected(enroll(initial()))
     for action in (model.Action.REMOVE_PATHS, model.Action.REQUEST):
-        state = settle(act(state, action, ROLE))
+        state = settle(act(state, action, role))
     return state
 
 
@@ -107,6 +112,29 @@ class FixtureCase(unittest.TestCase):
 
 
 class CutoverAndLocks(FixtureCase):
+    def test_S_exclusive_lifecycle_is_refused(self):
+        self.activate()
+        with self.assertRaisesRegex(locks.Held, "b0d_lock_scope_unproved"):
+            with locks.acquire(self.fixture, scope="lifecycle", actor="S", mode="exclusive"):
+                self.fail("S took exclusive lifecycle")
+
+    def test_use_roles_share_the_host_lock_across_supervisors(self):
+        self.activate()
+        with locks.acquire(self.fixture, scope="use", actor="S", mode="exclusive",
+                           target=locks.allocation("live")) as use:
+            def contend():
+                for role in ("live", "stage", "custody"):
+                    with self.assertRaisesRegex(locks.Held, "b0d_lock_busy"):
+                        with locks.acquire(self.fixture, scope="use", actor="S", mode="shared",
+                                           target=locks.allocation(role)):
+                            self.fail("persistent role bypassed the common host lock")
+                with locks.acquire(self.fixture, scope="use", actor="S", mode="shared",
+                                   target=locks.allocation(ROLE)):
+                    pass
+
+            self.wait_ok(fork(contend))
+            use.check()
+
     def test_C37g_old_actor_first_new_actor_first_and_stale_retry(self):
         verifier = cutover.Cutover(self.fixture, self.expected)
         with legacy.acquire(self.root, actor="H", fixture=True):
@@ -260,8 +288,10 @@ class LaunchWitnesses(FixtureCase):
                                           ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_char_p))
         wrapped = Path(workspace.name) / "clone_fixture.c"
         wrapped.write_text("""
+#define _POSIX_C_SOURCE 200809L
 #include <errno.h>
 #include <linux/sched.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <sys/syscall.h>
@@ -269,12 +299,16 @@ class LaunchWitnesses(FixtureCase):
 struct clone_args seen;
 unsigned int calls;
 size_t seen_size;
+int signals_blocked;
 
 long __wrap_syscall(long number, ...)
 {
     ++calls;
     if (number != SYS_clone3)
         return -1;
+    sigset_t mask;
+    signals_blocked = sigprocmask(SIG_SETMASK, NULL, &mask) == 0
+        && sigismember(&mask, SIGUSR1) == 1 && sigismember(&mask, SIGPIPE) == 1;
     va_list arguments;
     va_start(arguments, number);
     seen = *va_arg(arguments, struct clone_args *);
@@ -290,6 +324,26 @@ long __wrap_syscall(long number, ...)
                        env=compiler_env, check=True)
         cls.clone = ctypes.CDLL(str(library), use_errno=True)
         cls.clone.upms_b0d_clone_exec.restype = ctypes.c_long
+        cls.clone.upms_b0d_clone_exec.argtypes = (ctypes.c_int, *cls.native.upms_b0d_exec.argtypes)
+        program = Path(workspace.name) / "signals.c"
+        program.write_text("""
+#define _POSIX_C_SOURCE 200809L
+#include <signal.h>
+
+int main(void)
+{
+    struct sigaction action;
+    sigset_t mask;
+    if (sigaction(SIGPIPE, 0, &action) < 0 || action.sa_handler != SIG_DFL)
+        return 3;
+    if (sigprocmask(SIG_SETMASK, 0, &mask) < 0 || sigismember(&mask, SIGUSR1) != 0)
+        return 4;
+    return 0;
+}
+""")
+        cls.signal_program = Path(workspace.name) / "signals"
+        subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", str(program),
+                        "-o", str(cls.signal_program)], env=compiler_env, check=True)
 
     def setUp(self):
         super().setUp()
@@ -335,8 +389,20 @@ long __wrap_syscall(long number, ...)
             group_fd = birth.cgroup_fd
             clone = self.clone
             pipes = (ctypes.c_int * 3)(*birth.pipes)
-            self.assertEqual(clone.upms_b0d_clone_exec(group_fd, birth.cwd_fd, pipes, None, None, None), -1)
+            mask = signal.pthread_sigmask(signal.SIG_SETMASK, [])
+            try:
+                self.assertEqual(clone.upms_b0d_clone_exec(group_fd, birth.cwd_fd, pipes,
+                                                         b"relative", None, None), -1)
+                self.assertEqual(ctypes.get_errno(), errno.EINVAL)
+                self.assertEqual(ctypes.c_uint.in_dll(clone, "calls").value, 0)
+                self.assertEqual(clone.upms_b0d_clone_exec(group_fd, birth.cwd_fd, pipes,
+                                                         os.fsencode(self.signal_program), None, None), -1)
+                self.assertEqual(ctypes.get_errno(), errno.EPERM)
+                self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, []), set())
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
             self.assertEqual(ctypes.c_uint.in_dll(clone, "calls").value, 1)
+            self.assertEqual(ctypes.c_int.in_dll(clone, "signals_blocked").value, 1)
             seen = (ctypes.c_uint64 * 11).in_dll(clone, "seen")
             self.assertEqual(tuple(seen), (launch.CLONE_INTO_CGROUP, 0, 0, 0, signal.SIGCHLD,
                                           0, 0, 0, 0, 0, group_fd))
@@ -345,6 +411,50 @@ long __wrap_syscall(long number, ...)
 
         with self.assertRaisesRegex(locks.Held, "b0d_placement_unproved"):
             self.start(create)
+
+    def test_native_exec_refuses_relative_executable_and_failed_chdir(self):
+        cwd = self.reachable[ROLE]
+        executable = cwd.path / "signals"
+        shutil.copy2(self.signal_program, executable)
+        for directory, path, status in (
+            (cwd.fd, os.fsencode(executable), 0),
+            (cwd.fd, b"signals", 126),
+            (-1, os.fsencode(executable), 126),
+        ):
+            with self.subTest(directory=directory, path=path):
+                def child():
+                    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+                    signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGUSR1])
+                    self.native.upms_b0d_exec(
+                        directory, (ctypes.c_int * 3)(*self.pipes), path,
+                        (ctypes.c_char_p * 2)(path, None), (ctypes.c_char_p * 1)(None))
+
+                self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(fork(child), 0)[1]), status)
+
+    def test_attempt_group_replacement_after_pinning_refuses_before_birth(self):
+        pin_attempt = self.parent.attempt
+
+        def replaced(boot, attempt):
+            pin = pin_attempt(boot, attempt)
+            pin.path.rename(pin.path.with_suffix(".old"))
+            pin.path.mkdir(mode=0o700)
+            return pin
+
+        self.parent.attempt = replaced
+        with self.assertRaisesRegex(locks.Held, "b0d_pin_unproved"):
+            self.start(self.fail)
+
+    def test_attempt_group_must_be_provisioned_before_creation(self):
+        group = self.group / "boot:a1"
+        group.rmdir()
+        with self.assertRaisesRegex(locks.Held, "b0d_pin_unproved"):
+            self.start(self.fail)
+        self.assertFalse(group.exists())
+
+    def test_duplicate_pipe_descriptors_refuse_before_birth(self):
+        self.pipes = self.in_read, self.out_write, self.out_write
+        with self.assertRaisesRegex(locks.Held, "b0d_pipe_unproved"):
+            self.start(self.fail)
 
     def test_C37e_unverified_pin_refuses_before_birth(self):
         pin = self.reachable[ROLE]
@@ -358,9 +468,28 @@ long __wrap_syscall(long number, ...)
         candidate = pin.path / "payload"
         seen = []
 
+        def try_live_launch(*, blocked):
+            def contender():
+                peer = self.supervisor(self.activate(), endpoint="another", instance="unrelated")
+                try:
+                    def start():
+                        return peer.launch(
+                            boot="boot", attempt="a1", reachable={"live": self.reachable["live"]},
+                            cwd_role="live", pipes=self.pipes, key_absent=lambda: True,
+                            create=lambda _: 42, check_child=lambda *_: True)
+
+                    if blocked:
+                        with self.assertRaisesRegex(locks.Held, "b0d_lock_busy"):
+                            start()
+                    else:
+                        self.assertEqual(start(), 42)
+                finally:
+                    peer.drain()
+
+            self.wait_ok(fork(contender))
+
         def assert_excluded():
-            with self.assertRaisesRegex(locks.Held, "b0d_nested_acquisition_requires_borrow"):
-                self.start(self.fail)
+            try_live_launch(blocked=True)
             seen.append("excluded")
 
         def remove():
@@ -380,8 +509,30 @@ long __wrap_syscall(long number, ...)
         with self.assertRaisesRegex(locks.Held, "b0d_last_use_unproved"):
             run(lambda _: (close.Reference(os.getpid(), "cwd"),))
         self.assertTrue(candidate.exists())
+        try_live_launch(blocked=False)
         run(lambda fds: tuple(close.Reference(os.getpid(), "fd", fd) for fd in fds))
+        try_live_launch(blocked=False)
         self.assertEqual(seen, ["excluded"] * 3)
+
+    def test_S_rechecks_locks_before_readback(self):
+        for lock_name in ("lifecycle", "launch-barrier", f"use-{ROLE}"):
+            with self.subTest(lock_name=lock_name):
+                path = self.fixture.locks / lock_name
+                prior = path.with_suffix(".old")
+
+                def sync():
+                    path.rename(prior)
+                    path.touch(mode=0o600)
+
+                try:
+                    with self.assertRaisesRegex(locks.Held, "b0d_lock_identity_unproved"):
+                        close.protected_supervisor_effect(
+                            self.chief, roles=(ROLE,), pins=(self.reachable[ROLE],),
+                            references=lambda _: (), authorize=lambda _: True, effect=lambda: None,
+                            sync=sync, readback=lambda: self.fail("accepted readback after losing exclusion"))
+                finally:
+                    if prior.exists():
+                        prior.replace(path)
 
     def test_C37e_C37f_birth_pause_first_and_second_open_native_exec(self):
         extra = os.dup(self.chief.lifecycle._fd)
@@ -394,6 +545,7 @@ long __wrap_syscall(long number, ...)
         def create(birth):
             self.assertEqual(birth.flags, launch.CLONE_INTO_CGROUP)
             self.assertEqual(os.fstat(birth.cgroup_fd).st_ino, (self.group / "boot:a1").stat().st_ino)
+            self.assertEqual(birth.paths, {ROLE: ".", "live": "../live"})
             # Fixture placement is supplied. Child cannot pass the start pipe before it.
             self.population(True)
 
@@ -407,14 +559,15 @@ long __wrap_syscall(long number, ...)
                     "else:\n"
                     "    os.write(1, b'L')\n"
                     "    raise ValueError('inherited extra descriptor')\n"
-                    "for path, expected in zip(sys.argv[2:], ('scratch:verify', 'live')):\n"
+                    "for item in sys.argv[2:]:\n"
+                    "    expected, path = item.split('=', 1)\n"
                     "    assert sys.stdin.buffer.read(1) == b'X'\n"
                     "    assert open(path + '/payload').read() == expected\n"
                     "    os.write(1, b'Y')\n"
                 )
                 executable = os.fsencode(Path(sys.executable).absolute())
                 args = [executable, b"-c", program.encode(), str(extra).encode(),
-                        *(os.fsencode(path) for path in birth.paths)]
+                        *(os.fsencode(f"{role}={path}") for role, path in birth.paths.items())]
                 environment = [os.fsencode(f"{key}={os.environ[key]}")
                                for key in ("PATH", "PYTHONPATH", "UPMS_FIXTURE_SITE")]
                 self.native.upms_b0d_exec(
@@ -425,7 +578,7 @@ long __wrap_syscall(long number, ...)
             return fork(child)
 
         def verify(child, cwd, pins):
-            return child > 0 and cwd is self.reachable[ROLE] and len(pins) == 2
+            return child > 0 and cwd is self.reachable[ROLE] and pins == self.reachable
 
         child = self.start(create, check=verify)
 
@@ -467,9 +620,54 @@ long __wrap_syscall(long number, ...)
         with self.assertRaisesRegex(locks.Held, "b0d_parent_populated"):
             self.chief.drain()
         self.chief.lifecycle.check()
+        self.population(False)
+        with self.assertRaisesRegex(locks.Held, "b0d_postlaunch_hold"):
+            self.start(self.fail)
+        with self.assertRaisesRegex(locks.Held, "b0d_postlaunch_hold"):
+            close.protected_supervisor_effect(
+                self.chief, roles=(ROLE,), pins=(self.reachable[ROLE],), references=self.fail,
+                authorize=self.fail, effect=self.fail, sync=self.fail, readback=self.fail)
+        self.chief.drain()
+        self.chief = self.supervisor(self.verifier)
+        self.assertEqual(self.start(lambda _: 42), 42)
+
+    def test_postlaunch_observer_exception_retains_hold(self):
+        def fail_check(*_):
+            raise OSError("fixture child observation failed")
+
+        with self.assertRaisesRegex(OSError, "fixture child observation failed"):
+            self.start(lambda _: 42, check=fail_check)
+        with self.assertRaisesRegex(locks.Held, "b0d_postlaunch_hold"):
+            self.start(self.fail)
+
+    def test_postlaunch_cleanup_exception_retains_hold(self):
+        pin_attempt = self.parent.attempt
+
+        def attempt_with_failed_cleanup(boot, attempt):
+            group = pin_attempt(boot, attempt)
+            cleanup = group.close
+
+            def fail_cleanup():
+                cleanup()
+                raise OSError("fixture launch cleanup failed")
+
+            group.close = fail_cleanup
+            return group
+
+        self.parent.attempt = attempt_with_failed_cleanup
+        with self.assertRaisesRegex(OSError, "fixture launch cleanup failed"):
+            self.start(lambda _: 42)
+        with self.assertRaisesRegex(locks.Held, "b0d_postlaunch_hold"):
+            self.start(self.fail)
 
 
 class ParentDeath(FixtureCase):
+    def test_missing_population_refuses_new_supervisor(self):
+        verifier = self.activate()
+        self.events.write_bytes(b"frozen 0\n")
+        with self.assertRaisesRegex(locks.Held, "b0d_population_unproved"):
+            self.supervisor(verifier)
+
     def test_C37e_C37f_supervisor_death_descendant_and_both_new_actors(self):
         self.activate()
         read_fd, write_fd = os.pipe()
@@ -521,20 +719,21 @@ class ParentDeath(FixtureCase):
 class PhysicalClose:
     """Regular files stand in for mount and mapping facts. No enrolled host exists."""
 
-    def __init__(self, case):
+    def __init__(self, case, role=ROLE, state=None):
         self.root = case.root
-        self.base = request_state()
-        request = model._slot(self.base, ROLE).request
-        self.scope = close.Scope(request, self.base.boot, "fixture-mapping")
-        self.mount = self.root / "mounted"
-        self.mapping = self.root / "mapped"
-        self.ready = self.root / "ready"
+        self.role = role
+        self.base = request_state(role, state)
+        request = model._slot(self.base, role).request
+        self.scope = close.Scope(request, self.base.boot, f"fixture-mapping-{role}")
+        self.mount = self.root / f"mounted-{role}"
+        self.mapping = self.root / f"mapped-{role}"
+        self.ready = self.root / f"ready-{role}"
         for marker in (self.mount, self.mapping, self.ready):
             marker.write_bytes(self.scope.encoded())
-        self.intent = self.root / "model-intent"
-        self.done = self.root / "model-completed"
+        self.intent = self.root / f"model-intent-{role}"
+        self.done = self.root / f"model-completed-{role}"
         self.references = ()
-        self.pins = (case.role_pin(ROLE),)
+        self.pins = (case.role_pin(role),)
         self.observed_pins = []
         self.operations = close.CloseOperations(
             self.observe, self.publish, self.exact_mounted, self.no_references, self.unmount,
@@ -543,7 +742,7 @@ class PhysicalClose:
 
     def pin_read(self, owner):
         state = self.base
-        slot = model._slot(state, ROLE)
+        slot = model._slot(state, self.role)
         generation, = slot.generations
         if not self.ready.exists():
             state = replace(state, readiness=None)
@@ -652,6 +851,200 @@ class CloseWitnesses(FixtureCase):
             close.re_report(self.fixture, self.verifier, replace(scope.request, identity="foreign"),
                             self.physical.observe)
 
+    def test_completion_retires_fence_for_supervisor_and_later_close(self):
+        first = self.physical
+        held = []
+
+        def observe(owner):
+            held.append(owner)
+            return first.observe(owner)
+
+        first.operations = replace(first.operations, observe=observe)
+        self.assertEqual(self.run_close(), first.scope.encoded())
+        executor, retiree = held[-2:]
+        self.assertTrue(all(owner is executor for owner in held[:-1]))
+        self.assertNotEqual(executor.identity, retiree.identity)
+        self.assertFalse((self.root / "close-execution").exists())
+        self.supervisor(self.verifier).drain()
+        state = settle(first.pin_read(None))
+        state = settle(act(state, model.Action.ADOPT, ROLE))
+        self.physical = PhysicalClose(self, model.PROFILE_SCRATCH[1], state)
+        self.assertEqual(self.run_close(), self.physical.scope.encoded())
+        self.supervisor(self.verifier).drain()
+        self.assertEqual(len(tuple(self.root.glob("observed-close-*"))), 2)
+
+    def test_completion_recovery_refuses_scope_session_and_boot_mismatch(self):
+        def stop(point):
+            if point == "after_completion":
+                raise Interrupted
+
+        with self.assertRaises(Interrupted):
+            self.run_close(cut=stop)
+        scope = self.physical.scope
+        fence = self.root / "close-execution"
+        observe = self.physical.observe
+        for wrong in (replace(scope, request=replace(scope.request, identity="different")),
+                      replace(scope, request=replace(scope.request, generation=2)),
+                      replace(scope, boot="different-boot"), replace(scope, mapping="different-mapper")):
+            with self.subTest(wrong=wrong):
+                with self.assertRaisesRegex(locks.Held, "close_intent_binding_mismatch"):
+                    close.retire_close_fence(self.fixture, self.verifier, wrong, observe)
+                self.assertEqual(fence.read_bytes(), scope.encoded())
+
+        def bad_completion_boot(owner):
+            proof = observe(owner)
+            slot = model._slot(proof.state, ROLE)
+            slot = replace(slot, completions=(model.Completion(scope.request, "foreign-boot"),))
+            return replace(proof, state=model._put_slot(proof.state, slot))
+
+        for source, reason in (
+            (bad_completion_boot, "close_intent_binding_mismatch"),
+            (lambda owner: replace(observe(owner), lifecycle_session="stale"), "request_recheck_required"),
+        ):
+            with self.assertRaisesRegex(locks.Held, reason):
+                close.retire_close_fence(self.fixture, self.verifier, scope, source)
+            self.assertEqual(fence.read_bytes(), scope.encoded())
+        with self.assertRaisesRegex(locks.Held, "interrupted_close"):
+            self.supervisor(self.verifier)
+        close.retire_close_fence(self.fixture, self.verifier, scope, observe)
+        self.supervisor(self.verifier).drain()
+
+    def test_fence_retirement_death_at_each_cut(self):
+        for point in RETIREMENT_CUTS:
+            with self.subTest(point=point):
+                case = FixtureCase()
+                case.setUp()
+                try:
+                    physical = PhysicalClose(case)
+                    scope = physical.scope
+                    verifier = case.activate()
+
+                    def run():
+                        def interrupt(cut):
+                            if cut == point:
+                                os.kill(os.getpid(), signal.SIGKILL)
+
+                        close.close_requested(case.fixture, case.activate(), case.parent, scope,
+                                              physical.pins, physical.operations, cut=interrupt)
+
+                    child = fork(run)
+                    self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), -signal.SIGKILL)
+                    self.assertFalse(physical.mapping.exists())
+                    completion = close.re_report(case.fixture, verifier, scope.request, physical.observe)
+                    self.assertEqual(completion, model.Completion(scope.request, scope.boot))
+                    fenced = point in ("after_completion", "before_fence_unlink")
+                    self.assertEqual((case.root / "close-execution").exists(), fenced)
+                    if fenced:
+                        with self.assertRaisesRegex(locks.Held, "interrupted_close"):
+                            case.supervisor(verifier)
+                    else:
+                        case.supervisor(verifier).drain()
+
+                    self.assertEqual(close.retire_close_fence(case.fixture, verifier, scope,
+                                                             physical.observe), completion)
+                    case.supervisor(verifier).drain()
+                finally:
+                    case.doCleanups()
+
+    def test_fence_retirement_sync_error_and_absence_readback(self):
+        fence = self.root / "close-execution"
+        scope = self.physical.scope
+        sync = os.fsync
+
+        def stop(point):
+            if point == "after_completion":
+                raise Interrupted
+
+        with self.assertRaises(Interrupted):
+            self.run_close(cut=stop)
+
+        def bad_sync(fd):
+            if locks.identity(os.fstat(fd)) == locks.identity(self.root.stat()):
+                raise OSError("fixture retirement sync failed")
+            sync(fd)
+
+        # The earlier close has already durably published completion.
+        os.fsync = bad_sync
+        try:
+            with self.assertRaisesRegex(OSError, "fixture retirement sync failed"):
+                close.retire_close_fence(self.fixture, self.verifier, scope, self.physical.observe)
+        finally:
+            os.fsync = sync
+        self.assertFalse(fence.exists())
+
+        def replace_fence(point):
+            if point == "after_fence_parent_sync":
+                fence.write_bytes(scope.encoded())
+                fence.chmod(0o600)
+
+        with self.assertRaisesRegex(locks.Held, "interrupted_close"):
+            close.retire_close_fence(self.fixture, self.verifier, scope, self.physical.observe,
+                                     cut=replace_fence)
+        self.assertTrue(fence.exists())
+        close.retire_close_fence(self.fixture, self.verifier, scope, self.physical.observe)
+        self.supervisor(self.verifier).drain()
+
+    def test_default_cutoff_expires_at_ten_before_unmount(self):
+        now = 100
+
+        def cut(point):
+            nonlocal now
+            if point == "before_unmount":
+                now = 110
+
+        with self.assertRaisesRegex(locks.Held, "b0d_close_deadline"):
+            self.run_close(deadline=None, clock=lambda: now, cut=cut)
+        self.assertTrue(self.physical.intent.exists())
+        self.assertTrue(self.physical.mount.exists())
+        self.assertTrue(self.physical.mapping.exists())
+        self.assertFalse(self.physical.done.exists())
+
+    def test_post_intent_last_use_repeats_with_pins(self):
+        original = self.physical.operations
+
+        def references(pins):
+            if self.physical.intent.exists() and pins:
+                return (close.Reference(os.getpid(), "cwd"),)
+            return original.references(pins)
+
+        self.physical.operations = replace(original, references=references)
+        with self.assertRaisesRegex(locks.Held, "b0d_last_use_unproved"):
+            self.run_close()
+        self.assertTrue(self.physical.pins[0].fd is not None)
+        self.assertTrue(self.physical.mount.exists())
+
+    def test_last_use_rechecks_pin_identity_before_intent(self):
+        pin, = self.physical.pins
+        pin.path.rename(pin.path.with_suffix(".old"))
+        pin.path.mkdir(mode=0o700)
+        with self.assertRaisesRegex(locks.Held, "b0d_pin_unproved"):
+            self.run_close()
+        self.assert_no_prefix()
+
+    def test_exact_mounted_rechecked_after_pin_release(self):
+        original = self.physical.operations
+        self.physical.operations = replace(original, exact_mounted=lambda scope, pins: (
+            bool(pins) and original.exact_mounted(scope, pins)))
+        with self.assertRaisesRegex(locks.Held, "close_readiness_unverified"):
+            self.run_close()
+        self.assertIsNone(self.physical.pins[0].fd)
+        self.assertTrue(self.physical.mount.exists())
+
+    def test_owner_rechecks_lock_before_attribution_file(self):
+        original = self.physical.operations
+
+        def exact_absent(scope):
+            path = self.fixture.locks / "lifecycle"
+            path.rename(path.with_suffix(".old"))
+            path.touch(mode=0o600)
+            return original.exact_absent(scope)
+
+        self.physical.operations = replace(original, exact_absent=exact_absent)
+        with self.assertRaisesRegex(locks.Held, "b0d_lock_identity_unproved"):
+            self.run_close()
+        self.assertFalse(self.physical.done.exists())
+        self.assertEqual(tuple(self.root.glob("observed-close-*")), ())
+
     def test_C37a_late_populated_sample_and_unknown_last_use_change_nothing(self):
         parent_empty = self.parent.empty
         time_now = 0
@@ -751,6 +1144,8 @@ class CloseWitnesses(FixtureCase):
             self.supervisor(self.verifier)
         with self.assertRaisesRegex(locks.Held, "interrupted_close"):
             self.run_close()
+        with self.assertRaisesRegex(locks.Held, "interrupted_close"):
+            close.retire_close_fence(self.fixture, self.verifier, self.physical.scope, self.physical.observe)
         self.assertTrue(self.physical.mapping.exists())
         self.assertFalse(self.physical.done.exists())
 

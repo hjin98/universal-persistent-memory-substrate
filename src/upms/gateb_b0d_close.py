@@ -6,12 +6,16 @@ from hashlib import sha256
 import json
 import math
 import os
+import stat
 import time
 from typing import Callable
 
 from . import gateb_protocol as model
 from .gateb_b0d_launch import empty_parent
 from .gateb_b0d_lock import Held, acquire, allocation, identity, require, require_no_pending_close
+from .gateb_lock import trusted_directory
+
+PROPOSED_CLOSE_SECONDS = 10
 
 
 @dataclass(frozen=True)
@@ -109,7 +113,7 @@ def close_requested(fixture, cutover, parent, scope, pins, operations, *,
                     deadline=None, clock=time.monotonic, cut=_noop):
     """Run one fresh authorized close, with refusal on every resumed physical prefix."""
     if deadline is None:
-        deadline = clock() + 10
+        deadline = clock() + PROPOSED_CLOSE_SECONDS
     if not math.isfinite(deadline):
         raise Held("b0d_close_deadline")
     cutover.require_active()
@@ -162,7 +166,8 @@ def close_requested(fixture, cutover, parent, scope, pins, operations, *,
         owner.check()
         use.check()
         cut("before_attribution")
-        receipt = _write_exclusive(fixture.root / "observed-close", scope.encoded(), cut)
+        raw = scope.encoded()
+        receipt = _write_exclusive(fixture.root / f"observed-close-{sha256(raw).hexdigest()}", raw, cut)
         # No resumed process can mint a result from the file. The direct executor
         # must reach this boundary in the same acquisition after its own readback.
         owner.check()
@@ -175,17 +180,68 @@ def close_requested(fixture, cutover, parent, scope, pins, operations, *,
         proved = replace(observed, attestations=(*observed.attestations, proof))
         completion = _plan(proved, model.Operation.RECORD_REQUEST_COMPLETION, scope.request.role)
         _publish(operations, completion, proved)
-        return receipt
+        cut("after_completion")
+    retire_close_fence(fixture, cutover, scope, operations.observe, cut=cut)
+    return receipt
+
+
+def retire_close_fence(fixture, cutover, scope, observe, *, cut=_noop):
+    """Release the execution hold after a fresh read of the exact durable completion."""
+    cutover.require_active()
+    with acquire(fixture, scope="lifecycle", actor="O", mode="exclusive") as owner:
+        cutover.require_active()
+        with trusted_directory(fixture.root, fixture.root, fixture.uid) as directory:
+            name = "close-execution"
+            raw = scope.encoded()
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+            with ExitStack() as stack:
+                try:
+                    fd = os.open(name, flags, dir_fd=directory)
+                except FileNotFoundError:
+                    fd = None
+                if fd is not None:
+                    stack.callback(os.close, fd)
+                    info = os.fstat(fd)
+                    if (not stat.S_ISREG(info.st_mode) or info.st_uid != fixture.uid
+                            or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600
+                            or os.read(fd, len(raw) + 1) != raw):
+                        raise Held("close_intent_binding_mismatch")
+
+                evidence = observe(owner)
+                if evidence.state.boot != scope.boot:
+                    raise Held("close_intent_binding_mismatch")
+                try:
+                    completion = _exact_completion(owner, scope.request, evidence)
+                except model.Refused as error:
+                    raise Held("interrupted_close") from error
+                if completion != model.Completion(scope.request, scope.boot):
+                    raise Held("close_intent_binding_mismatch")
+                owner.check()
+                cut("before_fence_unlink")
+                if fd is not None:
+                    visible = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                    if identity(visible) != identity(info) or os.pread(fd, len(raw) + 1, 0) != raw:
+                        raise Held("close_intent_binding_mismatch")
+                    os.unlink(name, dir_fd=directory)
+                cut("after_fence_unlink")
+                os.fsync(directory)
+                cut("after_fence_parent_sync")
+                require_no_pending_close(fixture)
+                cut("after_fence_readback")
+                return completion
+
+
+def _exact_completion(owner, request, evidence):
+    if evidence.lifecycle_session != owner.identity:
+        raise Held("request_recheck_required")
+    return model.retirement_completion(evidence.state, request, evidence, actor=model.Actor.OWNER_TOOL)
 
 
 def re_report(fixture, cutover, request, observe):
     """Read an exact existing completion under a fresh owner acquisition."""
     cutover.require_active()
     with acquire(fixture, scope="lifecycle", actor="O", mode="exclusive") as owner:
-        evidence = observe(owner)
-        if evidence.lifecycle_session != owner.identity:
-            raise Held("request_recheck_required")
-        return model.retirement_completion(evidence.state, request, evidence, actor=model.Actor.OWNER_TOOL)
+        return _exact_completion(owner, request, observe(owner))
 
 
 def last_use(fixture, lifecycle, use_locks, parent, pins, reference_snapshot, *, barrier=None):
@@ -221,6 +277,7 @@ def protected_supervisor_effect(supervisor, *, roles, pins, references, authoriz
     with supervisor._transition, ExitStack() as stack:
         supervisor.cutover.require_active()
         require(lifecycle, fixture, "lifecycle", actor="S", mode="shared")
+        supervisor.require_launch_healthy()
         barrier = stack.enter_context(acquire(fixture, scope="launch-barrier", actor="S", mode="exclusive"))
         use = tuple(stack.enter_context(acquire(fixture, scope="use", actor="S", mode="exclusive",
                                                 target=target)) for target in sorted({allocation(role) for role in roles}))
