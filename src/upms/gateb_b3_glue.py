@@ -1,0 +1,325 @@
+"""B-3 draft glue. Callers here accept only the committed fixture namespace."""
+
+from collections import deque
+from contextlib import ExitStack, contextmanager
+import ctypes
+from hashlib import sha256
+import math
+import os
+from pathlib import Path
+import select
+import stat
+import sys
+import time
+
+from .gateb_b0d_close import Reference
+from .gateb_b0d_launch import CLONE_INTO_CGROUP, Supervisor
+from .gateb_b0d_lock import Held, acquire, allocation, component, identity, require
+from .gateb_lock import trusted_directory
+
+
+def _fixture(fixture):
+    host = getattr(sys, "_upms_fixture_bound", None)
+    if (not isinstance(host, Path) or not fixture.root.is_relative_to(host / "run")
+            or fixture.root.resolve() != fixture.root or fixture.uid != os.geteuid()):
+        raise Held("b3_fixture_binding_required")
+
+
+def _payload(fixture, path, expected):
+    _fixture(fixture)
+    path = Path(path)
+    with trusted_directory(fixture.root, path.parent, fixture.uid) as parent:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        with os.fdopen(fd, "rb") as stream:
+            before = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+                    or before.st_uid != fixture.uid or stat.S_IMODE(before.st_mode) != 0o555
+                    or before.st_size > 64 * 1024 * 1024):
+                raise Held("b3_executable_unproved")
+            raw = stream.read(before.st_size + 1)
+            after = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            if (len(raw) != before.st_size or identity(before) != identity(after)
+                    or before.st_ctime_ns != after.st_ctime_ns or sha256(raw).hexdigest() != expected
+                    or not raw.startswith(b"\x7fELF")):
+                raise Held("b3_executable_unproved")
+    return raw
+
+
+@contextmanager
+def workload_descriptor(fixture, path, expected, backend):
+    """Hash the exact bytes copied into an immutable executable descriptor."""
+    fd = backend.seal(_payload(fixture, path, expected))
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+class _RoleAccess(ctypes.Structure):
+    _fields_ = [("path", ctypes.c_char_p), ("pin", ctypes.c_int)]
+
+
+class NativeBirth:
+    """Read the first-directory receipt from the exact native child."""
+
+    def __init__(self, fixture, library, digest):
+        path = Path(library)
+        _payload(fixture, path, digest)
+        # The fixture custodian owns the private tree and the library path.
+        self.fixture = fixture
+        native = ctypes.CDLL(str(path), use_errno=True)
+        self._seal = native.upms_b3_seal_workload
+        self._seal.argtypes = (ctypes.c_char_p, ctypes.c_size_t)
+        self._seal.restype = ctypes.c_int
+        self.clone = native.upms_b3_clone_exec
+        self.clone.argtypes = [
+            ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_int,
+            ctypes.c_int, ctypes.POINTER(_RoleAccess), ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_char_p),
+        ]
+        self.clone.restype = ctypes.c_long
+
+    def seal(self, raw):
+        fd = self._seal(raw, len(raw))
+        if fd < 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+        return fd
+
+    def create(self, birth, executable, reachable, argv, env, receipt):
+        if birth.flags != CLONE_INTO_CGROUP:
+            raise Held("b0d_placement_unproved")
+        if not argv or set(reachable) != set(birth.paths):
+            raise Held("b3_workload_inputs_unproved")
+        roles = (_RoleAccess * len(reachable))(*(
+            _RoleAccess(os.fsencode(path), reachable[role].fd) for role, path in birth.paths.items()
+        ))
+        argv = (ctypes.c_char_p * (len(argv) + 1))(*map(os.fsencode, argv), None)
+        env = (ctypes.c_char_p * (len(env) + 1))(*map(os.fsencode, env), None)
+        child = self.clone(birth.cgroup_fd, birth.cwd_fd, (ctypes.c_int * 3)(*birth.pipes),
+                           executable, receipt, roles, len(roles), argv, env)
+        if child < 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+        return child
+
+
+def _attempt_group(supervisor, boot, attempt):
+    _fixture(supervisor.fixture)
+    require(supervisor.lifecycle, supervisor.fixture, "lifecycle", actor="S", mode="shared")
+    parent = supervisor.parent
+    boot, attempt = component(boot), component(attempt)
+    if ":" in boot or ":" in attempt:
+        raise Held("b0d_invalid_identity")
+    parent.pin.check()
+    os.mkdir(f"{boot}:{attempt}", mode=0o700, dir_fd=parent.pin.fd)
+    return parent.attempt(boot, attempt)
+
+
+class DraftSupervisor(Supervisor):
+    """Set the frozen supervisor hold on any uncertain creation outcome."""
+
+    def launch(self, *, create, **inputs):
+        def guarded(birth):
+            # The frozen caller owns the transition lock and has passed admission.
+            self._launch_held = True
+            return create(birth)
+
+        return super().launch(create=guarded, **inputs)
+
+    def start(self, *, boot, attempt, reachable, cwd_role, pipes, executable, digest,
+              argv, env, authorize, key_absent, backend, view, receipt_seconds):
+        """Draft producer entry. Its caller must own exact model and sink admission."""
+        _fixture(self.fixture)
+        if view.fixture is not self.fixture or backend.fixture is not self.fixture:
+            raise Held("b3_fixture_binding_required")
+        if not math.isfinite(receipt_seconds) or receipt_seconds <= 0:
+            raise Held("b3_workload_inputs_unproved")
+        with self._transition, ExitStack() as cleanup:
+            self.cutover.require_active()
+            require(self.lifecycle, self.fixture, "lifecycle", actor="S", mode="shared")
+            self.require_launch_healthy()
+            if authorize(self.lifecycle) is not True or key_absent() is not True:
+                raise Held("b3_launch_authority_unproved")
+            fd = cleanup.enter_context(workload_descriptor(self.fixture, executable, digest, backend))
+            group = _attempt_group(self, boot, attempt)
+            cleanup.callback(group.close)
+            read_fd, write_fd = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+            cleanup.callback(os.close, read_fd)
+            cleanup.callback(os.close, write_fd)
+
+            def create(birth):
+                group.check()
+                if identity(os.fstat(group.fd)) != identity(os.fstat(birth.cgroup_fd)):
+                    raise Held("b0d_placement_unproved")
+                if authorize(self.lifecycle) is not True:
+                    raise Held("b3_launch_authority_unproved")
+                return backend.create(birth, fd, reachable, argv, env, write_fd)
+
+            def check(child, cwd, pins):
+                deadline = time.monotonic() + receipt_seconds
+                ready, _, _ = select.select((read_fd,), (), (), receipt_seconds)
+                if not ready or os.read(read_fd, 1) != b"1":
+                    return False
+                while (remaining := deadline - time.monotonic()) > 0:
+                    if view.child_matches(child, cwd, pins, fd, group):
+                        return True
+                    time.sleep(min(remaining, 0.01))
+                return False
+
+            return self.launch(boot=boot, attempt=attempt, reachable=reachable, cwd_role=cwd_role,
+                               pipes=pipes, key_absent=key_absent, create=create, check_child=check)
+
+
+@contextmanager
+def host_reader(fixture):
+    _fixture(fixture)
+    with acquire(fixture, scope="lifecycle", actor="H", mode="shared") as held:
+        yield held
+
+
+@contextmanager
+def owner_exclusion(fixture, *, roles):
+    _fixture(fixture)
+    with ExitStack() as locks:
+        lifecycle = locks.enter_context(acquire(fixture, scope="lifecycle", actor="O",
+                                                mode="exclusive"))
+        uses = tuple(locks.enter_context(acquire(fixture, scope="use", actor="O",
+                                                mode="exclusive", target=target))
+                     for target in sorted({allocation(role) for role in roles}))
+        yield lifecycle, uses
+
+
+class ProcView:
+    """Read a fixture proc tree. Unknown or changing observations hold."""
+
+    def __init__(self, fixture, *, service_uid, devices):
+        _fixture(fixture)
+        self.fixture = fixture
+        self.root = fixture.root / "proc"
+        self.service_uid = service_uid
+        self.devices = frozenset(devices)
+        if not self.devices:
+            raise Held("b0d_last_use_unproved")
+
+    def _checked(self, path):
+        base = self.fixture.root
+        if not path.is_relative_to(base):
+            raise Held("b0d_last_use_unproved")
+        pending = deque(path.relative_to(base).parts)
+        current = base
+        followed = 0
+        while pending:
+            candidate = current / pending.popleft()
+            if not stat.S_ISLNK(candidate.lstat().st_mode):
+                current = candidate
+                continue
+            followed += 1
+            target = Path(os.path.normpath(current / os.readlink(candidate)))
+            if followed > 40 or not target.is_relative_to(base):
+                raise Held("b0d_last_use_unproved")
+            pending.extendleft(reversed(target.relative_to(base).parts))
+            current = base
+        return current
+
+    def _read(self, path, limit=1024 * 1024):
+        fd = os.open(self._checked(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise Held("b0d_last_use_unproved")
+            data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise Held("b0d_last_use_unproved")
+        return data
+
+    def _ids(self, path, *, descriptors=False):
+        names = os.listdir(self._checked(path))
+        result = frozenset(int(name) for name in names if name.isascii() and name.isdecimal())
+        if descriptors and len(result) != len(names):
+            raise Held("b0d_last_use_unproved")
+        return result
+
+    def _start(self, task, tid):
+        before, _, after = self._read(task / "stat", 8192).rpartition(b") ")
+        fields = after.split()
+        if before.split(b" (", 1)[0] != str(tid).encode() or len(fields) < 20:
+            raise Held("b0d_last_use_unproved")
+        return int(fields[19])
+
+    def _identity(self, path):
+        return identity(self._checked(path).stat(follow_symlinks=False))
+
+    def child_matches(self, child, cwd, pins, executable, group):
+        process = self.root / str(child)
+        try:
+            start = self._start(process, child)
+            group.check()
+            for pin in pins.values():
+                pin.check()
+            group_name = group.path.relative_to(self.fixture.root).as_posix()
+            return (self._read(process / "cgroup", 4096) == f"0::/{group_name}\n".encode()
+                    and self._identity(process / "cwd") == identity(os.fstat(cwd.fd))
+                    and self._identity(process / "exe") == identity(os.fstat(executable))
+                    and self._start(process, child) == start)
+        except (OSError, RuntimeError, ValueError):
+            return False
+
+    def _task_refs(self, task, tid):
+        start = self._start(task, tid)
+        uids = [line.split()[1:] for line in self._read(task / "status").splitlines()
+                if line.startswith(b"Uid:")]
+        if len(uids) != 1 or len(uids[0]) != 4:
+            raise Held("b0d_last_use_unproved")
+        uids = tuple(map(int, uids[0]))
+        found = set()
+        if self.service_uid in uids or tid == os.getpid():
+            mount_ns = self._identity(task / "ns/mnt")
+            if mount_ns != self._identity(self.root / "self/ns/mnt"):
+                raise Held("b0d_last_use_unproved")
+            for kind in ("cwd", "root", "exe"):
+                if self._identity(task / kind)[0] in self.devices:
+                    found.add(Reference(tid, kind))
+            fds = self._ids(task / "fd", descriptors=True)
+            for fd in fds:
+                if self._identity(task / "fd" / str(fd))[0] in self.devices:
+                    found.add(Reference(tid, "fd", fd))
+            if fds != self._ids(task / "fd", descriptors=True):
+                raise Held("b0d_last_use_unproved")
+            for line in self._read(task / "maps").splitlines():
+                fields = line.split(None, 5)
+                if len(fields) < 5:
+                    raise Held("b0d_last_use_unproved")
+                major, minor = (int(value, 16) for value in fields[3].split(b":"))
+                if os.makedev(major, minor) in self.devices:
+                    found.add(Reference(tid, "map"))
+        if self._start(task, tid) != start:
+            raise Held("b0d_last_use_unproved")
+        return tid, start, uids, found
+
+    def _scan(self):
+        pids = self._ids(self.root)
+        if not pids:
+            raise Held("b0d_last_use_unproved")
+        sample = []
+        for pid in sorted(pids):
+            tasks = self.root / str(pid) / "task"
+            tids = self._ids(tasks, descriptors=True)
+            if pid not in tids:
+                raise Held("b0d_last_use_unproved")
+            sample.extend(self._task_refs(tasks / str(tid), tid) for tid in sorted(tids))
+            if self._ids(tasks, descriptors=True) != tids:
+                raise Held("b0d_last_use_unproved")
+        if self._ids(self.root) != pids:
+            raise Held("b0d_last_use_unproved")
+        return sample
+
+    def references(self, _cleanup_fds):
+        """Return references for the frozen guard to check against its exact exceptions."""
+        try:
+            first = self._scan()
+            if self._scan() != first:
+                raise Held("b0d_last_use_unproved")
+            refs = set().union(*(task[3] for task in first))
+            return tuple(sorted(refs, key=lambda ref: (ref.pid, ref.kind, ref.fd or -1)))
+        except (OSError, RuntimeError, ValueError) as error:
+            raise Held("b0d_last_use_unproved") from error
