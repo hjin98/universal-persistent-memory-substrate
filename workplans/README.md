@@ -793,6 +793,7 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Gate_B_L0_Owner_Run_Sheet_r2_2026-12-19.md` | L0 owner run sheet revision 2 (GPT-6.2 Sol) | Runs from an exact `git archive` export with a hash manifest. Current run sheet; use with the owner binding note. |
 | `UPMS_Gate_B_L0_Policy_Qualification_Record_Template_r2_2026-12-19.md` | L0 record template revision 2 (GPT-6.2 Sol) | Adds expected-versus-observed hashes, host ID and raw readings. Current template. |
 | `UPMS_Gate_B_L0_Kit_R2_Claude_Delta_Check_2026-12-19.md` | Delta check (Claude, cross-family) | L0 kit r2 PASS with repairs; ready after the nohibernate reboot with the binding note (N1); parser differences have no L0/L1 consequence. |
+| `UPMS_Gate_B_L0_Owner_Binding_Note_2026-12-19.md` | Owner binding note (Claude) | L0_COMMIT `5a8bccb`, the expected manifest and run guidance (N1, N2). Read with the L0 run sheet r2. |
 | `UPMS_Gate_B_B0_D1_Operation_Contracts_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | Per-operation contracts: ordering class, authority, producers, refusals, observations. Reviewed (Claude agent): fit with repairs. |
 | `UPMS_Gate_B_B0_D2_Owner_Producers_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | Owner tool chain and owner-record producers; gaps J1–J4. Reviewed (Claude agent): fit with repairs. |
 | `UPMS_Gate_B_B0_D3_Entry_Matrix_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | 35 entries and branches: class, first refusal, actors. Reviewed (Claude agent): fit with repairs. |
