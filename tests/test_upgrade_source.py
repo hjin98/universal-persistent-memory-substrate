@@ -1,6 +1,8 @@
 """Exercise the read-only recovery-image source checks on a real schema-44 cut."""
 
 from contextlib import ExitStack
+from dataclasses import replace
+from io import BytesIO
 from pathlib import Path
 from unittest import mock
 
@@ -48,7 +50,7 @@ class _StartingCutFixture(RestoreCase):
     def before_archive(cls):
         pass
 
-    def read(self, raw=None, *, archive_name=None, source_dsn=None, archive_target=None):
+    def read(self, raw=None, *, archive_name=None, source_dsn=None, archive_target=None, selected=None):
         if archive_target is None:
             archive_target = self.target["target_id"]
         with ExitStack() as stack:
@@ -58,7 +60,8 @@ class _StartingCutFixture(RestoreCase):
                 conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 conn.execute("SET LOCAL TIME ZONE 'UTC'")
             return upgrade_source.verify_starting_cut(
-                source, anchor, selected=self.selected, archive_name=archive_name or Path(self.archive_path).name,
+                source, anchor, selected=self.selected if selected is None else selected,
+                archive_name=archive_name or Path(self.archive_path).name,
                 original_log=self.local_log.raw() if raw is None else raw, log_key=LOG_KEY,
                 instance=self.kit.instance, result_reader=self.committer, store=self.store, archive_target=archive_target)
 
@@ -80,6 +83,45 @@ class StartingCutCase(_StartingCutFixture):
         prefix = Path(self.selected.part("log/log.bin")).read_bytes()
         self.refused("log_rows", prefix)
         self.refused("archive_suffix", archive_name="other.upmsarc")
+
+    def test_selected_log_reread_refuses_before_parsing_changed_bytes(self):
+        selected = replace(self.selected, _selection_fd=-1)
+        part = "log/log.bin"
+
+        def open_part(name):
+            if name == part:
+                return BytesIO(b"changed after validation")
+            return self.selected.open_part(name)
+
+        with (mock.patch.object(selected, "open_part", side_effect=open_part),
+              mock.patch.object(upgrade_source, "_chain", wraps=upgrade_source._chain) as chain):
+            with self.assertRaises(UpmsError) as caught:
+                self.read(selected=selected)
+        self.assertEqual(caught.exception.fields, {"reason": "verification_failed", "part": part})
+        chain.assert_not_called()
+
+    def test_selected_payload_reread_refuses_before_opening_changed_bytes(self):
+        unit = self.selected.manifest["payload_units"][0]
+        part = f"payloads/{unit}"
+        selected = replace(self.selected, _selection_fd=-1)
+        reads = 0
+
+        def open_part(name):
+            nonlocal reads
+            if name == part:
+                reads += 1
+                if reads == 2:
+                    return BytesIO(b"changed after the first read")
+            return self.selected.open_part(name)
+
+        with (mock.patch.object(selected, "open_part", side_effect=open_part),
+              mock.patch.object(archive.crypto, "open_sealed", wraps=archive.crypto.open_sealed) as open_sealed):
+            report = archive.check_test_restore(selected, self.anchor_dsn)
+        self.assertEqual(reads, 2)
+        self.assertEqual(report["payloads"]["mismatched"], 0)
+        self.assertEqual(report["payloads"]["undecryptable"], 1)
+        self.assertFalse(report["ok"])
+        self.assertFalse(any(args[2:4] == (unit, "payload") for args, _ in open_sealed.call_args_list))
 
     def test_configured_target_must_match_authenticated_publication(self):
         self.read(archive_target=self.target["target_id"])

@@ -461,9 +461,12 @@ class Workload:
         for name, path in (("shell", _INIT_SHELL), ("loader", _INIT_LOADER), ("libc", _INIT_LIBC)):
             self._verify_initializer_file(name, path, fingerprints.get(name))
         empty = self.prefix / "empty-path"
-        with trusted_directory(self.namespace.root, empty, self.namespace.owner_uid) as directory:
-            if os.listdir(directory):
-                raise Held("b3_initializer_path_unproved")
+        try:
+            with trusted_directory(self.namespace.root, empty, self.namespace.owner_uid) as directory:
+                if os.listdir(directory):
+                    raise Held("b3_initializer_path_unproved")
+        except (OSError, ValueError) as error:
+            raise Held("b3_initializer_path_unproved") from error
         return empty
 
     @staticmethod
@@ -487,7 +490,7 @@ class Workload:
                         stream.seek(0)
                         if _interpreter(stream) != os.fsencode(_INIT_LOADER) + b"\0":
                             raise Held(reason)
-        except (OSError, Held) as error:
+        except (OSError, ValueError, RuntimeError) as error:
             raise Held(reason) from error
 
     def _file(self, path, digest, mode=None, interpreter=None):

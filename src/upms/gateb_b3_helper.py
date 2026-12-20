@@ -71,8 +71,8 @@ _STAGE_TEMPLATE_BYTES = 32 * MIB
 def stream_timeout(operation):
     """Fixture outer stream budgets using an assumed 8 MiB/s transfer floor."""
     if operation in {"anchor-tenant", "anchor-canonical"}:
-        maximum_bytes = (384 + 192) * MIB
-        return 120 + maximum_bytes // (8 * MIB) + (maximum_bytes // ANCHOR_SLICE + 2) * CHECKPOINT_SECONDS
+        dump_bytes = 192 * MIB
+        return 120 + dump_bytes // (8 * MIB) + (dump_bytes // ANCHOR_SLICE) * CHECKPOINT_SECONDS
     if operation in _SELECTION:
         return 60 + 384 // 8
     if operation == "source-data":

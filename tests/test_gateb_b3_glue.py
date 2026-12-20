@@ -4,6 +4,7 @@ import ast
 from concurrent.futures import Future
 from contextlib import ExitStack, nullcontext
 import ctypes
+from datetime import datetime, timezone
 import errno
 import fcntl
 from hashlib import sha256
@@ -20,6 +21,7 @@ import signal
 import shutil
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -27,7 +29,7 @@ import time
 from textwrap import dedent
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import psycopg
 from psycopg import sql
@@ -44,10 +46,12 @@ from upms.db import migrate
 from upms import archive, backup, gateb_entry, gateb_protocol, gateb_recovery, restore, upgrade
 from upms import upgrade_capture, upgrade_custody, upgrade_image, upgrade_log, upgrade_roles, upgrade_source
 from upms.committer import Committer
+from upms.ids import new_id
 from upms.gateb_b3_workload import (PROGRAMS, SOURCE_SETTINGS, PostgresEndpoint,
                                    Workload, admit_source_catalog, capacity_settings,
                                    check_capacity_settings, check_source_settings)
 from upms.gateb_b0d_launch import Birth, CLONE_INTO_CGROUP, Pin
+from upms.gateb_lock import trusted_directory
 
 from .test_gateb_b0d import FixtureCase, ROLE, fork
 
@@ -729,6 +733,10 @@ class EndpointFixture(EndpointFixtureSupport):
         with self.assertRaisesRegex(locks.Held, "wal_inventory_unproved"):
             pace._sample()
         (wal / "unexpected").rmdir()
+        (wal / "unexpected").touch()
+        with self.assertRaisesRegex(locks.Held, "wal_inventory_unproved"):
+            pace._sample()
+        (wal / "unexpected").unlink()
         pace.peak = 0
         with self.assertRaisesRegex(locks.Held, "wal_inventory_unproved"):
             pace._sample(("000000010000000000000002",))
@@ -774,6 +782,170 @@ class EndpointFixture(EndpointFixtureSupport):
             with self.assertRaisesRegex(locks.Held, "fixture_pause"):
                 list(helper.child_output(child, BytesIO(b"0123456789"), pace=pace))
             self.assertEqual(os.read(read, 10), b"01234")
+
+    def test_anchor_restore_stream_windows_use_only_dump_bytes(self):
+        for operation in ("anchor-tenant", "anchor-canonical"):
+            with self.subTest(operation=operation):
+                self.assertEqual(helper.stream_timeout(operation), 864)
+
+    def test_anchor_delivered_maps_position_error(self):
+        conn = Mock()
+        conn.execute.side_effect = psycopg.OperationalError("fixture position query")
+        pace = AnchorPace(conn, None)
+        with patch.object(pace, "_sample"):
+            with self.assertRaisesRegex(locks.Held, "^b3_anchor_checkpoint_unproved$"):
+                pace.delivered(capacity.MIB)
+
+    def test_anchor_stream_maps_checkpoint_worker_error(self):
+        conn = Mock()
+        conn.execute.side_effect = psycopg.errors.QueryCanceled("fixture checkpoint")
+        pace = AnchorPace(conn, None, slice_bytes=4)
+        with ExitStack() as stack:
+            read, write = os.pipe()
+            stack.callback(os.close, read)
+            stdin = stack.enter_context(os.fdopen(write, "wb", buffering=0))
+            out, writer = os.pipe()
+            os.close(writer)
+            stdout = stack.enter_context(os.fdopen(out, "rb", buffering=0))
+            child = SimpleNamespace(stdin=stdin, stdout=stdout, stderr=None)
+            stack.callback(pace._join_checkpoint)
+            with (patch.object(pace, "_sample"),
+                  patch.object(pace, "_positions", return_value=(10, 15, 12))):
+                with self.assertRaisesRegex(locks.Held, "^b3_anchor_checkpoint_unproved$"):
+                    list(helper.child_output(child, BytesIO(b"abcdefgh"), pace=pace))
+                conn.execute.assert_called_once_with("CHECKPOINT")
+            self.assertEqual(os.read(read, 8), b"abcd")
+            self.assertFalse(pace.worker.is_alive())
+
+    def test_anchor_stream_waits_for_checkpoint_after_output_eof(self):
+        pace = Mock(remaining=4)
+        pace.delivered.side_effect = [True, False]
+        with ExitStack() as stack:
+            read, write = os.pipe()
+            stack.callback(os.close, read)
+            stdin = stack.enter_context(os.fdopen(write, "wb", buffering=0))
+            out, writer = os.pipe()
+            os.close(writer)
+            stdout = stack.enter_context(os.fdopen(out, "rb", buffering=0))
+            child = SimpleNamespace(stdin=stdin, stdout=stdout, stderr=None)
+            pace.resume.side_effect = [False, True]
+            self.assertEqual(list(helper.child_output(child, BytesIO(b"abcdefgh"), pace=pace)), [])
+            self.assertEqual(pace.resume.call_count, 2)
+            self.assertEqual(pace.delivered.call_args_list, [call(4), call(4)])
+            self.assertEqual(os.read(read, 8), b"abcdefgh")
+
+    def verifier_stage_probe(self):
+        conn = Mock()
+        conn.execute.return_value.fetchone.return_value = (True,)
+        conn.wait.return_value = [Mock(status=helper.ExecStatus.COMMAND_OK, command_status=b"CREATE DATABASE",
+                                      error_field=Mock(return_value=None))]
+        endpoint = SimpleNamespace(account="fixture")
+        launch = SimpleNamespace(verification=endpoint, connect=Mock(return_value=conn),
+                                 write_phase=Mock(return_value=nullcontext()))
+        self.enterContext(patch.object(helper, "verifier_inventory_empty", return_value=True))
+        self.enterContext(patch.object(helper, "receive_results"))
+        return conn, lambda: helper.LaunchHelper.create_verifier_stage(launch)
+
+    def test_verifier_stage_arms_server_deadline_before_create(self):
+        conn, create_stage = self.verifier_stage_probe()
+
+        def send(_):
+            conn.execute.assert_called_with("SELECT pg_catalog.set_config('statement_timeout', %s, false)",
+                                            ("30000ms",))
+
+        conn.pgconn.send_query.side_effect = send
+        conn.wait.return_value[0].error_field.return_value = b"57014"
+        with self.assertRaisesRegex(locks.Held, "^b3_verifier_stage_deadline_unproved$"):
+            create_stage()
+        conn.cancel_safe.assert_not_called()
+
+    def test_verifier_stage_client_deadline_cancels_pending_create(self):
+        conn, create_stage = self.verifier_stage_probe()
+
+        def wait(_, *, timeout):
+            self.assertEqual(timeout, 29)
+            raise psycopg.OperationalError("fixture client timeout, server has returned no result")
+
+        conn.wait.side_effect = wait
+        with patch.object(helper, "time", monotonic=Mock(side_effect=[10, 11])):
+            with self.assertRaisesRegex(locks.Held, "^b3_verifier_stage_deadline_unproved$"):
+                create_stage()
+        conn.cancel_safe.assert_called_once_with(timeout=2)
+
+    def test_verifier_stage_refuses_late_success(self):
+        conn, create_stage = self.verifier_stage_probe()
+        with patch.object(helper, "time", monotonic=Mock(side_effect=[10, 11, 41])):
+            with self.assertRaisesRegex(locks.Held, "^b3_verifier_stage_deadline_unproved$"):
+                create_stage()
+        conn.pgconn.send_query.assert_called_once()
+
+    def test_verifier_stage_checks_template_ceiling_before_create(self):
+        conn, create_stage = self.verifier_stage_probe()
+        conn.execute.return_value.fetchone.return_value = (False,)
+        with self.assertRaisesRegex(locks.Held, "^b3_verifier_stage_template_unproved$"):
+            create_stage()
+        conn.execute.assert_called_once_with("SELECT pg_catalog.pg_database_size('template0') <= %s", (32 << 20,))
+        conn.pgconn.send_query.assert_not_called()
+
+    def test_capture_refuses_expired_data_dump_before_final_wait(self):
+        source = Mock()
+        source.transaction.return_value = nullcontext()
+        source.execute.return_value.fetchone.side_effect = [(False, "fixture", "160015"), ("source",)]
+        anchor = Mock()
+        anchor.execute.return_value.fetchone.side_effect = [(20,), ("anchor",)]
+        launcher = Mock()
+        launcher.write_phase.return_value = nullcontext()
+        store = SimpleNamespace(root=self.root)
+        cfg = SimpleNamespace(tenant="fixture", objects=self.root, local_log="fixture", pg_bin=None)
+        cluster = {"system_identifier": "21"}
+        attempt = new_id()
+        record = dict(attempt=attempt, image=f"upgrade-{attempt}.upmsimg", phase="prepared", cluster=cluster,
+                      tenant=cfg.tenant, enrollment="fixture", profile="fixture", custody_parent="fixture")
+        server = Mock(cfg=cfg)
+        server.cluster_identity.return_value = cluster
+        server.connect.return_value = nullcontext(source)
+        selected = SimpleNamespace(_selection_launcher=launcher, file_binding=Mock(digest="fixture"),
+                                   kit_signing_public_key="signer")
+        kit = SimpleNamespace(instance="fixture", recovery_recipient="recipient", signing_public_key="signer")
+        reader = Mock(tenant_id=cfg.tenant)
+        dump = Mock(slot="source-data")
+        dump.poll.return_value = None
+        elapsed = 0
+
+        def seal(_directory, _name, components, *, before_publish, **_):
+            nonlocal elapsed
+            self.assertEqual([(name, file.read()) for name, file in components],
+                             [("keys", b"keys"), ("log", b"log"), ("database", b"dump")])
+            elapsed = helper.stream_timeout(dump.slot) + 1
+            before_publish()
+            self.fail("accepted a data dump after its deadline")
+
+        cut = upgrade_source.StartingCut(1, datetime(2026, 12, 20, tzinfo=timezone.utc),
+                                         1, "fixture", "fixture", "fixture", ())
+        capture = inspect.unwrap(upgrade_capture.capture_prepared)
+        with (patch.multiple(upgrade_capture,
+                             _HelperSource=Mock(return_value=server), _selected_archive_target=Mock(),
+                             _log=Mock(return_value=(b"log", "fixture")), admit_source_catalog=Mock(),
+                             _snapshot_format=Mock(), check_source_settings=Mock(),
+                             verify_starting_cut=Mock(return_value=cut), _key_refs=Mock(return_value=((), ())),
+                             _keys=Mock(return_value=b"keys"), _catalog_digest=Mock(return_value="fixture"),
+                             _role_database=Mock(return_value="fixture"), logical_digest=Mock(),
+                             _data_dump=Mock(return_value=nullcontext(dump)),
+                             child_output=Mock(return_value=iter([b"dump"])),
+                             time=SimpleNamespace(monotonic=lambda: elapsed)),
+              patch.object(upgrade, "_require_image_prepared"),
+              patch.object(upgrade_capture.backup, "current_config",
+                           return_value={"recovery_public_key": "recipient", "signing_public_key": "signer"}),
+              patch.object(upgrade_log, "verify_contents"),
+              patch.object(upgrade_custody, "_parent", return_value=nullcontext((None, "fixture"))),
+              patch.object(upgrade_image, "seal", side_effect=seal)):
+            with self.assertRaises(archive.UpmsError) as refused:
+                capture(server, record, anchor=anchor, selected=selected, archive_name="fixture",
+                        store=store, reader=reader, kit=kit, attested_source_build="2" * 64,
+                        maximum_bytes=1024, hit=Mock(), launcher=launcher)
+        self.assertEqual(refused.exception.fields["check"], "image_dump")
+        dump.wait.assert_not_called()
+        dump.kill.assert_called_once()
 
     def test_anchor_checkpoint_privilege_error_and_join(self):
         conn = Mock()
@@ -1009,33 +1181,120 @@ class EndpointFixture(EndpointFixtureSupport):
                 helper.LaunchHelper.start_dump(launch, object(), "snapshot")
         launch._call.assert_not_called()
 
-    def test_initializer_refuses_unpinned_runtime_and_nonempty_path(self):
+    def initializer_fixture(self):
         prefix = self.root / "initializer"
         prefix.mkdir(mode=0o700)
         empty = prefix / "empty-path"
         empty.mkdir(mode=0o700)
+        runtime = self.root / "runtime-files"
+        runtime.mkdir(mode=0o700)
+        shell, loader, libc = (runtime / name for name in ("shell", "loader", "libc"))
+        interpreter = os.fsencode(loader) + b"\0"
+        header = bytearray(64)
+        header[:7] = b"\x7fELF\x02\x01\x01"
+        struct.pack_into("<H", header, 18, 62)
+        struct.pack_into("<Q", header, 32, len(header))
+        struct.pack_into("<HH", header, 54, 56, 1)
+        program = struct.pack("<IIQQQQQQ", 3, 0, 120, 0, 0, len(interpreter), len(interpreter), 1)
+        shell.write_bytes(header + program + interpreter)
+        loader.write_bytes(b"fixture loader")
+        libc.write_bytes(b"fixture libc")
+        paths = dict(shell=shell, loader=loader, libc=libc)
+        for path in paths.values():
+            path.chmod(0o644)
         inventory = {f"bin/{name}": "" for name in PROGRAMS}
         inventory.update({"lib/ld-linux-x86-64.so.2": "", "share/postgresql/postgres.bki": ""})
-        pins = json.loads(Path(__file__).with_name("gateb_b3_initializer_fingerprints.json").read_text())
+        pins = {name: sha256(path.read_bytes()).hexdigest() for name, path in paths.items()}
+        self.enterContext(patch.multiple(workload_module, _INIT_SHELL=shell, _INIT_LOADER=loader, _INIT_LIBC=libc))
+
+        def walk(root, path, uid):
+            if root == Path("/") and uid == 0:
+                return trusted_directory(runtime, path, self.fixture.owner_uid)
+            return trusted_directory(root, path, uid)
+
+        def observed(fd):
+            info = os.fstat(fd)
+            return SimpleNamespace(st_uid=0, st_mode=info.st_mode, st_dev=info.st_dev,
+                                   st_ino=info.st_ino, st_ctime_ns=info.st_ctime_ns)
+
+        self.enterContext(patch.object(workload_module, "trusted_directory", side_effect=walk))
+        self.enterContext(patch.object(workload_module, "os", SimpleNamespace(**{**vars(os), "fstat": observed})))
+        return prefix, inventory, pins, paths
+
+    def test_initializer_refuses_unpinned_runtime_and_nonempty_path(self):
+        prefix, inventory, pins, paths = self.initializer_fixture()
         fixture_workload = Workload(self.fixture, prefix, inventory, initializer_fingerprints=pins)
+        self.assertEqual(fixture_workload.initializer_path(), prefix / "empty-path")
         for component in pins:
             bad = Workload(self.fixture, prefix, inventory,
                             initializer_fingerprints={**pins, component: "0" * 64})
             with self.assertRaisesRegex(locks.Held, f"initializer_{component}_unproved"):
                 bad.initializer_path()
-        saved = os.fstat
-        with patch.object(workload_module.os, "fstat", wraps=saved) as fstat:
-            def writable(fd):
-                info = saved(fd)
-                if stat.S_ISREG(info.st_mode):
-                    return SimpleNamespace(st_mode=info.st_mode | stat.S_IWGRP, st_uid=0)
-                return info
-            fstat.side_effect = writable
-            with self.assertRaisesRegex(locks.Held, "initializer_shell_unproved"):
-                fixture_workload.initializer_path()
-        (empty / "locale").touch()
+        paths["shell"].chmod(0o664)
+        with self.assertRaisesRegex(locks.Held, "initializer_shell_unproved"):
+            fixture_workload.initializer_path()
+        paths["shell"].chmod(0o644)
+        (prefix / "empty-path" / "locale").touch()
         with self.assertRaisesRegex(locks.Held, "initializer_path_unproved"):
             fixture_workload.initializer_path()
+
+    def test_initializer_requires_pinned_shell_interpreter(self):
+        prefix, inventory, pins, paths = self.initializer_fixture()
+        shell = paths["shell"]
+        wrong = shell.read_bytes().replace(os.fsencode(paths["loader"]), os.fsencode(paths["libc"]) + b"xx")
+        shell.write_bytes(wrong)
+        workload = Workload(self.fixture, prefix, inventory,
+                            initializer_fingerprints={**pins, "shell": sha256(wrong).hexdigest()})
+        with self.assertRaisesRegex(locks.Held, "^b3_initializer_shell_unproved$"):
+            workload.initializer_path()
+
+    def test_initializer_rechecks_identity_and_ctime_after_hash(self):
+        prefix, inventory, pins, paths = self.initializer_fixture()
+        workload = Workload(self.fixture, prefix, inventory, initializer_fingerprints=pins)
+        shell = paths["shell"]
+        content = shell.read_bytes()
+        digest = workload_module.file_digest
+        fstat = workload_module.os.fstat
+
+        def older_ctime(fd):
+            observation = fstat(fd)
+            observation.st_ctime_ns -= 1
+            return observation
+
+        with patch.object(workload_module.os, "fstat", side_effect=older_ctime):
+            with self.assertRaisesRegex(locks.Held, "^b3_initializer_shell_unproved$"):
+                workload.initializer_path()
+
+        def digest_then_replace(*args):
+            value = digest(*args)
+            new = shell.with_suffix(".new")
+            new.write_bytes(content)
+            new.replace(shell)
+            return value
+
+        with patch.object(workload_module, "file_digest", digest_then_replace):
+            with self.assertRaisesRegex(locks.Held, "^b3_initializer_shell_unproved$"):
+                workload.initializer_path()
+
+    def test_initializer_maps_failed_component_trust_walk(self):
+        prefix, inventory, pins, paths = self.initializer_fixture()
+        workload = Workload(self.fixture, prefix, inventory, initializer_fingerprints=pins)
+        paths["shell"].parent.chmod(0o770)
+        with self.assertRaisesRegex(locks.Held, "^b3_initializer_shell_unproved$"):
+            workload.initializer_path()
+        paths["shell"].parent.chmod(0o700)
+        with patch.object(workload_module, "trusted_directory", side_effect=ValueError("outside trust root")):
+            with self.assertRaisesRegex(locks.Held, "^b3_initializer_shell_unproved$"):
+                workload.initializer_path()
+
+    def test_initializer_maps_cyclic_runtime_locator(self):
+        prefix, inventory, pins, paths = self.initializer_fixture()
+        workload = Workload(self.fixture, prefix, inventory, initializer_fingerprints=pins)
+        shell = paths["shell"]
+        shell.unlink()
+        shell.symlink_to(shell.name)
+        with self.assertRaisesRegex(locks.Held, "^b3_initializer_shell_unproved$"):
+            workload.initializer_path()
 
     def test_verifier_init_requires_empty_held_directory(self):
         verify = self.verification_endpoint(self.role_pin(ROLE))
@@ -1520,6 +1779,7 @@ class HelperDeath(FreshFixture, EndpointFixtureSupport):
         def create(birth, _executable, _pins, _args, _env, receipt):
             child = os.fork()
             if child == 0:
+                signal.signal(signal.SIGINT, signal.SIG_DFL)
                 os.closerange(3, resource.getrlimit(resource.RLIMIT_NOFILE)[0])
                 while True:
                     signal.pause()
@@ -1764,6 +2024,28 @@ class HelperDeath(FreshFixture, EndpointFixtureSupport):
 
         self.wait_ok(fork(lambda: upgrade.run_e24_fixture(launch_inputs=inputs, accept_private=lambda: None,
                                                          capture=exercise)))
+
+    def test_initializer_trust_walk_refusal_keeps_helper_available(self):
+        inputs = self.launch_inputs()
+        prefix = self.root / "initializer"
+        prefix.mkdir()
+        prefix.chmod(0o770)
+        (prefix / "empty-path").mkdir()
+        inventory = {f"bin/{name}": "" for name in PROGRAMS}
+        inventory.update({"lib/ld-linux-x86-64.so.2": "", "share/postgresql/postgres.bki": ""})
+        workload = Workload(self.fixture, prefix, inventory)
+        inputs["workload"].initializer_path = workload.initializer_path
+
+        def exercise(launch, _):
+            with self.assertRaisesRegex(locks.Held, "^b3_initializer_path_unproved$"):
+                launch.start_verifier_init()
+            with self.assertRaisesRegex(locks.Held, "^b0d_postlaunch_hold$"):
+                launch.require_healthy()
+            launch.drain()
+
+        with patch.object(workload, "_verify_initializer_file"):
+            self.wait_ok(fork(lambda: upgrade.run_e24_fixture(launch_inputs=inputs, accept_private=lambda: None,
+                                                             capture=exercise)))
 
     def test_private_intake_latch_remains_set_in_a_fork_after_drain(self):
         inputs = self.launch_inputs()
