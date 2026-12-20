@@ -23,10 +23,10 @@ INNER = "protected_transaction_held_by_b0d"
 
 
 class Enablement(unittest.TestCase):
-    def host(self, *, enroll=True):
+    def host(self, *, enroll=True, pg_alias_inside_live=False):
         fixture = integration.EnrolledHost()
         self.addCleanup(fixture.doCleanups)
-        fixture.build_host()
+        fixture.build_host(pg_alias_inside_live=pg_alias_inside_live)
         fixture.simulate_kernel()
         if enroll:
             fixture.enroll()
@@ -96,6 +96,11 @@ class Enablement(unittest.TestCase):
         self.assertEqual(owner.read().boot_state, (owner_fixture.BOOT, "ready"))
         with fixture.ordinary() as enrolled:
             self.assertTrue(enrolled)
+
+    def test_G02_open_holds_for_pgdata_alias_inside_live_quota_scope(self):
+        fixture = self.host(pg_alias_inside_live=True)
+        fixture.owner.invoke("open", installed=True, status=1,
+                             reason="held: symlink in project quota scope")
 
     def test_W01_installed_owner_bytes_model_and_lock_binding(self):
         fixture = self.host()

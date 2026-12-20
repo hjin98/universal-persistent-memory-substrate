@@ -64,7 +64,7 @@ class EnrolledHost(unittest.TestCase):
         self.owner.pattern.write_text("core.%p\n")
         self.simulate_kernel()
 
-    def build_host(self, *, pg_alias_outside_live=False):
+    def build_host(self, *, pg_alias_inside_live=False):
         owner = self.owner = owner_fixture.Owner()
         self.addCleanup(owner.doCleanups)
         owner.setUp()
@@ -80,16 +80,14 @@ class EnrolledHost(unittest.TestCase):
         endpoint = root / "endpoint"
         endpoint.mkdir(mode=0o700)
         # The public schema derives PGDATA from a canonical data directory.
-        # This alias names exactly the owner-pinned live role.
-        if pg_alias_outside_live:
-            # Reboot adoption walks the live tree. Keep its config-only alias
-            # outside the quota scope so the tree contains only supported descendants.
-            data = root / "configured-data"
-            data.mkdir(mode=0o700)
-            (data / "pg").symlink_to(self.live, target_is_directory=True)
-        else:
+        # Keep its alias to the pinned live role outside the quota walk by default.
+        if pg_alias_inside_live:
             data = self.live
             (data / "pg").symlink_to(".", target_is_directory=True)
+        else:
+            # Path-only operations under the mount tree share the serving endpoint.
+            data = root / "mnt"
+            (data / "pg").symlink_to(self.live, target_is_directory=True)
         pg_bin = (Path(os.environ["UPMS_PG_BIN"]) if "UPMS_PG_BIN" in os.environ else
                   Path(os.fsdecode(os.environ["PATH"].split(os.pathsep)[0])))
         put(self.config_file, f"""schema = 1
@@ -453,7 +451,6 @@ binding = "conservative"
         try:
             self.live.mkdir(mode=0o700)
             (self.live / "global").mkdir(mode=0o700)
-            (self.live / "pg").symlink_to(".", target_is_directory=True)
             for name in ("PG_VERSION", "global/pg_control", *NONCE_NAMES):
                 source = original / name
                 if source.exists():
@@ -477,7 +474,7 @@ binding = "conservative"
                         self.assertEqual(self.preparation_stores(), prefix)
             self.inode_generations.pop(inode)
         finally:
-            for name in ("PG_VERSION", "global/pg_control", "pg", *NONCE_NAMES):
+            for name in ("PG_VERSION", "global/pg_control", *NONCE_NAMES):
                 (self.live / name).unlink(missing_ok=True)
             (self.live / "global").rmdir()
             self.live.rmdir()
@@ -1015,14 +1012,15 @@ binding = "conservative"
                                    replica=SimpleNamespace(startup_replay=False))
         service = SimpleNamespace(instance=instance, _admission=Lock(), _quiescing=False,
                                   _active_requests=0, recheck_configuration=first_effect)
-        committer = SimpleNamespace(data_dir=cfg.data_dir, tenant_id="fixture", kms=object(), conninfo="fixture")
+        # The path-only entries below target the protected allocation itself.
+        committer = SimpleNamespace(data_dir=str(self.live), tenant_id="fixture", kms=object(), conninfo="fixture")
         operations = archive_ops.ArchiveOperations.__new__(archive_ops.ArchiveOperations)
         operations.instance = instance
         operations.closing = SimpleNamespace(is_set=lambda: False)
         operations.busy = SimpleNamespace(acquire=first_effect)
         operations.writer = first_effect
         writer = backup.Writer.__new__(backup.Writer)
-        writer.staging_root = cfg.data_dir
+        writer.staging_root = str(self.live)
         writer.rclone_config = None
         writer.copies = first_effect
         purge_control = purge.Controller.__new__(purge.Controller)
@@ -1513,7 +1511,7 @@ class BootReadinessHost(unittest.TestCase):
     def test_W04j_enrolled_boot_readiness_marker_cuts(self):
         fixture = EnrolledHost()
         self.addCleanup(fixture.doCleanups)
-        fixture.build_host(pg_alias_outside_live=True)
+        fixture.build_host()
         fixture.simulate_kernel()
         fixture.enroll()
         owner = fixture.owner
@@ -1576,7 +1574,7 @@ class DispositionHost(unittest.TestCase):
     def test_SC1_boot3_projects_exact_disposition_then_owner_publishes_readiness(self):
         fixture = EnrolledHost()
         self.addCleanup(fixture.doCleanups)
-        fixture.build_host(pg_alias_outside_live=True)
+        fixture.build_host()
         fixture.simulate_kernel()
         owner = fixture.owner
         fixture.enroll()
