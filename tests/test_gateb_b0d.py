@@ -114,6 +114,14 @@ class FixtureCase(unittest.TestCase):
 
 
 class CutoverAndLocks(FixtureCase):
+    def test_held_acquisition_rechecks_the_legacy_seal(self):
+        self.activate()
+        with locks.acquire(self.fixture, scope="lifecycle", actor="S", mode="shared") as held:
+            held.check()
+            self.fixture.legacy.chmod(0o600)
+            with self.assertRaisesRegex(locks.Held, "b0d_lock_identity_unproved"):
+                held.check()
+
     def test_host_lock_names_are_provisioned_and_use_separate_ownership_rules(self):
         self.activate()
         path = self.fixture.locks / "lifecycle"

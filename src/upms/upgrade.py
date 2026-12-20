@@ -45,6 +45,7 @@ from . import config, daemon, gateb_entry, gateb_first_write, gateb_lock, gateb_
 from .db import migrate
 from .errors import UpmsError
 from .gateb_adapter import Reconciliation, Target, Transaction
+from .gateb_b3_workload import MAINTENANCE_SETTINGS, SOURCE_SETTINGS, check_source_settings, postgres_conninfo
 from .gateb_protocol import Action, Outcome
 from .ids import new_id
 
@@ -54,11 +55,7 @@ UNIX_PATH_MAX = 107                 # sun_path holds 108 bytes, the terminating 
 PRIVATE = "upgrade-"                # a private directory's name starts so, directly under the runtime directory
 _PR_SET_PDEATHSIG = 1
 _SYNC = "synchronous_standby_names"
-_MAINTENANCE_SETTINGS = {
-    "archive_mode": "off", "archive_command": "", "archive_library": "", "restore_command": "",
-    "archive_cleanup_command": "", "recovery_end_command": "", "shared_preload_libraries": "",
-    "session_preload_libraries": "", "local_preload_libraries": "",
-}
+_MAINTENANCE_SETTINGS = MAINTENANCE_SETTINGS
 
 
 def _refuse(reason: str) -> UpmsError:
@@ -281,7 +278,7 @@ class Server:
         if "logical" in (wal_level, last_settings.get("wal_level")):
             raise _refuse("maintenance_profile")
 
-    def launch(self) -> None:
+    def launch(self, *, source_capture=False) -> None:
         """Start ``postgres`` in the private directory: the child is the postmaster itself (F10)."""
         if '"' in self.user or "\n" in self.user:
             raise UpmsError("forbidden", reason="superuser_name")
@@ -294,6 +291,8 @@ class Server:
                  "port": self.port,
                  "hba_file": hba, "wal_level": "replica", "synchronous_commit": "local", "fsync": "on", _SYNC: "",
                  "max_logical_replication_workers": "0", **_MAINTENANCE_SETTINGS}
+        if source_capture:
+            fixed.update(SOURCE_SETTINGS)
         argv = [os.path.join(self.cfg.pg_bin, "postgres"), "-D", self.target]
         for name, value in fixed.items():
             argv += ["-c", f"{name}={value}"]
@@ -333,18 +332,27 @@ class Server:
                 return
             time.sleep(0.05)
 
-    def connect(self, *, read_only: bool = False) -> psycopg.Connection:
+    def capture_conninfo(self):
+        return postgres_conninfo(host=self.directory, port=self.port, account=self.user,
+                                 database=self.cfg.database, source=True)
+
+    def connect(self, *, read_only: bool = False, source_capture=False) -> psycopg.Connection:
         """A superuser session on the child, or none: the peer that listens must be the child (F14)."""
         options = "-c synchronous_commit=local -c session_preload_libraries= -c local_preload_libraries="
         if read_only:
             options += " -c default_transaction_read_only=on"
-        conn = psycopg.connect(host=self.directory, hostaddr="", port=self.port, dbname=self.cfg.database,
-                               user=self.user, connect_timeout=10, autocommit=True, options=options)
+        if source_capture:
+            conn = psycopg.connect(self.capture_conninfo(), connect_timeout=10, autocommit=True)
+        else:
+            conn = psycopg.connect(host=self.directory, hostaddr="", port=self.port, dbname=self.cfg.database,
+                                   user=self.user, connect_timeout=10, autocommit=True, options=options)
         try:
             with socket.socket(fileno=os.dup(conn.pgconn.socket)) as peer:
                 pid, _uid, _gid = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
             if pid != self.child.pid:
                 raise _interrupted("connect")
+            if source_capture:
+                check_source_settings(conn)
             identifier, = conn.execute("SELECT system_identifier FROM pg_catalog.pg_control_system()").fetchone()
             if str(identifier % (1 << 64)) != self.system_identifier:
                 raise _refuse("cluster_target_unverified")
@@ -500,7 +508,7 @@ def reconcile_gate_b(cfg, *, hook=None):
         try:
             result = entry.reconcile_policy(point=hit)
             if result is None:
-                if gateb_lock.observe_readiness(entry.lock).status == "absent":
+                if gateb_entry.host.observe_readiness(entry.lock).status == "absent":
                     result = entry.reconcile(project=True, point=hit)
                 else:
                     target, observe = _upgrade_observer(entry)

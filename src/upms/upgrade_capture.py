@@ -19,6 +19,8 @@ from . import archive, backup, canonical, crypto, gateb_entry, restore, upgrade,
 from .committer import Committer, derive_request_key
 from .db import migrate
 from .errors import UpmsError
+from .gateb_b0d_lock import Held
+from .gateb_b3_workload import admit_source_catalog, check_source_settings, dump_options
 from .ids import is_id, new_id
 from .objectstore import ObjectStore, ObjectUnavailable
 from .upgrade_roles import role_database_digest
@@ -98,11 +100,12 @@ def _pg_environment() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if not k.startswith("PG")}
 
 
-def _catalog_digest(conn, pg_bin: str, snapshot: str) -> str:
+def _catalog_digest(conn, pg_bin: str, snapshot: str, *, source_dsn=None) -> str:
     # Compare the schema produced by the pinned pg_dump directly against
     # the independent archive anchor. The output is only read, never run.
-    cmd = [os.path.join(pg_bin, "pg_dump"), "--no-password", "--schema-only",
-           "--restrict-key=UPMSCatalogDigest1", "--snapshot", snapshot, "--dbname", conn.info.dsn]
+    cmd = [os.path.join(pg_bin, "pg_dump"), "--no-password", "--dbname",
+           conn.info.dsn if source_dsn is None else source_dsn,
+           *dump_options(snapshot, schema_only=True)]
     digest = sha256()
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                           env=_pg_environment()) as process:
@@ -235,19 +238,17 @@ def capture_prepared(server: upgrade.Server, record: dict, *, anchor, selected: 
         archive_target = _selected_archive_target(anchor, cfg.tenant, selected_file, archive_name)
         selected_file.require_current(archive_name)
         original_log, log_identity = _log(cfg.local_log, maximum_bytes)
-        log_key = kms.get_secret(restore.LOG_KEY_SECRET)
-        signing_key = kms.get_secret(archive.SIGNING_SECRET)
-        if log_key is None or signing_key is None:
-            raise _refuse("image_keys")
-        server.launch()
+        server.launch(source_capture=True)
         server.await_ready()
         hit("image.after_source_launch")
         with ExitStack() as snapshot:
-            source = snapshot.enter_context(server.connect(read_only=True))
+            source = snapshot.enter_context(server.connect(read_only=True, source_capture=True))
+            admit_source_catalog(source)
             source.autocommit = False
             snapshot.enter_context(source.transaction())
             source.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             _snapshot_format(source)
+            check_source_settings(source)
             recovery, directory, pg_version = source.execute(
                 "SELECT pg_catalog.pg_is_in_recovery(), current_setting('data_directory'),"
                 " current_setting('server_version_num')").fetchone()
@@ -259,6 +260,10 @@ def capture_prepared(server: upgrade.Server, record: dict, *, anchor, selected: 
                     or origin["signing_public_key"] != kit.signing_public_key
                     or selected.kit_signing_public_key != kit.signing_public_key):
                 raise _refuse("image_recipient")
+            log_key = kms.get_secret(restore.LOG_KEY_SECRET)
+            signing_key = kms.get_secret(archive.SIGNING_SECRET)
+            if log_key is None or signing_key is None:
+                raise _refuse("image_keys")
             cut = verify_starting_cut(source, anchor, selected=selected, archive_name=archive_name,
                                       original_log=original_log, log_key=log_key, instance=kit.instance,
                                       result_reader=reader, store=store, archive_target=archive_target)
@@ -269,7 +274,9 @@ def capture_prepared(server: upgrade.Server, record: dict, *, anchor, selected: 
             keys = _keys(kms, refs, log_key)
             snapshot_id, = source.execute("SELECT pg_export_snapshot()").fetchone()
             anchor_id, = anchor.execute("SELECT pg_export_snapshot()").fetchone()
-            catalog = _catalog_digest(source, cfg.pg_bin, snapshot_id)
+            check_source_settings(source)
+            source_dsn = server.capture_conninfo()
+            catalog = _catalog_digest(source, cfg.pg_bin, snapshot_id, source_dsn=source_dsn)
             if catalog != _catalog_digest(anchor, cfg.pg_bin, anchor_id):
                 raise _refuse("image_catalog")
             role_database = role_database_digest(source, cfg, data_fd=server._data)
@@ -289,8 +296,9 @@ def capture_prepared(server: upgrade.Server, record: dict, *, anchor, selected: 
                        "original_log_identity": log_identity,
                        "cut": _cut_binding(cut),
                        "logical_digest": logical_digest(source)}
-            cmd = [os.path.join(cfg.pg_bin, "pg_dump"), "--no-password", "-Fc", "--no-tablespaces",
-                   "--snapshot", snapshot_id, "--dbname", source.info.dsn]
+            check_source_settings(source)
+            cmd = [os.path.join(cfg.pg_bin, "pg_dump"), "--no-password", "--no-tablespaces",
+                   "--dbname", source_dsn, *dump_options(snapshot_id, schema_only=False)]
             with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                   env=_pg_environment()) as pg:
                 names = {"keys", "log", "database"} | {f"payload/{part.unit}" for part in cut.payloads}
@@ -332,6 +340,8 @@ def capture_prepared(server: upgrade.Server, record: dict, *, anchor, selected: 
                     if pg.poll() is None:
                         pg.kill()
             return Captured(binding, frozenset(names), output)
+    except Held as error:
+        raise _refuse(str(error)) from None
     except (OSError, ObjectUnavailable, KeyError, TypeError, ValueError, crypto.KmsUnavailable, psycopg.Error,
             subprocess.SubprocessError):
         raise _refuse("image_capture") from None

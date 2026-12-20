@@ -805,6 +805,12 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Gate_B_Staging_Manifest_r2_2026-12-19.md` | Staging manifest revision 2 (GPT-6.2 Sol) | Closed fixture set reproduced; r2 bindings. |
 | `UPMS_Gate_B_Staging_and_B3_Glue_Implementation_Report_r2_2026-12-19.md` | Implementation report (GPT-6.2 Sol) | Runs s16cb3c to s16cb3e with both stop histories; 269 tests, 28 mutants killed. |
 | `UPMS_Gate_B_B0d_R3_and_B3_Glue_R2_Claude_Review_2026-12-19.md` | Review record (Claude, cross-family) | B-0d r3 PASS with repairs; B-3 r2 NO-PASS (F-R-01 High: enrolled E24 caller, sinks, key-free producer unbound); SC-R-1: no-spill point 3 has no stage or bound. |
+| `UPMS_Gate_B_B0d_Mechanism_Design_r4_2026-12-19.md` | B-0d mechanism design revision 4 (GPT-6.2 Sol) | Repairs F-R-05/F-R-06 of the joint review. Review pending. |
+| `UPMS_Gate_B_B0d_D4_Amendment_Draft_r4_2026-12-19.md` | B-0d D4 amendment draft revision 4 (GPT-6.2 Sol) | States the replacement for ratified r2 rule 1; names the B-3 helpers. Review pending. |
+| `UPMS_Gate_B_B0d_Implementation_Report_r4_2026-12-19.md` | Implementation report (GPT-6.2 Sol) | B-0d r4. |
+| `UPMS_Gate_B_B3_Glue_Amendment_Draft_r3_2026-12-19.md` | B-3 glue amendment draft revision 3 (GPT-6.2 Sol) | Fixture E24 under one supervisor; catalog overrides refuse; proposed R13 socket row. Raised the key-free launch challenge (owner chose a launch helper). Review pending. |
+| `UPMS_Gate_B_Staging_Manifest_r3_2026-12-19.md` | Staging manifest revision 3 (GPT-6.2 Sol) | r3 bindings. |
+| `UPMS_Gate_B_Staging_and_B3_Glue_Implementation_Report_r3_2026-12-19.md` | Implementation report (GPT-6.2 Sol) | Run s16cb3f: 277 tests; 34 of 35 mutants killed; two SERIOUS CHALLENGES (key-free launch, R13 sidecars). |
 | `UPMS_Gate_B_B0_D1_Operation_Contracts_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | Per-operation contracts: ordering class, authority, producers, refusals, observations. Reviewed (Claude agent): fit with repairs. |
 | `UPMS_Gate_B_B0_D2_Owner_Producers_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | Owner tool chain and owner-record producers; gaps J1–J4. Reviewed (Claude agent): fit with repairs. |
 | `UPMS_Gate_B_B0_D3_Entry_Matrix_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | 35 entries and branches: class, first refusal, actors. Reviewed (Claude agent): fit with repairs. |

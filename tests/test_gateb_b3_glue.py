@@ -1,9 +1,11 @@
 """Isolated D4 tests for the B-3 draft. No enrolled launch or real cgroup."""
 
+import ast
 from contextlib import ExitStack
 import ctypes
 import errno
 from hashlib import sha256
+import inspect
 import json
 import os
 import pwd
@@ -24,9 +26,10 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from upms import gateb_b0d_close as close
 from upms import gateb_b0d_lock as locks
 from upms import gateb_b3_glue as glue
-from upms import gateb_entry, gateb_protocol
-from upms.gateb_b3_workload import PROGRAMS, PostgresEndpoint, Workload
-from upms.gateb_b0d_launch import Birth, CLONE_INTO_CGROUP
+from upms import gateb_entry, gateb_protocol, gateb_recovery, upgrade, upgrade_capture
+from upms.gateb_b3_workload import (PROGRAMS, SOURCE_SETTINGS, PostgresEndpoint,
+                                   Workload, admit_source_catalog, check_source_settings)
+from upms.gateb_b0d_launch import Birth, CLONE_INTO_CGROUP, Pin
 
 from .test_gateb_b0d import FixtureCase, ROLE
 
@@ -335,8 +338,8 @@ class LastUseGlue(FixtureCase):
         (task / "ns").mkdir()
         (task / "ns/mnt").symlink_to(ns)
 
-    def make_task(self, tid):
-        task = self.proc / str(self.pid) / "task" / str(tid)
+    def make_task(self, tid, *, pid=None):
+        task = self.proc / str(self.pid if pid is None else pid) / "task" / str(tid)
         (task / "fd").mkdir(parents=True)
         (task / "stat").write_text(f"{tid} (fixture task) S " + "0 " * 18 + "123\n")
         uid = os.geteuid()
@@ -385,8 +388,8 @@ class LastUseGlue(FixtureCase):
 
     def test_snapshot_disagreement_holds(self):
         uids = (self.fixture.uid,) * 4
-        first = [(self.pid, 1, uids, set())]
-        second = [(self.pid, 2, uids, set())]
+        first = [(self.pid, 1, uids, set(), True)]
+        second = [(self.pid, 2, uids, set(), True)]
         with patch.object(self.view, "_scan", side_effect=[first, second]):
             with self.assertRaisesRegex(locks.Held, "b0d_last_use_unproved"):
                 self.view.references(())
@@ -411,11 +414,32 @@ class LastUseGlue(FixtureCase):
 
     def test_foreign_account_references_are_outside_scope(self):
         tid = self.pid + 1000000
-        task = self.make_task(tid)
+        task = self.make_task(tid, pid=tid)
         uid = self.fixture.uid + 1
         (task / "status").write_text(f"Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
         (task / "maps").write_text("123-456 r--p 0000 f0:01 2 /fixture-file\n")
         self.assertEqual(self.view.references(()), ())
+        (task / "maps").unlink()
+        self.assertEqual(self.view.references(()), ())
+
+    def test_unprivileged_observer_holds_if_a_service_peer_is_present(self):
+        tid = self.pid + 1000000
+        self.make_task(tid, pid=tid)
+        view = glue.ProcView(self.fixture, service_uid=self.fixture.uid, devices=(self.device,), actor="S")
+        with self.assertRaisesRegex(locks.Held, "b0d_last_use_unproved"):
+            view.references(())
+
+    def test_foreign_churn_is_ignored_but_uid_changes_hold(self):
+        uid = self.fixture.uid + 1
+        tid = self.pid + 1000000
+        observing = (self.pid, 1, (self.fixture.uid,) * 4, set(), True)
+        foreign = (tid, 2, (uid,) * 4, set(), False)
+        with patch.object(self.view, "_scan", side_effect=[[observing, foreign], [observing]]):
+            self.assertEqual(self.view.references(()), ())
+        changed = (tid, 2, (uid + 1,) * 4, set(), False)
+        with patch.object(self.view, "_scan", side_effect=[[observing, foreign], [observing, changed]]):
+            with self.assertRaisesRegex(locks.Held, "b0d_last_use_unproved"):
+                self.view.references(())
 
     def test_proc_magic_link_is_observed_as_an_object(self):
         descriptor, writer = os.pipe()
@@ -447,6 +471,16 @@ class EndpointFixtureSupport(FixtureCase):
         socket.mkdir(mode=0o700)
         return endpoint
 
+    def verification_endpoint(self, scratch):
+        data = scratch.path / ("upms-b8-" + "a" * 64 + "-1.verify")
+        data.mkdir(mode=0o700)
+        pinned = Pin(self.fixture, data)
+        self.addCleanup(pinned.close)
+        endpoint = PostgresEndpoint(role=ROLE, data=scratch, scratch=scratch,
+                                    port=5460, database="postgres", verification_data=pinned)
+        (scratch.path / endpoint.socket_name).mkdir(mode=0o700)
+        return endpoint
+
     @staticmethod
     def birth(endpoint, cwd):
         paths = {"live": os.path.relpath(endpoint.data.path, cwd.path),
@@ -455,6 +489,33 @@ class EndpointFixtureSupport(FixtureCase):
 
 
 class EndpointFixture(EndpointFixtureSupport):
+    def test_reconcile_reads_readiness_with_successor_acquisition(self):
+        self.activate()
+        with locks.acquire(self.fixture, scope="lifecycle", actor="S", mode="shared") as held:
+            entry = SimpleNamespace(lock=held, reconcile_policy=lambda **_: None,
+                                    reconcile=lambda **_: None)
+            with patch.object(upgrade, "_gate_b_upgrade", return_value=entry):
+                self.assertEqual(upgrade.reconcile_gate_b(None), "projected")
+
+    def test_capture_source_session_and_program_inventory(self):
+        function = ast.parse(inspect.getsource(inspect.unwrap(upgrade_capture.capture_prepared)))
+        sites = []
+        for call in ast.walk(function):
+            if not isinstance(call, ast.Call):
+                continue
+            name = ast.unparse(call.func)
+            if name in {"server.launch", "server.connect", "server.capture_conninfo", "psycopg.connect",
+                        "subprocess.Popen", "subprocess.run", "_catalog_digest", "Committer"}:
+                sites.append((call.lineno, ast.unparse(call)))
+        self.assertEqual([call for _, call in sorted(sites)], [
+            "server.launch(source_capture=True)",
+            "server.connect(read_only=True, source_capture=True)",
+            "server.capture_conninfo()",
+            "_catalog_digest(source, cfg.pg_bin, snapshot_id, source_dsn=source_dsn)",
+            "_catalog_digest(anchor, cfg.pg_bin, anchor_id)",
+            "subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=_pg_environment())",
+        ])
+
     def test_e24_selector_consumes_canonical_custodian_bytes(self):
         from .gateb_staging import NAMED, encode
 
@@ -494,6 +555,50 @@ class EndpointFixture(EndpointFixtureSupport):
         self.assertEqual((endpoint.data.path / env[2].removeprefix("TMPDIR=")).resolve(),
                          endpoint.scratch.path)
         self.assertNotIn("-C", args)
+        self.assertEqual({name: settings[name] for name in SOURCE_SETTINGS}, dict(SOURCE_SETTINGS))
+        for name in ("restore_command", "archive_cleanup_command", "recovery_end_command",
+                     "archive_command", "archive_library"):
+            self.assertEqual(settings[name], "")
+
+    def test_packet_rejects_unbound_cwd_setting_snapshot_and_live_restore(self):
+        endpoint = self.endpoint()
+        pins = {"live": endpoint.data, ROLE: endpoint.scratch}
+        for program, cwd, options, reason in (
+                ("postgres", ROLE, {}, "b3_postgres_endpoint_unproved"),
+                ("postgres", "live", {"setting": "restore_command"}, "b3_postgres_setting_unproved"),
+                ("pg_dump", ROLE, {"snapshot": "bad snapshot"}, "b3_postgres_snapshot_unproved"),
+                ("pg_restore", ROLE, {}, "b3_postgres_endpoint_unproved")):
+            with self.subTest(program=program, cwd=cwd, options=options):
+                with self.assertRaisesRegex(locks.Held, reason):
+                    endpoint.launch_inputs(program, self.root / program,
+                                           self.birth(endpoint, pins[cwd]), pins, cwd, **options)
+
+    def test_generated_client_paths_and_inventory_scope(self):
+        source = self.endpoint()
+        verify = self.verification_endpoint(source.scratch)
+        for endpoint, program, kwargs in (
+                (source, "pg_dump", {"snapshot": "00000003-000001D4-1"}),
+                (verify, "pg_restore", {})):
+            pins = {endpoint.role: endpoint.data, ROLE: endpoint.scratch}
+            args, env = endpoint.launch_inputs(program, self.root / program,
+                                               self.birth(endpoint, endpoint.scratch), pins, ROLE, **kwargs)
+            dsn = conninfo_to_dict(args[args.index("--dbname") + 1])
+            self.assertEqual({name: value for name, value in dsn.items() if "/" in value},
+                             {"host": str(endpoint.scratch.path / endpoint.socket_name)})
+            self.assertFalse(any("/" in arg for arg in args[1:] if arg != args[args.index("--dbname") + 1]))
+            self.assertEqual(env, ("LC_ALL=C", "TZ=UTC", "TMPDIR=."))
+            self.assertEqual(gateb_recovery._classify(ROLE, endpoint.socket_name, "tag").kind,
+                             "postgres-socket")
+            with self.assertRaisesRegex(gateb_protocol.Refused, "recovery_copy_at_wrong_root"):
+                gateb_recovery._classify("stage", endpoint.socket_name, "tag")
+
+    def test_socket_inventory_refuses_unrecognized_children(self):
+        source = self.endpoint()
+        root = source.scratch.path / source.socket_name
+        gateb_recovery._socket_sidecars(source.scratch.fd, source.socket_name, root.stat())
+        (root / "unexpected").touch(mode=0o600)
+        with self.assertRaisesRegex(gateb_protocol.Refused, "recovery_copy_name_unclassifiable"):
+            gateb_recovery._socket_sidecars(source.scratch.fd, source.socket_name, root.stat())
 
     def test_socket_and_peer_are_derived_without_ambient_host_or_options(self):
         endpoint = self.endpoint()
@@ -696,13 +801,109 @@ class WorkloadFixture(EndpointFixtureSupport):
                     path.write_bytes(old)
                     path.chmod(mode)
 
-    def test_source_sort_refuses_before_bytes_and_preserves_scratch(self):
-        self.check_source_workload("64kB", expect_dump_refusal=True)
+    def test_supervisor_runs_both_postmasters_and_native_clients_in_one_attempt(self):
+        source = self.endpoint()
+        verify = self.verification_endpoint(source.scratch)
+        for endpoint, data in ((source, source.data.path), (verify, verify.verification_data.path)):
+            hba = endpoint.scratch.path / endpoint.socket_name / "pg_hba.conf"
+            hba.write_text(f'local all "{endpoint.account}" peer\n')
+            hba.chmod(0o600)
+            result = subprocess.run((self.prefix / "bin/initdb", "-D", ".", "-U", endpoint.account,
+                                     "--no-locale", "--encoding=UTF8", "--auth=peer"), cwd=data,
+                                    env={"LC_ALL": "C", "TZ": "UTC", "TMPDIR": "."},
+                                    capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_source_stock_memory_completes_the_same_dump_without_spill(self):
-        self.check_source_workload("4MB", expect_dump_refusal=False)
+        supervisor = glue.DraftSupervisor(self.fixture, self.activate(), self.parent, "e24", "e24")
+        children = {}
 
-    def check_source_workload(self, work_mem, *, expect_dump_refusal):
+        def create(birth, executable, pins, args, assignments, receipt):
+            # Only placement and procfs readback are synthetic here. The
+            # supervisor sends the actual protected PostgreSQL packet.
+            directory, = {pin.path for pin in pins.values()
+                          if os.path.samestat(os.fstat(birth.cwd_fd), os.fstat(pin.fd))}
+            env = dict(item.split("=", 1) for item in assignments)
+            process = subprocess.Popen(args, cwd=directory, env=env,
+                                       stdin=birth.pipes[0], stdout=birth.pipes[1], stderr=birth.pipes[2])
+            children[process.pid] = process
+            self.population(True)
+            os.write(receipt, b"1")
+            return process.pid
+
+        backend = SimpleNamespace(fixture=self.fixture, create=create)
+        view = SimpleNamespace(fixture=self.fixture, child_matches=lambda pid, *_: pid in children)
+        launch = glue.E24Launch(supervisor, source=source, verification=verify, workload=self.workload,
+                                boot="boot", attempt="image", authorize=lambda _: True,
+                                key_absent=lambda: True, backend=backend, view=view, receipt_seconds=3)
+
+        def start(endpoint, program, streams, **kwargs):
+            def pipe():
+                read, write = os.pipe2(os.O_CLOEXEC)
+                return (streams.enter_context(os.fdopen(read, "rb", buffering=0)),
+                        streams.enter_context(os.fdopen(write, "wb", buffering=0)))
+
+            stdin, supply = pipe()
+            output, stdout = pipe()
+            notices, stderr = pipe()
+            pipes = (stdin.fileno(), stdout.fileno(), stderr.fileno())
+            if program == "postgres":
+                pid = launch.start_postmaster(endpoint, pipes=pipes)
+            elif program == "pg_dump":
+                pid = launch.start_dump(endpoint, pipes=pipes, **kwargs)
+            else:
+                pid = launch.start_restore(pipes=pipes)
+            for handle in (stdin, stdout, stderr):
+                handle.close()
+            return children[pid], supply, output, notices
+
+        def ready(endpoint, process, data):
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline and process.poll() is None:
+                try:
+                    lines = (data / "postmaster.pid").read_text().splitlines()
+                    if len(lines) > 7 and lines[0] == str(process.pid) and lines[7].strip() == "ready":
+                        endpoint.check_peer(process.pid)
+                        gateb_recovery._socket_sidecars(endpoint.scratch.fd, endpoint.socket_name,
+                                                       (endpoint.scratch.path / endpoint.socket_name).stat())
+                        return
+                except FileNotFoundError:
+                    pass
+                time.sleep(0.025)
+            self.fail(f"fixture postmaster {endpoint.role} did not become ready: {process.returncode}")
+
+        with ExitStack() as streams:
+            try:
+                source_pg, _, _, _ = start(source, "postgres", streams)
+                ready(source, source_pg, source.data.path)
+                verify_pg, _, _, _ = start(verify, "postgres", streams)
+                ready(verify, verify_pg, verify.verification_data.path)
+                with launch.connect(source) as conn, conn.transaction():
+                    snapshot, = conn.execute("SELECT pg_export_snapshot()").fetchone()
+                    dump, supply, output, notices = start(source, "pg_dump", streams,
+                                                         snapshot=snapshot)
+                    supply.close()
+                    self.assertEqual(dump.wait(10), 0, notices.read())
+                    image = output.read()
+                    self.assertTrue(image.startswith(b"PGDMP"))
+                restore, supply, _, notices = start(verify, "pg_restore", streams)
+                supply.write(image)
+                supply.close()
+                self.assertEqual(restore.wait(10), 0, notices.read())
+                with launch.connect(verify) as conn:
+                    self.assertEqual(conn.execute("SHOW listen_addresses").fetchone(), ("",))
+                self.assertEqual(len(supervisor._groups), 1)
+                with self.assertRaisesRegex(locks.Held, "b0d_parent_populated"):
+                    supervisor.drain()
+                supervisor.lifecycle.check()
+            finally:
+                for child in reversed(tuple(children.values())):
+                    if child.poll() is None:
+                        child.send_signal(signal.SIGINT)
+                        child.wait(10)
+                self.population(False)
+                supervisor.drain()
+
+    def test_source_packets_admission_dump_and_no_spill(self):
         endpoint = self.endpoint()
         live, verify = endpoint.data.path, endpoint.scratch.path
         hba = verify / endpoint.socket_name / "pg_hba.conf"
@@ -714,12 +915,12 @@ class WorkloadFixture(EndpointFixtureSupport):
                               capture_output=True, timeout=30)
         self.assertEqual(init.returncode, 0, init.stderr)
         with (live / "postgresql.conf").open("a") as conf:
-            conf.write(f"\nwork_mem = '{work_mem}'\nmax_parallel_workers_per_gather = 0\nlog_temp_files = 0\n")
+            conf.write("\nwork_mem = '64kB'\nhash_mem_multiplier = 4\nlog_temp_files = 0\n")
             conf.write("listen_addresses = '*'\ntemp_file_limit = -1\n")
         executable, _ = self.workload.verify("postgres")
+        pins = {"live": endpoint.data, ROLE: endpoint.scratch}
         argv, assignments = endpoint.launch_inputs(
-            "postgres", executable, self.birth(endpoint, endpoint.data),
-            {"live": endpoint.data, ROLE: endpoint.scratch}, "live")
+            "postgres", executable, self.birth(endpoint, endpoint.data), pins, "live")
         env = dict(item.split("=", 1) for item in assignments)
         log = self.role_pin("scratch:diag").path / "postgres.log"
         with log.open("wb") as stderr, subprocess.Popen(
@@ -730,69 +931,85 @@ class WorkloadFixture(EndpointFixtureSupport):
                     if time.monotonic() >= deadline or server.poll() is not None:
                         self.fail(log.read_text())
                     time.sleep(0.025)
+                endpoint.check_peer(server.pid)
+                with self.assertRaisesRegex(locks.Held, "b3_postgres_peer_unproved"):
+                    endpoint.check_peer(os.getpid())
                 with self.assertRaisesRegex(psycopg.OperationalError, "requirepeer"):
                     psycopg.connect(make_conninfo(endpoint.conninfo(), requirepeer="root"), connect_timeout=3)
+                with psycopg.connect(make_conninfo(endpoint.conninfo(), options=""),
+                                     autocommit=True, connect_timeout=3) as conn:
+                    check_source_settings(conn)
                 with psycopg.connect(endpoint.conninfo(), autocommit=True, connect_timeout=3) as conn:
-                    def query(sql):
-                        return conn.execute(sql).fetchone()[0]
-                    self.assertEqual(query("SHOW server_version_num"), "160015")
-                    self.assertEqual(query("SHOW listen_addresses"), "")
-                    self.assertEqual(query("SHOW temp_file_limit"), "0")
-                    self.assertEqual(query("SHOW temp_tablespaces"), "")
-                    self.assertEqual(query("SELECT to_tsvector('english', 'verifyinstalledshare dogs')::text"),
-                                     "'dog':2")
-                    self.assertEqual(query("SELECT count(*) FROM pg_class AS c JOIN pg_namespace AS n"
-                                           " ON n.oid = c.relnamespace WHERE n.nspname = 'public'"), 0)
-                    conn.execute("SET work_mem = '64kB'")
-                    before = {name.relative_to(verify): (name.stat().st_size, name.stat().st_mtime_ns,
-                              sha256(name.read_bytes()).hexdigest() if name.is_file() else None)
-                              for name in verify.rglob("*")}
+                    admit_source_catalog(conn)
+                    self.assertEqual(conn.execute("SHOW server_version_num").fetchone(), ("160015",))
+                    self.assertEqual(conn.execute("SHOW listen_addresses").fetchone(), ("",))
+                    self.assertEqual(conn.execute(
+                        "SELECT to_tsvector('english', 'verifyinstalledshare dogs')::text").fetchone(), ("'dog':2",))
+                    self.check_source_catalog_refusals(endpoint, conn)
+                    with conn.transaction():
+                        snapshot, = conn.execute("SELECT pg_export_snapshot()").fetchone()
+                        for schema_only in (True, False):
+                            endpoint.check_peer(server.pid)
+                            args, settings = endpoint.launch_inputs(
+                                "pg_dump", self.workload.verify("pg_dump")[0],
+                                self.birth(endpoint, endpoint.scratch), pins, ROLE, snapshot=snapshot,
+                                schema_only=schema_only)
+                            with patch.dict(os.environ, {"PGHOSTADDR": "127.0.0.1",
+                                                        "PGOPTIONS": "-c temp_file_limit=-1"}):
+                                dump = subprocess.run(args, cwd=verify,
+                                                      env=dict(item.split("=", 1) for item in settings),
+                                                      capture_output=True, timeout=20)
+                            self.assertEqual(dump.returncode, 0, dump.stderr)
+                            self.assertTrue(dump.stdout.startswith(b"--" if schema_only else b"PGDMP"))
+                    self.assertNotIn("temporary file: path", log.read_text())
+                    before = self.scratch_snapshot(verify)
                     with self.assertRaisesRegex(psycopg.errors.ConfigurationLimitExceeded,
-                                                "temp_file_limit \\(0kB\\)"):
-                        conn.execute("SELECT md5(i::text) FROM generate_series(1, 60000) AS g(i) ORDER BY 1")
-                    after = {name.relative_to(verify): (name.stat().st_size, name.stat().st_mtime_ns,
-                             sha256(name.read_bytes()).hexdigest() if name.is_file() else None)
-                             for name in verify.rglob("*")}
-                    self.assertEqual(before, after)
+                                                r"temp_file_limit \(0kB\)"):
+                        conn.execute("SELECT md5(i::text) FROM generate_series(1, 600000) AS g(i) ORDER BY 1")
+                    self.assertEqual(self.scratch_snapshot(verify), before)
                     sizes = re.findall(r'temporary file: path "[^"]+", size (\d+)', log.read_text())
                     self.assertTrue(sizes)
                     self.assertTrue(all(size == "0" for size in sizes))
                     self.assertFalse(list(live.glob("**/pgsql_tmp/*")))
-                    self.assertEqual(query("SHOW temp_file_limit"), "0")
+                    check_source_settings(conn)
                     print("E24 source sort refused with temporary-file sizes", sizes,
                           "and unchanged verification scratch")
-                    # The 0.4 bootstrap role is a superuser. This exposes the
-                    # privilege boundary without changing the limit.
-                    self.assertTrue(query("SELECT has_parameter_privilege(current_user, 'temp_file_limit', 'SET')"))
-                    with conn.transaction():
-                        snapshot = query("SELECT pg_export_snapshot()")
-                        args, settings = endpoint.launch_inputs(
-                            "pg_dump", self.workload.verify("pg_dump")[0],
-                            self.birth(endpoint, endpoint.scratch),
-                            {"live": endpoint.data, ROLE: endpoint.scratch}, ROLE, snapshot=snapshot)
-                        with patch.dict(os.environ, {"PGHOSTADDR": "127.0.0.1",
-                                                    "PGOPTIONS": "-c temp_file_limit=-1"}):
-                            dump = subprocess.run(args, cwd=verify,
-                                                  env=dict(item.split("=", 1) for item in settings),
-                                                  capture_output=True, timeout=20)
-                        if expect_dump_refusal:
-                            self.assertNotEqual(dump.returncode, 0)
-                            self.assertIn(b"temporary file size exceeds temp_file_limit (0kB)", dump.stderr)
-                            self.assertFalse(dump.stdout)
-                        else:
-                            self.assertEqual(dump.returncode, 0, dump.stderr)
-                            self.assertTrue(dump.stdout.startswith(b"PGDMP"))
-                    dump_sizes = re.findall(r'temporary file: path "[^"]+", size (\d+)', log.read_text())
-                    if expect_dump_refusal:
-                        self.assertGreater(len(dump_sizes), len(sizes))
-                    else:
-                        self.assertEqual(dump_sizes, sizes)
-                    self.assertTrue(all(size == "0" for size in dump_sizes))
-                    self.assertFalse(list(live.glob("**/pgsql_tmp/*")))
-                    self.assertEqual(query("SHOW temp_file_limit"), "0")
-                    outcome = "refused with zero temporary-file bytes" if expect_dump_refusal else "passed without a temporary file"
-                    print(f"E24 pg_dump at {work_mem} {outcome}")
             finally:
                 if server.poll() is None:
                     server.send_signal(signal.SIGINT)
                     server.wait(timeout=10)
+
+    @staticmethod
+    def scratch_snapshot(verify):
+        return {name.relative_to(verify): (name.stat().st_size, name.stat().st_mtime_ns,
+                sha256(name.read_bytes()).hexdigest() if name.is_file() else None)
+                for name in verify.rglob("*")}
+
+    def check_source_catalog_refusals(self, endpoint, admin):
+        # Fixtures inject the operator settings. Admission only reads them.
+        admin.execute("SET default_transaction_read_only = off")
+        role = '"' + endpoint.account + '"'
+        cases = (
+            (f"ALTER ROLE {role} SET temp_file_limit = -1", f"ALTER ROLE {role} RESET temp_file_limit"),
+            ("ALTER DATABASE postgres SET temp_file_limit = -1", "ALTER DATABASE postgres RESET temp_file_limit"),
+            ("CREATE FUNCTION public.fixture_setting() RETURNS int LANGUAGE sql "
+             "SET work_mem = '8MB' AS 'SELECT 1'", "DROP FUNCTION public.fixture_setting()"),
+        )
+        for setup, cleanup in cases:
+            with self.subTest(setup=setup):
+                admin.execute(setup)
+                try:
+                    def catalog():
+                        return admin.execute(
+                            "SELECT setconfig::text FROM pg_db_role_setting UNION ALL "
+                            "SELECT proconfig::text FROM pg_proc WHERE proconfig IS NOT NULL "
+                            "ORDER BY 1").fetchall()
+                    before = catalog()
+                    with psycopg.connect(endpoint.conninfo(), autocommit=True, connect_timeout=3) as conn:
+                        check_source_settings(conn)
+                        with self.assertRaisesRegex(locks.Held, "b3_source_catalog_settings_present"):
+                            admit_source_catalog(conn)
+                    self.assertEqual(catalog(), before)
+                finally:
+                    admin.execute(cleanup)
+        admin.execute("SET default_transaction_read_only = on")

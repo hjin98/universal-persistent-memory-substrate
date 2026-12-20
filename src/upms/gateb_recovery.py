@@ -10,6 +10,7 @@ import stat
 
 from . import gateb_lock as locks, gateb_protocol as model
 from .gateb_b0d_lock import endpoint_matches
+from .gateb_b3_workload import SOCKET_DIRECTORIES
 from .gateb_adapter import CustodyView, HostObservation
 from .gateb_ledger import check_supervisor_lifecycle, is_projection_temporary, require
 from .ids import is_id
@@ -26,6 +27,7 @@ _FORMS = {
 }
 _SUFFIXES = "|".join(map(re.escape, _FORMS))
 _NAME = re.compile(r"upms-b8-([0-9a-f]{64})-([1-9][0-9]*)(" + _SUFFIXES + ")")
+_PG_SOCKET = re.compile(r"\.s\.PGSQL\.([1-9][0-9]{0,4})(\.lock)?")
 _ROOTS = frozenset(role for role, _, _ in _FORMS.values())
 NONCE_NAMES = (".upms-nonce", ".upms-nonce.tmp")
 _STAGE_DIRECTORIES = (
@@ -96,7 +98,7 @@ def _basename(name):
 
 def _reserved_copy_name(role, name):
     return (bool(_NAME.fullmatch(name)) or name.startswith(("upms-b8-", "upgrade-", ".upms-b1-"))
-            or is_projection_temporary(role, name))
+            or name in SOCKET_DIRECTORIES.values() or is_projection_temporary(role, name))
 
 
 def prospective_copies(enrollment, attempt, *, generations):
@@ -132,6 +134,9 @@ def _checked_namespace(acquisition, descriptor_session, endpoint, cutover, lease
 
 
 def _classify(role, name, tag):
+    if name in SOCKET_DIRECTORIES.values():
+        require(role == "scratch:verify", "recovery_copy_at_wrong_root")
+        return Copy(role, name, "postgres-socket", 0, True)
     matched = _NAME.fullmatch(name)
     if matched:
         found, ordinal, suffix = matched.groups()
@@ -182,6 +187,33 @@ def _lookup(fd, name, *, directory, empty=False, owner=None):
         return info
     finally:
         os.close(opened)
+
+
+def _socket_sidecars(fd, name, expected):
+    directory = os.open(name, _READ | os.O_DIRECTORY, dir_fd=fd)
+    try:
+        opened = os.fstat(directory)
+        require(os.path.samestat(opened, expected) and opened.st_uid == os.geteuid()
+                and stat.S_IMODE(opened.st_mode) == 0o700, "recovery_copy_unreadable")
+        names = set(os.listdir(directory))
+        ports = set()
+        for entry in names:
+            match = _PG_SOCKET.fullmatch(entry)
+            require(entry == "pg_hba.conf" or match is not None, "recovery_copy_name_unclassifiable")
+            if match is not None:
+                port = int(match[1])
+                require(port <= 65535, "recovery_copy_name_unclassifiable")
+                ports.add(port)
+            info = os.stat(entry, dir_fd=directory, follow_symlinks=False)
+            socket = match is not None and match[2] is None
+            expected_mode = stat.S_IFSOCK | 0o700 if socket else stat.S_IFREG | 0o600
+            require(info.st_mode == expected_mode and info.st_dev == opened.st_dev
+                    and info.st_uid == opened.st_uid and info.st_nlink == 1, "recovery_copy_unreadable")
+        require(len(ports) <= 1, "recovery_copy_name_unclassifiable")
+        require(names == set(os.listdir(directory)) and os.path.samestat(
+            opened, os.stat(name, dir_fd=fd, follow_symlinks=False)), "recovery_copy_inventory_changed")
+    finally:
+        os.close(directory)
 
 
 def observe_inventory(acquisition, observed, endpoint, cutover, lease, enrollment, obligations=()):
@@ -250,6 +282,9 @@ def _observe_inventory(acquisition, observed, endpoint, cutover, lease, enrollme
                 info = _lookup(fd, name, directory=copy.directory)
                 require((info is not None) == (name in listed), "recovery_copy_inventory_changed")
                 if info is not None:
+                    if copy.kind == "postgres-socket":
+                        _socket_sidecars(fd, name, info)
+                        continue
                     copies.append(replace(copy, generation=generations.get(role)))
                     if not copy.directory:
                         links[info.st_dev, info.st_ino].append((copy, info.st_nlink))
