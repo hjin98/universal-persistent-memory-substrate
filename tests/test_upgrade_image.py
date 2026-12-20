@@ -64,6 +64,15 @@ class ImageWire(unittest.TestCase):
             archive.verify_signature(file, self.kit)
         self.assertEqual(error.exception.fields["reason"], "framing")
 
+    def test_image_opener_refuses_before_exceeding_plaintext_limit(self):
+        self.seal()
+        scratch = BytesIO()
+        with self.assertRaises(UpmsError):
+            upgrade_image.open_verified(self.directory, "test.upmsimg", scratch, binding=self.binding,
+                                        kit=self.kit, seal=self.sealed, maximum_bytes=200000,
+                                        maximum_plaintext_bytes=8, expected_names={"example"})
+        self.assertLessEqual(len(scratch.getvalue()), 8)
+
     def test_wrong_attempt_recipient_and_unknown_component_refuse(self):
         self.seal()
         another, _ = archive.generate_kit("test-instance")
@@ -323,6 +332,25 @@ class ImageCaptureCase(_ImageCaptureFixture):
             fresh = crypto.LocalKeyStore(keys, create=False)
             self.assertIsNone(fresh.get_secret(credentials.SERVER_KEY_SECRET))
             self.assertIsNone(fresh.get_secret(archive.SIGNING_SECRET))
+
+    def test_archive_opener_limits_expanded_bytes_and_members(self):
+        for cap, members, reason in ((128, 20000, "decompressed_size"), (16 << 20, 1, "member_count")):
+            directory = tempfile.mkdtemp(prefix="limit-", dir=self.tmp)
+            with self.subTest(reason=reason), self.assertRaises(UpmsError) as refused:
+                archive.validate(self.archive_path, self.kit, os.path.join(directory, "selection"), pg_bin=PG_BIN,
+                                 maximum_decompressed_bytes=cap, maximum_members=members)
+            self.assertEqual(refused.exception.fields["part"], reason)
+
+    def test_capture_admits_catalog_before_reading_cut(self):
+        self.sql("CREATE FUNCTION public.fixture_spill_settings() RETURNS integer LANGUAGE sql"
+                 " SET work_mem = '8MB' AS $$ SELECT 1 $$")
+        self.addCleanup(self.sql, "DROP FUNCTION public.fixture_spill_settings()")
+        with self._prepared_source() as (cfg, server, record, reader, _, anchor_dsn, hit):
+            # Isolate capture's own admission from the helper connection check.
+            with self.assertRaises(UpmsError) as refused:
+                self._capture(server, record, reader, anchor_dsn, hit)
+            self.assertEqual(refused.exception.fields["check"], "b3_source_catalog_settings_present")
+            self._assert_no_image(cfg, record)
 
     def test_unknown_source_function_refuses_before_creating_image(self):
         with psycopg.connect(self.super_dsn) as source:

@@ -551,9 +551,13 @@ def run_e24_fixture(*, launch_inputs, accept_private, capture):
     fixture evidence and cannot lift it.
     """
     from .gateb_b3_helper import start_public_helper
+    from .gateb_b3_glue import begin_private_intake
+    from .process import disable_dumps
 
     with ExitStack() as stack:
         launcher = start_public_helper(**launch_inputs, stack=stack)
+        disable_dumps()
+        begin_private_intake()
         private = accept_private()
         return capture(launcher, private)
 

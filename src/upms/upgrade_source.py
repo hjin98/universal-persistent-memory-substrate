@@ -59,6 +59,90 @@ def _refuse(reason: str) -> UpmsError:
     return UpmsError("schema_unsupported", reason="recovery_profile_unavailable", check=reason)
 
 
+# These executors can produce rows without a cut-sized working set. Reject
+# unknown nodes, including both explicit and hashed subplans that can buffer.
+_STREAM_NODES = frozenset({
+    "Seq Scan", "Index Scan", "Index Only Scan", "Result", "Limit", "Nested Loop",
+    "Merge Join", "Subquery Scan", "Append", "Merge Append", "Values Scan",
+})
+
+
+def require_streaming(conn, query, params=(), *, ordered=False):
+    prefix = sql.SQL("EXPLAIN (FORMAT JSON) DECLARE upms_plan NO SCROLL CURSOR FOR ")
+    plan = conn.execute(prefix + query, params).fetchone()[0][0]["Plan"]
+    pending = [plan]
+    while pending:
+        node = pending.pop()
+        if (node["Node Type"] not in _STREAM_NODES
+                or any(isinstance(value, str) and "hashed SubPlan" in value
+                       for value in node.values())):
+            raise _refuse("source_streaming_plan")
+        pending.extend(node.get("Plans", ()))
+    if ordered and plan["Node Type"] not in {"Index Scan", "Index Only Scan"}:
+        raise _refuse("source_index_order")
+
+
+def require_c_collation(conn):
+    if conn.execute(
+        "SELECT datcollate, datlocprovider FROM pg_catalog.pg_database"
+        " WHERE datname = pg_catalog.current_database()"
+    ).fetchone() != ("C", "c"):
+        raise _refuse("source_collation")
+
+
+def ordered_rows(conn, schema, table, where=sql.SQL(""), params=(), *, key=None):
+    """Use a complete, plain unique B-tree key on mandatory columns."""
+    keys = conn.execute(
+        """SELECT ARRAY(SELECT a.attname::text
+                          FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
+                          JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+                         WHERE k.ord <= i.indnkeyatts AND a.attnotnull AND NOT a.attisdropped
+                         ORDER BY k.ord), i.indnkeyatts
+             FROM pg_catalog.pg_index i
+             JOIN pg_catalog.pg_class t ON t.oid = i.indrelid
+             JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+             JOIN pg_catalog.pg_class ix ON ix.oid = i.indexrelid
+             JOIN pg_catalog.pg_am am ON am.oid = ix.relam
+            WHERE n.nspname = %s AND t.relname = %s AND t.relkind = 'r'
+              AND i.indisunique AND i.indisvalid AND i.indisready AND i.indimmediate
+              AND NOT EXISTS (SELECT FROM pg_catalog.pg_inherits WHERE inhparent = t.oid)
+              AND i.indpred IS NULL AND i.indexprs IS NULL AND am.amname = 'btree'
+              AND NOT EXISTS (SELECT FROM unnest(i.indclass) c(oid)
+                              JOIN pg_catalog.pg_opclass op USING (oid) WHERE NOT op.opcdefault)
+              AND NOT EXISTS (SELECT FROM unnest(i.indcollation) c(oid)
+                              JOIN pg_catalog.pg_collation co USING (oid)
+                              WHERE co.collname NOT IN ('default', 'C', 'POSIX'))
+            ORDER BY i.indisprimary DESC, ix.relname COLLATE "C"
+            """, (schema, table)
+    ).fetchall()
+    # The count check includes every key column, including columns not usable
+    # for ordering. INCLUDE columns are outside the key.
+    for columns, size in keys:
+        if len(columns) != size or key is not None and columns != key:
+            continue
+        query = (sql.SQL("SELECT to_jsonb(t)::text FROM ONLY {} t").format(sql.Identifier(schema, table))
+                 + where + sql.SQL(" ORDER BY {} ").format(sql.SQL(", ").join(map(sql.Identifier, columns))))
+        # PostgreSQL may prefer sorting small tables. Give ordered access
+        # priority, then check the actual cursor plan before any rows are read.
+        previous = conn.execute("SELECT current_setting('enable_sort'),"
+                                " current_setting('enable_incremental_sort')").fetchone()
+        rows = conn.cursor(name="upms_ordered_rows")
+        try:
+            conn.execute("SET LOCAL enable_sort = off")
+            conn.execute("SET LOCAL enable_incremental_sort = off")
+            require_streaming(conn, query, params, ordered=True)
+            rows.execute(query, params)
+        except BaseException:
+            rows.close()
+            raise
+        finally:
+            if conn.info.transaction_status == TransactionStatus.INTRANS:
+                conn.execute("SELECT set_config('enable_sort', %s, true),"
+                             " set_config('enable_incremental_sort', %s, true)", previous)
+        return rows, columns
+    raise _refuse("source_unique_key")
+
+
 def _snapshot(conn: psycopg.Connection) -> None:
     if (conn.info.transaction_status != TransactionStatus.INTRANS
             or conn.execute("SHOW transaction_read_only").fetchone() != ("on",)
@@ -70,6 +154,7 @@ def _snapshot(conn: psycopg.Connection) -> None:
     conn.execute("SET LOCAL extra_float_digits = 3")
     conn.execute("SET LOCAL IntervalStyle = 'postgres'")
     conn.execute("SET LOCAL bytea_output = 'hex'")
+    require_c_collation(conn)
     migrate.require_current(conn, restore._source_stage_registry())
 
 
@@ -97,20 +182,24 @@ def _chain(raw: bytes, log_key: bytes) -> list[rl.Entry]:
 
 
 def _log_rows(conn: psycopg.Connection, tenant: str, entries: list[rl.Entry], last: int) -> dict[int, tuple]:
-    observed = conn.execute(
+    query = sql.SQL(
         "SELECT i.log_position, i.operation, i.principal, i.request_ref, i.request_digest, i.outcome,"
-        " i.result_ref, i.commit_position, i.committed_at, r.operation, r.outcome, r.commit_position,"
-        " r.committed_at, r.error_code, to_jsonb(i) - ARRAY['tenant_id','log_position','operation','principal',"
+        " i.result_ref, i.commit_position, i.committed_at, r.operation, r.outcome,"
+        " r.commit_position, r.committed_at, r.error_code, to_jsonb(i) - ARRAY['tenant_id','log_position','operation','principal',"
         " 'request_ref','request_digest','outcome','result_ref','commit_position','committed_at']"
-        " FROM canonical.idempotency i LEFT JOIN canonical.result_record r"
-        " ON (i.tenant_id, i.result_ref) = (r.tenant_id, r.result_id)"
-        " WHERE i.tenant_id = %s AND i.log_position IS NOT NULL", (tenant,)
+        " FROM canonical.idempotency i LEFT JOIN LATERAL (SELECT operation, outcome, commit_position,"
+        " committed_at, error_code FROM canonical.result_record"
+        " WHERE (tenant_id, result_id) = (i.tenant_id, i.result_ref) OFFSET 0) r ON true"
+        " WHERE i.tenant_id = %s AND i.log_position IS NOT NULL"
     )
     rows = {}
-    for position, *row in observed:
-        if position in rows or row.pop() != {}:
-            raise _refuse("log_rows")
-        rows[position] = tuple(row)
+    require_streaming(conn, query, (tenant,))
+    with conn.cursor(name="upms_cut_log_rows") as observed:
+        observed.execute(query, (tenant,))
+        for position, *row in observed:
+            if position in rows or row.pop() != {}:
+                raise _refuse("log_rows")
+            rows[position] = tuple(row)
     operations = {e.position: e.body for e in entries if e.body["kind"] in rl.OPERATION_KINDS}
     if rows.keys() != operations.keys():
         raise _refuse("log_rows")
@@ -254,24 +343,23 @@ def _projection(source, anchor, selected, copy_id, result_ids):
     last = selected.manifest["log"]["last"]
     exclusions = {
         "backup_inventory": (sql.SQL(" WHERE backup_id <> %s"), (copy_id,)),
-        "idempotency": (sql.SQL(" WHERE ((result_ref, log_position) IN (VALUES (%s,%s), (%s,%s), (%s,%s))) IS NOT TRUE"),
+        "idempotency": (sql.SQL(" WHERE ((result_ref, log_position) IN ((%s,%s), (%s,%s), (%s,%s))) IS NOT TRUE"),
                         tuple(field for pair in zip(result_ids, (last + 1, last + 3, last + 5)) for field in pair)),
         "key_inventory": (sql.SQL(" WHERE (subject_ref = ANY(%s) AND key_kind = 'unit_data') IS NOT TRUE"),
                           (result_ids,)),
         "result_record": (sql.SQL(" WHERE result_id <> ALL(%s)"), (result_ids,)),
     }
     for table in sorted(tables):
-        query = sql.SQL("SELECT to_jsonb(t)::text COLLATE \"C\" FROM {} t").format(sql.Identifier("canonical", table))
         where, params = exclusions.get(table, (sql.SQL(""), ()))
-        order = sql.SQL(" ORDER BY 1")
         count = 0
-        with source.cursor(name="image_source_rows") as actual, anchor.cursor(name="image_anchor_rows") as expected:
-            actual.execute(query + where + order, params)
-            expected.execute(query + order)
-            for left, right in zip_longest(actual, expected):
-                if left != right:
-                    raise _refuse("archive_projection")
-                count += 1
+        actual, key = ordered_rows(source, "canonical", table, where, params)
+        with actual:
+            expected, _ = ordered_rows(anchor, "canonical", table, key=key)
+            with expected:
+                for left, right in zip_longest(actual, expected):
+                    if left != right:
+                        raise _refuse("archive_projection")
+                    count += 1
         if count != selected.manifest["row_counts"][table]:
             raise _refuse("archive_projection")
 
@@ -283,20 +371,30 @@ def _payloads(source, selected, result_reader, store, tenant):
     live = {}
     removed = set()
     try:
-        for revision, ref, tombstoned in source.execute(
-            "SELECT e.revision_id, e.payload_ref, EXISTS (SELECT 1 FROM canonical.tombstone t WHERE t.tenant_id = e.tenant_id"
-            " AND t.logical_or_revision_id IN (e.revision_id, r.logical_id)) FROM canonical.event e"
-            " JOIN canonical.record r USING (tenant_id, revision_id) WHERE e.tenant_id = %s", (tenant,)
-        ):
-            unit, digest, run = parse_payload_ref(ref)
-            if not is_id(unit) or not is_id(run) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
-                raise _refuse("payload_binding")
-            if tombstoned:
-                removed.add(unit)
-            elif unit in live:
-                raise _refuse("payload_binding")
-            else:
-                live[unit] = digest, revision
+        query = sql.SQL(
+            "SELECT e.revision_id, e.payload_ref, (EXISTS (SELECT 1 FROM canonical.tombstone t"
+            " WHERE (t.tenant_id, t.logical_or_revision_id) = (e.tenant_id, e.revision_id) OFFSET 0)"
+            " OR EXISTS (SELECT 1 FROM canonical.tombstone t"
+            " WHERE (t.tenant_id, t.logical_or_revision_id) = (e.tenant_id, r.logical_id) OFFSET 0))"
+            " FROM canonical.event e JOIN LATERAL (SELECT logical_id FROM canonical.record"
+            " WHERE (tenant_id, revision_id) = (e.tenant_id, e.revision_id) OFFSET 0) r ON true"
+            " WHERE e.tenant_id = %s"
+        )
+        require_streaming(source, query, (tenant,))
+        with source.cursor(name="upms_cut_payloads") as cur:
+            cur.execute(query, (tenant,))
+            for revision, ref, tombstoned in cur:
+                if not is_id(revision):
+                    raise _refuse("payload_revision_id")
+                unit, digest, run = parse_payload_ref(ref)
+                if not is_id(unit) or not is_id(run) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+                    raise _refuse("payload_binding")
+                if tombstoned:
+                    removed.add(unit)
+                elif unit in live:
+                    raise _refuse("payload_binding")
+                else:
+                    live[unit] = digest, revision
         inventory = store.recovery_inventory()
         if inventory & removed or live.keys() & removed:
             raise _refuse("payload_deletion_residue")
@@ -321,6 +419,8 @@ def _payloads(source, selected, result_reader, store, tenant):
             if key is None:
                 raise _refuse("payload_key")
             key_id, version, wrapped, scope = key
+            if not is_id(key_id):
+                raise _refuse("payload_key_id")
             ciphertext = store.get(unit, digest)
             unwrapped, _ = result_reader.unwrap_with_time(key_id, version, unit, wrapped, scope, cache=False)
             crypto.open_sealed(unwrapped, tenant, unit, "payload", ciphertext)

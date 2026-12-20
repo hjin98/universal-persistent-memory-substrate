@@ -816,6 +816,10 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Gate_B_Staging_Manifest_r4_2026-12-19.md` | Staging manifest revision 4 (GPT-6.2 Sol) | r4 bindings. |
 | `UPMS_Gate_B_Staging_and_B3_Glue_Implementation_Report_r4_2026-12-19.md` | Implementation report (GPT-6.2 Sol) | Run s16cb3g: eight canaries found in the key holder and none in the helper or six children; death holds; nine guard mutants caught. |
 | `UPMS_Gate_B_R13_Socket_Sidecar_Amendment_Draft_r1_2026-12-19.md` | R13 amendment draft (GPT-6.2 Sol) | Adds the two verification-root socket sidecars to R13 T-5. Review pending. |
+| `UPMS_Gate_B_B3_Glue_Amendment_Draft_r5_2026-12-20.md` | B-3 glue amendment draft r5 | Closed fixture operations, index-order oracle and held anchor proposal. |
+| `UPMS_Gate_B_Staging_Manifest_r5_2026-12-20.md` | Staging manifest r5 | Binds the candidate, authority and fixture evidence. |
+| `UPMS_Gate_B_Staging_and_B3_Glue_Implementation_Report_r5_2026-12-20.md` | B-3 glue implementation report r5 | Findings, tests, limits and owner decisions. |
+| `UPMS_Gate_B_R13_Socket_Sidecar_Amendment_Draft_r2_2026-12-20.md` | R13 socket sidecar amendment draft r2 | Observing UID, exclusive creation and held anchor sinks. |
 | `UPMS_Owner_Ratification_Gate_B_B0d_R4_2026-12-20.md` | Owner ratification (product owner; recorded by Claude) | B-0d amendment r4 ratified on its own ("Ratify B-0d r4"), with its 31 hash bindings; replaces r2 rule text and code bindings. F-R4-05's two text gaps carried. Fixture-only; no installed permit. |
 | `UPMS_Gate_B_B3_Glue_R4_and_R13_Sidecar_R1_Claude_Review_2026-12-20.md` | Claude cross-family review of B-3 glue r4 and R13 socket-sidecar draft r1 at 9b18b69 | B-3 r4 NO-PASS (helper core sound; F-R5-01 High: operation list cannot complete a capture; F-R5-02..04 Medium); SC-R4-1 held, not resolved; R13 r1 PASS with repairs. |
 | `UPMS_Gate_B_B0_D1_Operation_Contracts_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | Per-operation contracts: ordering class, authority, producers, refusals, observations. Reviewed (Claude agent): fit with repairs. |

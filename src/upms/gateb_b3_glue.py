@@ -18,6 +18,18 @@ from .gateb_b0d_lock import Held, acquire, allocation, component, identity, requ
 from .gateb_lock import trusted_directory
 
 
+_private_intake = False
+
+
+def begin_private_intake():
+    global _private_intake
+    _private_intake = True
+
+
+def key_absent():
+    return not _private_intake
+
+
 def _fixture(fixture):
     host = getattr(sys, "_upms_fixture_bound", None)
     if (not isinstance(host, Path) or not fixture.root.is_relative_to(host / "run")
@@ -136,11 +148,12 @@ class DraftSupervisor(Supervisor):
             self._launch_held = True
             return create(birth)
 
-        return super().launch(create=guarded, **inputs)
+        admitted = inputs.pop("key_absent")
+        return super().launch(create=guarded, key_absent=lambda: key_absent() and admitted(), **inputs)
 
     def start(self, *, boot, attempt, reachable, cwd_role, pipes, executable, digest,
               argv, env, authorize, key_absent, backend, view, receipt_seconds,
-              launch_inputs=None, observed_cwd=None):
+              launch_inputs=None, observed_cwd=None, observe_child=None):
         """Draft producer entry. Its caller must own exact model and sink admission."""
         if view.fixture is not self.fixture or backend.fixture is not self.fixture:
             raise Held("b3_fixture_binding_required")
@@ -174,7 +187,10 @@ class DraftSupervisor(Supervisor):
                     if expected != visible:
                         raise Held("b3_executable_unproved")
                     child_argv, child_env = (argv, env) if launch_inputs is None else launch_inputs(birth)
-                    return backend.create(birth, executable, reachable, child_argv, child_env, write_fd)
+                    child = backend.create(birth, executable, reachable, child_argv, child_env, write_fd)
+                    if observe_child is not None:
+                        observe_child(child)
+                    return child
 
             def check(child, cwd, pins):
                 deadline = time.monotonic() + receipt_seconds
@@ -204,7 +220,7 @@ class DraftSupervisor(Supervisor):
                 raise
 
     def start_postgres(self, *, workload, program, endpoint, snapshot=None, setting=None,
-                       schema_only=False, peer_pid=None, **inputs):
+                       schema_only=False, peer_pid=None, restore=None, **inputs):
         if workload.namespace is not self.fixture:
             raise Held("b3_workload_inventory_unproved")
         executable, digest = workload.verify(program)
@@ -215,8 +231,8 @@ class DraftSupervisor(Supervisor):
             if workload.verify(program) != (executable, digest):
                 raise Held("b3_workload_inventory_unproved")
             args = endpoint.launch_inputs(program, executable, birth, pins, inputs["cwd_role"],
-                                          snapshot=snapshot, setting=setting, schema_only=schema_only)
-            if program in {"pg_dump", "pg_restore"}:
+                                          snapshot=snapshot, setting=setting, schema_only=schema_only, restore=restore)
+            if program == "pg_dump" or program == "pg_restore" and restore not in {"event", "tombstone"}:
                 endpoint.check_peer(peer_pid)
             # This is the last observation before the native create call.
             endpoint.recheck(program)
@@ -353,9 +369,10 @@ class ProcView:
         try:
             if in_scope:
                 self._observe_refs(task, tid, found)
-            if self._start(task, tid) != start or self._uids(task) != uids:
+            after_start, after_uids = self._start(task, tid), self._uids(task)
+            if (in_scope or self.service_uid in after_uids) and (after_start != start or after_uids != uids):
                 raise Held("b0d_last_use_unproved")
-        except FileNotFoundError as error:
+        except (FileNotFoundError, ProcessLookupError) as error:
             if in_scope or task.exists():
                 raise Held("b0d_last_use_unproved") from error
         return tid, start, uids, found, in_scope
@@ -392,7 +409,7 @@ class ProcView:
             tasks = self.root / str(pid) / "task"
             try:
                 tids = self._ids(tasks, descriptors=True)
-            except FileNotFoundError:
+            except (FileNotFoundError, ProcessLookupError):
                 if pid == os.getpid() or tasks.parent.exists():
                     raise
                 continue
@@ -402,7 +419,7 @@ class ProcView:
                 task = tasks / str(tid)
                 try:
                     sample.append(self._task_refs(task, tid))
-                except FileNotFoundError:
+                except (FileNotFoundError, ProcessLookupError):
                     if pid == os.getpid() or task.exists():
                         raise
         if not any(task[0] == os.getpid() for task in sample):
@@ -414,10 +431,6 @@ class ProcView:
         try:
             first = self._scan()
             second = self._scan()
-            before = {(tid, start): uids for tid, start, uids, _, _ in first}
-            after = {(tid, start): uids for tid, start, uids, _, _ in second}
-            if any(before[key] != after[key] for key in before.keys() & after.keys()):
-                raise Held("b0d_last_use_unproved")
             scoped = [task for task in first if task[4]]
             if [task for task in second if task[4]] != scoped:
                 raise Held("b0d_last_use_unproved")

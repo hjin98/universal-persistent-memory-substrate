@@ -211,8 +211,13 @@ def _manifest(scratch: BinaryIO, expected_binding: dict, expected_names: set[str
 
 
 def open_verified(directory: int, filename: str, scratch: BinaryIO, *, binding: dict,
-                  kit: archive.Kit, seal: Seal, maximum_bytes: int, expected_names: set[str]) -> dict:
+                  kit: archive.Kit, seal: Seal, maximum_bytes: int, expected_names: set[str],
+                  maximum_plaintext_bytes: int | None = None) -> dict:
     """Decrypt to caller-owned protected scratch and return verified component ranges."""
+    if maximum_plaintext_bytes is None:
+        maximum_plaintext_bytes = maximum_bytes
+    if type(maximum_plaintext_bytes) is not int or not 0 < maximum_plaintext_bytes <= maximum_bytes:
+        raise _error("image_capacity")
     if os.path.basename(filename) != filename or not filename.endswith(".upmsimg"):
         raise _error("image_layout")
     if scratch.tell() or scratch.seek(0, os.SEEK_END):
@@ -242,7 +247,8 @@ def open_verified(directory: int, filename: str, scratch: BinaryIO, *, binding: 
             Ed25519PublicKey.from_public_bytes(bytes.fromhex(kit.signing_public_key)).verify(
                 signature, _message(binding, kit.recovery_recipient, manifest, before))
             body = _Ciphertext(file, len(MAGIC), stop)
-            pyrage.decrypt_io(body, _Limited(scratch, maximum_bytes), [x25519.Identity.from_str(kit.recovery_identity)])
+            pyrage.decrypt_io(body, _Limited(scratch, maximum_plaintext_bytes),
+                               [x25519.Identity.from_str(kit.recovery_identity)])
             if body.left or body.digest.digest() != before or os.fstat(file.fileno()).st_nlink != 1:
                 raise _error("image_changed")
         return _manifest(scratch, binding, expected_names, manifest)

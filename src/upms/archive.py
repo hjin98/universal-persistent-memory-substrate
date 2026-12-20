@@ -87,6 +87,7 @@ import tarfile
 import time
 from dataclasses import dataclass, field, replace
 from contextlib import contextmanager
+from io import BufferedReader, RawIOBase, TextIOWrapper
 from typing import Callable
 
 import psycopg
@@ -884,21 +885,37 @@ def check_manifest(m: object) -> None:
         raise UpmsError("archive_failed", reason="verification_failed", part="manifest")
 
 
-def _copy_column(pg_bin: str, dump: str, table: str, columns: list[str]) -> list[tuple[str, ...]]:
-    """The named columns of one table's rows in a data-only custom-format dump."""
-    p = subprocess.run([os.path.join(pg_bin, "pg_restore"), "-f", "-", "--data-only", "-n", "canonical",
-                        "-t", table, dump], capture_output=True, text=True)
-    if p.returncode != 0:
-        raise UpmsError("archive_failed", reason="verification_failed", part="db/canonical.dump")
-    rows, cols = [], None
-    for line in p.stdout.split("\n"):
+class _OutputReader(RawIOBase):
+    def __init__(self, chunks):
+        self.chunks = iter(chunks)
+        self.pending = memoryview(b"")
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        if not self.pending:
+            self.pending = memoryview(next(self.chunks, b""))
+        size = min(len(buffer), len(self.pending))
+        buffer[:size] = self.pending[:size]
+        self.pending = self.pending[size:]
+        return size
+
+
+def _copy_rows(lines, table, columns):
+    rows, cols, finished = [], None, False
+    for line in lines:
+        line = line.removesuffix("\n")
+        if finished:
+            continue
         if cols is None:
             m = re.match(rf"^COPY canonical\.{table} \((.*)\) FROM stdin;$", line)
             if m:
                 cols = [c.strip().strip('"') for c in m.group(1).split(",")]
             continue
         if line == "\\.":
-            break
+            finished = True
+            continue
         fields = line.split("\t")
         if len(fields) != len(cols):
             raise UpmsError("archive_failed", reason="verification_failed", part="db/canonical.dump")
@@ -906,18 +923,80 @@ def _copy_column(pg_bin: str, dump: str, table: str, columns: list[str]) -> list
     return rows
 
 
-def snapshot_payload_units(pg_bin: str, dump: str) -> list[str]:
+def _copy_column(pg_bin: str, dump: str, table: str, columns: list[str], *, launcher=None) -> list[tuple[str, ...]]:
+    """The named columns of one table's rows in a data-only custom-format dump."""
+    if launcher is None:
+        from .upgrade import require_legacy_programs
+
+        require_legacy_programs()
+        p = subprocess.run([os.path.join(pg_bin, "pg_restore"), "-f", "-", "--data-only", "-n", "canonical",
+                            "-t", table, dump], capture_output=True, text=True)
+        if p.returncode != 0:
+            raise UpmsError("archive_failed", reason="verification_failed", part="db/canonical.dump")
+        return _copy_rows(p.stdout.split("\n"), table, columns)
+
+    from .gateb_b3_helper import child_output
+
+    with open(dump, "rb") as source, launcher.start_selection_read(table) as child:
+        try:
+            chunks = child_output(child, source)
+            with TextIOWrapper(BufferedReader(_OutputReader(chunks)), encoding="utf-8", newline="\n") as output:
+                rows = _copy_rows(output, table, columns)
+            if child.wait(timeout=10) == 0:
+                return rows
+            raise UpmsError("archive_failed", reason="verification_failed", part="db/canonical.dump")
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
+def snapshot_payload_units(pg_bin: str, dump: str, *, launcher=None) -> list[str]:
     """The payload units the database part references: every event's unit not tombstoned."""
-    tomb = {r[0] for r in _copy_column(pg_bin, dump, "tombstone", ["logical_or_revision_id"])}
+    tomb = {r[0] for r in _copy_column(pg_bin, dump, "tombstone", ["logical_or_revision_id"], launcher=launcher)}
     units = []
-    for (ref,) in _copy_column(pg_bin, dump, "event", ["payload_ref"]):
+    for (ref,) in _copy_column(pg_bin, dump, "event", ["payload_ref"], launcher=launcher):
         unit = parse_payload_ref(ref)[0]
         if unit not in tomb:
             units.append(unit)
     return sorted(units)
 
 
-def validate(path: str, kit: Kit, workdir: str, *, pg_bin: str, bind_file: bool = False) -> Validated:
+class _ExpansionLimit:
+    def __init__(self, stream, maximum):
+        self.stream = stream
+        self.remaining = maximum
+
+    def read(self, size):
+        data = self.stream.read(min(size, self.remaining + 1))
+        if len(data) > self.remaining:
+            raise UpmsError("archive_failed", reason="verification_failed", part="decompressed_size")
+        self.remaining -= len(data)
+        return data
+
+
+def validate(path: str, kit: Kit, workdir: str, *, pg_bin: str, bind_file: bool = False,
+             maximum_decompressed_bytes: int | None = None, maximum_members: int | None = None,
+             launcher=None) -> Validated:
+    """Validate the ordinary archive and bound expansion before using its members."""
+    for limit in (maximum_decompressed_bytes, maximum_members):
+        if limit is not None and (type(limit) is not int or limit <= 0):
+            raise ValueError("archive limit must be a positive integer")
+    if launcher is None:
+        from .upgrade import require_legacy_programs
+
+        require_legacy_programs()
+        return _validate(path, kit, workdir, pg_bin, bind_file, maximum_decompressed_bytes, maximum_members, None)
+    from .gateb_b3_workload import ARCHIVE_SELECTION
+
+    if (maximum_decompressed_bytes is None or maximum_members is None
+            or os.fspath(workdir) != os.fspath(launcher.source.scratch.path / ARCHIVE_SELECTION)):
+        raise UpmsError("archive_failed", reason="verification_failed", part="selection")
+    with launcher.write_phase("scratch:verify"):
+        launcher.prepare_selection()
+        return _validate(path, kit, workdir, pg_bin, bind_file, maximum_decompressed_bytes, maximum_members, launcher)
+
+
+def _validate(path, kit, workdir, pg_bin, bind_file, maximum_decompressed_bytes, maximum_members, launcher):
     """The complete validation of §14.4 step 1, decrypting into ``workdir`` (a new directory).
 
     Beyond the signature, decryption, identities and digests, it checks the manifest's schema
@@ -928,12 +1007,13 @@ def validate(path: str, kit: Kit, workdir: str, *, pg_bin: str, bind_file: bool 
     if bind_file:
         binding = FileBinding.measure(path)
     archive_id = verify_signature(path, kit)
-    os.makedirs(workdir, mode=0o700, exist_ok=False)
+    if launcher is None:
+        os.makedirs(workdir, mode=0o700, exist_ok=False)
     plain = os.path.join(workdir, "archive.tar.zst")
     _, start, end, _ = read_header(path)
     try:
         identity = x25519.Identity.from_str(kit.recovery_identity)
-        with open(path, "rb") as f, open(plain, "wb") as out:
+        with open(path, "rb") as f, open(plain, "xb") as out:
             pyrage.decrypt_io(_Range(f, start, end), out, [identity])
     except (pyrage.DecryptError, pyrage.IdentityError):
         raise UpmsError("recovery_key_mismatch") from None
@@ -941,21 +1021,28 @@ def validate(path: str, kit: Kit, workdir: str, *, pg_bin: str, bind_file: bool 
     os.mkdir(root, 0o700)
     files: list[str] = []
     try:
-        with open(plain, "rb") as raw, zstandard.ZstdDecompressor().stream_reader(raw) as z, \
-                tarfile.open(fileobj=z, mode="r|") as tar:
-            for m in tar:
-                if not _safe_member(m.name) or not (m.isfile() or m.isdir()):
-                    raise UpmsError("archive_failed", reason="verification_failed", part="layout")
-                dest = os.path.join(root, m.name)
-                if m.isdir():
-                    os.makedirs(dest, mode=0o700, exist_ok=True)
-                    continue
-                os.makedirs(os.path.dirname(dest), mode=0o700, exist_ok=True)
-                src = tar.extractfile(m)
-                fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(fd, "wb") as dst:
-                    shutil.copyfileobj(src, dst, 1 << 20)
-                files.append(m.name)
+        with open(plain, "rb") as raw, zstandard.ZstdDecompressor().stream_reader(raw) as decoded:
+            stream = (_ExpansionLimit(decoded, maximum_decompressed_bytes)
+                      if maximum_decompressed_bytes is not None else decoded)
+            with tarfile.open(fileobj=stream, mode="r|") as tar:
+                for count, m in enumerate(tar, 1):
+                    if maximum_members is not None and count > maximum_members:
+                        raise UpmsError("archive_failed", reason="verification_failed", part="member_count")
+                    if not _safe_member(m.name) or not (m.isfile() or m.isdir()):
+                        raise UpmsError("archive_failed", reason="verification_failed", part="layout")
+                    dest = os.path.join(root, m.name)
+                    if m.isdir():
+                        os.makedirs(dest, mode=0o700, exist_ok=True)
+                        continue
+                    os.makedirs(os.path.dirname(dest), mode=0o700, exist_ok=True)
+                    src = tar.extractfile(m)
+                    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    with os.fdopen(fd, "wb") as dst:
+                        shutil.copyfileobj(src, dst, 1 << 20)
+                    files.append(m.name)
+            if maximum_decompressed_bytes is not None:
+                while stream.read(1 << 20):
+                    pass
     except (tarfile.TarError, zstandard.ZstdError, FileExistsError):
         raise UpmsError("archive_failed", reason="verification_failed", part="layout") from None
     finally:
@@ -989,10 +1076,12 @@ def validate(path: str, kit: Kit, workdir: str, *, pg_bin: str, bind_file: bool 
     if not isinstance(units, list) or len(units) != manifest.get("payloads") \
             or sorted(f"payloads/{u}" for u in units) != sorted(n for n in listed if n.startswith("payloads/")):
         raise UpmsError("archive_failed", reason="verification_failed", part="payloads")
-    if snapshot_payload_units(pg_bin, os.path.join(root, "db/canonical.dump")) != sorted(units):
+    if snapshot_payload_units(pg_bin, os.path.join(root, "db/canonical.dump"), launcher=launcher) != sorted(units):
         raise UpmsError("archive_failed", reason="verification_failed", part="payloads")
     v = Validated(archive_id, manifest, root, present, kit.signing_public_key, kit.recovery_identity)
     v.keys()                        # the key part opens with this kit
+    if launcher is not None:
+        v._selection_launcher = launcher
     if bind_file:
         binding.require_current(os.path.basename(path))
         v.file_binding = binding
@@ -1001,7 +1090,7 @@ def validate(path: str, kit: Kit, workdir: str, *, pg_bin: str, bind_file: bool 
 
 # ==================================================================== test restore (§14.5)
 
-def test_restore(v: Validated, *, scratch_conninfo: str, pg_bin: str) -> dict:
+def test_restore(v: Validated, *, scratch_conninfo: str, pg_bin: str, launcher=None) -> dict:
     """Load a validated archive into an empty scratch database and check it against its manifest.
 
     ``scratch_conninfo`` is a superuser connection to an **empty** database that nothing
@@ -1011,6 +1100,18 @@ def test_restore(v: Validated, *, scratch_conninfo: str, pg_bin: str) -> dict:
     key part with the manifest. It writes nothing to the live instance and no
     unresolved-copy entry. Replaying the log (§14.4 step 3) comes with restore.
     """
+    if launcher is not None:
+        if getattr(v, "_selection_launcher", None) is not launcher or scratch_conninfo != launcher.anchor.conninfo():
+            raise UpmsError("archive_failed", reason="verification_failed", part="selection")
+        with launcher.write_phase("scratch:verify"):
+            return _test_restore(v, scratch_conninfo, pg_bin, launcher)
+    from .upgrade import require_legacy_programs
+
+    require_legacy_programs()
+    return _test_restore(v, scratch_conninfo, pg_bin, None)
+
+
+def _test_restore(v, scratch_conninfo, pg_bin, launcher):
     m = v.manifest
     known = {mig.version: mig.digest() for mig in migrate.MIGRATIONS}
     for version, digest in m["schema"]:
@@ -1019,12 +1120,28 @@ def test_restore(v: Validated, *, scratch_conninfo: str, pg_bin: str) -> dict:
     target = max(version for version, _ in m["schema"])
     migrate.migrate(scratch_conninfo, tuple(x for x in migrate.MIGRATIONS if x.version <= target))
     for part in ("db/tenant.dump", "db/canonical.dump"):
-        p = subprocess.run([os.path.join(pg_bin, "pg_restore"), "-d", scratch_conninfo, "--data-only",
-                            "--disable-triggers", "--single-transaction", v.part(part)],
-                           capture_output=True, text=True)
-        if p.returncode != 0:
-            raise UpmsError("archive_failed", reason="verification_failed", part=part,
-                            detail="pg_dump")
+        if launcher is None:
+            from .upgrade import require_legacy_programs
+
+            require_legacy_programs()
+            p = subprocess.run([os.path.join(pg_bin, "pg_restore"), "-d", scratch_conninfo, "--data-only",
+                                "--disable-triggers", "--single-transaction", v.part(part)],
+                               capture_output=True, text=True)
+            status = p.returncode
+        else:
+            from .gateb_b3_helper import child_output
+
+            slot = "tenant" if part == "db/tenant.dump" else "canonical"
+            with open(v.part(part), "rb") as source, launcher.start_anchor_restore(slot) as child:
+                try:
+                    for _ in child_output(child, source):
+                        pass
+                    status = child.wait(timeout=10)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+        if status != 0:
+            raise UpmsError("archive_failed", reason="verification_failed", part=part, detail="pg_dump")
     return check_test_restore(v, scratch_conninfo)
 
 

@@ -7,7 +7,7 @@ from . import canonical, upgrade
 from .errors import UpmsError
 
 
-def _file_settings(conn, cfg, data_fd: int | None) -> dict[str, str]:
+def _file_settings(conn, cfg, data_fd: int | None, parse=None) -> dict[str, str]:
     # In PostgreSQL 16 the same message covers a pending restart and an invalid
     # value. Read it in a fixed locale and check ambiguous postmaster rows with
     # PostgreSQL's startup parser, without the maintenance GUC overrides.
@@ -26,7 +26,9 @@ def _file_settings(conn, cfg, data_fd: int | None) -> dict[str, str]:
             needs_startup_check = True
         if name not in upgrade._MAINTENANCE_SETTINGS:
             assignments[name] = setting
-    if needs_startup_check:
+    if needs_startup_check and parse is not None:
+        parse()
+    elif needs_startup_check:
         data, config_file = conn.execute(
             "SELECT current_setting('data_directory'), current_setting('config_file')"
         ).fetchone()
@@ -43,7 +45,7 @@ def _file_settings(conn, cfg, data_fd: int | None) -> dict[str, str]:
     return assignments
 
 
-def role_database_digest(conn, cfg, *, data_fd: int | None = None) -> str:
+def role_database_digest(conn, cfg, *, data_fd: int | None = None, parse=None) -> str:
     """Observe global role and database fields omitted by the native database dump.
 
     The caller supplies the reference state. Observe password presence only.
@@ -56,7 +58,7 @@ def role_database_digest(conn, cfg, *, data_fd: int | None = None) -> str:
     ).fetchall()
     # Compare the last file assignment per case-folded name, including a
     # validated postmaster assignment masked by a command-line setting.
-    file_settings = _file_settings(conn, cfg, data_fd)
+    file_settings = _file_settings(conn, cfg, data_fd, parse=parse)
     grants = conn.execute(
         "SELECT parent.rolname, member.rolname, grantor.rolname,"
         " g.admin_option, g.inherit_option, g.set_option"

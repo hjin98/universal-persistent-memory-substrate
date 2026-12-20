@@ -17,11 +17,15 @@ from .gateb_b0d_launch import role_path
 from .gateb_b0d_lock import Held, identity
 from .gateb_lock import trusted_directory
 
-PROGRAMS = frozenset(("postgres", "pg_controldata", "pg_dump", "pg_restore", "pg_config"))
+PROGRAMS = frozenset(("postgres", "pg_controldata", "pg_dump", "pg_restore", "pg_config", "initdb"))
 _READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 _VERIFY = "scratch:verify"
 _LOADER = "lib/ld-linux-x86-64.so.2"
-SOCKET_DIRECTORIES = MappingProxyType({"live": "source-socket", _VERIFY: "verify-socket"})
+ANCHOR_DATA = "anchor-data"
+ARCHIVE_SELECTION = "archive-selection"
+SOCKET_DIRECTORIES = MappingProxyType({"source": "source-socket", "verify": "verify-socket",
+                                      "anchor": "anchor-socket"})
+_SIGNAL_FILES = ("standby.signal", "recovery.signal", "backup_label", "tablespace_map")
 SOURCE_SETTINGS = MappingProxyType({
     "temp_file_limit": "0", "temp_tablespaces": "", "work_mem": "4MB",
     "hash_mem_multiplier": "1", "max_parallel_workers": "0",
@@ -31,7 +35,7 @@ SOURCE_SETTINGS = MappingProxyType({
 })
 MAINTENANCE_SETTINGS = MappingProxyType({
     "archive_mode": "off", "archive_command": "", "archive_library": "", "restore_command": "",
-    "archive_cleanup_command": "", "recovery_end_command": "", "shared_preload_libraries": "",
+    "primary_conninfo": "", "primary_slot_name": "", "archive_cleanup_command": "", "recovery_end_command": "", "shared_preload_libraries": "",
     "session_preload_libraries": "", "local_preload_libraries": "",
 })
 _CATALOG_SETTINGS = ["temp_file_limit", "temp_tablespaces", "work_mem", "hash_mem_multiplier",
@@ -49,11 +53,11 @@ def postgres_conninfo(*, host, port, account, database, source):
                          options=source_options() if source else "")
 
 
-def dump_options(snapshot, *, schema_only, uncompressed=False):
+def dump_options(snapshot, *, schema_only):
     if not isinstance(snapshot, str) or not re.fullmatch(r"[0-9A-Fa-f]+-[0-9A-Fa-f]+-[0-9]+", snapshot):
         raise Held("b3_postgres_snapshot_unproved")
     mode = ("--schema-only", "--restrict-key=UPMSCatalogDigest1") if schema_only else ("--format=custom",)
-    if uncompressed and not schema_only:
+    if not schema_only:
         mode += ("--compress=none",)
     return ("--snapshot", snapshot, *mode)
 
@@ -114,34 +118,65 @@ def _interpreter(stream):
 class PostgresEndpoint:
     """Private pathname socket and fixed E24 launch options from held pins."""
 
-    def __init__(self, *, role, data, scratch, port, database, verification_data=None):
+    def __init__(self, *, role, data, scratch, port, database, verification_data=None, anchor=False):
         if (role not in {"live", _VERIFY} or data.fixture is not scratch.fixture
                 or data.path != role_path(data.fixture.root, role)
                 or scratch.path != role_path(data.fixture.root, _VERIFY)
                 or type(port) is not int or not 1 <= port <= 65535
                 or not database or "\0" in database):
             raise Held("b3_postgres_endpoint_unproved")
-        if (role == "live" and verification_data is not None
-                or role == _VERIFY and (verification_data is None
+        if (anchor and (role != _VERIFY or verification_data is not None)
+                or role == "live" and verification_data is not None
+                or role == _VERIFY and not anchor and (verification_data is None
                     or verification_data.fixture is not scratch.fixture
                     or verification_data.path.parent != scratch.path
                     or not re.fullmatch(r"upms-b8-[0-9a-f]{64}-[1-9][0-9]*\.verify",
                                         verification_data.path.name))):
             raise Held("b3_postgres_endpoint_unproved")
         self.role = role
+        self.purpose = "anchor" if anchor else "source" if role == "live" else "verify"
         self.data = data
         self.scratch = scratch
         self.verification_data = verification_data
         self.port = port
         self.database = database
         self._socket_identity = None
+        self._hba_identity = None
         self.account = pwd.getpwuid(data.fixture.uid).pw_name
         if not re.fullmatch(r"[a-zA-Z0-9_.-]+", self.account):
             raise Held("b3_postgres_account_unproved")
 
     @property
     def socket_name(self):
-        return SOCKET_DIRECTORIES[self.role]
+        return SOCKET_DIRECTORIES[self.purpose]
+
+    def _create_socket(self):
+        self.scratch.check()
+        os.mkdir(self.socket_name, mode=0o700, dir_fd=self.scratch.fd)
+        directory = os.open(self.socket_name, _READ | os.O_DIRECTORY, dir_fd=self.scratch.fd)
+        try:
+            config = os.open("pg_hba.conf", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                             0o600, dir_fd=directory)
+            with os.fdopen(config, "wb") as stream:
+                stream.write(self._hba_content())
+                stream.flush()
+                self._hba_identity = identity(os.fstat(stream.fileno()))
+        finally:
+            os.close(directory)
+        self._socket()
+
+    def _hba_content(self):
+        return f'local all "{self.account}" peer\n'.encode("ascii")
+
+    def _check_hba(self, directory, device):
+        contents = self._hba_content()
+        fd = os.open("pg_hba.conf", _READ, dir_fd=directory)
+        with os.fdopen(fd, "rb", buffering=0) as stream:
+            info = os.fstat(fd)
+            if (identity(info) != self._hba_identity or info.st_dev != device
+                    or info.st_mode != stat.S_IFREG | 0o600 or info.st_uid != self.data.fixture.uid
+                    or info.st_nlink != 1 or stream.read(len(contents) + 1) != contents):
+                raise Held("b3_postgres_endpoint_unproved")
 
     def _socket(self):
         self.scratch.check()
@@ -156,6 +191,8 @@ class PostgresEndpoint:
                     or self._socket_identity not in (None, observed)):
                 raise Held("b3_postgres_endpoint_unproved")
             self._socket_identity = observed
+            if self._hba_identity is not None:
+                self._check_hba(fd, pinned.st_dev)
         address = self._socket_address(path)
         if (not re.fullmatch(r"/[a-zA-Z0-9_./-]+", str(address))
                 or len(os.fsencode(address / f".s.PGSQL.{self.port}")) > 107):
@@ -174,17 +211,20 @@ class PostgresEndpoint:
             raise Held("b3_postgres_peer_unproved")
         conn = psycopg.connect(self.conninfo(), connect_timeout=10, autocommit=True)
         try:
-            with socket.socket(fileno=os.dup(conn.pgconn.socket)) as peer:
-                credentials = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
-            peer_pid, uid, _ = struct.unpack("3i", credentials)
-            if peer_pid != pid or uid != self.data.fixture.uid:
-                raise Held("b3_postgres_peer_unproved")
+            self.require_session(conn, pid)
             if self.role == "live":
                 admit_source_catalog(conn)
         except BaseException:
             conn.close()
             raise
         return conn
+
+    def require_session(self, conn, pid):
+        with socket.socket(fileno=os.dup(conn.pgconn.socket)) as peer:
+            credentials = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+        peer_pid, uid, _ = struct.unpack("3i", credentials)
+        if peer_pid != pid or uid != self.data.fixture.uid:
+            raise Held("b3_postgres_peer_unproved")
 
     def check_peer(self, pid):
         """Check the listener immediately before a generated libpq program starts."""
@@ -205,22 +245,30 @@ class PostgresEndpoint:
             raise Held("b3_postgres_peer_unproved") from error
 
     def launch_inputs(self, program, executable, birth, pins, cwd_role, *, snapshot=None,
-                      setting=None, schema_only=False):
+                      setting=None, schema_only=False, restore=None):
         if pins.get(self.role) is not self.data or pins.get(_VERIFY) is not self.scratch:
             raise Held("b3_postgres_endpoint_unproved")
-        if cwd_role != (self.role if program == "postgres" else _VERIFY):
+        postmaster = program == "postgres" and setting is None
+        if cwd_role != (self.role if postmaster else _VERIFY):
             raise Held("b3_postgres_endpoint_unproved")
         if ((snapshot is not None or schema_only) and program != "pg_dump"
-                or setting is not None and program != "postgres"):
+                or setting is not None and program != "postgres"
+                or restore is not None and program != "pg_restore"):
             raise Held("b3_workload_inputs_unproved")
         args = [str(executable)]
-        if program == "postgres":
+        if self.verification_data is None:
+            data_path = birth.paths[self.role]
+        else:
+            self._check_verification_data()
+            data_path = self.verification_data.path.name
+        if program == "postgres" and setting is not None:
+            if setting != "data_directory":
+                raise Held("b3_postgres_setting_unproved")
+            args.extend(("-D", data_path, "-C", setting, "-c", f"config_file={data_path}/postgresql.conf",
+                         "-c", f"data_directory={data_path}", "-c", "shared_preload_libraries="))
+        elif program == "postgres":
             socket = self._socket()
-            if self.verification_data is None:
-                data_path = birth.paths[self.role]
-            else:
-                self._check_verification_data()
-                data_path = self.verification_data.path.name
+            self._require_no_recovery()
             settings = {
                 "listen_addresses": "", "unix_socket_directories": str(socket),
                 "unix_socket_permissions": "0700", "port": self.port,
@@ -237,24 +285,23 @@ class PostgresEndpoint:
             args.extend(("-D", data_path))
             for name, value in settings.items():
                 args.extend(("-c", f"{name}={value}"))
-            if setting is not None:
-                if setting not in {"data_directory", "port", "shared_preload_libraries",
-                                   "session_preload_libraries", "local_preload_libraries",
-                                   "synchronous_standby_names", "wal_level", "temp_file_limit",
-                                   "temp_tablespaces", "listen_addresses"}:
-                    raise Held("b3_postgres_setting_unproved")
-                args.extend(("-C", setting))
         elif program == "pg_controldata":
-            args.append(birth.paths[self.role] if self.verification_data is None
-                        else self.verification_data.path.name)
+            self._require_no_recovery(stopped=True)
+            args.append(data_path)
+        elif program == "initdb" and self.purpose == "anchor":
+            args.extend(("-D", data_path, "-U", self.account, "--no-locale", "--encoding=UTF8", "--auth=peer"))
+        elif program == "pg_restore" and restore in {"event", "tombstone"} and self.purpose == "anchor":
+            args.extend(("-f", "-", "--data-only", "-n", "canonical", "-t", restore))
         elif program in {"pg_dump", "pg_restore"}:
-            if program == "pg_restore" and self.role != _VERIFY:
+            if program == "pg_restore" and (self.role != _VERIFY or restore not in (None, "anchor")):
                 raise Held("b3_postgres_endpoint_unproved")
             args.extend(("--no-password", "--no-tablespaces", "--dbname", self.conninfo()))
             if program == "pg_dump":
-                args.extend(dump_options(snapshot, schema_only=schema_only, uncompressed=True))
+                args.extend(dump_options(snapshot, schema_only=schema_only))
             else:
                 args.extend(("--exit-on-error", "--single-transaction"))
+                if restore == "anchor":
+                    args.extend(("--data-only", "--disable-triggers"))
         elif program == "pg_config":
             args.append("--sharedir")
         else:
@@ -268,6 +315,17 @@ class PostgresEndpoint:
             self._check_verification_data()
         if program in {"postgres", "pg_dump", "pg_restore"}:
             self._socket()
+
+    def _require_no_recovery(self, *, stopped=False):
+        pin = self.verification_data or self.data
+        pin.check()
+        names = (*_SIGNAL_FILES, "postmaster.pid") if stopped else _SIGNAL_FILES
+        for name in names:
+            try:
+                os.stat(name, dir_fd=pin.fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            raise Held("b3_postgres_recovery_file_present")
 
     def _check_verification_data(self):
         self.verification_data.check()

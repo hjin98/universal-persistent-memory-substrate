@@ -10,7 +10,7 @@ import stat
 
 from . import gateb_lock as locks, gateb_protocol as model
 from .gateb_b0d_lock import endpoint_matches
-from .gateb_b3_workload import SOCKET_DIRECTORIES
+from .gateb_b3_workload import ANCHOR_DATA, ARCHIVE_SELECTION, SOCKET_DIRECTORIES
 from .gateb_adapter import CustodyView, HostObservation
 from .gateb_ledger import check_supervisor_lifecycle, is_projection_temporary, require
 from .ids import is_id
@@ -137,6 +137,9 @@ def _classify(role, name, tag):
     if name in SOCKET_DIRECTORIES.values():
         require(role == "scratch:verify", "recovery_copy_at_wrong_root")
         return Copy(role, name, "postgres-socket", 0, True)
+    if name in {ANCHOR_DATA, ARCHIVE_SELECTION}:
+        require(role == "scratch:verify", "recovery_copy_at_wrong_root")
+        return Copy(role, name, "postgres-scratch", 0, True)
     matched = _NAME.fullmatch(name)
     if matched:
         found, ordinal, suffix = matched.groups()
@@ -284,6 +287,10 @@ def _observe_inventory(acquisition, observed, endpoint, cutover, lease, enrollme
                 if info is not None:
                     if copy.kind == "postgres-socket":
                         _socket_sidecars(fd, name, info)
+                        continue
+                    if copy.kind == "postgres-scratch":
+                        require(info.st_dev == os.fstat(fd).st_dev and stat.S_IMODE(info.st_mode) == 0o700,
+                                "recovery_copy_unreadable")
                         continue
                     copies.append(replace(copy, generation=generations.get(role)))
                     if not copy.directory:
