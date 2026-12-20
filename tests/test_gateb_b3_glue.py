@@ -1,6 +1,7 @@
 """Isolated D4 tests for the B-3 draft. No enrolled launch or real cgroup."""
 
 import ast
+from concurrent.futures import Future
 from contextlib import ExitStack, nullcontext
 import ctypes
 import errno
@@ -18,6 +19,7 @@ import select
 import signal
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -33,6 +35,8 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from upms import gateb_b0d_close as close
 from upms import gateb_b0d_lock as locks
+from upms import gateb_b3_capacity as capacity
+from upms import gateb_b3_workload as workload_module
 from upms import gateb_b3_glue as glue
 from upms import gateb_b3_helper as helper
 from upms.gateb_b3_capacity import AnchorPace, stopped_control
@@ -676,6 +680,124 @@ class EndpointFixture(EndpointFixtureSupport):
                 allowed.set()
                 pace.worker.join(2)
 
+    def test_stopped_control_rejects_unproved_scratch_control(self):
+        clean = (b"Database cluster state: shut down\nDatabase block size: 8192\n"
+                 b"Bytes per WAL segment: 16777216\nData page checksum version: 0\n"
+                 b"Database system identifier: 42\n")
+        self.assertEqual(stopped_control(clean, "verify"), "42")
+        for bad in (clean + b"Database block size: 8192\n",
+                    clean.replace(b"16777216", b"33554432"),
+                    clean.replace(b"identifier: 42", b"identifier: 0"),
+                    clean.replace(b"identifier: 42", b"identifier: 18446744073709551616"),
+                    clean + b"\xff"):
+            with self.subTest(control=bad), self.assertRaisesRegex(locks.Held, "stopped_state_unproved"):
+                stopped_control(bad, "verify")
+        for purpose in ("anchor", "verify"):
+            with self.assertRaisesRegex(locks.Held, "checksums_unproved"):
+                stopped_control(clean.replace(b"version: 0", b"version: 1"), purpose)
+
+    def test_anchor_wal_inventory_and_allocation_neighbors(self):
+        scratch = self.role_pin(ROLE)
+        anchor = scratch.path / "anchor-data"
+        anchor.mkdir(mode=0o700)
+        wal = anchor / "pg_wal"
+        wal.mkdir(mode=0o700)
+        pace = AnchorPace(None, SimpleNamespace(scratch=scratch))
+        segment = "000000010000000000000001"
+        with (wal / segment).open("wb") as stream:
+            stream.truncate(16 * capacity.MIB)
+        original_stat = os.stat
+        allocated = 288 * capacity.MIB
+
+        def measured(name, *args, **kwargs):
+            info = original_stat(name, *args, **kwargs)
+            if name == segment:
+                return SimpleNamespace(st_mode=info.st_mode, st_size=info.st_size, st_blocks=allocated // 512)
+            return info
+
+        with patch.object(capacity.os, "stat", side_effect=measured):
+            pace._sample((segment,))
+            self.assertEqual(pace.peak, allocated)
+            allocated += 512
+            with self.assertRaisesRegex(locks.Held, "wal_peak_exceeded"):
+                pace._sample((segment,))
+        os.mkfifo(wal / "unexpected")
+        with self.assertRaisesRegex(locks.Held, "wal_inventory_unproved"):
+            pace._sample()
+        (wal / "unexpected").unlink()
+        (wal / "unexpected").mkdir()
+        with self.assertRaisesRegex(locks.Held, "wal_inventory_unproved"):
+            pace._sample()
+        (wal / "unexpected").rmdir()
+        pace.peak = 0
+        with self.assertRaisesRegex(locks.Held, "wal_inventory_unproved"):
+            pace._sample(("000000010000000000000002",))
+
+    def test_anchor_progress_sampling_uses_older_redo_and_requires_order(self):
+        conn = Mock()
+        conn.execute.return_value.fetchone.return_value = (12, 20, 21)
+        pace = AnchorPace(conn, None, trigger=64)
+        with self.assertRaisesRegex(locks.Held, "checkpoint_unproved"):
+            pace._positions()
+        conn.execute.reset_mock()
+        pace.redo = 10
+        with (patch.object(pace, "_sample") as sample, patch.object(pace, "_pause") as pause):
+            conn.execute.return_value.fetchone.return_value = (74, 75, 74)
+            self.assertFalse(pace.delivered(capacity.MIB - 1))
+            sample.assert_not_called()
+            conn.execute.assert_not_called()
+            self.assertTrue(pace.delivered(1))
+            sample.assert_called_once()
+            pause.assert_called_once()
+
+    def test_anchor_over_deadline_refuses_even_completed_checkpoint(self):
+        pace = AnchorPace(Mock(), None)
+        pace.deadline = time.monotonic() - 1
+        pace.pending = Future()
+        pace.pending.set_result(30)
+        pace.worker = Mock()
+        with self.assertRaisesRegex(locks.Held, "^b3_anchor_checkpoint_timeout$"):
+            pace.resume()
+
+    def test_anchor_pipe_splits_write_at_slice_boundary(self):
+        pace = Mock(remaining=5)
+        pace.delivered.return_value = True
+        pace.resume.side_effect = locks.Held("fixture_pause")
+        with ExitStack() as stack:
+            read, write = os.pipe()
+            stack.callback(os.close, read)
+            stdin = stack.enter_context(os.fdopen(write, "wb", buffering=0))
+            out, writer = os.pipe()
+            stack.callback(os.close, writer)
+            stdout = stack.enter_context(os.fdopen(out, "rb", buffering=0))
+            child = SimpleNamespace(stdin=stdin, stdout=stdout, stderr=None)
+            with self.assertRaisesRegex(locks.Held, "fixture_pause"):
+                list(helper.child_output(child, BytesIO(b"0123456789"), pace=pace))
+            self.assertEqual(os.read(read, 10), b"01234")
+
+    def test_anchor_checkpoint_privilege_error_and_join(self):
+        conn = Mock()
+        conn.execute.return_value.fetchone.return_value = (False,)
+        with self.assertRaisesRegex(locks.Held, "checkpoint_privilege_unproved"):
+            with AnchorPace(conn, None):
+                self.fail("started an unprivileged checkpoint")
+        conn.execute.return_value.fetchone.return_value = (True,)
+        pace = AnchorPace(conn, None)
+        with patch.object(pace, "_checkpoint", side_effect=psycopg.errors.QueryCanceled()):
+            with self.assertRaisesRegex(locks.Held, "checkpoint_unproved"):
+                with pace:
+                    self.fail("entered with a failed checkpoint")
+        self.assertFalse(pace.worker.is_alive())
+        allowed = threading.Event()
+        conn.cancel_safe.side_effect = lambda **_: allowed.set()
+        pace = AnchorPace(conn, None, seconds=0.03)
+        with patch.object(pace, "_checkpoint", side_effect=lambda: allowed.wait(2)):
+            with self.assertRaisesRegex(locks.Held, "checkpoint_timeout"):
+                with pace:
+                    self.fail("entered after checkpoint timeout")
+        conn.cancel_safe.assert_called_once()
+        self.assertFalse(pace.worker.is_alive())
+
     def test_option_a_inventory_requires_owner_binding_and_exact_root(self):
         for name in ("anchor-data", "anchor-socket", "archive-selection"):
             with self.subTest(name=name):
@@ -758,13 +880,168 @@ class EndpointFixture(EndpointFixtureSupport):
             writer.close()
             child = SimpleNamespace(stdin=stdin, stdout=stdout, stderr=None,
                                     wait=lambda **_: 0, poll=lambda: 0)
-            launch = SimpleNamespace(start_restore=lambda: nullcontext(child))
             image = archive._Range(BytesIO(b"last bytes"), 0, 10)
-            with self.assertRaises(archive.UpmsError) as refused:
-                upgrade_capture._restore_database(None, None, image, launcher=launch)
+            with (patch.object(upgrade, "require_legacy_programs"),
+                  patch.object(upgrade_capture.subprocess, "Popen", return_value=nullcontext(child)),
+                  self.assertRaises(archive.UpmsError) as refused):
+                upgrade_capture._restore_database(SimpleNamespace(info=SimpleNamespace(dsn="")), ".", image)
             self.assertEqual(refused.exception.fields["check"], "image_load")
             self.assertEqual(image.left, 0)
             self.assertTrue(child.input_closed_early)
+
+    def test_selection_refuses_wrong_alias_mount_directory_and_file(self):
+        scratch = self.role_pin(ROLE)
+        selected = scratch.path / "archive-selection"
+        selected.mkdir(mode=0o700)
+        another = selected.with_name("another")
+        another.mkdir(mode=0o700)
+        for wrong in (another, selected):
+            fd = os.open(wrong, os.O_RDONLY | os.O_DIRECTORY)
+            with ExitStack() as stack:
+                launch = Mock(spec=helper.LaunchHelper)
+                launch.anchor = SimpleNamespace(scratch=scratch)
+                launch._stack = stack
+                launch._call.return_value = fd
+                if wrong == selected:
+                    existing = scratch.fixture.mount_id
+                    stack.enter_context(patch.object(scratch.fixture, "mount_id",
+                                                    side_effect=lambda value: -1 if value == fd else existing(value)))
+                with self.assertRaisesRegex(locks.Held, "endpoint_unproved"):
+                    helper.LaunchHelper.prepare_selection(launch)
+        fd = os.open(selected, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        with archive._selection_file(fd, "parts/keys.age", "xb") as part:
+            part.write(b"original")
+        part = selected / "parts/keys.age"
+        os.link(part, part.with_name("alias"))
+        with self.assertRaises(archive.UpmsError):
+            archive._selection_file(fd, "parts/keys.age", "rb")
+        part.with_name("alias").unlink()
+        part.parent.chmod(0o755)
+        with self.assertRaises(archive.UpmsError):
+            archive._selection_file(fd, "parts/keys.age", "rb")
+        part.parent.chmod(0o700)
+        validated = archive.Validated("archive", {"parts": {"keys.age": sha256(b"original").hexdigest()}},
+                                      str(selected), _selection_fd=fd)
+        validated._selection_launcher = SimpleNamespace(selection_fd=fd)
+        self.assertEqual(validated.read_part("keys.age"), b"original")
+        part.write_bytes(b"changed!")
+        with self.assertRaises(archive.UpmsError):
+            validated.read_part("keys.age")
+        validated._selection_launcher.selection_fd = -1
+        with self.assertRaises(archive.UpmsError):
+            validated.open_part("keys.age")
+
+    def test_selection_reader_requires_digest_after_consuming_output(self):
+        parent = self.role_pin(ROLE)
+        fd = os.open(parent.path, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        with archive._selection_file(fd, "db/canonical.dump", "xb") as part:
+            part.write(b"changed")
+        launch = SimpleNamespace(selection_fd=fd, start_selection_read=lambda table: nullcontext(
+            SimpleNamespace(slot="selection-event", wait=lambda **_: 0, poll=lambda: 0)))
+        with patch.object(helper, "child_output", return_value=iter(())):
+            with self.assertRaises(archive.UpmsError):
+                archive._copy_column(None, "db/canonical.dump", "event", ["payload_ref"], launcher=launch,
+                                     digest=sha256(b"original").hexdigest())
+
+    def test_anchor_restore_rejects_early_input_close(self):
+        part = b"fixture"
+        v = SimpleNamespace(manifest={"schema": [[migrate.MIGRATIONS[0].version, migrate.MIGRATIONS[0].digest()]],
+                                      "parts": {name: sha256(part).hexdigest()
+                                                for name in ("db/tenant.dump", "db/canonical.dump")}},
+                            open_part=lambda _: BytesIO(part))
+        endpoint = object()
+        child = SimpleNamespace(input_closed_early=True, wait=lambda **_: 0, poll=lambda: 0)
+        launch = SimpleNamespace(anchor=endpoint, connect=lambda _: nullcontext(None),
+                                 start_anchor_restore=lambda _: nullcontext(child))
+        pace = Mock()
+        with (patch.object(migrate, "migrate_connection"),
+              patch.object(capacity, "AnchorPace", return_value=nullcontext(pace)),
+              patch.object(helper, "child_output", return_value=iter(())),
+              patch.object(archive, "check_test_restore") as check):
+            with self.assertRaises(archive.UpmsError) as refused:
+                archive._test_restore(v, None, None, launch)
+            self.assertEqual(refused.exception.fields["part"], "db/tenant.dump")
+            pace.boundary.assert_not_called()
+            check.assert_not_called()
+
+    def test_helper_stops_clients_before_postmasters(self):
+        producer = helper._Producer(None, None, None, None, None, None, None, None, None, None)
+        producer.children = {"verify": (1, None), "source-data": (2, None), "anchor": (3, None)}
+        with patch.object(helper, "_alive", return_value=True), patch.object(producer, "control") as control:
+            producer.stop_on_disconnect(0)
+        self.assertEqual([call.args for call in control.call_args_list],
+                         [("cancel", "source-data"), ("stop", "verify"), ("stop", "anchor")])
+
+    def test_producer_demands_stopped_read_and_no_live_postmaster(self):
+        endpoint = SimpleNamespace(purpose="verify", role=ROLE, data=object(), scratch=object())
+        supervisor = Mock()
+        supervisor.start_postgres.side_effect = locks.Held("fixture_launch_reached")
+        producer = helper._Producer(supervisor, None, endpoint, None, None, None, None, None, None, None)
+        producer.children = {"verify-init": (1, 0)}
+        with self.assertRaisesRegex(locks.Held, "endpoint_unproved"):
+            producer.launch("verify", "", None)
+        producer.children["verify"] = (2, None)
+        with patch.object(producer, "status", side_effect=lambda slot: None if slot == "verify" else 0):
+            with self.assertRaisesRegex(locks.Held, "endpoint_unproved"):
+                producer.launch("verify-clean-after", "", None)
+        supervisor.start_postgres.assert_not_called()
+
+    def test_stopped_read_rejects_shared_or_changed_identifier(self):
+        launch = Mock(spec=helper.LaunchHelper)
+        launch._role.return_value = "verify"
+        launch.stopped_ids = {"anchor": "43", "verify": "42"}
+        launch._call.return_value = nullcontext(SimpleNamespace(wait=lambda *_: 0, poll=lambda: 0))
+        with patch.object(helper, "child_output", return_value=iter(())):
+            for after, ident in ((False, "43"), (True, "44")):
+                with (self.subTest(after=after, ident=ident), patch.object(helper, "stopped_control", return_value=ident),
+                      self.assertRaisesRegex(locks.Held, "stopped_state_unproved")):
+                    helper.LaunchHelper.read_stopped(launch, None, after=after)
+
+    def test_dump_rechecks_capacity_before_source_child(self):
+        launch = Mock(spec=helper.LaunchHelper)
+        launch._role.return_value = "source"
+        launch._source_session = SimpleNamespace(closed=False)
+        with (patch.object(helper, "check_source_settings"),
+              patch.object(helper, "check_capacity_settings", side_effect=locks.Held("capacity_fixture"))):
+            with self.assertRaisesRegex(locks.Held, "capacity_fixture"):
+                helper.LaunchHelper.start_dump(launch, object(), "snapshot")
+        launch._call.assert_not_called()
+
+    def test_initializer_refuses_unpinned_runtime_and_nonempty_path(self):
+        prefix = self.root / "initializer"
+        prefix.mkdir(mode=0o700)
+        empty = prefix / "empty-path"
+        empty.mkdir(mode=0o700)
+        inventory = {f"bin/{name}": "" for name in PROGRAMS}
+        inventory.update({"lib/ld-linux-x86-64.so.2": "", "share/postgresql/postgres.bki": ""})
+        pins = json.loads(Path(__file__).with_name("gateb_b3_initializer_fingerprints.json").read_text())
+        fixture_workload = Workload(self.fixture, prefix, inventory, initializer_fingerprints=pins)
+        for component in pins:
+            bad = Workload(self.fixture, prefix, inventory,
+                            initializer_fingerprints={**pins, component: "0" * 64})
+            with self.assertRaisesRegex(locks.Held, f"initializer_{component}_unproved"):
+                bad.initializer_path()
+        saved = os.fstat
+        with patch.object(workload_module.os, "fstat", wraps=saved) as fstat:
+            def writable(fd):
+                info = saved(fd)
+                if stat.S_ISREG(info.st_mode):
+                    return SimpleNamespace(st_mode=info.st_mode | stat.S_IWGRP, st_uid=0)
+                return info
+            fstat.side_effect = writable
+            with self.assertRaisesRegex(locks.Held, "initializer_shell_unproved"):
+                fixture_workload.initializer_path()
+        (empty / "locale").touch()
+        with self.assertRaisesRegex(locks.Held, "initializer_path_unproved"):
+            fixture_workload.initializer_path()
+
+    def test_verifier_init_requires_empty_held_directory(self):
+        verify = self.verification_endpoint(self.role_pin(ROLE))
+        (verify.verification_data.path / "residue").touch()
+        with self.assertRaisesRegex(locks.Held, "scratch_in_use"):
+            verify._require_empty_verification_data()
 
     def test_reconcile_reads_readiness_with_successor_acquisition(self):
         self.activate()
@@ -842,7 +1119,7 @@ class EndpointFixture(EndpointFixtureSupport):
             legacy_call = "migrate.migrate" if function is archive._test_restore else "psycopg.connect"
             self.assertTrue(any(legacy_call + "(" in ast.unparse(node) for node in legacy))
         self.assertIn(migrate.migrate_connection, seen)
-        self.assertTrue({"launcher.start_dump", "launcher.start_restore", "launcher.start_selection_read",
+        self.assertTrue({"launcher.start_dump", "launcher.start_selection_read",
                          "launcher.start_anchor_restore", "launcher.start_parser"} <= operations)
         self.assertIn(archive._copy_column, seen)
         self.assertIn(upgrade_roles._file_settings, seen)
@@ -1609,7 +1886,8 @@ class WorkloadFixture(FreshFixture, EndpointFixtureSupport):
         files = {file.relative_to(prefix).as_posix(): sha256(file.read_bytes()).hexdigest()
                  for file in prefix.rglob("*") if file.is_file()}
         (prefix / "empty-path").mkdir(mode=0o755)
-        return Workload(self.fixture, prefix, files, init_shell_sha256=sha256(Path("/bin/sh").read_bytes()).hexdigest())
+        fingerprints = json.loads(Path(__file__).with_name("gateb_b3_initializer_fingerprints.json").read_text())
+        return Workload(self.fixture, prefix, files, initializer_fingerprints=fingerprints)
 
     def test_pinned_postgres_uses_installed_loader_libraries_and_share(self):
         cwd = self.role_pin(ROLE).path
@@ -1810,8 +2088,10 @@ class WorkloadFixture(FreshFixture, EndpointFixtureSupport):
                     identifier = launch.read_stopped(source)
                     with launch.start_anchor_init() as init:
                         self.assertIn(b"Success", upgrade_capture._probe_output(init))
+                        self.assertIn(b"no usable system locales were found", init.notices)
                     with launch.start_verifier_init() as init:
                         self.assertIn(b"Success", upgrade_capture._probe_output(init))
+                        self.assertIn(b"no usable system locales were found", init.notices)
                     anchor_pg = streams.enter_context(launch.start_postmaster(anchor))
                     postmasters.append(anchor_pg)
                     ready(anchor, anchor_pg, source.scratch.path / "anchor-data")
@@ -1890,19 +2170,73 @@ class WorkloadFixture(FreshFixture, EndpointFixtureSupport):
                                                                                 launcher=launch, endpoint=anchor), digest)
                             with launch.start_parser(anchor) as parser:
                                 self.assertTrue(upgrade_capture._probe_output(parser).strip())
-                    upgrade_capture._restore_database(None, None, archive._Range(BytesIO(image), 0, len(image)),
-                                                      launcher=launch)
-                    with launch.connect(verify) as conn, conn.transaction():
-                        self.assertEqual(conn.execute("SHOW listen_addresses").fetchone(), ("",))
-                        snapshot, = conn.execute("SELECT pg_export_snapshot()").fetchone()
-                        self.assertEqual(upgrade_capture._catalog_digest(conn, None, snapshot,
-                                                                        launcher=launch, endpoint=verify), digest)
+                    with self.assertRaisesRegex(locks.Held, helper.VERIFIER_RESTORE_HELD):
+                        launch.start_restore()
+                    restore_input = archive._Range(BytesIO(image), 0, len(image))
+                    with self.assertRaises(archive.UpmsError) as held:
+                        upgrade_capture._restore_database(None, None, restore_input, launcher=launch)
+                    self.assertEqual(held.exception.fields["check"], helper.VERIFIER_RESTORE_HELD)
+                    self.assertEqual(restore_input.left, len(image))
+
+                    with launch.connect(verify) as stage, launch.connect(anchor) as saved:
+                        self.assertEqual(stage.execute("SELECT count(*) FROM pg_catalog.pg_collation").fetchone(), (5,))
+                        verify_prepared = inspect.unwrap(upgrade_capture.verify_prepared)
+                        cluster = {"system_identifier": identifier}
+                        record = dict(attempt="fixture", enrollment="fixture", profile="fixture", cluster=cluster)
+                        selected_file = SimpleNamespace(digest="fixture", require_current=Mock())
+                        selected = SimpleNamespace(_selection_launcher=launch, archive_id="fixture",
+                                                   file_binding=selected_file)
+                        captured = SimpleNamespace(binding={
+                            **record, "oracle": upgrade_capture.ORACLE, "source_cluster": cluster,
+                            "tenant": "fixture", "instance": "fixture", "cut": {"archive_id": "fixture"},
+                            "ordinary_archive_name": "fixture", "ordinary_archive_digest": "fixture",
+                            "ordinary_archive_target": "fixture",
+                            "pg_version": stage.execute("SHOW server_version_num").fetchone()[0],
+                        })
+                        store = Mock()
+                        store.recovery_inventory.return_value = []
+                        args = dict(kit=SimpleNamespace(instance="fixture"), scratch=None, stage=stage, anchor=saved,
+                                    selected=selected, archive_name="fixture", stage_keys=None,
+                                    stage_store=store, maximum_bytes=1, launcher=launch)
+                        with (patch.object(upgrade, "_require_image_prepared"),
+                              patch.object(upgrade_capture, "_selected_archive_target", return_value="fixture")):
+                            cfg = SimpleNamespace(tenant="fixture")
+                            with self.assertRaises(archive.UpmsError) as held:
+                                verify_prepared(cfg, record, captured, **args)
+                            self.assertEqual(held.exception.fields["check"], helper.VERIFIER_RESTORE_HELD)
+                            for sql in ("CREATE TABLE public.leftover(id int)", "SELECT lo_create(42)",
+                                        "CREATE FUNCTION public.leftover() RETURNS int LANGUAGE SQL AS 'SELECT 1'",
+                                        "CREATE TYPE public.leftover AS ENUM ('fixture')", "CREATE ROLE leftover",
+                                        "CREATE PUBLICATION leftover FOR ALL TABLES"):
+                                with stage.transaction(force_rollback=True):
+                                    stage.execute(sql)
+                                    with self.assertRaises(archive.UpmsError) as refused:
+                                        verify_prepared(cfg, record, captured, **args)
+                                    self.assertEqual(refused.exception.fields["check"], "image_verification_target")
+                            store.publish.assert_not_called()
+                        with stage.transaction():
+                            snapshot, = stage.execute("SELECT pg_export_snapshot()").fetchone()
+                            self.assertNotEqual(upgrade_capture._catalog_digest(stage, None, snapshot,
+                                                                               launcher=launch, endpoint=verify),
+                                                digest)
+                        with stage.transaction(force_rollback=True):
+                            stage.execute("LOCK TABLE pg_catalog.pg_database IN SHARE MODE")
+                            with patch.object(helper, "_STAGE_SECONDS", 0.05):
+                                with self.assertRaisesRegex(locks.Held, "stage_deadline_unproved"):
+                                    launch.create_verifier_stage()
+                        self.assertTrue(workload_module.verifier_inventory_empty(stage, verify.account))
+                        launch.create_verifier_stage()
+                        self.assertEqual(stage.execute(
+                            "SELECT count(*) FROM pg_catalog.pg_database WHERE datname='upms_verify_stage'"
+                        ).fetchone(), (1,))
+                        self.assertFalse(workload_module.verifier_inventory_empty(stage, verify.account))
+                    with (launch.connect(anchor) as conn, conn.transaction(),
+                          launch.connect(source) as origin, origin.transaction()):
                         self.assertEqual(upgrade_capture.logical_digest(conn), first_digest)
-                        with launch.connect(source) as origin, origin.transaction():
-                            counts = {"large_cut": 24000, "event": 1, "tombstone": 0}
-                            cut = SimpleNamespace(manifest={"row_counts": counts, "log": {"last": 0}})
-                            upgrade_source._projection(origin, conn, cut, "fixture", ["a", "b", "c"])
-                        print(f"E24 ordered digest and projection passed at {size} bytes, temp_file_limit=0", flush=True)
+                        counts = {"large_cut": 24000, "event": 1, "tombstone": 0}
+                        cut = SimpleNamespace(manifest={"row_counts": counts, "log": {"last": 0}})
+                        upgrade_source._projection(origin, conn, cut, "fixture", ["a", "b", "c"])
+                        print(f"E24 ordered anchor digest and projection passed at {size} bytes", flush=True)
                     for after in (False, True):
                         with launch.start_parser(verify, after=after) as parser:
                             self.assertTrue(upgrade_capture._probe_output(parser).strip())
@@ -1933,7 +2267,7 @@ class WorkloadFixture(FreshFixture, EndpointFixtureSupport):
                     watcher.join(3)
             if errors:
                 raise errors[0]
-            self.assertEqual(scanned, list(range(len(helper._LAUNCHES))))
+            self.assertEqual(scanned, list(range(len(helper._LAUNCHES) - 1)))
             print(f"E24 {len(scanned)} birth slots and fixture work took {time.monotonic() - birth_started:.2f} s",
                   flush=True)
 

@@ -826,6 +826,10 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Gate_B_Staging_and_B3_Glue_Implementation_Report_r6_2026-12-20.md` | B-3 glue implementation report r6 | Findings, mutation results, fixture bounds and owner questions. |
 | `UPMS_Gate_B_R13_Socket_Sidecar_Amendment_Draft_r3_2026-12-20.md` | R13 socket sidecar amendment draft r3 | Binds the r6 rule and the held option (a) inventory. |
 | `UPMS_Gate_B_B3_Glue_R6_and_R13_Sidecar_R3_Claude_Review_2026-12-20.md` | Claude cross-family review of B-3 glue r6 and R13 r3 at 7ded8ac | B-3 r6 PASS with repairs (F-R7-01..03 Medium: 34/35 new-guard mutants survive; built to capacity r5 not r6 deadlines; shell runtime overclaim; 5 Low); R13 r3 PASS. Ratifiable only with the owner's SC-R4-1 decision (a); SC-R5-INIT carried. |
+| `UPMS_Gate_B_B3_Glue_Amendment_Draft_r7_2026-12-20.md` | B-3 glue amendment draft r7 | Binds capacity r6, the named verifier restore hold, separate stage deadline, and fixture initializer and anchor checks. |
+| `UPMS_Gate_B_Staging_Manifest_r7_2026-12-20.md` | Staging manifest r7 | Binds the candidate, owner and review inputs, and recorded fixture evidence. |
+| `UPMS_Gate_B_Staging_and_B3_Glue_Implementation_Report_r7_2026-12-20.md` | B-3 glue implementation report r7 | Guard evidence, sizing limits and owner decisions. |
+| `UPMS_Gate_B_R13_Socket_Sidecar_Amendment_Draft_r4_2026-12-20.md` | R13 socket sidecar amendment draft r4 | Rebinds the B-3 r7 rule and capacity r6 with the option (a) rows held. |
 | `UPMS_Pilot_Profile_0_60_Gate_B_Capacity_Amendment_Draft_r1_2026-12-19.md` | Profile 0.60 Gate B capacity amendment draft r1 (Claude) | First stopped-count and allocation budget proposal. Superseded by r2. |
 | `UPMS_Pilot_Profile_0_60_Gate_B_Capacity_Amendment_R1_Sol_Review_2026-12-19.md` | Cross-family review (GPT-6.2 Sol) of capacity r1 | NO-PASS (F-CAP-01 blocker: payload boundary vs the bound sealer); led to the Codex rewrite r2. |
 | `UPMS_Pilot_Profile_0_60_Gate_B_Capacity_Amendment_Draft_r2_2026-12-20.md` | Capacity amendment draft r2 (GPT-6.2 Sol) | Full rewrite with WAL, memory and quota routes. Superseded by r3. |

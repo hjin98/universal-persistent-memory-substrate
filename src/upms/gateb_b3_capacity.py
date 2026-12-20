@@ -7,16 +7,24 @@ import threading
 import time
 from concurrent.futures import Future
 
+import psycopg
+
 from .gateb_b0d_lock import Held
 from .gateb_b3_workload import ANCHOR_DATA
 
 MIB = 1024 * 1024
+ANCHOR_SLICE = 8 * MIB
+CHECKPOINT_SECONDS = 30
 _DIR = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC
 
 
 def stopped_control(raw, purpose):
     fields = {}
-    for line in raw.decode("ascii").splitlines():
+    try:
+        lines = raw.decode("ascii").splitlines()
+    except UnicodeDecodeError as error:
+        raise Held("b3_postgres_stopped_state_unproved") from error
+    for line in lines:
         name, separator, value = line.partition(":")
         if not separator or name in fields:
             raise Held("b3_postgres_stopped_state_unproved")
@@ -28,7 +36,8 @@ def stopped_control(raw, purpose):
     if fields.get("Data page checksum version") != ("1" if purpose == "source" else "0"):
         raise Held("b3_postgres_checksums_unproved")
     identifier = fields.get("Database system identifier", "")
-    if not identifier.isascii() or not identifier.isdecimal() or not 0 < int(identifier) < 1 << 64:
+    if (not identifier.isascii() or not identifier.isdecimal() or len(identifier) > 20
+            or not 0 < int(identifier) < 1 << 64):
         raise Held("b3_postgres_stopped_state_unproved")
     return identifier
 
@@ -36,23 +45,49 @@ def stopped_control(raw, purpose):
 class AnchorPace:
     """Gate the next pipe write on a completed and measured anchor checkpoint."""
 
-    def __init__(self, conn, endpoint, *, slice_bytes=8 * MIB, trigger=64 * MIB, seconds=30):
+    def __init__(self, conn, endpoint, *, slice_bytes=ANCHOR_SLICE, trigger=64 * MIB,
+                 seconds=CHECKPOINT_SECONDS):
         self.conn, self.endpoint = conn, endpoint
         self.slice_bytes, self.trigger, self.seconds = slice_bytes, trigger, seconds
         self.remaining = slice_bytes
+        self.sample_remaining = MIB
         self.pending = None
         self.peak = 0
         self.pauses = 0
 
     def __enter__(self):
-        self.conn.execute("SELECT pg_catalog.set_config('statement_timeout', %s, false)",
-                          (f"{int(self.seconds * 1000)}ms",))
-        self.boundary()
+        try:
+            self.conn.execute("SELECT pg_catalog.set_config('statement_timeout', %s, false)",
+                              (f"{int(self.seconds * 1000)}ms",))
+            if self.conn.execute(
+                "SELECT rolsuper OR pg_catalog.pg_has_role(current_user, 'pg_checkpoint', 'USAGE')"
+                " FROM pg_catalog.pg_roles WHERE rolname = current_user"
+            ).fetchone() != (True,):
+                raise Held("b3_anchor_checkpoint_privilege_unproved")
+            self.boundary()
+        except psycopg.Error as error:
+            raise Held("b3_anchor_checkpoint_unproved") from error
+        except BaseException:
+            # A failed __enter__ has no matching __exit__.
+            self._join_checkpoint()
+            raise
         return self
 
     def __exit__(self, *_):
-        if self.pending is not None:
-            self.worker.join(self.seconds)
+        self._join_checkpoint()
+
+    def _join_checkpoint(self):
+        if self.pending is None:
+            return
+        try:
+            if not self.pending.done():
+                self.conn.cancel_safe(timeout=2)
+        except (OSError, psycopg.Error):
+            # The statement timeout remains armed. The connection belongs to
+            # the worker until it finishes, even when cancellation fails.
+            pass
+        finally:
+            self.worker.join()
 
     def _sample(self, required=()):
         # Use the stopped-role sink's held parent to avoid measuring an
@@ -72,7 +107,9 @@ class AnchorPace:
                 segments = set()
                 for name in os.listdir(wal):
                     info = os.stat(name, dir_fd=wal, follow_symlinks=False)
-                    if stat.S_ISREG(info.st_mode):
+                    if stat.S_ISREG(info.st_mode) and (
+                        re.fullmatch(r"[0-9A-F]{24}", name) or re.fullmatch(r"xlogtemp\.[0-9]+", name)
+                    ):
                         allocated += info.st_blocks * 512
                         if re.fullmatch(r"[0-9A-F]{24}", name) and info.st_size == 16 * MIB:
                             segments.add(name)
@@ -124,7 +161,7 @@ class AnchorPace:
             else:
                 self.pending.set_result(redo)
 
-        self.worker = threading.Thread(target=checkpoint, daemon=True)
+        self.worker = threading.Thread(target=checkpoint)
         self.worker.start()
 
     def boundary(self):
@@ -135,8 +172,15 @@ class AnchorPace:
 
     def delivered(self, count):
         self.remaining -= count
-        self._sample()
-        redo, inserted, _ = self._positions()
+        self.sample_remaining -= count
+        if self.remaining and self.sample_remaining > 0:
+            return False
+        self.sample_remaining = MIB
+        try:
+            self._sample()
+            redo, inserted, _ = self._positions()
+        except (OSError, psycopg.Error) as error:
+            raise Held("b3_anchor_checkpoint_unproved") from error
         # Never grant extra runway because an automatic checkpoint advanced
         # the observable redo position while the supervisor was feeding input.
         if self.remaining and inserted - min(self.redo, redo) < self.trigger:
@@ -149,8 +193,15 @@ class AnchorPace:
             raise Held("b3_anchor_checkpoint_timeout")
         if not self.pending.done():
             return False
-        self.redo = self.pending.result()
+        self.worker.join()
+        try:
+            self.redo = self.pending.result()
+        except Held:
+            raise
+        except Exception as error:
+            raise Held("b3_anchor_checkpoint_unproved") from error
         self.pending = None
         self.remaining = self.slice_bytes
+        self.sample_remaining = MIB
         self.pauses += 1
         return True

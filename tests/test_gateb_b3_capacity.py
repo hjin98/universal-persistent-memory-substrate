@@ -7,11 +7,14 @@ import shlex
 import subprocess
 import threading
 import unittest
+from unittest.mock import patch
 
 import psycopg
 
+from upms import gateb_b3_workload as workload
 from upms.db import migrate
 from upms.gateb_b0d_lock import Held
+from upms.gateb_b3_capacity import AnchorPace
 from upms.gateb_b3_workload import capacity_settings, check_capacity_settings
 
 from .pgcluster import Cluster
@@ -19,9 +22,9 @@ from .test_gateb_b3_glue import until
 
 
 class ScratchCluster(Cluster):
-    def start_for(self, role, overrides):
+    def start_for(self, role, overrides, *, checksums=False):
         self._run("initdb", "-D", self.data, "-A", "trust", "-E", "UTF8", "--locale=C",
-                  "-U", self.superuser)
+                  "-U", self.superuser, *(("--data-checksums",) if role == "source" or checksums else ()))
         settings = {**capacity_settings(role), "listen_addresses": "", "unix_socket_directories": self.sock,
                     "unix_socket_permissions": "0700", **overrides}
         args = shlex.join([part for name, value in settings.items() for part in ("-c", f"{name}={value}")])
@@ -33,10 +36,10 @@ class ScratchCluster(Cluster):
 class LockCapacity(unittest.TestCase):
     migrations = tuple(item for item in migrate.MIGRATIONS if item.version <= 44)
 
-    def cluster(self, role=None, **overrides):
+    def cluster(self, role=None, *, checksums=False, **overrides):
         cluster = ScratchCluster() if role else Cluster()
         self.addCleanup(cluster.stop)
-        return cluster.start_for(role, overrides) if role else cluster.start()
+        return cluster.start_for(role, overrides, checksums=checksums) if role else cluster.start()
 
     def test_verifier_refuses_wrong_startup_pin_before_load(self):
         target = self.cluster("verify", max_locks_per_transaction="128")
@@ -44,6 +47,46 @@ class LockCapacity(unittest.TestCase):
             with self.assertRaisesRegex(Held, "b3_postgres_settings_unproved"):
                 check_capacity_settings(conn, "verify")
             self.assertEqual(conn.execute("SELECT to_regnamespace('canonical') IS NULL").fetchone(), (True,))
+
+    def test_capacity_refuses_checksums_prepared_transactions_and_role_overrides(self):
+        checksummed = self.cluster("verify", checksums=True)
+        with psycopg.connect(checksummed.conninfo(), autocommit=True) as conn:
+            with self.assertRaisesRegex(Held, "checksums_unproved"):
+                check_capacity_settings(conn, "verify")
+
+        target = self.cluster("verify", max_prepared_transactions="1")
+        # Enable one prepared slot in this isolated fixture so the real
+        # pg_prepared_xacts query decides admission on that boundary.
+        pins = {**capacity_settings("verify"), "max_prepared_transactions": "1"}
+        with (patch.object(workload, "capacity_settings", return_value=pins),
+              psycopg.connect(target.conninfo(), autocommit=True) as conn):
+            self.assertEqual(check_capacity_settings(conn, "verify"), "off")
+            conn.execute("BEGIN")
+            conn.execute("SELECT 1")
+            conn.execute("PREPARE TRANSACTION 'b3-negative'")
+            try:
+                with self.assertRaisesRegex(Held, "state_unproved"):
+                    check_capacity_settings(conn, "verify")
+            finally:
+                conn.execute("ROLLBACK PREPARED 'b3-negative'")
+
+            conn.execute("CREATE ROLE b3_negative")
+            conn.execute("ALTER ROLE b3_negative SET wal_skip_threshold = '1MB'")
+            with self.assertRaisesRegex(Held, "catalog_settings_present"):
+                check_capacity_settings(conn, "verify")
+            conn.execute("SET ROLE b3_negative")
+            with self.assertRaisesRegex(Held, "checkpoint_privilege_unproved"):
+                with AnchorPace(conn, None):
+                    self.fail("unprivileged checkpoint accepted")
+
+        source = self.cluster("source")
+        with psycopg.connect(source.conninfo(), autocommit=True) as conn:
+            conn.execute("SET default_transaction_read_only = off")
+            conn.execute("CREATE ROLE b3_negative")
+            conn.execute("ALTER ROLE b3_negative SET wal_compression = 'pglz'")
+            conn.execute("SET default_transaction_read_only = on")
+            with self.assertRaisesRegex(Held, "source_catalog_settings_present"):
+                check_capacity_settings(conn, "source")
 
     def dump(self, source, *options):
         with psycopg.connect(source.conninfo(), autocommit=True) as keeper, keeper.transaction():

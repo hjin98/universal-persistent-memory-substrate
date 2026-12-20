@@ -740,12 +740,19 @@ class Validated:
 
     def keys(self) -> dict:
         """The decrypted key part: scope keys, the log key and the signing private key."""
-        with self.open_part(KEYS_PART) as f:
-            data = f.read()
+        data = self.read_part(KEYS_PART)
         try:
             return json.loads(pyrage.decrypt(data, [x25519.Identity.from_str(self._identity)]))
         except (pyrage.DecryptError, ValueError):
             raise UpmsError("archive_failed", reason="verification_failed", part=KEYS_PART) from None
+
+    def read_part(self, name: str) -> bytes:
+        with self.open_part(name) as part:
+            data = part.read()
+        if (self._selection_fd is not None
+                and hashlib.sha256(data).hexdigest() != self.manifest["parts"][name]):
+            raise UpmsError("archive_failed", reason="verification_failed", part=name)
+        return data
 
 
 class _Range:
@@ -1282,8 +1289,7 @@ def check_test_restore(v: Validated, scratch_conninfo: str, *, launcher=None) ->
                 data_key = AESGCM(scope_key).decrypt(
                     wrapped[1:1 + crypto.NONCE_BYTES], wrapped[1 + crypto.NONCE_BYTES:],
                     crypto.wrap_context(tenant, key_id, version, unit))
-                with v.open_part(f"payloads/{unit}") as fh:
-                    crypto.open_sealed(data_key, tenant, unit, "payload", fh.read())
+                crypto.open_sealed(data_key, tenant, unit, "payload", v.read_part(f"payloads/{unit}"))
             except Exception:
                 undecryptable += 1
         report["payloads"] = {"referenced": len(refs), "in_archive": m["payloads"], "mismatched": bad,
@@ -1315,9 +1321,9 @@ def check_test_restore(v: Validated, scratch_conninfo: str, *, launcher=None) ->
         last = c.execute("SELECT last_position FROM upms_meta.tenant WHERE tenant_id = %s",
                          (m["tenant_id"],)).fetchone()
         report["cut_matches"] = last is not None and last[0] == m["cut"]
-    with v.open_part("log/log.bin") as f:
-        frames, end = rl.read_frames(f.read())
-        trailing = os.fstat(f.fileno()).st_size - end
+    log = v.read_part("log/log.bin")
+    frames, end = rl.read_frames(log)
+    trailing = len(log) - end
     chain = rl.authenticated_prefix(bytes.fromhex(keys["log_key"]), frames)
     report["log"] = {"entries": len(frames), "authenticated": len(chain),
                      "expected": m["log"]["last"], "trailing_bytes": trailing}

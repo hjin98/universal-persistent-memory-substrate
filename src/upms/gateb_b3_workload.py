@@ -11,6 +11,7 @@ import struct
 from types import MappingProxyType
 
 import psycopg
+from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 from .gateb_b0d_launch import role_path
@@ -21,6 +22,9 @@ PROGRAMS = frozenset(("postgres", "pg_controldata", "pg_dump", "pg_restore", "pg
 _READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 _VERIFY = "scratch:verify"
 _LOADER = "lib/ld-linux-x86-64.so.2"
+_INIT_SHELL = Path("/bin/sh")
+_INIT_LOADER = Path("/lib64/ld-linux-x86-64.so.2")
+_INIT_LIBC = Path("/lib/x86_64-linux-gnu/libc.so.6")
 ANCHOR_DATA = "anchor-data"
 ARCHIVE_SELECTION = "archive-selection"
 SOCKET_DIRECTORIES = MappingProxyType({"source": "source-socket", "verify": "verify-socket",
@@ -143,6 +147,51 @@ def check_capacity_settings(conn, purpose):
     else:
         _check_overrides(conn, capacity_settings(purpose), "b3_postgres_catalog_settings_present")
     return checksums
+
+
+def verifier_inventory_empty(conn, account):
+    """Check the fresh PostgreSQL 16 fixture before any stage is created."""
+    clean = conn.execute(
+        """SELECT pg_catalog.current_database() = 'postgres'
+            AND current_user = %s
+            AND (SELECT array_agg(datname::text ORDER BY datname) FROM pg_catalog.pg_database)
+                = ARRAY['postgres','template0','template1']
+            AND NOT EXISTS (SELECT FROM pg_catalog.pg_database
+                            WHERE (oid, datname, datistemplate, datallowconn) NOT IN
+                                  ((1, 'template1', true, true), (4, 'template0', true, false),
+                                   (5, 'postgres', false, true))
+                                  OR datdba <> 10 OR dattablespace <> 1663 OR encoding <> 6
+                                  OR datlocprovider <> 'c' OR datcollate <> 'C' OR datctype <> 'C')
+            AND EXISTS (SELECT FROM pg_catalog.pg_authid WHERE oid = 10 AND rolname = %s AND rolsuper)
+            AND NOT EXISTS (SELECT FROM pg_catalog.pg_db_role_setting)
+            AND NOT EXISTS (SELECT FROM pg_catalog.pg_class WHERE oid >= 16384)
+            AND (SELECT array_agg(extname::text) FROM pg_catalog.pg_extension) = ARRAY['plpgsql']
+            AND NOT EXISTS (SELECT FROM pg_catalog.pg_depend WHERE objid >= 16384 OR refobjid >= 16384)
+            AND NOT EXISTS (SELECT FROM pg_catalog.pg_shdepend WHERE objid >= 16384 OR refobjid >= 16384)
+            AND NOT EXISTS (SELECT FROM pg_catalog.pg_largeobject_metadata)
+            AND NOT EXISTS (SELECT FROM pg_catalog.pg_seclabel)
+            AND NOT EXISTS (SELECT FROM pg_catalog.pg_shseclabel)""",
+        (account, account),
+    ).fetchone() == (True,)
+    if not clean:
+        return False
+
+    # Some standalone objects have no recorded dependency on another user
+    # object (for example an all-tables publication). Scan the OID column of
+    # every stock object catalog, including the shared catalogs.
+    catalogs = conn.execute(
+        """SELECT c.relname FROM pg_catalog.pg_class c
+           JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+           WHERE c.relnamespace = 'pg_catalog'::regnamespace AND c.relkind = 'r'
+             AND a.attname = 'oid' AND a.atttypid = 'oid'::regtype AND NOT a.attisdropped"""
+    ).fetchall()
+    if not catalogs:
+        return False
+    checks = [
+        sql.SQL("NOT EXISTS (SELECT FROM {} WHERE oid >= 16384)").format(sql.Identifier("pg_catalog", name))
+        for (name,) in catalogs
+    ]
+    return conn.execute(sql.SQL("SELECT ") + sql.SQL(" AND ").join(checks)).fetchone() == (True,)
 
 
 def _interpreter(stream):
@@ -393,11 +442,11 @@ class PostgresEndpoint:
 class Workload:
     """A fixed package inventory on paths that the service cannot replace."""
 
-    def __init__(self, namespace, prefix, files, *, init_shell_sha256=None):
+    def __init__(self, namespace, prefix, files, *, initializer_fingerprints=None):
         self.namespace = namespace
         self.prefix = Path(prefix)
         self.files = MappingProxyType(dict(files))
-        self.init_shell_sha256 = init_shell_sha256
+        self.initializer_fingerprints = MappingProxyType(dict(initializer_fingerprints or {}))
         if (not self.prefix.is_absolute() or not self.prefix.is_relative_to(namespace.root)
                 or ".." in self.prefix.parts
                 or not {f"bin/{name}" for name in PROGRAMS} <= self.files.keys()
@@ -406,23 +455,40 @@ class Workload:
             raise Held("b3_workload_inventory_unproved")
 
     def initializer_path(self):
-        # PostgreSQL 16.15 invokes /bin/sh directly and the backend invokes
-        # locale by name. The fixture proposal admits the first by fingerprint
-        # and gives that shell a single empty search directory.
-        shell = Path("/bin/sh").resolve(strict=True)
-        with trusted_directory(Path("/"), shell.parent, 0) as parent:
-            fd = os.open(shell.name, _READ, dir_fd=parent)
-            with os.fdopen(fd, "rb") as stream:
-                info = os.fstat(fd)
-                if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o7022
-                        or file_digest(stream, "sha256").hexdigest() != self.init_shell_sha256
-                        or not os.path.samestat(info, Path("/bin/sh").stat())):
-                    raise Held("b3_initializer_shell_unproved")
+        # The fixture profile binds the system shell ELF and its host runtime.
+        # initdb's backend looks up locale by name in this empty search path.
+        fingerprints = self.initializer_fingerprints
+        for name, path in (("shell", _INIT_SHELL), ("loader", _INIT_LOADER), ("libc", _INIT_LIBC)):
+            self._verify_initializer_file(name, path, fingerprints.get(name))
         empty = self.prefix / "empty-path"
         with trusted_directory(self.namespace.root, empty, self.namespace.owner_uid) as directory:
             if os.listdir(directory):
                 raise Held("b3_initializer_path_unproved")
         return empty
+
+    @staticmethod
+    def _verify_initializer_file(name, path, expected):
+        reason = f"b3_initializer_{name}_unproved"
+        if expected is None:
+            raise Held(reason)
+        try:
+            resolved = path.resolve(strict=True)
+            with trusted_directory(Path("/"), resolved.parent, 0) as parent:
+                fd = os.open(resolved.name, _READ, dir_fd=parent)
+                with os.fdopen(fd, "rb") as stream:
+                    info = os.fstat(fd)
+                    if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o7022
+                            or file_digest(stream, "sha256").hexdigest() != expected):
+                        raise Held(reason)
+                    current = path.stat()
+                    if not os.path.samestat(info, current) or info.st_ctime_ns != current.st_ctime_ns:
+                        raise Held(reason)
+                    if name == "shell":
+                        stream.seek(0)
+                        if _interpreter(stream) != os.fsencode(_INIT_LOADER) + b"\0":
+                            raise Held(reason)
+        except (OSError, Held) as error:
+            raise Held(reason) from error
 
     def _file(self, path, digest, mode=None, interpreter=None):
         with trusted_directory(self.namespace.root, path.parent, self.namespace.owner_uid) as parent:

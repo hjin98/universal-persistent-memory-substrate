@@ -1,7 +1,7 @@
 """One key-free E24 launch process and its private control channel."""
 
 from array import array
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import ctypes
 import os
 import re
@@ -15,12 +15,17 @@ import sys
 import threading
 import time
 
+import psycopg
+from psycopg.generators import execute as receive_results
+from psycopg.pq import ExecStatus
+
 from .gateb_b0d_cutover import Cutover
 from .gateb_b0d_launch import Pin, empty_parent
 from .gateb_b0d_lock import Held, acquire, allocation, endpoint_key
-from .gateb_b3_capacity import stopped_control
+from .gateb_b3_capacity import ANCHOR_SLICE, CHECKPOINT_SECONDS, MIB, stopped_control
 from .gateb_b3_glue import DraftSupervisor, _fixture, key_absent
-from .gateb_b3_workload import ANCHOR_DATA, ARCHIVE_SELECTION, check_capacity_settings, check_source_settings
+from .gateb_b3_workload import (ANCHOR_DATA, ARCHIVE_SELECTION, check_capacity_settings, check_source_settings,
+                                verifier_inventory_empty)
 
 _LAUNCHES = {
     "source": ("source", "postgres"),
@@ -58,14 +63,16 @@ _FDS = array("i").itemsize
 _CONTROL_TIMEOUT = 5
 _START_TIMEOUT = 30
 _BIRTH_TIMEOUT = 120
+VERIFIER_RESTORE_HELD = "b3_verifier_restore_operation_deadlines_unproved"
+_STAGE_SECONDS = 30
+_STAGE_TEMPLATE_BYTES = 32 * MIB
+
+
 def stream_timeout(operation):
-    """Fixture proposal using 8 MiB/s for input and final relation sync."""
-    # Keep fixed tool/catalog work separate from the admitted transfer size.
-    # Verifier commit sync can write all 1,536 MiB after input stops.
-    if operation == "verify-restore":
-        return 120 + (320 + 1536) // 8
+    """Fixture outer stream budgets using an assumed 8 MiB/s transfer floor."""
     if operation in {"anchor-tenant", "anchor-canonical"}:
-        return 120 + (384 + 192) // 8 + 120
+        maximum_bytes = (384 + 192) * MIB
+        return 120 + maximum_bytes // (8 * MIB) + (maximum_bytes // ANCHOR_SLICE + 2) * CHECKPOINT_SECONDS
     if operation in _SELECTION:
         return 60 + 384 // 8
     if operation == "source-data":
@@ -77,6 +84,7 @@ _REFUSALS = frozenset({
     "b3_workload_inventory_unproved", "b3_scratch_in_use", "b0d_placement_unproved",
     "b0d_postlaunch_identity_unproved", "b0d_postlaunch_hold", "b0d_pin_unproved",
     "b3_initializer_shell_unproved", "b3_initializer_path_unproved",
+    "b3_initializer_loader_unproved", "b3_initializer_libc_unproved", VERIFIER_RESTORE_HELD,
 })
 # The fixture bootstrap forks closures and pins. Its dedicated runner starts
 # with public memory and supplies these assignments from public fixture inputs.
@@ -195,6 +203,8 @@ class _Producer:
                 self.selection = pin
 
     def launch(self, operation, snapshot, channel):
+        if operation == "verify-restore":
+            raise Held(VERIFIER_RESTORE_HELD)
         if operation in self.used:
             raise Held("b3_helper_request_unproved")
         role, program = _LAUNCHES[operation]
@@ -384,7 +394,7 @@ def child_output(process, source=None, *, timeout=None, pace=None):
     pending = memoryview(b"")
     paused = False
     try:
-        while streams or supply is not None:
+        while streams or supply is not None or paused:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise Held("b3_helper_child_timeout")
@@ -595,6 +605,37 @@ class LaunchHelper:
 
     def start_restore(self):
         return self._call("verify-restore")
+
+    def create_verifier_stage(self):
+        """Exercise the fixed stage CREATE independently of the held restore."""
+        endpoint = self.verification
+        with self.write_phase("scratch:verify"), closing(self.connect(endpoint)) as conn:
+            if (not verifier_inventory_empty(conn, endpoint.account)
+                    or conn.execute("SELECT pg_catalog.pg_database_size('template0') <= %s",
+                                    (_STAGE_TEMPLATE_BYTES,)).fetchone() != (True,)):
+                raise Held("b3_verifier_stage_template_unproved")
+            conn.execute("SELECT pg_catalog.set_config('statement_timeout', %s, false)",
+                         (f"{int(_STAGE_SECONDS * 1000)}ms",))
+            deadline = time.monotonic() + _STAGE_SECONDS
+            try:
+                conn.pgconn.send_query(b"CREATE DATABASE upms_verify_stage TEMPLATE template0 STRATEGY WAL_LOG")
+                results = conn.wait(receive_results(conn.pgconn), timeout=max(0.001, deadline - time.monotonic()))
+                if time.monotonic() > deadline:
+                    raise Held("b3_verifier_stage_deadline_unproved")
+                if len(results) != 1:
+                    raise Held("b3_verifier_stage_completion_unproved")
+                if (results[0].error_field(psycopg.pq.DiagnosticField.SQLSTATE) == b"57014"):
+                    raise Held("b3_verifier_stage_deadline_unproved")
+                if results[0].status != ExecStatus.COMMAND_OK or results[0].command_status != b"CREATE DATABASE":
+                    raise Held("b3_verifier_stage_completion_unproved")
+            except (OSError, psycopg.Error) as error:
+                # Completion is uncertain. Keep the fence and all stage
+                # residue; the containing attempt must still prove drain.
+                try:
+                    conn.cancel_safe(timeout=2)
+                except (OSError, psycopg.Error):
+                    pass
+                raise Held("b3_verifier_stage_deadline_unproved") from error
 
     def start_anchor_init(self):
         child = self._call("anchor-init")

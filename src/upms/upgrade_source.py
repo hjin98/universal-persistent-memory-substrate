@@ -461,8 +461,7 @@ def verify_starting_cut(source: psycopg.Connection, anchor: psycopg.Connection, 
             or frozen[0][2] is None or saved[0][2] is None or saved[0][2] > frozen[0][2]):
         raise _refuse("archive_tenant")
     position, committed_at = frozen[0][1:3]
-    with selected.open_part("log/log.bin") as log:
-        prefix = log.read()
+    prefix = selected.read_part("log/log.bin")
     entries = _chain(original_log, log_key)
     archived = _chain(prefix, log_key)
     if len(archived) != manifest["log"]["last"] or not original_log.startswith(prefix):

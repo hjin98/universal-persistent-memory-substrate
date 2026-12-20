@@ -19,8 +19,8 @@ from .committer import Committer, derive_request_key
 from .db import migrate
 from .errors import UpmsError
 from .gateb_b0d_lock import Held
-from .gateb_b3_helper import child_output, stream_timeout
-from .gateb_b3_workload import admit_source_catalog, check_source_settings, dump_options
+from .gateb_b3_helper import VERIFIER_RESTORE_HELD, child_output, stream_timeout
+from .gateb_b3_workload import admit_source_catalog, check_source_settings, dump_options, verifier_inventory_empty
 from .ids import is_id, new_id
 from .objectstore import ObjectStore, ObjectUnavailable
 from .upgrade_roles import role_database_digest
@@ -127,10 +127,14 @@ def _catalog_digest(conn, pg_bin: str, snapshot: str, *, source_dsn=None,
         else:
             process = opened.enter_context(launcher.start_dump(endpoint, snapshot, schema_only=True))
             process.stdin.close()
+        timeout = stream_timeout(process.slot) if launcher is not None else None
+        deadline = time.monotonic() + timeout if timeout is not None else None
         try:
-            for chunk in child_output(process):
+            for chunk in child_output(process, timeout=timeout):
                 digest.update(chunk)
-            if process.wait(timeout=10):
+            if deadline is not None and time.monotonic() >= deadline:
+                raise _refuse("image_catalog")
+            if process.wait(timeout=10 if deadline is None else deadline - time.monotonic()):
                 raise _refuse("image_catalog")
         finally:
             if process.poll() is None:
@@ -411,6 +415,7 @@ def capture_prepared(server: upgrade.Server, record: dict, *, anchor, selected: 
                        "logical_digest": logical_digest(source)}
             check_source_settings(source)
             with _data_dump(cfg.pg_bin, snapshot_id, source_dsn=source_dsn, launcher=launcher) as pg:
+                deadline = None if launcher is None else time.monotonic() + stream_timeout(pg.slot)
                 names = {"keys", "log", "database"} | {f"payload/{part.unit}" for part in cut.payloads}
 
                 def components():
@@ -418,10 +423,13 @@ def capture_prepared(server: upgrade.Server, record: dict, *, anchor, selected: 
                     yield "log", BytesIO(original_log)
                     for part in cut.payloads:
                         yield f"payload/{part.unit}", BytesIO(store.get(part.unit, part.digest))
-                    yield "database", archive._OutputReader(child_output(pg))
+                    timeout = None if deadline is None else deadline - time.monotonic()
+                    yield "database", archive._OutputReader(child_output(pg, timeout=timeout))
 
                 def stopped():
-                    if pg.wait(timeout=10):
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise _refuse("image_dump")
+                    if pg.wait(timeout=10 if deadline is None else deadline - time.monotonic()):
                         raise _refuse("image_dump")
                     snapshot.close()
                     if not server.stop():
@@ -465,17 +473,15 @@ def capture_prepared(server: upgrade.Server, record: dict, *, anchor, selected: 
 
 
 def _restore_database(stage, pg_bin: str, image: archive._Range, *, launcher=None) -> None:
-    with ExitStack() as opened:
-        if launcher is None:
-            upgrade.require_legacy_programs()
-            cmd = [os.path.join(pg_bin, "pg_restore"), "--no-password", "--exit-on-error",
-                   "--single-transaction", "--dbname", stage.info.dsn]
-            pg = opened.enter_context(subprocess.Popen(
-                cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_pg_environment()))
-        else:
-            pg = opened.enter_context(launcher.start_restore())
+    if launcher is not None:
+        raise _refuse(VERIFIER_RESTORE_HELD)
+    upgrade.require_legacy_programs()
+    cmd = [os.path.join(pg_bin, "pg_restore"), "--no-password", "--exit-on-error",
+           "--single-transaction", "--dbname", stage.info.dsn]
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          env=_pg_environment()) as pg:
         try:
-            timeout = 120 if launcher is None else stream_timeout("verify-restore")
+            timeout = 120
             deadline = time.monotonic() + timeout
             for _ in child_output(pg, image, timeout=timeout):
                 pass
@@ -535,23 +541,19 @@ def verify_prepared(cfg, record: dict, captured: Captured, *, kit: archive.Kit, 
         if (populated or recovery or version != binding["pg_version"] or system_id == anchor_id
                 or str(system_id % (1 << 64)) == record["cluster"]["system_identifier"]):
             raise _refuse("image_verification_target")
-        if launcher is not None and stage.execute(
-            "SELECT EXISTS (SELECT FROM pg_catalog.pg_class c"
-            " JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace"
-            " WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND left(n.nspname, 3) <> 'pg_')"
-            " OR EXISTS (SELECT FROM pg_catalog.pg_largeobject_metadata)"
-        ).fetchone() != (False,):
+        if launcher is not None and not verifier_inventory_empty(stage, stage_endpoint.account):
             raise _refuse("image_verification_target")
         listen_addresses, = stage.execute("SHOW listen_addresses").fetchone()
         if listen_addresses != "":
             raise _refuse("image_verification_target")
+        if launcher is not None:
+            raise _refuse(VERIFIER_RESTORE_HELD)
         with stage.transaction():
             stage.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             _snapshot_format(stage)
             if _role_database(stage, cfg, launcher=launcher, endpoint=stage_endpoint) != binding["role_database_digest"]:
                 raise _refuse("image_role_database")
-        with (launcher.write_phase("scratch:verify", "scratch:decompress", "custody")
-              if launcher is not None else nullcontext()), upgrade_custody._parent(cfg) as (directory, identity):
+        with upgrade_custody._parent(cfg) as (directory, identity):
             if identity != record["custody_parent"]:
                 raise _refuse("image_custody")
             parts = upgrade_image.open_verified(directory, record["image"], scratch, binding=binding, kit=kit,
@@ -571,20 +573,15 @@ def verify_prepared(cfg, record: dict, captured: Captured, *, kit: archive.Kit, 
         original_log = part("log").read()
         if sha256(original_log).hexdigest() != binding["cut"]["log_digest"]:
             raise _refuse("image_log")
-        with launcher.write_phase("scratch:verify") if launcher is not None else nullcontext():
-            kms = crypto.LocalKeyStore.create_new(stage_keys)
-            kms.import_scope_keys(keys["scope_keys"])
-            for item in binding["cut"]["payloads"]:
-                unit = item["unit"]
-                payload = part(f"payload/{unit}").read()
-                if sha256(payload).hexdigest() != item["digest"]:
-                    raise _refuse("image_payload")
-                stage_store.publish(stage_store.stage(new_id(), unit, payload))
-            if launcher is None:
-                _restore_database(stage, cfg.pg_bin, part("database"))
-            else:
-                launcher.require_healthy()
-                _restore_database(stage, cfg.pg_bin, part("database"), launcher=launcher)
+        kms = crypto.LocalKeyStore.create_new(stage_keys)
+        kms.import_scope_keys(keys["scope_keys"])
+        for item in binding["cut"]["payloads"]:
+            unit = item["unit"]
+            payload = part(f"payload/{unit}").read()
+            if sha256(payload).hexdigest() != item["digest"]:
+                raise _refuse("image_payload")
+            stage_store.publish(stage_store.stage(new_id(), unit, payload))
+        _restore_database(stage, cfg.pg_bin, part("database"))
         with stage.transaction():
             stage.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             _snapshot_format(stage)
