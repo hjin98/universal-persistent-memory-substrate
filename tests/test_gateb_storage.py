@@ -216,17 +216,18 @@ class QuotaProgram(unittest.TestCase):
                 os.removexattr(path, "user.stub_project")
         alias = child / "external-symlink"
         alias.symlink_to("..")
-        with self.assertRaisesRegex(ValueError, "unsupported project descendant"):
+        with self.assertRaisesRegex(ValueError, "^held: symlink in project quota scope$"):
             self.program.apply(self.root, 1, 7, 8)
 
-    def test_adoption_rejects_dot_alias_with_kernel_bad_descriptor(self):
+    def test_adoption_holds_for_dot_alias(self):
         self.program.apply(self.root, 1, 7, 8, fresh=True)
+        (self.root_path / "alias").symlink_to(".")
+        with self.assertRaisesRegex(ValueError, "^held: symlink in project quota scope$"):
+            self.program.apply(self.root, 1, 7, 8)
+
+    def test_kernel_stub_refuses_ioctl_on_path_descriptor(self):
         alias = self.root_path / "alias"
         alias.symlink_to(".")
-        with self.assertRaises(OSError) as refusal:
-            self.program.apply(self.root, 1, 7, 8)
-        self.assertEqual(refusal.exception.errno, errno.EBADF)
-
         fd = os.open(alias, os.O_PATH | os.O_NOFOLLOW)
         self.addCleanup(os.close, fd)
         with patch.object(os, "getxattr", side_effect=AssertionError("ioctl reached the xattr backend")):
@@ -461,17 +462,23 @@ class OwnerStorage(unittest.TestCase):
                 path.write_bytes(clean)
                 pin.write_bytes(profile)
 
-    def test_mapping_and_profile_refuse_before_format(self):
+    def test_formatter_profile_refuses_before_setup(self):
         profile = self.root / "shims/mke2fs.conf"
-        prior = profile.read_bytes()
-        profile.write_bytes(prior + b"# changed\n")
+        profile.write_bytes(profile.read_bytes() + b"# changed\n")
         self.owner.invoke("setup", status=1, reason="fixture formatter binding mismatch")
         self.assertFalse(self.owner.state.exists())
         self.assertFalse((self.root / "run/upms-luks/lifecycle.lock").exists())
-        profile.write_bytes(prior)
-        (self.root / "wrong-mapping-offset").touch()
-        self.owner.invoke("setup", status=1, reason="mapping kind, offset, sector size or length differs")
-        self.assertNotIn("mke2fs", self.owner.commands.read_text())
+
+    def test_mapping_geometry_refuses_before_format(self):
+        for control in ("wrong-mapping-offset", "wrong-mapping-sector-size", "wrong-mapping-length"):
+            with self.subTest(control=control):
+                bundle = fixture.Owner()
+                self.addCleanup(bundle.doCleanups)
+                bundle.setUp()
+                (bundle.root / control).touch()
+                bundle.invoke("setup", status=1, reason="mapping kind, offset, sector size or length differs")
+                self.assertNotIn("mke2fs", bundle.commands.read_text())
+                self.assertFalse(bundle.ready.exists())
 
     def test_duplicate_mapping_field_refuses_before_format(self):
         (self.root / "duplicate-mapping-field").touch()
@@ -533,10 +540,12 @@ class OwnerStorage(unittest.TestCase):
                     host.bind_storage(wire, storage.encode(candidate), fixture=True)
         for field, value, pattern in (
             ("root_inode", True, "identity differs"),
+            ("root_inode", 0, "identity differs"),
             ("generation", 999, "identity differs"),
             ("filesystem", fixture.fs_uuid(50), "identity differs"),
             ("mapping", storage.mapping("verify"), "identity differs"),
             ("formatter", {"version": "fixture-e2fsprogs-1.46.5"}, "formatter evidence"),
+            ("geometry", [0, *record["generations"][0]["geometry"][1:]], "^held: invalid mounted geometry$"),
             ("geometry", [*record["generations"][0]["geometry"][:2], 1024], "^held: invalid mounted geometry$"),
             ("geometry", [record["generations"][0]["superblock"][0] + 1,
                           *record["generations"][0]["geometry"][1:]], "^held: invalid mounted geometry$"),
@@ -544,13 +553,14 @@ class OwnerStorage(unittest.TestCase):
             ("superblock", [1, 2, 3], "superblock geometry"),
             ("projects", {"live": {}}, "project evidence"),
         ):
-            with self.subTest(field=field):
+            with self.subTest(field=field, value=value):
                 candidate = deepcopy(record)
                 candidate["generations"][0][field] = value
                 with self.assertRaisesRegex(host.HostUnknown, pattern):
                     host.bind_storage(wire, storage.encode(candidate), fixture=True)
-        for field, invalid in (("used_inodes", -1), ("used_bytes", 2816 * 1024**2 + 1)):
-            with self.subTest(field=field):
+        for field, invalid in (("used_inodes", -1), ("used_inodes", 0), ("inode", 0),
+                               ("used_bytes", 2816 * 1024**2 + 1)):
+            with self.subTest(field=field, value=invalid):
                 candidate = deepcopy(record)
                 candidate["generations"][0]["projects"]["live"][field] = invalid
                 with self.assertRaisesRegex(host.HostUnknown, "invalid project charge or limits"):
@@ -645,17 +655,22 @@ except ValueError as error:
         self.assertNotIn("mke2fs", self.owner.commands.read_text())
         self.assertFalse(self.owner.ready.exists())
 
-    def test_formatter_version_and_canonical_manifest_refuse_before_setup(self):
+    def test_formatter_manifest_refuses_before_setup(self):
         manifest = self.root / "shims/formatter.json"
         raw = manifest.read_bytes()
         document = json.loads(raw)
         different_version = storage.encode(dict(document, version="fixture-e2fsprogs-1.46.6"))
-        for alternate in (different_version, b" " + raw):
-            with self.subTest(alternate=alternate):
-                manifest.write_bytes(alternate)
-                self.owner.invoke("setup", status=1, reason="fixture formatter binding mismatch")
-                self.assertFalse(self.owner.state.exists())
-                self.assertFalse(self.owner.commands.exists())
+        different_binary = storage.encode(dict(document, binary="/fixture/other-mke2fs"))
+        for field, alternate in (("version", different_version), ("binary", different_binary),
+                                 ("encoding", b" " + raw)):
+            with self.subTest(field=field):
+                bundle = fixture.Owner()
+                self.addCleanup(bundle.doCleanups)
+                bundle.setUp()
+                (bundle.root / "shims/formatter.json").write_bytes(alternate)
+                bundle.invoke("setup", status=1, reason="fixture formatter binding mismatch")
+                self.assertFalse(bundle.state.exists())
+                self.assertFalse(bundle.commands.exists())
 
     def test_installed_formatter_holds_before_reading_inputs(self):
         script = self.owner.source.read_text().split("<<'PYTHON'\n", 1)[1].rsplit("\nPYTHON", 1)[0]
@@ -689,6 +704,10 @@ except ValueError as error:
     def test_unapproved_superblock_holds_at_setup(self):
         for control, reason in (("missing-project-feature", "ext4 feature binding differs"),
                                 ("missing-64bit-feature", "ext4 feature binding differs"),
+                                ("extra-ext4-feature", "ext4 feature binding differs"),
+                                ("needs-recovery-at-format", "ext4 feature binding differs"),
+                                ("wrong-block-size", "ext4 superblock geometry differs"),
+                                ("wrong-block-count", "ext4 superblock geometry differs"),
                                 ("wrong-journal", "ext4 superblock geometry differs"),
                                 ("reserved-blocks", "ext4 superblock geometry differs"),
                                 ("missing-project-inode", "ext4 superblock geometry differs"),

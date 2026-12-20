@@ -219,7 +219,7 @@ fi
 case "$program" in
     cryptsetup)
         if [[ "$1" != status ]]; then exec "$root/shims/driver" cryptsetup "$@"; fi
-        kind=PLAIN offset=0
+        kind=PLAIN offset=0 sector_size=512
         case "$2" in
             upms-instance) kind=LUKS2 offset=32768 size=16744448 ;;
             upms-verify) size=16777216 ;;
@@ -227,7 +227,10 @@ case "$program" in
             *) exit 7 ;;
         esac
         [[ ! -f "$root/wrong-mapping-offset" ]] || offset=1
-        printf 'active\n  type: %s\n  sector size: 512\n  offset: %s sectors\n  size: %s sectors\n' "$kind" "$offset" "$size"
+        [[ ! -f "$root/wrong-mapping-sector-size" ]] || sector_size=4096
+        [[ ! -f "$root/wrong-mapping-length" ]] || size=$((size - 8))
+        printf 'active\n  type: %s\n  sector size: %s\n  offset: %s sectors\n  size: %s sectors\n' \
+            "$kind" "$sector_size" "$offset" "$size"
         if [[ -f "$root/duplicate-mapping-field" ]]; then
             printf '  offset: %s sectors\n' "$offset"
         fi
@@ -253,13 +256,18 @@ case "$program" in
             [[ ! -f "$root/no-metadata-csum" ]] || features=extents
             [[ ! -f "$root/missing-project-feature" ]] || features=${features/ project / }
             [[ ! -f "$root/missing-64bit-feature" ]] || features=${features#64bit }
+            [[ ! -f "$root/extra-ext4-feature" ]] || features+=' orphan_file'
+            [[ ! -f "$root/needs-recovery-at-format" ]] || features+=' needs_recovery'
             case "${path##*/}" in
                 upms-instance) blocks=2093056 inodes=523264 ;;
                 upms-verify) blocks=2097152 inodes=524288 ;;
                 upms-decompress|upms-diag) blocks=1048576 inodes=262144 ;;
             esac
+            block_size=4096
+            [[ ! -f "$root/wrong-block-size" ]] || block_size=2048
+            [[ ! -f "$root/wrong-block-count" ]] || blocks=$((blocks - 1))
             printf 'Filesystem UUID: %s\nFilesystem features: %s\n' "$uuid" "$features"
-            printf 'Block count: %s\nInode count: %s\nBlock size: 4096\n' "$blocks" "$inodes"
+            printf 'Block count: %s\nInode count: %s\nBlock size: %s\n' "$blocks" "$inodes" "$block_size"
             inode_size=256 reserved=0 journal=16384 project_inode=12
             [[ ! -f "$root/wrong-inode-size" ]] || inode_size=128
             [[ ! -f "$root/reserved-blocks" ]] || reserved=1

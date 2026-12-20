@@ -133,13 +133,12 @@ class ProjectQuota:
             for name in os.listdir(parent_fd):
                 before = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
                 kind = stat.S_IFMT(before.st_mode)
-                flags = os.O_CLOEXEC | os.O_NOFOLLOW
-                if kind == stat.S_IFLNK and os.readlink(name, dir_fd=parent_fd) == ".":
-                    flags |= os.O_PATH  # Even this local alias needs project attribution.
-                elif kind in (stat.S_IFREG, stat.S_IFDIR):
-                    flags |= os.O_RDONLY | os.O_NONBLOCK
-                else:
+                # Symlinks lack a no-follow descriptor that supports the project ioctl.
+                if kind == stat.S_IFLNK:
+                    raise ValueError("held: symlink in project quota scope")
+                if kind not in (stat.S_IFREG, stat.S_IFDIR):
                     raise ValueError("held: unsupported project descendant")
+                flags = os.O_CLOEXEC | os.O_NOFOLLOW | os.O_RDONLY | os.O_NONBLOCK
                 fd = os.open(name, flags, dir_fd=parent_fd)
                 try:
                     current = os.fstat(fd)
