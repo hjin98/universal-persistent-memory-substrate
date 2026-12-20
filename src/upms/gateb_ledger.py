@@ -10,6 +10,7 @@ import secrets
 import stat
 
 from . import gateb_lock as locks
+from . import gateb_b0d_lock as successor_lock
 from . import gateb_protocol as model
 
 DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -35,9 +36,11 @@ def require(condition, reason):
 
 def check_supervisor_lifecycle(acquisition):
     acquisition.check()
-    require(acquisition.protocol == locks.PROTOCOL and acquisition.actor == "S"
-            and acquisition.mode == "shared"
-            and acquisition.target == acquisition.root / "run/upms-luks/lifecycle.lock",
+    require(acquisition.actor == "S" and acquisition.mode == "shared" and (
+            (acquisition.protocol == locks.PROTOCOL
+             and acquisition.target == acquisition.root / "run/upms-luks/lifecycle.lock")
+            or (acquisition.protocol == successor_lock.PROTOCOL and acquisition.scope == "lifecycle"
+                and acquisition.target == acquisition.root / "run/upms-luks/b0d/lifecycle")),
             "supervisor_lifecycle_lock_required")
 
 
@@ -246,15 +249,18 @@ class LedgerStore:
         # supervisor invocation and every attempt. O reads under lifecycle EX.
         with self._document() as document:
             require(document.read() is not None, "ledger_missing_or_chain_broken")
-            with locks.acquire(self.acquisition.root, self.path, scope=".lease",
-                               actor="S", mode="exclusive") as lease:
+            if self.acquisition.protocol == successor_lock.PROTOCOL:
+                context = successor_lock.acquire(self.acquisition.fixture, scope=".lease", actor="S",
+                                                 mode="exclusive", target=successor_lock.endpoint_key(self.path))
+            else:
+                context = locks.acquire(self.acquisition.root, self.path, scope=".lease",
+                                        actor="S", mode="exclusive")
+            with context as lease:
                 yield lease
 
     def compare_and_append(self, expected, record, lease, *, policy=False, point=lambda _: None):
-        lease.check()
         require(lease.root == self.acquisition.root and lease.actor == "S" and lease.mode == "exclusive"
-                and lease.protocol == locks.PROTOCOL
-                and lease.target == self.path.with_name(self.path.name + ".lease"),
+                and successor_lock.endpoint_matches(self.acquisition, lease, self.path, ".lease"),
                 "ledger_writer_lease_required")
         with self._document() as document:
             old = document.read()

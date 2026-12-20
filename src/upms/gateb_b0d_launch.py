@@ -23,20 +23,24 @@ class Pin:
         self.fd = None
         if not self.path.is_relative_to(fixture.root):
             raise Held("b0d_pin_unproved")
+        owners = (fixture.owner_uid, fixture.uid)
         try:
-            with trusted_directory(fixture.root, self.path, fixture.uid) as opened:
+            with trusted_directory(fixture.root, self.path, owners) as opened:
+                self._identity = identity(os.fstat(opened)), fixture.mount_id(opened)
                 self.fd = os.dup(opened)
-        except (OSError, ValueError) as error:
+        except (OSError, RuntimeError, ValueError) as error:
             raise Held("b0d_pin_unproved") from error
 
     def check(self):
         if self.fd is None:
             raise Held("b0d_pin_unproved")
         try:
-            with trusted_directory(self.fixture.root, self.path, self.fixture.uid) as opened:
-                if identity(os.fstat(opened)) != identity(os.fstat(self.fd)):
+            owners = (self.fixture.owner_uid, self.fixture.uid)
+            with trusted_directory(self.fixture.root, self.path, owners) as opened:
+                if any((identity(os.fstat(fd)), self.fixture.mount_id(fd)) != self._identity
+                       for fd in (opened, self.fd)):
                     raise Held("b0d_pin_unproved")
-        except (OSError, ValueError) as error:
+        except (OSError, RuntimeError, ValueError) as error:
             raise Held("b0d_pin_unproved") from error
 
     def close(self):
@@ -106,6 +110,13 @@ class Birth:
     paths: Mapping[str, str]
 
 
+def role_path(root, role):
+    """The allocation paths provisioned by O and pinned by the installed entry."""
+    name = allocation(role)
+    mount = root / "mnt/upms" / name.removeprefix("scratch:")
+    return mount / role if name == "instance" else mount
+
+
 class Supervisor:
     """Retain shared lifecycle exclusion until the exact parent drains."""
 
@@ -156,7 +167,7 @@ class Supervisor:
                 for target in sorted({allocation(role) for role in reachable}):
                     stack.enter_context(acquire(self.fixture, scope="use", target=target, actor="S", mode="shared"))
                 for role, pin in reachable.items():
-                    if pin.fixture is not self.fixture or pin.path != self.fixture.root / "alloc" / component(role):
+                    if pin.fixture is not self.fixture or pin.path != role_path(self.fixture.root, role):
                         raise Held("b0d_pin_unproved")
                     pin.check()
                 if cwd_role not in reachable:

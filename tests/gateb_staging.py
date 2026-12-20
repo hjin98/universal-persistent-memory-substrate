@@ -21,6 +21,7 @@ ACTIVE = Path("workplans/active")
 RATIFICATION = ACTIVE / "UPMS_Owner_Ratification_Gate_B_B0d_and_Successor_C2_2026-12-19.md"
 D4 = ACTIVE / "UPMS_Gate_B_B0d_D4_Amendment_Draft_r2_2026-12-19.md"
 HEAD = "19177beabdbc8d6886b95a60a147c19d7435cb4b"
+REVIEWED_CHECKOUT = "bb3bc6aef0cc0c8241d907304e132558febd98b6"
 AUTHORITY = "upms-increment-16c-merged"
 NAMED = {
     "F-launch": ("B-3 launcher", "B-3 sinks"),
@@ -57,13 +58,14 @@ def ratified_set():
     if record != git("show", f"{HEAD}:{RATIFICATION}"):
         raise ValueError("ratification record differs")
     reviewed = dict(ROW.findall(record.decode()))
-    if digest((W / D4).read_bytes()) != reviewed[str(D4)]:
+    d4 = git("show", f"{HEAD}:{D4}")
+    if digest(d4) != reviewed[str(D4)]:
         raise ValueError("D4 amendment differs")
-    for name, expected in ROW.findall((W / D4).read_text()):
+    for name, expected in ROW.findall(d4.decode()):
         if reviewed.setdefault(name, expected) != expected:
             raise ValueError(f"conflicting digest for {name}")
     for name, expected in reviewed.items():
-        if file_identity(W / name)["sha256"] != expected:
+        if digest(git("show", f"{HEAD}:{name}")) != expected:
             raise ValueError(f"ratified bytes differ for {name}")
     return reviewed
 
@@ -83,7 +85,7 @@ def verify(root, entries):
             raise ValueError(f"staged bytes or metadata differ for {name}")
 
 
-def stage(parent):
+def stage(parent, *, reviewed_checkout=False):
     reviewed = ratified_set()
     root = Path(tempfile.mkdtemp(prefix="gate-b-closed-", dir=parent))
     entries = {}
@@ -94,11 +96,9 @@ def stage(parent):
             metadata, locator = row.decode().split("\t")
             mode, kind, blob = metadata.split()
             if locator == "src/upms/_hostcheck_tool.py":
-                target = os.readlink(W / locator)
+                target = os.fsdecode(git("cat-file", "blob", blob))
                 if mode != "120000" or target != "../../tools/hostcheck/upms_hostcheck.py":
                     raise ValueError("host-check alias differs")
-                if os.fsencode(target) != git("cat-file", "blob", blob):
-                    raise ValueError("host-check alias differs from baseline")
                 out = root / locator
                 out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 out.symlink_to(target)
@@ -106,14 +106,12 @@ def stage(parent):
                 continue
             if kind != "blob" or mode not in {"100644", "100755"}:
                 raise ValueError(f"unsupported staged source {locator}")
-            raw = (W / locator).read_bytes()
-            if raw != git("cat-file", "blob", blob):
-                raise ValueError(f"baseline differs for {locator}")
+            raw = git("cat-file", "blob", blob)
             out = put(root, locator, raw, int(mode[-3:], 8))
             entries[locator] = file_identity(out)
         for name, expected in reviewed.items():
             if name not in entries:
-                path = put(root, name, (W / name).read_bytes(), 0o644)
+                path = put(root, name, git("show", f"{HEAD}:{name}"), 0o644)
                 entries[name] = file_identity(path)
             if entries[name]["sha256"] != expected:
                 raise ValueError(f"staged ratified bytes differ for {name}")
@@ -139,6 +137,7 @@ def stage(parent):
               patch.dict(os.environ, {"TMPDIR": str(root)})):
             try:
                 owner.setUp()
+                owner.source.write_bytes((root / "ops-draft/upms-luks.sh").read_bytes())
                 owner.invoke("setup")
                 put(owner.root, "etc/upms-luks.d/gate-b-enable", b"disabled\n", 0o644)
                 before = owner.snapshot_files()
@@ -169,7 +168,8 @@ def stage(parent):
         verify(root, entries)
         return root, {
             "baseline": HEAD,
-            "checkout_head": git("rev-parse", "HEAD").decode().strip(),
+            "checkout_head": (REVIEWED_CHECKOUT if reviewed_checkout
+                              else git("rev-parse", "HEAD").decode().strip()),
             "reviewed": reviewed,
             "entries": entries,
             "toolchain": {
@@ -197,8 +197,9 @@ def encode(value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inventory", type=Path, required=True)
+    parser.add_argument("--reproduce-r1", action="store_true")
     args = parser.parse_args()
-    root, inventory = stage(FIXTURE_ROOT / "run")
+    root, inventory = stage(FIXTURE_ROOT / "run", reviewed_checkout=args.reproduce_r1)
     try:
         if (FIXTURE_ROOT / "violations").exists():
             raise RuntimeError("fixture sentinel reported a real-host probe")

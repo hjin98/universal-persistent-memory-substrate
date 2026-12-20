@@ -69,6 +69,7 @@ FS_IOC_GETVERSION = 0x80087601  # ext4 on Linux x86-64 returns a native u32
 CORE_FILE = re.compile(r"/?(?:[A-Za-z0-9_.+-]|%[%cCdDeEfFgGhHiIpPstu])+(?:/(?:[A-Za-z0-9_.+-]|%[%cCdDeEfFgGhHiIpPstu])+)*")
 MODEL_SHA256 = "7b1cad4112846cdb1ab9a2c8835dec96245d00318e35df383efb344f1f2ef2f2"
 LOCK_SHA256 = "94b25b6bce81285be7138477097b8aa8e4a41b8a446c4c1ef6dfce29fcdba8f9"
+B0D_LOCK_SHA256 = "5445e112e543ba93c5acf1ed7a211711dd52f41380d34781c561c16665b0ab51"
 UNIT_NAME = "upms-luks.service"
 UNIT_TEMPLATE = """[Unit]
 Description=UPMS Gate B test allocations (host-managed unlock)
@@ -357,9 +358,15 @@ class Tool:
         # Do not relay child output, including error output, to owner logs.
         # Children inherit the lock so the next owner cannot race a surviving
         # child if this process is killed during a command.
+        if self.b0d is not None:
+            require(program in {"findmnt", "blkid", "dumpe2fs"}, "held: B-0d owner helper is read-only")
+            self.acquisition.check()
+            inherited = ()
+        else:
+            inherited = (self.acquisition._legacy_child_fd(),)
         result = subprocess.run([executable, *map(str, args)], env=env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                pass_fds=(self.acquisition._legacy_child_fd(),), check=False)
+                                pass_fds=inherited, check=False)
         require(result.returncode in allowed, f"{program} failed ({result.returncode})")
         return result.returncode, result.stdout.decode("utf-8")
 
@@ -385,9 +392,31 @@ class Tool:
                     trigger.write_text(f"{target} {int(remaining) - 1}\n")
 
     def locked(self, action, args):
-        with locks.acquire(self.root, actor="O", mode="exclusive", fixture=STUB,
-                           verifier=self.verify_readiness) as acquisition:
+        legacy = self.run / "lifecycle.lock"
+        try:
+            sealed = stat.S_IMODE(legacy.lstat().st_mode) == 0
+        except FileNotFoundError:
+            sealed = False
+        self.b0d = load_b0d_lock(self.root) if sealed or action == "provision-b0d" else None
+        if sealed:
+            namespace = self.b0d.Namespace.observe(self.root, owner_uid=os.geteuid(), owner_gid=os.getegid())
+            require(namespace is not None, "held: B-0d seal changed")
+            context = self.b0d.acquire(namespace, actor="O", mode="exclusive", scope="lifecycle",
+                                       verifier=self.verify_readiness)
+        else:
+            context = locks.acquire(self.root, actor="O", mode="exclusive", fixture=STUB,
+                                    verifier=self.verify_readiness)
+        with context as acquisition:
             self.acquisition = acquisition
+            if action == "provision-b0d":
+                require(STUB and not sealed and self.account is not None, "held: fixture provisioning only")
+                require(not locks.read_gate_b_switch(acquisition), "held: fixture provisioning requires closure")
+                namespace = self.b0d.Namespace(self.root, service_uid=self.owner, service_gid=self.group,
+                                                owner_uid=os.geteuid(), owner_gid=os.getegid())
+                namespace.provision()
+                return
+            if sealed:
+                require(action in {"status", "authorize", "activate"}, "held: B-0d owner operation deferred")
             self.plan_session = acquisition.identity
             self.fresh_intents = set()
             self.dir_pins = {}
@@ -429,7 +458,7 @@ class Tool:
         self.check_history()
         self.inner_gate(action)
         if action == "status":
-            print(locks.observe_readiness(self.acquisition).status)
+            print(self.observe_readiness().status)
         elif action == "teardown":
             self.teardown()
         elif action == "restore":
@@ -727,7 +756,7 @@ class Tool:
         self.point(label + "-after-unlink")
         sync_dir(self.run)
         self.point(label + "-after-parent-sync")
-        require(locks.observe_readiness(self.acquisition).status == "absent",
+        require(self.observe_readiness().status == "absent",
                 "held: readiness withdrawal unverified")
         self.point(label)
 
@@ -1441,7 +1470,7 @@ class Tool:
             slots.append(model.Scratch(role, records, current, generation["number"] if directory else None,
                                        directory, self.state["generation_serials"][name], opening, intent,
                                        interrupted, completions=tuple(completions), close_intents=tuple(close_intents)))
-        marker = locks.observe_readiness(self.acquisition)
+        marker = self.observe_readiness()
         incident, refs = self.state.get("policy_sample", ("", ()))
         line = self.state.get("enrollment")
         return model.State(
@@ -1566,7 +1595,7 @@ class Tool:
             self.boot_observations()
         self.policy()
         if self.state["phase"] == "ready" and self.state["boot"] == self.boot:
-            require(locks.observe_readiness(self.acquisition).status == "current", "held: readiness is unavailable")
+            require(self.observe_readiness().status == "current", "held: readiness is unavailable")
             return
         for name in NAMES:
             if setup:
@@ -1649,6 +1678,10 @@ class Tool:
             raise ValueError("held: owner operation outside independent boot")
         self.publish(op + "-" + name)
         self.observed(step, self.snapshot())
+
+    def observe_readiness(self):
+        helper = self.b0d if self.b0d is not None else locks
+        return helper.observe_readiness(self.acquisition)
 
     def verify_readiness(self, acquisition, marker):
         require(acquisition is self.acquisition, "held: readiness acquisition differs")
@@ -1929,7 +1962,7 @@ def unique_object(pairs):
     return result
 
 
-def pinned_module(root, name, digest):
+def pinned_module(root, name, digest, *, qualified=None):
     path = root / "usr/local/lib/upms-gateb"
     parent = trusted_dir(root, path)
     try:
@@ -1937,10 +1970,21 @@ def pinned_module(root, name, digest):
     finally:
         os.close(parent)
     require(hashlib.sha256(raw).hexdigest() == digest, "held: " + name + " SHA-256 mismatch")
-    module = ModuleType(name)
-    sys.modules[name] = module
+    module = ModuleType(qualified or name)
+    if qualified is not None:
+        module.__package__ = qualified.rpartition(".")[0]
+    sys.modules[module.__name__] = module
     exec(compile(raw, str(path / (name + ".py")), "exec"), module.__dict__)
     return module
+
+
+def load_b0d_lock(root):
+    package = ModuleType("upms")
+    package.__path__ = ()
+    package.gateb_protocol = sys.modules["upms.gateb_protocol"] = model
+    package.gateb_lock = sys.modules["upms.gateb_lock"] = locks
+    sys.modules["upms"] = package
+    return pinned_module(root, "gateb_b0d_lock", B0D_LOCK_SHA256, qualified="upms.gateb_b0d_lock")
 
 
 def main():
@@ -1970,9 +2014,9 @@ def main():
     OWNER = model.Actor.OWNER_TOOL
     commands = {"setup": 2, "open": 0, "status": 0, "restore": 1, "teardown": 0,
                 "policy-check": 0, "project-policy": 0, "authorize": 1, "activate": 0,
-                "disposition": 2, **dict.fromkeys(GATED | DEFERRED, 0), "rekey": 1}
+                "disposition": 2, "provision-b0d": 0, **dict.fromkeys(GATED | DEFERRED, 0), "rekey": 1}
     account = None
-    if action in ("setup", "open", "teardown", "authorize") or args[-2:-1] == ["--owner-user"]:
+    if action in ("setup", "open", "teardown", "authorize", "provision-b0d") or args[-2:-1] == ["--owner-user"]:
         require(len(args) >= 2 and args[-2] == "--owner-user", f"{action} requires --owner-user NAME")
         account = owner_account(args[-1], root)
         args = args[:-2]

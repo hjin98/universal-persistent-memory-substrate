@@ -76,7 +76,7 @@ import psycopg
 from . import label_index
 from . import embedding
 from . import authz, capture, config, coordination, credentials, crypto, delivery, overview, reads, refsize
-from . import gateb_entry, gateb_lock, hostcheck, mirror, resources
+from . import gateb_b0d_lock, gateb_entry, gateb_lock, hostcheck, mirror, resources
 from . import archive_ops, backup, canonical, deletion, history, keys, lifecycle, outbox, purge, release, sessions
 from . import reconcile as archive_reconcile
 from . import search as retrieval
@@ -2490,11 +2490,22 @@ def runtime_acquisition(cfg, *, blocking=False, suffix=".lease"):
     endpoint = Path(cfg.socket).absolute()
     with ExitStack() as held:
         try:
-            acquisition = held.enter_context(gateb_lock.acquire(
-                endpoint.parent, endpoint, actor="S", mode="exclusive", scope=suffix,
-                blocking=blocking))
+            root = gateb_entry._paths().run.parent
+            if gateb_entry._uses_successor_locks(root):
+                namespace = gateb_entry._lock_namespace(root)
+                acquisition = held.enter_context(gateb_b0d_lock.acquire(
+                    namespace, actor="S", mode="exclusive", scope=suffix,
+                    target=gateb_b0d_lock.endpoint_key(endpoint)))
+            else:
+                acquisition = held.enter_context(gateb_lock.acquire(
+                    endpoint.parent, endpoint, actor="S", mode="exclusive", scope=suffix,
+                    blocking=blocking))
         except BlockingIOError:
             raise UpmsError("restore_incomplete", reason="instance_running") from None
+        except gateb_b0d_lock.Held as error:
+            if str(error) == "b0d_lock_busy":
+                raise UpmsError("restore_incomplete", reason="instance_running") from None
+            raise UpmsError("forbidden", reason="runtime_directory") from None
         except (OSError, gateb_lock.LockUnavailable):
             raise UpmsError("forbidden", reason="runtime_directory") from None
         yield acquisition
@@ -2504,6 +2515,8 @@ def runtime_acquisition(cfg, *, blocking=False, suffix=".lease"):
 def runtime_lock(cfg, *, blocking=False, suffix=".lease"):
     """The configured endpoint lease, passed to legacy children where required."""
     with runtime_acquisition(cfg, blocking=blocking, suffix=suffix) as acquisition:
+        if acquisition.protocol == gateb_b0d_lock.PROTOCOL:
+            raise gateb_entry.refusal("protected_transaction_held_by_b0d")
         try:
             fd = acquisition._legacy_child_fd()
         except BlockingIOError:

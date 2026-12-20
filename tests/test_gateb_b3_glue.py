@@ -4,15 +4,28 @@ from contextlib import ExitStack
 import ctypes
 import errno
 from hashlib import sha256
+import json
 import os
+import pwd
 from pathlib import Path
+import re
 import select
+import signal
+import shutil
 import subprocess
+import time
+from types import SimpleNamespace
+import unittest
 from unittest.mock import patch
+
+import psycopg
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from upms import gateb_b0d_close as close
 from upms import gateb_b0d_lock as locks
 from upms import gateb_b3_glue as glue
+from upms import gateb_entry, gateb_protocol
+from upms.gateb_b3_workload import PROGRAMS, PostgresEndpoint, Workload
 from upms.gateb_b0d_launch import Birth, CLONE_INTO_CGROUP
 
 from .test_gateb_b0d import FixtureCase, ROLE
@@ -22,26 +35,37 @@ W = Path(__file__).resolve().parents[1]
 NATIVE_HARNESS = r"""
 #include "gateb_b3_birth.c"
 
-void fixture_exec(int cwd, const int pipes[3], int executable, int receipt,
+void fixture_exec(int cwd, const int pipes[3], const char *executable, int receipt,
                   const struct role_access *roles, size_t count)
 {
     sigset_t blocked;
     if (sigfillset(&blocked) < 0 || sigprocmask(SIG_BLOCK, &blocked, NULL) < 0)
         _exit(127);
-    char *const argv[] = {"fixture-workload", NULL};
+    char *const argv[] = {(char *)executable, NULL};
     char *const envp[] = {NULL};
     child_exec(cwd, pipes, executable, receipt, roles, count, argv, envp, &blocked);
 }
 """
 FIXTURE_WORKLOAD = r"""
+#define _POSIX_C_SOURCE 200809L
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 int main(void)
 {
-    if (fcntl(3, F_GETFD) >= 0 || errno != EBADF)
-        return 2;
+    for (int fd = 3; fd < 1024; ++fd) {
+        if (fcntl(fd, F_GETFD) >= 0 || errno != EBADF)
+            return 2;
+    }
+    struct sigaction action;
+    if (sigaction(SIGPIPE, NULL, &action) < 0 || action.sa_handler != SIG_DFL)
+        return 4;
+    sigset_t mask;
+    if (sigprocmask(SIG_SETMASK, NULL, &mask) < 0 || sigismember(&mask, SIGUSR1) != 0)
+        return 5;
     return write(STDOUT_FILENO, "W", 1) == 1 ? 0 : 3;
 }
 """
@@ -100,19 +124,43 @@ class BirthGlue(FixtureCase):
         self.addCleanup(group.close)
         group.check()
         self.assertEqual(group.path, self.group / "boot:a2")
-        with self.assertRaises(FileExistsError):
+        with self.assertRaisesRegex(locks.Held, "b3_attempt_name_in_use"):
             glue._attempt_group(supervisor, "boot", "a2")
         with self.assertRaisesRegex(locks.Held, "b0d_invalid_identity"):
             glue._attempt_group(supervisor, "boot", "../other")
         self.group.rename(self.group.with_name("moved"))
         self.group.mkdir()
         try:
-            with self.assertRaisesRegex(locks.Held, "b0d_pin_unproved"):
-                glue._attempt_group(supervisor, "boot", "a3")
+            with patch.object(glue.os, "mkdir", wraps=os.mkdir) as create:
+                with self.assertRaisesRegex(locks.Held, "b0d_pin_unproved"):
+                    glue._attempt_group(supervisor, "boot", "a3")
+                create.assert_not_called()
             self.assertFalse((self.group / "boot:a3").exists())
         finally:
             self.group.rmdir()
             self.group.with_name("moved").rename(self.group)
+
+    def test_attempt_creation_after_parent_change_removes_only_new_empty_group(self):
+        supervisor = self.supervisor(self.activate())
+        self.addCleanup(supervisor.drain)
+        old = self.group.with_name("old-parent")
+        mkdir = os.mkdir
+
+        def replace(name, *args, **kwargs):
+            self.group.rename(old)
+            mkdir(self.group, mode=0o700)
+            return mkdir(name, *args, **kwargs)
+
+        try:
+            with patch.object(glue.os, "mkdir", side_effect=replace):
+                with self.assertRaisesRegex(locks.Held, "b0d_pin_unproved"):
+                    glue._attempt_group(supervisor, "boot", "a2")
+            self.assertFalse((old / "boot:a2").exists())
+            self.assertFalse((self.group / "boot:a2").exists())
+        finally:
+            if old.exists():
+                self.group.rmdir()
+                old.rename(self.group)
 
     def test_owner_and_reader_use_the_same_lifecycle_inode(self):
         self.activate()
@@ -140,19 +188,19 @@ class BirthGlue(FixtureCase):
         workload = self.compile("workload", FIXTURE_WORKLOAD, "-static")
         library = self.compile("harness.so", NATIVE_HARNESS, "-fPIC", "-shared", "-I", W / "src/upms")
         helper = glue.NativeBirth(self.fixture, library, sha256(library.read_bytes()).hexdigest())
-        native = ctypes.CDLL(str(library)).fixture_exec
-        native.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int,
+        native = helper.native.fixture_exec
+        native.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_int,
                            ctypes.POINTER(glue._RoleAccess), ctypes.c_size_t]
         native.restype = None
         cwd, sibling = self.role_pin(ROLE), self.role_pin("live")
         paths = (glue._RoleAccess * 2)(glue._RoleAccess(b".", cwd.fd),
-                                       glue._RoleAccess(b"../live", sibling.fd))
+                                       glue._RoleAccess(b"../instance/live", sibling.fd))
         digest = sha256(workload.read_bytes()).hexdigest()
         if not replace_sibling:
             print(f"B-3 fixture workload SHA-256 {digest}")
             print(f"B-3 native witness library SHA-256 {sha256(library.read_bytes()).hexdigest()}")
 
-        with (glue.workload_descriptor(self.fixture, workload, digest, helper) as executable,
+        with (glue._payload(self.fixture, workload, digest),
               ExitStack() as stack):
             stdin, _ = self.pipe(stack)
             output, stdout = self.pipe(stack)
@@ -161,17 +209,18 @@ class BirthGlue(FixtureCase):
             with self.assertRaises(OSError) as wrong_filesystem:
                 helper.create(
                     Birth(CLONE_INTO_CGROUP, self.parent.pin.fd, cwd.fd,
-                               (stdin, stdout, stderr), {ROLE: ".", "live": "../live"}),
-                    executable, {ROLE: cwd, "live": sibling}, ("fixture-workload",), (), receipt)
+                               (stdin, stdout, stderr), {ROLE: ".", "live": "../instance/live"}),
+                    workload, {ROLE: cwd, "live": sibling}, (str(workload),), (), receipt)
             self.assertEqual(wrong_filesystem.exception.errno, errno.EINVAL)
-            workload.unlink()
-            workload.write_bytes(b"replacement")
             if replace_sibling:
                 sibling.path.rename(sibling.path.with_name("old-live"))
                 sibling.path.mkdir()
             pid = os.fork()
             if pid == 0:
-                native(cwd.fd, (ctypes.c_int * 3)(stdin, stdout, stderr), executable, receipt,
+                os.set_inheritable(output, True)
+                signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+                signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGUSR1,))
+                native(cwd.fd, (ctypes.c_int * 3)(stdin, stdout, stderr), os.fsencode(workload), receipt,
                        paths, len(paths))
                 os._exit(127)
             try:
@@ -186,14 +235,86 @@ class BirthGlue(FixtureCase):
             self.assertEqual(os.waitstatus_to_exitcode(status), 126 if replace_sibling else 0)
             if replace_sibling:
                 self.assertEqual(signal_fds, [])
-            with self.assertRaises(OSError):
-                os.pwrite(executable, b"X", 0)
 
-    def test_native_exec_uses_sealed_bytes_after_path_replacement(self):
+    def test_native_exec_uses_protected_path_and_resets_child_state(self):
         self.native_exec(replace_sibling=False)
 
     def test_native_first_access_refuses_replaced_sibling(self):
         self.native_exec(replace_sibling=True)
+
+    def test_start_composes_authority_birth_receipt_and_readback(self):
+        workload = self.compile("workload", FIXTURE_WORKLOAD, "-static")
+        digest = sha256(workload.read_bytes()).hexdigest()
+        cwd, sibling = self.role_pin(ROLE), self.role_pin("live")
+        child = 700001
+        process = self.root / "proc" / str(child)
+        process.mkdir(parents=True)
+        (process / "stat").write_text(f"{child} (fixture child) S " + "0 " * 18 + "17\n")
+        cgroot = self.root / "cgroup"
+        cgroot.mkdir(mode=0o700)
+        self.parent.close()
+        self.group = self.group.rename(cgroot / "upms-alloc")
+        self.events = self.group / "cgroup.events"
+        from upms.gateb_b0d_launch import Pin
+        self.parent.pin = Pin(self.fixture, self.group)
+        view = glue.ProcView(self.fixture, service_uid=self.fixture.uid,
+                             devices=(os.fstat(cwd.fd).st_dev,), cgroup_root=cgroot)
+
+        for cut in ("digest", "mode", "elf", "authority", "no_receipt", "cwd", "exe", "cgroup", "ok"):
+            with self.subTest(cut=cut), ExitStack() as stack:
+                path = workload
+                if cut == "elf":
+                    path = self.root / "other"
+                    path.write_bytes(b"not an elf")
+                    path.chmod(0o555)
+                wanted = sha256(path.read_bytes()).hexdigest() if cut == "elf" else digest
+                path.chmod(0o755 if cut == "mode" else 0o555)
+                supervisor = self.supervisor(self.activate())
+                stack.callback(supervisor.drain)
+                stdin, _ = self.pipe(stack)
+                _, stdout = self.pipe(stack)
+                _, stderr = self.pipe(stack)
+                for name, target in (("cwd", sibling.path if cut == "cwd" else cwd.path),
+                                     ("exe", cwd.path if cut == "exe" else path)):
+                    link = process / name
+                    link.symlink_to(target)
+                    stack.callback(link.unlink)
+                (process / "cgroup").write_text(
+                    f"0::/upms-alloc/boot:{'wrong' if cut == 'cgroup' else cut}\n")
+                calls = []
+
+                def authorize(_):
+                    calls.append("authority")
+                    return cut != "authority" or len(calls) == 1
+
+                def create(birth, executable, pins, argv, env, receipt):
+                    self.assertEqual(executable, path)
+                    self.assertEqual(birth.paths, {ROLE: ".", "live": "../instance/live"})
+                    calls.append("birth")
+                    if cut != "no_receipt":
+                        os.write(receipt, b"1")
+                    return child
+
+                backend = SimpleNamespace(fixture=self.fixture, create=create)
+                parameters = dict(boot="boot", attempt=cut, reachable={ROLE: cwd, "live": sibling},
+                                  cwd_role=ROLE, pipes=(stdin, stdout, stderr), executable=path,
+                                  digest="0" * 64 if cut == "digest" else wanted, argv=(str(path),), env=(),
+                                  authorize=authorize, key_absent=lambda: True, backend=backend,
+                                  view=view, receipt_seconds=0.03)
+                if cut == "ok":
+                    self.assertEqual(supervisor.start(**parameters), child)
+                    self.assertEqual(calls, ["authority", "authority", "birth"])
+                    self.assertTrue((self.group / "boot:ok").is_dir())
+                    supervisor.require_launch_healthy()
+                else:
+                    with self.assertRaises(locks.Held):
+                        supervisor.start(**parameters)
+                    self.assertFalse((self.group / f"boot:{cut}").exists())
+                    pre_create = cut in {"digest", "mode", "elf", "authority"}
+                    self.assertEqual("birth" in calls, not pre_create)
+                    if cut not in {"digest", "mode", "elf"}:
+                        with self.assertRaisesRegex(locks.Held, "b0d_postlaunch_hold"):
+                            supervisor.require_launch_healthy()
 
 
 class LastUseGlue(FixtureCase):
@@ -247,8 +368,7 @@ class LastUseGlue(FixtureCase):
             self.view.references(())
         fd.unlink()
         fd.symlink_to(self.root.parent)
-        with self.assertRaisesRegex(locks.Held, "b0d_last_use_unproved"):
-            self.view.references(())
+        self.assertEqual(self.view.references(()), ())
         fd.unlink()
         (self.task / "status").unlink()
         with self.assertRaisesRegex(locks.Held, "b0d_last_use_unproved"):
@@ -264,6 +384,415 @@ class LastUseGlue(FixtureCase):
                 close.last_use(self.fixture, owner, use, self.parent, (pin,), self.view.references)
 
     def test_snapshot_disagreement_holds(self):
-        with patch.object(self.view, "_scan", side_effect=[[(self.pid, 1)], [(self.pid, 2)]]):
+        uids = (self.fixture.uid,) * 4
+        first = [(self.pid, 1, uids, set())]
+        second = [(self.pid, 2, uids, set())]
+        with patch.object(self.view, "_scan", side_effect=[first, second]):
             with self.assertRaisesRegex(locks.Held, "b0d_last_use_unproved"):
                 self.view.references(())
+
+    def test_fd_relist_and_start_check_refuse_a_change_within_one_sample(self):
+        ids = self.view._ids
+        starts = self.view._start
+        fd_reads = []
+
+        def changing_ids(path, **kwargs):
+            if path == self.task / "fd":
+                fd_reads.append(path)
+                return frozenset() if len(fd_reads) == 1 else frozenset({9})
+            return ids(path, **kwargs)
+
+        with patch.object(self.view, "_ids", side_effect=changing_ids):
+            with self.assertRaisesRegex(locks.Held, "b0d_last_use_unproved"):
+                self.view._task_refs(self.task, self.pid)
+        with patch.object(self.view, "_start", side_effect=[starts(self.task, self.pid), 0]):
+            with self.assertRaisesRegex(locks.Held, "b0d_last_use_unproved"):
+                self.view._task_refs(self.task, self.pid)
+
+    def test_foreign_account_references_are_outside_scope(self):
+        tid = self.pid + 1000000
+        task = self.make_task(tid)
+        uid = self.fixture.uid + 1
+        (task / "status").write_text(f"Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+        (task / "maps").write_text("123-456 r--p 0000 f0:01 2 /fixture-file\n")
+        self.assertEqual(self.view.references(()), ())
+
+    def test_proc_magic_link_is_observed_as_an_object(self):
+        descriptor, writer = os.pipe()
+        self.addCleanup(os.close, descriptor)
+        self.addCleanup(os.close, writer)
+       # A procfs fd link returns pipe:[inode] to readlink and the pipe's
+        # actual stat result to a following stat. There is no target pathname.
+        link = self.task / "fd/701"
+        info = os.fstat(descriptor)
+        link.symlink_to(f"pipe:[{info.st_ino}]")
+        observed = Path.stat
+
+        def magic_stat(path, *, follow_symlinks=True):
+            if path == link and follow_symlinks:
+                return info
+            return observed(path, follow_symlinks=follow_symlinks)
+
+        with patch.object(Path, "stat", magic_stat):
+            self.assertEqual(self.view._identity(link), (info.st_dev, info.st_ino))
+
+
+class EndpointFixtureSupport(FixtureCase):
+    def endpoint(self):
+        live = self.role_pin("live")
+        verify = self.role_pin(ROLE)
+        endpoint = PostgresEndpoint(role="live", data=live, scratch=verify, port=5417,
+                                    database="postgres")
+        socket = verify.path / endpoint.socket_name
+        socket.mkdir(mode=0o700)
+        return endpoint
+
+    @staticmethod
+    def birth(endpoint, cwd):
+        paths = {"live": os.path.relpath(endpoint.data.path, cwd.path),
+                 ROLE: os.path.relpath(endpoint.scratch.path, cwd.path)}
+        return Birth(CLONE_INTO_CGROUP, -1, cwd.fd, (), paths)
+
+
+class EndpointFixture(EndpointFixtureSupport):
+    def test_e24_selector_consumes_canonical_custodian_bytes(self):
+        from .gateb_staging import NAMED, encode
+
+        path = self.root / "etc/upms-gateb-successor.json"
+        path.parent.mkdir(mode=0o700)
+        self.activate()
+        with locks.acquire(self.fixture, scope="lifecycle", actor="S", mode="shared") as held:
+            self.assertEqual(gateb_entry._successor_selection(held), frozenset())
+            value = {"eligible_after_amendment": NAMED, "enabled": []}
+            path.write_bytes(encode(value))
+            path.chmod(0o600)
+            self.assertEqual(gateb_entry._successor_selection(held), frozenset())
+            value["enabled"] = ["F-capture", "F-launch"]
+            path.write_bytes(encode(value))
+            self.assertEqual(gateb_entry._successor_selection(held), {"F-capture", "F-launch"})
+            for raw, mode in ((encode(value), 0o622), (json.dumps(value).encode(), 0o600),
+                              (encode({**value, "enabled": ["other"]}), 0o600)):
+                with self.subTest(mode=mode, raw=raw):
+                    path.write_bytes(raw)
+                    path.chmod(mode)
+                    with self.assertRaisesRegex(gateb_protocol.Refused, "gate_b_successor_selector_unproved"):
+                        gateb_entry._successor_selection(held)
+
+    def test_only_socket_paths_are_absolute(self):
+        endpoint = self.endpoint()
+        pins = {"live": endpoint.data, ROLE: endpoint.scratch}
+        birth = self.birth(endpoint, endpoint.data)
+        args, env = endpoint.launch_inputs("postgres", self.root / "postgres", birth, pins, "live")
+        settings = dict(item.split("=", 1) for item in args[4::2])
+        self.assertEqual(args[1:3], ("-D", "."))
+        absolute = {key for key, value in settings.items() if Path(value).is_absolute()}
+        self.assertEqual(absolute, {"unix_socket_directories"})
+        self.assertEqual(settings["temp_file_limit"], "0")
+        self.assertEqual(settings["temp_tablespaces"], "")
+        self.assertEqual(settings["listen_addresses"], "")
+        self.assertEqual(settings["unix_socket_permissions"], "0700")
+        self.assertEqual((endpoint.data.path / env[2].removeprefix("TMPDIR=")).resolve(),
+                         endpoint.scratch.path)
+        self.assertNotIn("-C", args)
+
+    def test_socket_and_peer_are_derived_without_ambient_host_or_options(self):
+        endpoint = self.endpoint()
+        with patch.dict(os.environ, {"PGHOST": "@wrong", "PGHOSTADDR": "127.0.0.1",
+                                    "PGOPTIONS": "-c temp_file_limit=-1", "PGREQUIREPEER": "other"}):
+            pins = {"live": endpoint.data, ROLE: endpoint.scratch}
+            args, env = endpoint.launch_inputs("pg_dump", self.root / "pg_dump",
+                                              self.birth(endpoint, endpoint.scratch), pins, ROLE,
+                                              snapshot="00000003-000001D4-1")
+        dsn = conninfo_to_dict(args[args.index("--dbname") + 1])
+        self.assertEqual(dsn["host"], str(endpoint.scratch.path / endpoint.socket_name))
+        self.assertEqual(dsn["requirepeer"], pwd.getpwuid(self.fixture.uid).pw_name)
+        self.assertEqual(dsn["user"], dsn["requirepeer"])
+        self.assertEqual(dsn["hostaddr"], "")
+        self.assertIn("temp_file_limit=0", dsn["options"])
+        self.assertNotIn("service", dsn)
+        self.assertFalse(any(item.startswith("PG") for item in env))
+        with self.assertRaises(TypeError):
+            endpoint.launch_inputs("postgres", self.root / "postgres",
+                                   self.birth(endpoint, endpoint.data), pins, "live",
+                                   temp_file_limit=-1)
+
+    def test_linked_socket_directory_refuses(self):
+        endpoint = self.endpoint()
+        path = endpoint.scratch.path / endpoint.socket_name
+        path.rmdir()
+        for target in (endpoint.data.path, Path("@abstract"), Path("localhost")):
+            with self.subTest(target=target):
+                path.symlink_to(target)
+                try:
+                    with self.assertRaises((OSError, RuntimeError, ValueError)):
+                        endpoint.conninfo()
+                finally:
+                    path.unlink()
+
+    def test_socket_pin_recheck_after_inputs_refuses_before_create(self):
+        endpoint = self.endpoint()
+        executable = self.root / "executable"
+        executable.write_bytes(b"\x7fELF fixture")
+        executable.chmod(0o555)
+        digest = sha256(executable.read_bytes()).hexdigest()
+        workload = SimpleNamespace(namespace=self.fixture, verify=lambda name: (executable, digest))
+        original = endpoint.launch_inputs
+
+        def build_then_move(*args, **kwargs):
+            packet = original(*args, **kwargs)
+            endpoint.scratch.path.rename(endpoint.scratch.path.with_name("old-verify"))
+            return packet
+
+        original_mount_id = self.fixture.mount_id
+
+        for drift in ("mount", "directory"):
+            with self.subTest(drift=drift), ExitStack() as io:
+                supervisor = glue.DraftSupervisor(self.fixture, self.activate(), self.parent, "b3", "b3")
+                io.callback(supervisor.drain)
+                pipes = tuple(os.pipe2(os.O_CLOEXEC) for _ in range(3))
+                for pair in pipes:
+                    for fd in pair:
+                        io.callback(os.close, fd)
+                backend = SimpleNamespace(fixture=self.fixture,
+                                          create=lambda *_: self.fail("child created after pin drift"))
+                view = SimpleNamespace(fixture=self.fixture)
+                if drift == "mount":
+                    def build_then_change_mount(*args, **kwargs):
+                        packet = original(*args, **kwargs)
+                        inode = os.fstat(endpoint.scratch.fd).st_ino
+                        io.enter_context(patch.object(
+                            self.fixture, "mount_id",
+                            side_effect=lambda fd: original_mount_id(fd) + (os.fstat(fd).st_ino == inode)))
+                        return packet
+                    build = build_then_change_mount
+                else:
+                    build = build_then_move
+                with patch.object(endpoint, "launch_inputs", side_effect=build):
+                    with self.assertRaisesRegex(locks.Held, "b0d_pin_unproved"):
+                        supervisor.start_postgres(
+                            workload=workload, program="postgres", endpoint=endpoint,
+                            boot="boot", attempt=drift, reachable={"live": endpoint.data, ROLE: endpoint.scratch},
+                            cwd_role="live", pipes=tuple(pair[0] for pair in pipes),
+                            authorize=lambda _: True, key_absent=lambda: True, backend=backend,
+                            view=view, receipt_seconds=0.1)
+
+
+@unittest.skipUnless(os.environ.get("UPMS_B3_RELOCATABLE_PG") and os.environ.get("UPMS_B3_PATCHELF"),
+                     "relocatable E24 build and patchelf not supplied")
+class WorkloadFixture(EndpointFixtureSupport):
+    def setUp(self):
+        super().setUp()
+        self.prefix = self.root / "postgres"
+        self.source = Path(os.environ["UPMS_B3_RELOCATABLE_PG"])
+        self.patch_elf = os.environ["UPMS_B3_PATCHELF"]
+        self.workload = self.install_postgres()
+
+    def install_postgres(self):
+        prefix = self.prefix
+        prefix.mkdir(mode=0o700)
+        for name in ("bin", "lib", "share"):
+            (prefix / name).mkdir(mode=0o700)
+        shutil.copytree(self.source / "share/postgresql", prefix / "share/postgresql", dirs_exist_ok=True)
+        for path in (prefix / "share/postgresql").rglob("*"):
+            path.chmod(0o755 if path.is_dir() else 0o644)
+        (prefix / "share/postgresql").chmod(0o755)
+
+        programs = []
+        for name in sorted(PROGRAMS | {"initdb"}):
+            program = prefix / "bin" / name
+            shutil.copyfile(self.source / "bin" / name, program)
+            program.chmod(0o755)
+            programs.append(program)
+        header = subprocess.check_output(("readelf", "-l", programs[0]), text=True)
+        interpreter, = re.findall(r"Requesting program interpreter: ([^\]]+)\]", header)
+        loader = prefix / "lib/ld-linux-x86-64.so.2"
+        shutil.copyfile(interpreter, loader)
+        loader.chmod(0o555)
+        known = {loader.name}
+        default_dirs = (Path("/lib/x86_64-linux-gnu"), Path("/usr/lib/x86_64-linux-gnu"))
+        modules = prefix / "lib/postgresql"
+        shutil.copytree(self.source / "lib/postgresql", modules)
+        modules.chmod(0o755)
+        for path in modules.rglob("*"):
+            path.chmod(0o755 if path.is_dir() else 0o444)
+        work = [*programs, *modules.glob("*.so")]
+        for elf in work:
+            needed = subprocess.check_output(("readelf", "-d", elf), text=True)
+            for name in re.findall(r"Shared library: \[([^/\]]+)\]", needed):
+                if name in known:
+                    continue
+                directories = (self.source / "lib", *default_dirs)
+                actual = next((directory / name for directory in directories if (directory / name).is_file()), None)
+                self.assertIsNotNone(actual, name)
+                destination = prefix / "lib" / name
+                shutil.copyfile(actual, destination)
+                destination.chmod(0o444)
+                work.append(destination)
+                known.add(name)
+        for program in programs:
+            subprocess.run((self.patch_elf, "--set-interpreter", loader, "--force-rpath",
+                            "--set-rpath", "$ORIGIN/../lib", "--no-default-lib", program),
+                           check=True, timeout=10)
+            program.chmod(0o555)
+        for library in work[len(programs):]:
+            if library.name == "libc.so.6":
+                continue
+            library.chmod(0o644)
+            rpath = "$ORIGIN/.." if library.parent == modules else "$ORIGIN"
+            subprocess.run((self.patch_elf, "--force-rpath", "--set-rpath", rpath,
+                            "--no-default-lib", library), check=True, timeout=10)
+            library.chmod(0o444)
+
+        # A server query will distinguish this share tree from the build tree.
+        stop_words = prefix / "share/postgresql/tsearch_data/english.stop"
+        with stop_words.open("a") as stream:
+            stream.write("\nverifyinstalledshare\n")
+        files = {file.relative_to(prefix).as_posix(): sha256(file.read_bytes()).hexdigest()
+                 for file in prefix.rglob("*") if file.is_file()}
+        return Workload(self.fixture, prefix, files)
+
+    def test_pinned_postgres_uses_installed_loader_libraries_and_share(self):
+        cwd = self.role_pin(ROLE).path
+        loader = self.prefix / "lib/ld-linux-x86-64.so.2"
+        env = {"LC_ALL": "C", "TZ": "UTC", "TMPDIR": "."}
+        for name in sorted(PROGRAMS):
+            executable, _ = self.workload.verify(name)
+            header = subprocess.check_output(("readelf", "-l", executable), text=True)
+            self.assertIn(f"Requesting program interpreter: {loader}]", header)
+            links = subprocess.check_output((loader, "--list", executable), cwd=cwd, env=env, text=True)
+            for line in links.splitlines():
+                resolved = line.rsplit("=>", 1)[-1].split(" (0x", 1)[0].strip()
+                if not resolved.startswith("/"):
+                    self.assertEqual(resolved, "linux-vdso.so.1", links)
+                    continue
+                self.assertEqual(Path(resolved).resolve().parent, self.prefix / "lib", links)
+            result = subprocess.check_output((executable, "--version"), cwd=cwd, env=env,
+                                             stderr=subprocess.STDOUT, timeout=10)
+            self.assertRegex(result, rb"PostgreSQL\)? 16\.15\b")
+        executable, _ = self.workload.verify("pg_config")
+        share = subprocess.check_output((executable, "--sharedir"), cwd=cwd, env=env, timeout=10)
+        self.assertEqual(Path(os.fsdecode(share.rstrip())), self.prefix / "share/postgresql")
+        (cwd / "postgresql.conf").write_text("port = 5417\n")
+        (cwd / "PG_VERSION").write_text("16\n")
+        executable, _ = self.workload.verify("postgres")
+        result = subprocess.run((executable, "-D", ".", "-C", "port"), cwd=cwd, env=env,
+                                capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"5417\n")
+        print("E24 package inventory", dict(sorted(self.workload.files.items())))
+        for name in ("lib/ld-linux-x86-64.so.2", "lib/libpq.so.5", "share/postgresql/postgres.bki"):
+            with self.subTest(name=name):
+                path = self.prefix / name
+                old = path.read_bytes()
+                mode = path.stat().st_mode & 0o777
+                path.chmod(0o644)
+                path.write_bytes(old + b"\0")
+                path.chmod(mode)
+                try:
+                    with self.assertRaisesRegex(locks.Held, "b3_workload_inventory_unproved"):
+                        self.workload.verify("postgres")
+                finally:
+                    path.chmod(0o644)
+                    path.write_bytes(old)
+                    path.chmod(mode)
+
+    def test_source_sort_refuses_before_bytes_and_preserves_scratch(self):
+        self.check_source_workload("64kB", expect_dump_refusal=True)
+
+    def test_source_stock_memory_completes_the_same_dump_without_spill(self):
+        self.check_source_workload("4MB", expect_dump_refusal=False)
+
+    def check_source_workload(self, work_mem, *, expect_dump_refusal):
+        endpoint = self.endpoint()
+        live, verify = endpoint.data.path, endpoint.scratch.path
+        hba = verify / endpoint.socket_name / "pg_hba.conf"
+        hba.write_text(f'local all "{endpoint.account}" peer\n')
+        hba.chmod(0o600)
+        env = {"LC_ALL": "C", "TZ": "UTC", "TMPDIR": os.path.relpath(verify, live)}
+        init = subprocess.run((self.prefix / "bin/initdb", "-D", ".", "-U", endpoint.account,
+                               "--no-locale", "--encoding=UTF8", "--auth=peer"), cwd=live, env=env,
+                              capture_output=True, timeout=30)
+        self.assertEqual(init.returncode, 0, init.stderr)
+        with (live / "postgresql.conf").open("a") as conf:
+            conf.write(f"\nwork_mem = '{work_mem}'\nmax_parallel_workers_per_gather = 0\nlog_temp_files = 0\n")
+            conf.write("listen_addresses = '*'\ntemp_file_limit = -1\n")
+        executable, _ = self.workload.verify("postgres")
+        argv, assignments = endpoint.launch_inputs(
+            "postgres", executable, self.birth(endpoint, endpoint.data),
+            {"live": endpoint.data, ROLE: endpoint.scratch}, "live")
+        env = dict(item.split("=", 1) for item in assignments)
+        log = self.role_pin("scratch:diag").path / "postgres.log"
+        with log.open("wb") as stderr, subprocess.Popen(
+                argv, cwd=live, env=env, stdin=subprocess.PIPE, stdout=stderr, stderr=stderr) as server:
+            try:
+                deadline = time.monotonic() + 10
+                while "database system is ready to accept connections" not in log.read_text():
+                    if time.monotonic() >= deadline or server.poll() is not None:
+                        self.fail(log.read_text())
+                    time.sleep(0.025)
+                with self.assertRaisesRegex(psycopg.OperationalError, "requirepeer"):
+                    psycopg.connect(make_conninfo(endpoint.conninfo(), requirepeer="root"), connect_timeout=3)
+                with psycopg.connect(endpoint.conninfo(), autocommit=True, connect_timeout=3) as conn:
+                    def query(sql):
+                        return conn.execute(sql).fetchone()[0]
+                    self.assertEqual(query("SHOW server_version_num"), "160015")
+                    self.assertEqual(query("SHOW listen_addresses"), "")
+                    self.assertEqual(query("SHOW temp_file_limit"), "0")
+                    self.assertEqual(query("SHOW temp_tablespaces"), "")
+                    self.assertEqual(query("SELECT to_tsvector('english', 'verifyinstalledshare dogs')::text"),
+                                     "'dog':2")
+                    self.assertEqual(query("SELECT count(*) FROM pg_class AS c JOIN pg_namespace AS n"
+                                           " ON n.oid = c.relnamespace WHERE n.nspname = 'public'"), 0)
+                    conn.execute("SET work_mem = '64kB'")
+                    before = {name.relative_to(verify): (name.stat().st_size, name.stat().st_mtime_ns,
+                              sha256(name.read_bytes()).hexdigest() if name.is_file() else None)
+                              for name in verify.rglob("*")}
+                    with self.assertRaisesRegex(psycopg.errors.ConfigurationLimitExceeded,
+                                                "temp_file_limit \\(0kB\\)"):
+                        conn.execute("SELECT md5(i::text) FROM generate_series(1, 60000) AS g(i) ORDER BY 1")
+                    after = {name.relative_to(verify): (name.stat().st_size, name.stat().st_mtime_ns,
+                             sha256(name.read_bytes()).hexdigest() if name.is_file() else None)
+                             for name in verify.rglob("*")}
+                    self.assertEqual(before, after)
+                    sizes = re.findall(r'temporary file: path "[^"]+", size (\d+)', log.read_text())
+                    self.assertTrue(sizes)
+                    self.assertTrue(all(size == "0" for size in sizes))
+                    self.assertFalse(list(live.glob("**/pgsql_tmp/*")))
+                    self.assertEqual(query("SHOW temp_file_limit"), "0")
+                    print("E24 source sort refused with temporary-file sizes", sizes,
+                          "and unchanged verification scratch")
+                    # The 0.4 bootstrap role is a superuser. This exposes the
+                    # privilege boundary without changing the limit.
+                    self.assertTrue(query("SELECT has_parameter_privilege(current_user, 'temp_file_limit', 'SET')"))
+                    with conn.transaction():
+                        snapshot = query("SELECT pg_export_snapshot()")
+                        args, settings = endpoint.launch_inputs(
+                            "pg_dump", self.workload.verify("pg_dump")[0],
+                            self.birth(endpoint, endpoint.scratch),
+                            {"live": endpoint.data, ROLE: endpoint.scratch}, ROLE, snapshot=snapshot)
+                        with patch.dict(os.environ, {"PGHOSTADDR": "127.0.0.1",
+                                                    "PGOPTIONS": "-c temp_file_limit=-1"}):
+                            dump = subprocess.run(args, cwd=verify,
+                                                  env=dict(item.split("=", 1) for item in settings),
+                                                  capture_output=True, timeout=20)
+                        if expect_dump_refusal:
+                            self.assertNotEqual(dump.returncode, 0)
+                            self.assertIn(b"temporary file size exceeds temp_file_limit (0kB)", dump.stderr)
+                            self.assertFalse(dump.stdout)
+                        else:
+                            self.assertEqual(dump.returncode, 0, dump.stderr)
+                            self.assertTrue(dump.stdout.startswith(b"PGDMP"))
+                    dump_sizes = re.findall(r'temporary file: path "[^"]+", size (\d+)', log.read_text())
+                    if expect_dump_refusal:
+                        self.assertGreater(len(dump_sizes), len(sizes))
+                    else:
+                        self.assertEqual(dump_sizes, sizes)
+                    self.assertTrue(all(size == "0" for size in dump_sizes))
+                    self.assertFalse(list(live.glob("**/pgsql_tmp/*")))
+                    self.assertEqual(query("SHOW temp_file_limit"), "0")
+                    outcome = "refused with zero temporary-file bytes" if expect_dump_refusal else "passed without a temporary file"
+                    print(f"E24 pg_dump at {work_mem} {outcome}")
+            finally:
+                if server.poll() is None:
+                    server.send_signal(signal.SIGINT)
+                    server.wait(timeout=10)

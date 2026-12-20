@@ -543,6 +543,8 @@ def _run_gate_b_upgrade(entry, hit, *, abandon=False):
             action = Action.ABANDON
         elif not abandon and history.head is not None and history.head.kind == gateb_protocol.Phase.PREPARED:
             action = Action.INVENTORY if history.fact("inventory") is None else Action.READER
+        if action is Action.READER:
+            entry.reader_handoff(inspected)
         if action is Action.PREPARE:
             identifier = target.live.system_identifier
             if not identifier:

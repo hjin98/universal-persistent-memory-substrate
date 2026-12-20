@@ -97,8 +97,10 @@ class FixtureCase(unittest.TestCase):
         return launch.Supervisor(self.fixture, verifier, self.parent, endpoint, instance)
 
     def role_pin(self, role):
-        directory = self.root / "alloc" / role
-        directory.parent.mkdir(mode=0o700, exist_ok=True)
+        directory = launch.role_path(self.root, role)
+        for parent in reversed(directory.parents):
+            if parent != self.root and parent.is_relative_to(self.root):
+                parent.mkdir(mode=0o700, exist_ok=True)
         directory.mkdir(mode=0o700, exist_ok=True)
         pin = launch.Pin(self.fixture, directory)
         self.addCleanup(pin.close)
@@ -112,6 +114,37 @@ class FixtureCase(unittest.TestCase):
 
 
 class CutoverAndLocks(FixtureCase):
+    def test_host_lock_names_are_provisioned_and_use_separate_ownership_rules(self):
+        self.activate()
+        path = self.fixture.locks / "lifecycle"
+        first = path.stat()
+        self.fixture.provision()
+        self.assertTrue(os.path.samestat(first, path.stat()))
+        self.assertEqual((first.st_uid, first.st_gid, first.st_mode & 0o777),
+                         (self.fixture.owner_uid, self.fixture.gid, 0o640))
+        for actor in ("S", "H"):
+            with locks.acquire(self.fixture, scope="lifecycle", actor=actor, mode="shared") as held:
+                self.assertTrue(os.path.samestat(first, os.fstat(held._fd)))
+                self.assertEqual(fcntl.fcntl(held._fd, fcntl.F_GETFL) & os.O_ACCMODE, os.O_RDONLY)
+        with self.close_peer() as held:
+            self.assertTrue(os.path.samestat(first, os.fstat(held._fd)))
+            self.assertEqual(fcntl.fcntl(held._fd, fcntl.F_GETFL) & os.O_ACCMODE, os.O_RDWR)
+        with locks.acquire(self.fixture, scope=".lease", actor="S", mode="exclusive", target="x") as held:
+            self.assertEqual(held.target.parent, self.fixture.locks / "service")
+            self.assertEqual(held.target.stat().st_mode & 0o777, 0o600)
+        path.unlink()
+        with self.assertRaisesRegex(locks.Held, "b0d_lock_identity_unproved"):
+            with self.close_peer():
+                self.fail("O recreated a missing fixed inode during acquisition")
+        self.assertFalse(path.exists())
+
+    def test_wrong_seal_gid_is_refused_separately_from_service_gid(self):
+        self.activate()
+        self.fixture.owner_gid += 1
+        with self.assertRaisesRegex(locks.Held, "b0d_mixed_lock_protocol"):
+            with self.close_peer():
+                self.fail("wrong legacy seal group admitted")
+
     def test_S_exclusive_lifecycle_is_refused(self):
         self.activate()
         with self.assertRaisesRegex(locks.Held, "b0d_lock_scope_unproved"):
@@ -351,8 +384,8 @@ int main(void)
         self.chief = self.supervisor(self.verifier)
         self.addCleanup(self.drain)
         self.reachable = {role: self.role_pin(role) for role in (ROLE, "live")}
-        for pin in self.reachable.values():
-            (pin.path / "payload").write_text(pin.path.name)
+        for role, pin in self.reachable.items():
+            (pin.path / "payload").write_text(role)
         pipes = tuple(os.pipe() for _ in range(3))
         for pair in pipes:
             for fd in pair:
@@ -463,6 +496,21 @@ int main(void)
         with self.assertRaisesRegex(locks.Held, "b0d_pin_unproved"):
             self.start(self.fail)
 
+    def test_same_inode_with_changed_mount_id_refuses_before_birth(self):
+        read = self.fixture.mount_id
+        allocation = os.fstat(self.reachable[ROLE].fd)
+        try:
+            self.fixture.mount_id = lambda fd: 2 if os.path.samestat(os.fstat(fd), allocation) else read(fd)
+            with self.assertRaisesRegex(locks.Held, "b0d_pin_unproved"):
+                self.start(self.fail)
+        finally:
+            self.fixture.mount_id = read
+
+    def test_wrong_spelling_or_role_refuses_even_with_a_valid_pin(self):
+        self.reachable[ROLE] = self.reachable["live"]
+        with self.assertRaisesRegex(locks.Held, "b0d_pin_unproved"):
+            self.start(self.fail)
+
     def test_S_protected_effect_excludes_even_unrelated_launches_through_readback(self):
         pin = self.reachable[ROLE]
         candidate = pin.path / "payload"
@@ -545,7 +593,7 @@ int main(void)
         def create(birth):
             self.assertEqual(birth.flags, launch.CLONE_INTO_CGROUP)
             self.assertEqual(os.fstat(birth.cgroup_fd).st_ino, (self.group / "boot:a1").stat().st_ino)
-            self.assertEqual(birth.paths, {ROLE: ".", "live": "../live"})
+            self.assertEqual(birth.paths, {ROLE: ".", "live": "../instance/live"})
             # Fixture placement is supplied. Child cannot pass the start pipe before it.
             self.population(True)
 

@@ -9,6 +9,7 @@ import re
 import stat
 
 from . import gateb_lock as locks, gateb_protocol as model
+from .gateb_b0d_lock import endpoint_matches
 from .gateb_adapter import CustodyView, HostObservation
 from .gateb_ledger import check_supervisor_lifecycle, is_projection_temporary, require
 from .ids import is_id
@@ -113,10 +114,9 @@ def _checked_namespace(acquisition, descriptor_session, endpoint, cutover, lease
     check_supervisor_lifecycle(acquisition)
     endpoint = Path(endpoint)
     require(all(lock.root.is_relative_to(acquisition.root) and lock.actor == "S" and lock.mode == "exclusive"
-                and lock.protocol == locks.PROTOCOL for lock in (cutover, lease))
-            and cutover.root == lease.root
-            and cutover.target == endpoint.with_name(endpoint.name + ".cutover")
-            and lease.target == endpoint.with_name(endpoint.name + ".lease"),
+                and endpoint_matches(acquisition, lock, endpoint, scope)
+                for lock, scope in ((cutover, ".cutover"), (lease, ".lease")))
+            and cutover.root == lease.root,
             "recovery_copy_namespace_exclusion_unproved")
     cutover.check()
     lease.check()

@@ -11,7 +11,7 @@ import time
 from typing import Callable
 
 from . import gateb_protocol as model
-from .gateb_b0d_launch import empty_parent
+from .gateb_b0d_launch import empty_parent, role_path
 from .gateb_b0d_lock import Held, acquire, allocation, identity, require, require_no_pending_close
 from .gateb_lock import trusted_directory
 
@@ -125,7 +125,7 @@ def close_requested(fixture, cutover, parent, scope, pins, operations, *,
         cutover.require_active()
         require_no_pending_close(fixture)
         _observe(operations, scope, owner, mounted=True, fresh=True)
-        root = fixture.root / "alloc" / scope.request.role
+        root = role_path(fixture.root, scope.request.role)
         if not pins or any(not pin.path.is_relative_to(root) for pin in pins):
             raise Held("b0d_pin_unproved")
         last_use(fixture, owner, (use,), parent, pins, operations.references)

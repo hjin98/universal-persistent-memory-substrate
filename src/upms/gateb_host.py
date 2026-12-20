@@ -22,7 +22,7 @@ import stat
 import struct
 import uuid
 
-from upms import gateb_lock
+from upms import gateb_b0d_lock as successor_lock, gateb_lock
 from upms.gateb_protocol import Directory, PERSISTENT_ROLES, RETIREMENTS, _record_bytes
 
 ALLOCATIONS = ("instance", "verify", "decompress", "diag")
@@ -757,21 +757,29 @@ def _serials(raw: bytes, manifest: Manifest) -> None:
 
 
 @contextmanager
-def lifecycle_acquisition(paths: HostPaths = HostPaths(), *, fixture=False):
+def lifecycle_acquisition(paths: HostPaths = HostPaths(), *, fixture=False, actor="H", blocking=True):
     """Acquire H's lifecycle lock independently of readiness."""
     with ExitStack() as held:
         try:
-            acquisition = held.enter_context(gateb_lock.acquire(
-                paths.run.parent, fixture=fixture,
-                verifier=lambda lock, marker: _verify_readiness(paths, lock, marker)))
+            root = paths.run.parent
+            owner = (os.geteuid(), os.getegid()) if fixture else (0, 0)
+            verifier = lambda lock, marker: _verify_readiness(paths, lock, marker)
+            legacy = paths.run / "upms-luks/lifecycle.lock"
+            if legacy.lstat().st_mode & 0o777 == 0:
+                namespace = successor_lock.Namespace.observe(root, owner_uid=owner[0], owner_gid=owner[1])
+                acquisition = held.enter_context(successor_lock.acquire(
+                    namespace, scope="lifecycle", actor=actor, mode="shared", verifier=verifier))
+            else:
+                acquisition = held.enter_context(gateb_lock.acquire(
+                    root, actor=actor, fixture=fixture, blocking=blocking, verifier=verifier))
         except OSError as error:
             raise HostUnknown("lifecycle lock unavailable") from error
-        except gateb_lock.LockUnavailable as error:
+        except (gateb_lock.LockUnavailable, successor_lock.Held) as error:
             raise HostUnknown(str(error)) from error
         yield acquisition
 
 
-observe_readiness = gateb_lock.observe_readiness
+observe_readiness = successor_lock.observe_readiness
 
 
 @contextmanager

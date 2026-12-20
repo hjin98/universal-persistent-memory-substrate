@@ -1,19 +1,19 @@
-"""B-3 draft glue. Callers here accept only the committed fixture namespace."""
+"""B-3 launch and process observation machinery."""
 
-from collections import deque
 from contextlib import ExitStack, contextmanager
 import ctypes
-from hashlib import sha256
+from hashlib import file_digest
 import math
 import os
 from pathlib import Path
 import select
 import stat
+import struct
 import sys
 import time
 
 from .gateb_b0d_close import Reference
-from .gateb_b0d_launch import CLONE_INTO_CGROUP, Supervisor
+from .gateb_b0d_launch import CLONE_INTO_CGROUP, Supervisor, empty_parent
 from .gateb_b0d_lock import Held, acquire, allocation, component, identity, require
 from .gateb_lock import trusted_directory
 
@@ -25,34 +25,27 @@ def _fixture(fixture):
         raise Held("b3_fixture_binding_required")
 
 
+@contextmanager
 def _payload(fixture, path, expected):
-    _fixture(fixture)
-    path = Path(path)
-    with trusted_directory(fixture.root, path.parent, fixture.uid) as parent:
+    """Verify an ELF on the custodian-owned, non-group-writable path chain."""
+    if not path.is_absolute() or not path.is_relative_to(fixture.root):
+        raise Held("b3_executable_unproved")
+    with trusted_directory(fixture.root, path.parent, fixture.owner_uid) as parent:
         fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         with os.fdopen(fd, "rb") as stream:
             before = os.fstat(stream.fileno())
             if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
-                    or before.st_uid != fixture.uid or stat.S_IMODE(before.st_mode) != 0o555
+                    or before.st_uid != fixture.owner_uid or stat.S_IMODE(before.st_mode) != 0o555
                     or before.st_size > 64 * 1024 * 1024):
                 raise Held("b3_executable_unproved")
-            raw = stream.read(before.st_size + 1)
+            elf = stream.read(4) == b"\x7fELF"
+            stream.seek(0)
+            digest = file_digest(stream, "sha256").hexdigest()
             after = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
-            if (len(raw) != before.st_size or identity(before) != identity(after)
-                    or before.st_ctime_ns != after.st_ctime_ns or sha256(raw).hexdigest() != expected
-                    or not raw.startswith(b"\x7fELF")):
+            if (identity(before) != identity(after) or before.st_ctime_ns != after.st_ctime_ns
+                    or digest != expected or not elf):
                 raise Held("b3_executable_unproved")
-    return raw
-
-
-@contextmanager
-def workload_descriptor(fixture, path, expected, backend):
-    """Hash the exact bytes copied into an immutable executable descriptor."""
-    fd = backend.seal(_payload(fixture, path, expected))
-    try:
-        yield fd
-    finally:
-        os.close(fd)
+            yield identity(before)
 
 
 class _RoleAccess(ctypes.Structure):
@@ -64,27 +57,16 @@ class NativeBirth:
 
     def __init__(self, fixture, library, digest):
         path = Path(library)
-        _payload(fixture, path, digest)
-        # The fixture custodian owns the private tree and the library path.
         self.fixture = fixture
-        native = ctypes.CDLL(str(path), use_errno=True)
-        self._seal = native.upms_b3_seal_workload
-        self._seal.argtypes = (ctypes.c_char_p, ctypes.c_size_t)
-        self._seal.restype = ctypes.c_int
-        self.clone = native.upms_b3_clone_exec
+        with _payload(fixture, path, digest):
+            self.native = ctypes.CDLL(str(path), use_errno=True)
+        self.clone = self.native.upms_b3_clone_exec
         self.clone.argtypes = [
-            ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_char_p,
             ctypes.c_int, ctypes.POINTER(_RoleAccess), ctypes.c_size_t,
             ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_char_p),
         ]
         self.clone.restype = ctypes.c_long
-
-    def seal(self, raw):
-        fd = self._seal(raw, len(raw))
-        if fd < 0:
-            error = ctypes.get_errno()
-            raise OSError(error, os.strerror(error))
-        return fd
 
     def create(self, birth, executable, reachable, argv, env, receipt):
         if birth.flags != CLONE_INTO_CGROUP:
@@ -97,7 +79,7 @@ class NativeBirth:
         argv = (ctypes.c_char_p * (len(argv) + 1))(*map(os.fsencode, argv), None)
         env = (ctypes.c_char_p * (len(env) + 1))(*map(os.fsencode, env), None)
         child = self.clone(birth.cgroup_fd, birth.cwd_fd, (ctypes.c_int * 3)(*birth.pipes),
-                           executable, receipt, roles, len(roles), argv, env)
+                           os.fsencode(executable), receipt, roles, len(roles), argv, env)
         if child < 0:
             error = ctypes.get_errno()
             raise OSError(error, os.strerror(error))
@@ -105,19 +87,48 @@ class NativeBirth:
 
 
 def _attempt_group(supervisor, boot, attempt):
-    _fixture(supervisor.fixture)
     require(supervisor.lifecycle, supervisor.fixture, "lifecycle", actor="S", mode="shared")
     parent = supervisor.parent
     boot, attempt = component(boot), component(attempt)
     if ":" in boot or ":" in attempt:
         raise Held("b0d_invalid_identity")
-    parent.pin.check()
-    os.mkdir(f"{boot}:{attempt}", mode=0o700, dir_fd=parent.pin.fd)
-    return parent.attempt(boot, attempt)
+    name = f"{boot}:{attempt}"
+    with acquire(supervisor.fixture, scope="launch-barrier", actor="S", mode="shared"):
+        parent.pin.check()
+        try:
+            os.mkdir(name, mode=0o700, dir_fd=parent.pin.fd)
+        except FileExistsError as error:
+            raise Held("b3_attempt_name_in_use") from error
+        try:
+            return parent.attempt(boot, attempt)
+        except BaseException:
+            os.rmdir(name, dir_fd=parent.pin.fd)
+            raise
+
+
+def _discard_attempt(supervisor, group):
+    with acquire(supervisor.fixture, scope="launch-barrier", actor="S", mode="shared"):
+        current = os.stat(group.path.name, dir_fd=supervisor.parent.pin.fd, follow_symlinks=False)
+        if identity(current) != identity(os.fstat(group.fd)):
+            raise Held("b0d_placement_unproved")
+        os.rmdir(group.path.name, dir_fd=supervisor.parent.pin.fd)
 
 
 class DraftSupervisor(Supervisor):
     """Set the frozen supervisor hold on any uncertain creation outcome."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._groups = {}
+
+    def drain(self):
+        with self._transition:
+            empty_parent(self.parent)
+            for key, group in tuple(self._groups.items()):
+                _discard_attempt(self, group)
+                group.close()
+                del self._groups[key]
+            super().drain()
 
     def launch(self, *, create, **inputs):
         def guarded(birth):
@@ -128,12 +139,14 @@ class DraftSupervisor(Supervisor):
         return super().launch(create=guarded, **inputs)
 
     def start(self, *, boot, attempt, reachable, cwd_role, pipes, executable, digest,
-              argv, env, authorize, key_absent, backend, view, receipt_seconds):
+              argv, env, authorize, key_absent, backend, view, receipt_seconds,
+              launch_inputs=None):
         """Draft producer entry. Its caller must own exact model and sink admission."""
-        _fixture(self.fixture)
         if view.fixture is not self.fixture or backend.fixture is not self.fixture:
             raise Held("b3_fixture_binding_required")
-        if not math.isfinite(receipt_seconds) or receipt_seconds <= 0:
+        executable = Path(executable)
+        if (not math.isfinite(receipt_seconds) or receipt_seconds <= 0
+                or not argv or Path(argv[0]) != executable):
             raise Held("b3_workload_inputs_unproved")
         with self._transition, ExitStack() as cleanup:
             self.cutover.require_active()
@@ -141,20 +154,27 @@ class DraftSupervisor(Supervisor):
             self.require_launch_healthy()
             if authorize(self.lifecycle) is not True or key_absent() is not True:
                 raise Held("b3_launch_authority_unproved")
-            fd = cleanup.enter_context(workload_descriptor(self.fixture, executable, digest, backend))
-            group = _attempt_group(self, boot, attempt)
-            cleanup.callback(group.close)
+            expected = cleanup.enter_context(_payload(self.fixture, executable, digest))
             read_fd, write_fd = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
             cleanup.callback(os.close, read_fd)
             cleanup.callback(os.close, write_fd)
+            key = boot, attempt
+            group = self._groups.get(key)
+            if group is None:
+                group = _attempt_group(self, boot, attempt)
+                self._groups[key] = group
 
             def create(birth):
                 group.check()
                 if identity(os.fstat(group.fd)) != identity(os.fstat(birth.cgroup_fd)):
                     raise Held("b0d_placement_unproved")
-                if authorize(self.lifecycle) is not True:
+                if authorize(self.lifecycle) is not True or key_absent() is not True:
                     raise Held("b3_launch_authority_unproved")
-                return backend.create(birth, fd, reachable, argv, env, write_fd)
+                with _payload(self.fixture, executable, digest) as visible:
+                    if expected != visible:
+                        raise Held("b3_executable_unproved")
+                    child_argv, child_env = (argv, env) if launch_inputs is None else launch_inputs(birth)
+                    return backend.create(birth, executable, reachable, child_argv, child_env, write_fd)
 
             def check(child, cwd, pins):
                 deadline = time.monotonic() + receipt_seconds
@@ -162,13 +182,43 @@ class DraftSupervisor(Supervisor):
                 if not ready or os.read(read_fd, 1) != b"1":
                     return False
                 while (remaining := deadline - time.monotonic()) > 0:
-                    if view.child_matches(child, cwd, pins, fd, group):
+                    if view.child_matches(child, cwd, pins, expected, group):
                         return True
                     time.sleep(min(remaining, 0.01))
                 return False
 
-            return self.launch(boot=boot, attempt=attempt, reachable=reachable, cwd_role=cwd_role,
-                               pipes=pipes, key_absent=key_absent, create=create, check_child=check)
+            try:
+                return self.launch(boot=boot, attempt=attempt, reachable=reachable, cwd_role=cwd_role,
+                                   pipes=pipes, key_absent=key_absent, create=create, check_child=check)
+            except BaseException as error:
+                try:
+                    _discard_attempt(self, group)
+                except (OSError, ValueError) as cleanup_error:
+                    error.add_note(f"attempt group retained: {cleanup_error}")
+                else:
+                    del self._groups[key]
+                    group.close()
+                raise
+
+    def start_postgres(self, *, workload, program, endpoint, snapshot=None, setting=None,
+                       schema_only=False, **inputs):
+        if workload.namespace is not self.fixture:
+            raise Held("b3_workload_inventory_unproved")
+        executable, digest = workload.verify(program)
+        pins = dict(inputs["reachable"])
+        inputs["reachable"] = pins
+
+        def launch_inputs(birth):
+            if workload.verify(program) != (executable, digest):
+                raise Held("b3_workload_inventory_unproved")
+            args = endpoint.launch_inputs(program, executable, birth, pins, inputs["cwd_role"],
+                                          snapshot=snapshot, setting=setting, schema_only=schema_only)
+            # This is the last observation before the native create call.
+            endpoint.recheck(program)
+            return args
+
+        return self.start(executable=executable, digest=digest, argv=(str(executable),), env=(),
+                          launch_inputs=launch_inputs, **inputs)
 
 
 @contextmanager
@@ -191,39 +241,19 @@ def owner_exclusion(fixture, *, roles):
 
 
 class ProcView:
-    """Read a fixture proc tree. Unknown or changing observations hold."""
+    """Read procfs links through the kernel. Unknown or changing samples hold."""
 
-    def __init__(self, fixture, *, service_uid, devices):
-        _fixture(fixture)
+    def __init__(self, fixture, *, service_uid, devices, cgroup_root=None):
         self.fixture = fixture
         self.root = fixture.root / "proc"
+        self.cgroup_root = cgroup_root if cgroup_root is not None else fixture.root
         self.service_uid = service_uid
         self.devices = frozenset(devices)
         if not self.devices:
             raise Held("b0d_last_use_unproved")
 
-    def _checked(self, path):
-        base = self.fixture.root
-        if not path.is_relative_to(base):
-            raise Held("b0d_last_use_unproved")
-        pending = deque(path.relative_to(base).parts)
-        current = base
-        followed = 0
-        while pending:
-            candidate = current / pending.popleft()
-            if not stat.S_ISLNK(candidate.lstat().st_mode):
-                current = candidate
-                continue
-            followed += 1
-            target = Path(os.path.normpath(current / os.readlink(candidate)))
-            if followed > 40 or not target.is_relative_to(base):
-                raise Held("b0d_last_use_unproved")
-            pending.extendleft(reversed(target.relative_to(base).parts))
-            current = base
-        return current
-
     def _read(self, path, limit=1024 * 1024):
-        fd = os.open(self._checked(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 raise Held("b0d_last_use_unproved")
@@ -233,11 +263,46 @@ class ProcView:
         return data
 
     def _ids(self, path, *, descriptors=False):
-        names = os.listdir(self._checked(path))
+        if path.name == "fd" and path.parent.parent.parent.name == str(os.getpid()):
+            names = self._own_fds(path)
+        else:
+            names = os.listdir(path)
         result = frozenset(int(name) for name in names if name.isascii() and name.isdecimal())
         if descriptors and len(result) != len(names):
             raise Held("b0d_last_use_unproved")
         return result
+
+    @staticmethod
+    def _own_fds(path):
+        # listdir opens and reports its own transient descriptor. Read through
+        # one known descriptor and exclude exactly that observation handle.
+        libc = ctypes.CDLL(None, use_errno=True)
+        read = libc.getdents64
+        read.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t)
+        read.restype = ctypes.c_ssize_t
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            buffer = ctypes.create_string_buffer(8192)
+            names = []
+            while (count := read(fd, buffer, len(buffer))) > 0:
+                data = buffer.raw[:count]
+                offset = 0
+                while offset < count:
+                    length = struct.unpack_from("=H", data, offset + 16)[0]
+                    if length < 20 or offset + length > count:
+                        raise Held("b0d_last_use_unproved")
+                    name, end, _ = data[offset + 19:offset + length].partition(b"\0")
+                    if not end:
+                        raise Held("b0d_last_use_unproved")
+                    if name not in {b".", b"..", str(fd).encode()}:
+                        names.append(name.decode("ascii"))
+                    offset += length
+            if count < 0:
+                error = ctypes.get_errno()
+                raise OSError(error, os.strerror(error))
+            return names
+        finally:
+            os.close(fd)
 
     def _start(self, task, tid):
         before, _, after = self._read(task / "stat", 8192).rpartition(b") ")
@@ -247,7 +312,8 @@ class ProcView:
         return int(fields[19])
 
     def _identity(self, path):
-        return identity(self._checked(path).stat(follow_symlinks=False))
+        # procfs magic links refer to objects, which need not have pathnames.
+        return identity(path.stat())
 
     def child_matches(self, child, cwd, pins, executable, group):
         process = self.root / str(child)
@@ -256,10 +322,10 @@ class ProcView:
             group.check()
             for pin in pins.values():
                 pin.check()
-            group_name = group.path.relative_to(self.fixture.root).as_posix()
+            group_name = group.path.relative_to(self.cgroup_root).as_posix()
             return (self._read(process / "cgroup", 4096) == f"0::/{group_name}\n".encode()
                     and self._identity(process / "cwd") == identity(os.fstat(cwd.fd))
-                    and self._identity(process / "exe") == identity(os.fstat(executable))
+                    and self._identity(process / "exe") == executable
                     and self._start(process, child) == start)
         except (OSError, RuntimeError, ValueError):
             return False

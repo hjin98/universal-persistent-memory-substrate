@@ -5,20 +5,22 @@ from contextvars import ContextVar
 from dataclasses import replace
 from functools import wraps
 from hashlib import sha256
+import json
 from pathlib import Path
 import os
 import pwd
 import re
 import secrets
 import stat
+import sys
 
-from . import gateb_host as host, gateb_lock as locks, gateb_protocol as model
+from . import gateb_b0d_lock, gateb_host as host, gateb_lock as locks, gateb_protocol as model
 from .errors import UpmsError
 from .gateb_adapter import HostObservation, SupervisorAdapter, Target, Transaction
-from .gateb_ledger import Chains, Document, LedgerStore, Projections
+from .gateb_ledger import Chains, Document, LedgerStore, Projections, check_supervisor_lifecycle
 from .gateb_nonce import NoncePublisher
 from .gateb_owner_records import ScratchObservation, read_owner_records
-from .gateb_recovery import observe_disposition_inventory, observe_inventory
+from .gateb_recovery import observe_disposition_inventory, observe_inventory, prospective_copies
 
 
 _PROJECTIONS = frozenset({
@@ -141,6 +143,58 @@ def _paths():
     return host.HostPaths()
 
 
+def _uses_successor_locks(root):
+    try:
+        return (root / "run/upms-luks/lifecycle.lock").lstat().st_mode & 0o777 == 0
+    except FileNotFoundError:
+        return False
+
+
+def _lock_namespace(root):
+    fixture = root == getattr(sys, "_upms_fixture_bound", None)
+    uid, gid = (os.geteuid(), os.getegid()) if fixture else (0, 0)
+    namespace = gateb_b0d_lock.Namespace.observe(root, owner_uid=uid, owner_gid=gid)
+    if namespace is None:
+        raise gateb_b0d_lock.Held("b0d_mixed_lock_protocol")
+    return namespace
+
+
+def _successor_selection(acquisition):
+    """Read the custodian's staged selector under the current lifecycle lock."""
+    check_supervisor_lifecycle(acquisition)
+    owner = acquisition._uid
+    try:
+        with locks.trusted_directory(acquisition.root, acquisition.root / "etc", owner) as directory:
+            name = "upms-gateb-successor.json"
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                         dir_fd=directory)
+            with os.fdopen(fd, "rb") as stream:
+                before = os.fstat(stream.fileno())
+                raw = stream.read(4097)
+                visible = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if (not stat.S_ISREG(before.st_mode) or before.st_uid != owner or before.st_nlink != 1
+                    or stat.S_IMODE(before.st_mode) not in {0o600, 0o640, 0o644} or len(raw) > 4096
+                    or not os.path.samestat(before, visible) or before.st_ctime_ns != visible.st_ctime_ns):
+                raise model.Refused("gate_b_successor_selector_unproved")
+        plan = json.loads(raw)
+        canonical = (json.dumps(plan, indent=2, sort_keys=True) + "\n").encode()
+        if raw != canonical or type(plan) is not dict or set(plan) != {"eligible_after_amendment", "enabled"}:
+            raise model.Refused("gate_b_successor_selector_unproved")
+        stages = {"F-launch": ["B-3 launcher", "B-3 sinks"], "F-selected": ["B-4 retirement"],
+                  "F-capture": ["B-5b capture"]}
+        selection = plan["enabled"]
+        if (plan["eligible_after_amendment"] != stages or type(selection) is not list
+                or any(type(item) is not str or item not in stages for item in selection)
+                or selection != sorted(set(selection))):
+            raise model.Refused("gate_b_successor_selector_unproved")
+    except FileNotFoundError:
+        return frozenset()
+    except (OSError, UnicodeError, ValueError, locks.LockUnavailable) as error:
+        raise model.Refused("gate_b_successor_selector_unproved") from error
+    acquisition.check()
+    return frozenset(selection)
+
+
 def _present(path):
     try:
         path.lstat()
@@ -180,7 +234,7 @@ def _path_device(path, stack):
 
 
 def _readiness(lock):
-    reading = locks.observe_readiness(lock)
+    reading = host.observe_readiness(lock)
     if reading.status != "current":
         raise refusal("readiness_" + reading.status)
     return {item.protection.allocation: item for item in reading.observations}
@@ -261,6 +315,27 @@ class _Entry:
         self.bound = False
         self.restricted_disposition = False
 
+    def reader_handoff(self, state):
+        """Bind the exact INVENTORY destinations before the B-5b demand gate."""
+        if not {"F-launch", "F-capture"} <= _successor_selection(self.lock):
+            raise model.Refused("protected_transaction_held_by_b0d")
+        if not _uses_successor_locks(self.lock.root):
+            raise model.Refused("protected_transaction_held_by_b0d")
+        self.session.revalidate(self.lock)
+        history = model._history(state.ledger)
+        inventory = history.fact("inventory")
+        if (history.head is None or inventory is None or state.enrollment is None
+                or inventory.data != (history.head.digest, model._current_set(state.scratches))):
+            raise model.Refused("reader_inventory_unproved")
+        sinks = prospective_copies(state.enrollment.identity, history.head.attempt,
+                                   generations=dict(inventory.data[1]))
+        if any(copy.role not in self.session.pins for copy in sinks):
+            raise model.Refused("recovery_copy_allocation_unavailable")
+        # The B-5a preflight covers only through INVENTORY. B-5b must supply
+        # the full measured profile demand and the independently checked
+        # installed launcher before this handoff can issue a READER proof.
+        raise model.Refused("reader_full_demand_unproved")
+
     def _observe_current_chain(self, acquisition, records, name, fd):
         current = records[name]
         if not current.preallocated or not current.metadata_csum:
@@ -282,7 +357,7 @@ class _Entry:
                 raise model.Refused("recovery_copy_allocation_unavailable")
 
             def observe_chain(acquisition, name, fd):
-                if (locks.observe_readiness(acquisition).status != "absent"
+                if (host.observe_readiness(acquisition).status != "absent"
                         or read_owner_records(acquisition) != self.owner):
                     raise model.Refused("readiness_unproved")
                 return self._observe_current_chain(acquisition, records, name, fd)
@@ -586,7 +661,7 @@ class _Entry:
             ledger = LedgerStore(self.lock.root / self.owner.ledger_path.lstrip("/"), self.lock).read().ledger
             if any(row.kind == "retirement_request" for row in ledger.records):
                 raise model.Refused("protected_transaction_held_by_b0d")
-            if self.owner.manifest.dispositions and locks.observe_readiness(self.lock).status == "absent":
+            if self.owner.manifest.dispositions and host.observe_readiness(self.lock).status == "absent":
                 result = self.reconcile(project=True)
                 # A local post-append state grants no serving authority.
                 reason = "gate_b_reconciliation_advanced" if isinstance(result, model.State) else result.reason
@@ -598,7 +673,7 @@ class _Entry:
 
     def reconcile(self, *, project=False, point=lambda _: None):
         try:
-            if project and locks.observe_readiness(self.lock).status == "absent":
+            if project and host.observe_readiness(self.lock).status == "absent":
                 # The marker is absent. Reobserve the actual pins rather
                 # than fabricating a ready set or relying on mount names.
                 self._bind(disposition_only=True)
@@ -635,9 +710,13 @@ def route(cfg=None, *, extra=(), endpoint_locks=None, distinct=False, require_ex
                     raise refusal("lifecycle_lock_unavailable")
                 entry, enrolled_host = None, False
             else:
-                lock = stack.enter_context(locks.acquire(
-                    root, actor="S", blocking=blocking,
-                    verifier=lambda actor, marker: host._verify_readiness(paths, actor, marker)))
+                if _uses_successor_locks(root):
+                    lock = stack.enter_context(host.lifecycle_acquisition(
+                        paths, actor="S", fixture=root == getattr(sys, "_upms_fixture_bound", None)))
+                else:
+                    lock = stack.enter_context(locks.acquire(
+                        root, actor="S", blocking=blocking,
+                        verifier=lambda actor, marker: host._verify_readiness(paths, actor, marker)))
                 owner = _read_owner(lock, paths)
                 enrolled_host = owner is not None and owner.manifest.enrollment is not None
                 if owner is not None and not enrolled_host:

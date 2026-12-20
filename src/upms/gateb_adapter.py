@@ -174,7 +174,7 @@ def _discard_earlier_attempt_proofs(state, evidence):
 
 
 def _readiness(acquisition):
-    observed = locks.observe_readiness(acquisition)
+    observed = host.observe_readiness(acquisition)
     if observed.status == "current":
         return observed.projection
     require(observed.status == "absent", "readiness_unproved")

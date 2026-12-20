@@ -1,4 +1,4 @@
-/* B-3 draft: descriptor-bound birth and first directory access. */
+/* B-3 draft: birth on a verified path and first directory access. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -7,7 +7,6 @@
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
 #include <sys/syscall.h>
@@ -17,37 +16,6 @@ struct role_access {
     const char *path;
     int pin;
 };
-
-int upms_b3_seal_workload(const void *bytes, size_t size)
-{
-    int fd = memfd_create("upms-b3-workload", MFD_CLOEXEC | MFD_ALLOW_SEALING);
-    if (fd < 0)
-        return -1;
-    const unsigned char *cursor = bytes;
-    while (size != 0) {
-        ssize_t written = write(fd, cursor, size);
-        if (written < 0 && errno == EINTR)
-            continue;
-        if (written <= 0) {
-            if (written == 0)
-                errno = EIO;
-            goto failed;
-        }
-        cursor += written;
-        size -= (size_t)written;
-    }
-    if (fchmod(fd, 0555) == 0 && fcntl(fd, F_ADD_SEALS,
-            F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) == 0)
-        return fd;
-
-failed:
-    {
-        int saved_errno = errno;
-        close(fd);
-        errno = saved_errno;
-        return -1;
-    }
-}
 
 static int same_directory(const struct role_access *role)
 {
@@ -60,7 +28,7 @@ static int same_directory(const struct role_access *role)
     return close(fd) == 0 && equal;
 }
 
-static _Noreturn void child_exec(int cwd, const int pipes[3], int executable,
+static _Noreturn void child_exec(int cwd, const int pipes[3], const char *executable,
                                 int receipt, const struct role_access *roles, size_t count,
                                 char *const argv[], char *const envp[], const sigset_t *blocked)
 {
@@ -85,27 +53,21 @@ static _Noreturn void child_exec(int cwd, const int pipes[3], int executable,
     }
     if (write(receipt, "1", 1) != 1 || close(receipt) < 0)
         _exit(126);
-    if (executable == 3) {
-        if (fcntl(3, F_SETFD, FD_CLOEXEC) < 0)
-            _exit(126);
-    } else if (syscall(SYS_dup3, executable, 3, O_CLOEXEC) < 0) {
-        _exit(126);
-    }
-    if (syscall(SYS_close_range, 4U, ~0U, 0U) < 0)
+    if (syscall(SYS_close_range, 3U, ~0U, 0U) < 0)
         _exit(126);
     if (sigprocmask(SIG_SETMASK, &empty, NULL) < 0)
         _exit(126);
-    syscall(SYS_execveat, 3, "", argv, envp, AT_EMPTY_PATH);
+    execve(executable, argv, envp);
     _exit(126);
 }
 
 /* On success return the PID even if restoring the caller's mask fails.
  * The caller owns the receipt read end and handles all post-birth errors. */
-long upms_b3_clone_exec(int cgroup, int cwd, const int pipes[3], int executable,
+long upms_b3_clone_exec(int cgroup, int cwd, const int pipes[3], const char *executable,
                         int receipt, const struct role_access *roles, size_t count,
                         char *const argv[], char *const envp[])
 {
-    if (executable < 3 || receipt < 3 || receipt == executable || count == 0) {
+    if (executable == NULL || executable[0] != '/' || receipt < 3 || count == 0) {
         errno = EINVAL;
         return -1;
     }

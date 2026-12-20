@@ -8,7 +8,7 @@ import stat
 from types import MappingProxyType
 
 from . import gateb_lock as legacy
-from .gateb_b0d_lock import Held, identity
+from .gateb_b0d_lock import Held, _legacy_sealed, identity
 
 
 @dataclass(frozen=True)
@@ -75,6 +75,8 @@ class Cutover:
     def _seal_legacy(self, cut):
         path = self.fixture.legacy
         if stat.S_IMODE(path.lstat().st_mode) == 0:
+            if not _legacy_sealed(self.fixture):
+                raise Held("b0d_legacy_seal_unproved")
             return
         try:
             with legacy.acquire(self.fixture.root, actor="O", mode="exclusive", fixture=True,
