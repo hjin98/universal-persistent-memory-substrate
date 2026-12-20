@@ -66,6 +66,12 @@ def _interrupted(stage: str, **fields) -> UpmsError:
     return UpmsError("schema_unsupported", reason="upgrade_interrupted", stage=stage, **fields)
 
 
+def require_legacy_programs() -> None:
+    """Refuse legacy status, parser and launch packets on the B-0d side."""
+    if gateb_entry._uses_successor_locks(gateb_entry._paths().run.parent):
+        raise gateb_entry.refusal("protected_transaction_held_by_b0d")
+
+
 @contextmanager
 def child_reaping():
     """Keep child exit statuses from the first admission probe through shutdown."""
@@ -96,6 +102,7 @@ def config_value(cfg: config.Config, pg_data: str, name: str, *, data_fd: int,
                  config_file: str | None = None) -> str:
     """A parameter's value from the cluster's configuration files, without starting a server (F9).
     Exactly as printed, less the newline ``postgres -C`` adds: nothing is trimmed (M9)."""
+    require_legacy_programs()
     command = [os.path.join(cfg.pg_bin, "postgres"), "-D", pg_data, "-C", name]
     if config_file is not None:
         # Reparse the running cluster's same main and auto configuration files.
@@ -181,9 +188,11 @@ class Server:
             raise _refuse("cluster_target_unverified")
 
     def _cluster_status(self) -> str:
+        require_legacy_programs()
         return daemon.pg_status(self.cfg, pg_data=self.target, pass_fds=(self._data,))
 
     def _control_field(self, field: str) -> str:
+        require_legacy_programs()
         try:
             result = subprocess.run([os.path.join(self.cfg.pg_bin, "pg_controldata"), self.target],
                                     capture_output=True, text=True, timeout=daemon.PG_STATUS_SECONDS,
@@ -280,6 +289,7 @@ class Server:
 
     def launch(self, *, source_capture=False) -> None:
         """Start ``postgres`` in the private directory: the child is the postmaster itself (F10)."""
+        require_legacy_programs()
         if '"' in self.user or "\n" in self.user:
             raise UpmsError("forbidden", reason="superuser_name")
         os.mkdir(self.directory, 0o700)
@@ -534,6 +544,20 @@ def _require_no_capture_retry(previous):
         raise gateb_entry.refusal(reason)
 
 
+def run_e24_fixture(*, launch_inputs, accept_private, capture):
+    """Enter the proposed E24 producer before invoking qualified key intake.
+
+    The installed READER has a separate admission gate. This entry supplies
+    fixture evidence and cannot lift it.
+    """
+    from .gateb_b3_helper import start_public_helper
+
+    with ExitStack() as stack:
+        launcher = start_public_helper(**launch_inputs, stack=stack)
+        private = accept_private()
+        return capture(launcher, private)
+
+
 def _run_gate_b_upgrade(entry, hit, *, abandon=False):
     action = Action.RESCIND if abandon else Action.PREPARE
     try:
@@ -552,7 +576,9 @@ def _run_gate_b_upgrade(entry, hit, *, abandon=False):
         elif not abandon and history.head is not None and history.head.kind == gateb_protocol.Phase.PREPARED:
             action = Action.INVENTORY if history.fact("inventory") is None else Action.READER
         if action is Action.READER:
-            entry.reader_handoff(inspected)
+            from .upgrade_capture import installed_reader
+
+            installed_reader(entry, inspected)
         if action is Action.PREPARE:
             identifier = target.live.system_identifier
             if not identifier:

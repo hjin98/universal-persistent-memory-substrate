@@ -41,6 +41,14 @@ def _refuse(check: str) -> UpmsError:
     return UpmsError("schema_unsupported", reason="recovery_profile_unavailable", check=check)
 
 
+def installed_reader(entry, state):
+    """Apply the installed E24 prelaunch boundary before accepting private inputs."""
+    entry.reader_handoff(state)
+    # A future successful handoff needs a producer-owned READER scope.
+    # It cannot continue into the legacy prepared-image implementation.
+    raise gateb_entry.refusal("protected_transaction_held_by_b0d")
+
+
 def _cut_binding(cut) -> dict:
     return {**asdict(cut), "committed_at": cut.committed_at.isoformat(),
             "payloads": [asdict(item) for item in cut.payloads]}
@@ -100,15 +108,22 @@ def _pg_environment() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if not k.startswith("PG")}
 
 
-def _catalog_digest(conn, pg_bin: str, snapshot: str, *, source_dsn=None) -> str:
+def _catalog_digest(conn, pg_bin: str, snapshot: str, *, source_dsn=None,
+                    launcher=None, endpoint=None) -> str:
     # Compare the schema produced by the pinned pg_dump directly against
     # the independent archive anchor. The output is only read, never run.
-    cmd = [os.path.join(pg_bin, "pg_dump"), "--no-password", "--dbname",
-           conn.info.dsn if source_dsn is None else source_dsn,
-           *dump_options(snapshot, schema_only=True)]
     digest = sha256()
-    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          env=_pg_environment()) as process:
+    with ExitStack() as opened:
+        if launcher is None:
+            upgrade.require_legacy_programs()
+            cmd = [os.path.join(pg_bin, "pg_dump"), "--no-password", "--dbname",
+                   conn.info.dsn if source_dsn is None else source_dsn,
+                   *dump_options(snapshot, schema_only=True)]
+            process = opened.enter_context(subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=_pg_environment()))
+        else:
+            process = opened.enter_context(launcher.start_dump(endpoint, snapshot, schema_only=True))
+            process.stdin.close()
         try:
             stream = _Dump(process.stdout, timeout=120)
             for chunk in iter(lambda: stream.read(1 << 16), b""):
@@ -122,6 +137,15 @@ def _catalog_digest(conn, pg_bin: str, snapshot: str, *, source_dsn=None) -> str
         "SELECT extname, extversion FROM pg_catalog.pg_extension ORDER BY extname COLLATE \"C\"").fetchall()
     digest.update(canonical.dumps(extensions))
     return digest.hexdigest()
+
+
+def _data_dump(pg_bin, snapshot, *, source_dsn=None, launcher=None):
+    if launcher is not None:
+        return launcher.start_dump(launcher.source, snapshot)
+    upgrade.require_legacy_programs()
+    cmd = [os.path.join(pg_bin, "pg_dump"), "--no-password", "--no-tablespaces",
+           "--dbname", source_dsn, *dump_options(snapshot, schema_only=False)]
+    return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=_pg_environment())
 
 
 def _log(path: str, maximum: int) -> tuple[bytes, list[int]]:
@@ -297,10 +321,7 @@ def capture_prepared(server: upgrade.Server, record: dict, *, anchor, selected: 
                        "cut": _cut_binding(cut),
                        "logical_digest": logical_digest(source)}
             check_source_settings(source)
-            cmd = [os.path.join(cfg.pg_bin, "pg_dump"), "--no-password", "--no-tablespaces",
-                   "--dbname", source_dsn, *dump_options(snapshot_id, schema_only=False)]
-            with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                  env=_pg_environment()) as pg:
+            with _data_dump(cfg.pg_bin, snapshot_id, source_dsn=source_dsn) as pg:
                 names = {"keys", "log", "database"} | {f"payload/{part.unit}" for part in cut.payloads}
 
                 def components():
@@ -349,12 +370,17 @@ def capture_prepared(server: upgrade.Server, record: dict, *, anchor, selected: 
         server.stop()
 
 
-def _restore_database(stage, pg_bin: str, image: archive._Range) -> None:
-    cmd = [os.path.join(pg_bin, "pg_restore"), "--no-password", "--exit-on-error",
-           "--single-transaction", "--dbname", stage.info.dsn]
+def _restore_database(stage, pg_bin: str, image: archive._Range, *, launcher=None) -> None:
     deadline = time.monotonic() + 120
-    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          env=_pg_environment()) as pg:
+    with ExitStack() as opened:
+        if launcher is None:
+            upgrade.require_legacy_programs()
+            cmd = [os.path.join(pg_bin, "pg_restore"), "--no-password", "--exit-on-error",
+                   "--single-transaction", "--dbname", stage.info.dsn]
+            pg = opened.enter_context(subprocess.Popen(
+                cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL, env=_pg_environment()))
+        else:
+            pg = opened.enter_context(launcher.start_restore())
         try:
             fd = pg.stdin.fileno()
             os.set_blocking(fd, False)

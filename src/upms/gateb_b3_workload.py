@@ -146,9 +146,6 @@ class PostgresEndpoint:
     def _socket(self):
         self.scratch.check()
         path = self.scratch.path / self.socket_name
-        if (not re.fullmatch(r"/[a-zA-Z0-9_./-]+", str(path))
-                or len(os.fsencode(path / f".s.PGSQL.{self.port}")) > 107):
-            raise Held("b3_postgres_endpoint_unproved")
         fixture = self.scratch.fixture
         with trusted_directory(fixture.root, path, (fixture.owner_uid, fixture.uid)) as fd:
             pinned = os.stat(self.socket_name, dir_fd=self.scratch.fd, follow_symlinks=False)
@@ -159,7 +156,14 @@ class PostgresEndpoint:
                     or self._socket_identity not in (None, observed)):
                 raise Held("b3_postgres_endpoint_unproved")
             self._socket_identity = observed
-        return path
+        address = self._socket_address(path)
+        if (not re.fullmatch(r"/[a-zA-Z0-9_./-]+", str(address))
+                or len(os.fsencode(address / f".s.PGSQL.{self.port}")) > 107):
+            raise Held("b3_postgres_endpoint_unproved")
+        return address
+
+    def _socket_address(self, verified_path):
+        return verified_path
 
     def conninfo(self):
         return postgres_conninfo(host=self._socket(), port=self.port, account=self.account,

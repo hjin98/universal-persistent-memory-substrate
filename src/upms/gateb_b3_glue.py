@@ -15,7 +15,6 @@ import time
 from .gateb_b0d_close import Reference
 from .gateb_b0d_launch import CLONE_INTO_CGROUP, Supervisor, empty_parent
 from .gateb_b0d_lock import Held, acquire, allocation, component, identity, require
-from .gateb_b3_workload import check_source_settings
 from .gateb_lock import trusted_directory
 
 
@@ -227,65 +226,6 @@ class DraftSupervisor(Supervisor):
                           launch_inputs=launch_inputs,
                           observed_cwd=endpoint.verification_data if program == "postgres" and setting is None else None,
                           **inputs)
-
-
-class E24Launch:
-    """The two endpoints and child creation inputs for one E24 attempt.
-
-    The caller owns admission and the key-free process. It retains this scope
-    until both postmasters and all their clients have drained.
-    """
-
-    def __init__(self, supervisor, *, source, verification, workload, boot, attempt,
-                 authorize, key_absent, backend, view, receipt_seconds):
-        if (source.role != "live" or verification.role != "scratch:verify"
-                or source.scratch is not verification.scratch or source.data.fixture is not supervisor.fixture):
-            raise Held("b3_postgres_endpoint_unproved")
-        self.supervisor = supervisor
-        self.source = source
-        self.verification = verification
-        self._inputs = dict(workload=workload, boot=boot, attempt=attempt,
-                            authorize=authorize, key_absent=key_absent, backend=backend,
-                            view=view, receipt_seconds=receipt_seconds)
-        self._postmasters = {}
-        self._source_session = None
-
-    def start_postmaster(self, endpoint, *, pipes):
-        if endpoint in self._postmasters:
-            raise Held("b3_postgres_endpoint_unproved")
-        child = self._start(endpoint, "postgres", pipes, cwd_role=endpoint.role)
-        self._postmasters[endpoint] = child
-        return child
-
-    def connect(self, endpoint):
-        self.supervisor.lifecycle.check()
-        if (endpoint not in self._postmasters or endpoint is self.source
-                and self._source_session is not None and not self._source_session.closed):
-            raise Held("b3_postgres_endpoint_unproved")
-        conn = endpoint.connect(self._postmasters[endpoint])
-        if endpoint is self.source:
-            self._source_session = conn
-        return conn
-
-    def start_dump(self, endpoint, *, pipes, snapshot, schema_only=False):
-        if endpoint is self.source:
-            if self._source_session is None or self._source_session.closed:
-                raise Held("b3_source_settings_unproved")
-            check_source_settings(self._source_session)
-        return self._start(endpoint, "pg_dump", pipes, cwd_role=self.verification.role,
-                           peer_pid=self._postmasters.get(endpoint), snapshot=snapshot, schema_only=schema_only)
-
-    def start_restore(self, *, pipes):
-        endpoint = self.verification
-        return self._start(endpoint, "pg_restore", pipes, cwd_role=endpoint.role,
-                           peer_pid=self._postmasters.get(endpoint))
-
-    def _start(self, endpoint, program, pipes, **options):
-        if endpoint not in (self.source, self.verification):
-            raise Held("b3_postgres_endpoint_unproved")
-        pins = {endpoint.role: endpoint.data, self.verification.role: endpoint.scratch}
-        return self.supervisor.start_postgres(program=program, endpoint=endpoint, reachable=pins,
-                                             pipes=pipes, **self._inputs, **options)
 
 
 @contextmanager
