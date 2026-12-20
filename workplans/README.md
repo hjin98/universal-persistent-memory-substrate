@@ -816,6 +816,7 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Gate_B_Staging_Manifest_r4_2026-12-19.md` | Staging manifest revision 4 (GPT-6.2 Sol) | r4 bindings. |
 | `UPMS_Gate_B_Staging_and_B3_Glue_Implementation_Report_r4_2026-12-19.md` | Implementation report (GPT-6.2 Sol) | Run s16cb3g: eight canaries found in the key holder and none in the helper or six children; death holds; nine guard mutants caught. |
 | `UPMS_Gate_B_R13_Socket_Sidecar_Amendment_Draft_r1_2026-12-19.md` | R13 amendment draft (GPT-6.2 Sol) | Adds the two verification-root socket sidecars to R13 T-5. Review pending. |
+| `UPMS_Owner_Ratification_Gate_B_B0d_R4_2026-12-20.md` | Owner ratification (product owner; recorded by Claude) | B-0d amendment r4 ratified on its own ("Ratify B-0d r4"), with its 31 hash bindings; replaces r2 rule text and code bindings. F-R4-05's two text gaps carried. Fixture-only; no installed permit. |
 | `UPMS_Gate_B_B0_D1_Operation_Contracts_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | Per-operation contracts: ordering class, authority, producers, refusals, observations. Reviewed (Claude agent): fit with repairs. |
 | `UPMS_Gate_B_B0_D2_Owner_Producers_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | Owner tool chain and owner-record producers; gaps J1–J4. Reviewed (Claude agent): fit with repairs. |
 | `UPMS_Gate_B_B0_D3_Entry_Matrix_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | 35 entries and branches: class, first refusal, actors. Reviewed (Claude agent): fit with repairs. |
