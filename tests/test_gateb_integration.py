@@ -64,7 +64,7 @@ class EnrolledHost(unittest.TestCase):
         self.owner.pattern.write_text("core.%p\n")
         self.simulate_kernel()
 
-    def build_host(self):
+    def build_host(self, *, pg_alias_outside_live=False):
         owner = self.owner = owner_fixture.Owner()
         self.addCleanup(owner.doCleanups)
         owner.setUp()
@@ -81,8 +81,15 @@ class EnrolledHost(unittest.TestCase):
         endpoint.mkdir(mode=0o700)
         # The public schema derives PGDATA from a canonical data directory.
         # This alias names exactly the owner-pinned live role.
-        data = self.live
-        (data / "pg").symlink_to(".", target_is_directory=True)
+        if pg_alias_outside_live:
+            # Reboot adoption walks the live tree. Keep its config-only alias
+            # outside the quota scope so the tree contains only supported descendants.
+            data = root / "configured-data"
+            data.mkdir(mode=0o700)
+            (data / "pg").symlink_to(self.live, target_is_directory=True)
+        else:
+            data = self.live
+            (data / "pg").symlink_to(".", target_is_directory=True)
         pg_bin = (Path(os.environ["UPMS_PG_BIN"]) if "UPMS_PG_BIN" in os.environ else
                   Path(os.fsdecode(os.environ["PATH"].split(os.pathsep)[0])))
         put(self.config_file, f"""schema = 1
@@ -174,7 +181,7 @@ binding = "conservative"
                                                self.inode_generations.get(info.st_ino, 123))
 
         def observe(fd, record, paths):
-            if paths == self.paths:
+            if paths == self.paths and self.mounted_geometry is not None:
                 record = replace(record, mounted_geometry=self.mounted_geometry.get(record.name))
             return original_observe(fd, record, paths)
 
@@ -920,6 +927,25 @@ binding = "conservative"
                 self.assertEqual(checked[1:], sampled[1:])
                 self.assertEqual(sampled[1], paths[index % len(paths)])
 
+    def test_prepare_consumes_owner_published_geometry(self):
+        self.mounted_geometry = None  # Leave the owner record as the reader's only geometry source.
+        self.enroll()
+        record = json.loads(self.owner.storage_record.read_bytes())
+        for row in record["generations"]:
+            path = self.paths.mounts / row["name"]
+            blocks, inodes, fragment = json.loads(os.getxattr(path, "user.stub_geometry"))
+            self.assertEqual(row["geometry"], [blocks, inodes, fragment])
+            counters = self.capacity_counters[path]
+            counters.f_blocks, counters.f_files, counters.f_frsize = blocks, inodes, fragment
+
+        before = self.preparation_stores()
+        verify = self.capacity_counters[self.paths.mounts / "verify"]
+        with patch.object(verify, "f_files", verify.f_files + 1):
+            self.command(status=3, reason="prepare_capacity_unproved")
+        self.assertEqual(self.preparation_stores(), before)
+        self.command()
+        self.assertEqual(self.read().ledger.records[-1].kind, "prepared")
+
     def test_prepare_physical_capacity_refuses_before_writes(self):
         self.enroll()
         no_launch(self)
@@ -1487,7 +1513,7 @@ class BootReadinessHost(unittest.TestCase):
     def test_W04j_enrolled_boot_readiness_marker_cuts(self):
         fixture = EnrolledHost()
         self.addCleanup(fixture.doCleanups)
-        fixture.build_host()
+        fixture.build_host(pg_alias_outside_live=True)
         fixture.simulate_kernel()
         fixture.enroll()
         owner = fixture.owner
@@ -1550,7 +1576,7 @@ class DispositionHost(unittest.TestCase):
     def test_SC1_boot3_projects_exact_disposition_then_owner_publishes_readiness(self):
         fixture = EnrolledHost()
         self.addCleanup(fixture.doCleanups)
-        fixture.build_host()
+        fixture.build_host(pg_alias_outside_live=True)
         fixture.simulate_kernel()
         owner = fixture.owner
         fixture.enroll()

@@ -1,6 +1,7 @@
 """Loop-free Gate B project-quota kernel double, using only fixture xattrs."""
 
 import errno
+import fcntl
 import os
 import struct
 import stat
@@ -28,15 +29,16 @@ class Kernel:
         self.mount_fd = mount_fd
 
     def ioctl(self, fd, command, data):
+        if fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_PATH:
+            raise OSError(errno.EBADF, os.strerror(errno.EBADF))
         tag = "user.stub_project"
         if command == FSGETXATTR:
             path = Path(os.readlink(f"/proc/self/fd/{fd}"))
             kind = stat.S_IFMT(os.fstat(fd).st_mode)
-            if self.mount_fd == fd or kind != stat.S_IFLNK:
-                explicit = read(fd, tag, b"")
-                if explicit:
-                    data[:] = explicit
-                    return
+            explicit = read(fd, tag, b"")
+            if explicit:
+                data[:] = explicit
+                return
             mount = Path(os.readlink(f"/proc/self/fd/{self.mount_fd}"))
             data[:] = bytes(_XATTR.size)
             for parent in path.parents:

@@ -70,9 +70,9 @@ MODEL_SHA256 = "7b1cad4112846cdb1ab9a2c8835dec96245d00318e35df383efb344f1f2ef2f2
 LOCK_SHA256 = "94b25b6bce81285be7138477097b8aa8e4a41b8a446c4c1ef6dfce29fcdba8f9"
 B0D_LOCK_SHA256 = "5445e112e543ba93c5acf1ed7a211711dd52f41380d34781c561c16665b0ab51"
 POLICY_SHA256 = "421375281302b221d0980125a5d3af46b9255259f3a55589d61cdd75e1327706"
-STORAGE_SHA256 = "c6607ff51fd1bd426df28d922795e0aae11da5e3717b6469ac28565feedaac1d"
+STORAGE_SHA256 = "37a041c211b03afe8ba225532a2682f4a4f11a1bff53dcf459f7ac288ec1b24d"
 QUOTA_SHA256 = "5b0d0ecbc6fa63bc8997d014504d16f3bc83a0e70a5e8064afd054e7fe70c461"
-QUOTA_STUB_SHA256 = "f6728cb62960c9cf6939972da80ac5060311736a9afd5f5dadc40065dc0448eb"
+QUOTA_STUB_SHA256 = "cdf4d7ecee452f35089ead5e7b1b3e9f1ded30cae7264838b836063b7b2db56c"
 UNIT_NAME = "upms-luks.service"
 UNIT_TEMPLATE = """[Unit]
 Description=UPMS Gate B test allocations (host-managed unlock)
@@ -1003,9 +1003,11 @@ class Tool:
         if prior is None:
             self.refuse_policy(failures)
         state = json.loads(prior, object_pairs_hook=unique_object)
+        # Project the same current/open-intent states that snapshot passes to
+        # _policy_affected. An opening step records intent before the mount.
+        active = (self.active(name, state=state) for name in SCRATCH)
         if not (self.ready.exists() or any(
-            item["boot"] == self.boot and item.get("mount_intent") and item["step"] != "retired"
-            for name in SCRATCH for item in state["volumes"][name]
+            item is not None and item["step"] in ("current", "opening") for item in active
         )):
             self.refuse_policy(failures)
 
@@ -1141,8 +1143,8 @@ class Tool:
     def mapper(self, name):
         return self.dev / ("upms-" + name)
 
-    def active(self, name):
-        records = self.state["volumes"][name]
+    def active(self, name, *, state=None):
+        records = (self.state if state is None else state)["volumes"][name]
         return records[-1] if records and records[-1]["step"] != "retired" else None
 
     def reserve_instance(self):

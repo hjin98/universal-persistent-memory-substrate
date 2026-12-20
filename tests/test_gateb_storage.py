@@ -2,10 +2,12 @@
 
 import ast
 import ctypes
+import errno
 import fcntl
 import hashlib
 import json
 import os
+import stat
 import struct
 import subprocess
 import sys
@@ -13,10 +15,11 @@ import tempfile
 import time
 import unittest
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from contextlib import ExitStack
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tests import test_gateb_owner as fixture
 from upms import gateb_host as host, gateb_project_quota as quota, gateb_storage as storage
@@ -56,6 +59,7 @@ class QuotaProgram(unittest.TestCase):
         self.assertEqual((observed["id"], observed["hard_kib"], observed["hard_inodes"],
                           observed["used_bytes"], observed["used_inodes"]),
                          (1, 28, 8, os.fstat(self.root).st_blocks * 512, 1))
+        self.assertIn(0x401C5820, self.events)  # Linux FS_IOC_FSSETXATTR, independent of the double.
         self.assertLess(self.events.index(quota.FSSETXATTR), self.events.index(quota.Q_SETQUOTA))
         self.events.clear()
         self.assertEqual(self.program.apply(self.root, 1, 7, 8), observed)
@@ -105,6 +109,31 @@ class QuotaProgram(unittest.TestCase):
                 patch.object(quota.ctypes, "CDLL", side_effect=AssertionError("quota syscall reached")):
             with self.assertRaisesRegex(OSError, "unbound kernel ABI"):
                 quota.quotactl(self.mount, quota.Q_GETQUOTA, 1, quota.Dqblk())
+
+    def test_project_quota_syscall_encoding(self):
+        calls = []
+        value = quota.Dqblk()
+
+        def syscall(number, fd, command, project, data):
+            calls.append((number, fd, command.value, project))
+            self.assertEqual(ctypes.addressof(data._obj), ctypes.addressof(value))
+            return 0
+
+        with patch.object(quota.os, "uname", return_value=SimpleNamespace(machine="x86_64")), \
+                patch.object(quota.ctypes, "CDLL", return_value=SimpleNamespace(syscall=Mock(side_effect=syscall))):
+            quota.quotactl(self.mount, quota.Q_GETQUOTA, 9, value)
+        self.assertEqual(calls, [(443, self.mount, 0x80000702, 9)])
+
+    def test_quota_read_requires_each_usage_mask_bit(self):
+        for mask in (0x7, 0xD):
+            with self.subTest(mask=mask):
+                def incomplete_usage(fd, command, project, data):
+                    self.kernel.control(fd, command, project, data)
+                    data.valid = mask
+
+                program = quota.ProjectQuota(self.mount, control=incomplete_usage)
+                with self.assertRaisesRegex(ValueError, "incomplete project quota readback"):
+                    program.read(1)
 
     def test_failed_tag_readback_precedes_limit_write(self):
         def ineffective_tag(fd, command, data):
@@ -190,6 +219,71 @@ class QuotaProgram(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unsupported project descendant"):
             self.program.apply(self.root, 1, 7, 8)
 
+    def test_adoption_rejects_dot_alias_with_kernel_bad_descriptor(self):
+        self.program.apply(self.root, 1, 7, 8, fresh=True)
+        alias = self.root_path / "alias"
+        alias.symlink_to(".")
+        with self.assertRaises(OSError) as refusal:
+            self.program.apply(self.root, 1, 7, 8)
+        self.assertEqual(refusal.exception.errno, errno.EBADF)
+
+        fd = os.open(alias, os.O_PATH | os.O_NOFOLLOW)
+        self.addCleanup(os.close, fd)
+        with patch.object(os, "getxattr", side_effect=AssertionError("ioctl reached the xattr backend")):
+            with self.assertRaises(OSError) as direct:
+                self.kernel.ioctl(fd, quota.FSGETXATTR, bytearray(28))
+        self.assertEqual(direct.exception.errno, errno.EBADF)
+
+    def test_adoption_rejects_consistent_identity_on_wrong_descendant_device(self):
+        self.program.apply(self.root, 1, 7, 8, fresh=True)
+        item = self.root_path / "file"
+        item.touch()
+        lstat_from_dir, fstat = os.stat, os.fstat
+        device = item.stat().st_dev + 1
+
+        def different_device(info):
+            fields = list(info)
+            fields[stat.ST_DEV] = device
+            return os.stat_result(fields)
+
+        def before(path, *, dir_fd=None, follow_symlinks=True):
+            measured = lstat_from_dir(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+            return different_device(measured) if dir_fd == self.root and path == item.name else measured
+
+        def after(fd):
+            measured = fstat(fd)
+            return different_device(measured) if Path(os.readlink(f"/proc/self/fd/{fd}")) == item else measured
+
+        with patch.object(quota.os, "stat", before), patch.object(quota.os, "fstat", after):
+            with self.assertRaisesRegex(ValueError, "project descendant identity differs"):
+                self.program.apply(self.root, 1, 7, 8)
+
+    def test_adoption_rejects_changed_link_count_even_with_all_links_in_scope(self):
+        self.program.apply(self.root, 1, 7, 8, fresh=True)
+        item = self.root_path / "file"
+        item.touch()
+        alias = self.root_path / "alias"
+        alias.hardlink_to(item)
+        inode, fstat = item.stat().st_ino, os.fstat
+        seen = []
+
+        def changed_link_count(fd):
+            measured = fstat(fd)
+            if measured.st_ino == inode:
+                path = os.readlink(f"/proc/self/fd/{fd}")
+                if path not in seen:
+                    seen.append(path)
+                if path != seen[0]:
+                    fields = list(measured)
+                    fields[stat.ST_NLINK] += 1
+                    return os.stat_result(fields)
+            return measured
+
+        with patch.object(quota.os, "fstat", changed_link_count):
+            with self.assertRaisesRegex(ValueError, "project descendant link count changed"):
+                self.program.apply(self.root, 1, 7, 8)
+        self.assertCountEqual(seen, [str(item), str(alias)])
+
     def test_refuses_charge_and_incomplete_readback(self):
         for defect, message in (("valid", "incomplete"), ("used_bytes", "charge differs"),
                                 ("used_inodes", "charge differs"), ("stage", "already charged")):
@@ -223,6 +317,63 @@ class OwnerStorage(unittest.TestCase):
         self.owner.setUp()
         self.root = self.owner.root
 
+    def test_reboot_policy_violation_records_all_current_scratch_generations(self):
+        self.owner.invoke("setup")
+        self.owner.reboot()
+        self.owner.pattern.write_text("|handler\n")
+        self.owner.invoke("open", installed=True, status=1, reason="core pattern")
+
+        state = json.loads(self.owner.state.read_bytes())
+        sample = state.get("policy_sample")
+        affected = [["scratch:verify", 1], ["scratch:decompress", 1], ["scratch:diag", 1]]
+        self.assertIsNotNone(sample, "open refused without recording the policy incident")
+        self.assertEqual(sample[1], affected)
+        self.assertIs(state["policy_guard"], True)
+        manifest = self.owner.read()
+        self.assertEqual(manifest.incident.identity, sample[0])
+        self.assertEqual(manifest.policy_guard, (True, sample[0]))
+        self.assertFalse(self.owner.ready.exists())
+
+    def test_policy_violation_records_opening_intent_before_mount(self):
+        self.owner.invoke("setup", status=fixture.KILLED, cut="observe-record_open_intent")
+        before = json.loads(self.owner.state.read_bytes())["volumes"]["verify"][-1]
+        self.assertEqual(before["step"], "opening")
+        self.assertNotIn("mount_intent", before)
+        self.owner.pattern.write_text("|handler\n")
+        self.owner.invoke("setup", status=1, reason="core pattern")
+        state = json.loads(self.owner.state.read_bytes())
+        self.assertEqual(state["policy_sample"][1], [["scratch:verify", 1]])
+        self.assertIs(state["policy_guard"], True)
+
+    def test_policy_violation_does_not_sample_reserved_generation(self):
+        self.owner.invoke("setup", status=fixture.KILLED,
+                          cut="reserve_generation-verify-manifest-after-parent-sync")
+        before = self.owner.snapshot_files()
+        self.assertIn(self.owner.journal, before)
+        self.assertEqual(json.loads(before[self.owner.state])["volumes"]["verify"][-1]["step"], "reserved")
+        self.owner.pattern.write_text("|handler\n")
+        self.owner.invoke("setup", status=1, reason="core pattern")
+        self.assertEqual(self.owner.snapshot_files(), before)
+
+    def test_policy_incident_holds_unresolved_publication(self):
+        self.owner.invoke("setup", status=fixture.KILLED,
+                          cut="publish_generation-verify-manifest-after-parent-sync")
+        before = self.owner.snapshot_files()
+        self.assertIn(self.owner.journal, before)
+        self.assertEqual(json.loads(before[self.owner.state])["volumes"]["verify"][-1]["step"], "current")
+        self.owner.pattern.write_text("|handler\n")
+        self.owner.invoke("setup", status=1, reason="owner publication unresolved")
+        self.assertEqual(self.owner.snapshot_files(), before)
+
+    def test_visible_ready_marker_alone_routes_to_incident_fence(self):
+        self.owner.invoke("setup", status=fixture.KILLED, cut="setup-state-manifest-after-parent-sync")
+        fixture.put(self.owner.ready, "unproved marker\n")
+        before = self.owner.snapshot_files()
+        self.assertTrue(all(not rows for rows in json.loads(before[self.owner.state])["volumes"].values()))
+        self.owner.pattern.write_text("|handler\n")
+        self.owner.invoke("setup", status=1, reason="owner publication unresolved")
+        self.assertEqual(self.owner.snapshot_files(), before)
+
     def test_fixture_formatter_generation_and_r13_parity(self):
         self.owner.invoke("setup")
         raw = (self.owner.public / storage.RECORD).read_bytes()
@@ -239,6 +390,9 @@ class OwnerStorage(unittest.TestCase):
         self.assertEqual({name: item["id"] for name, item in record["generations"][0]["projects"].items()},
                          {"live": 1, "stage": 2, "custody": 3})
         for row in record["generations"]:
+            self.assertIn("64bit", row["format_argv"][row["format_argv"].index("-O") + 1].split(","))
+            if row["name"] != "instance":
+                self.assertEqual(row["projects"], {})
             image = self.root / "format-images" / f"upms-{row['name']}.img"
             self.assertEqual(image.stat().st_size, row["mapping"]["length"])
             self.assertLess(image.stat().st_blocks * 512, image.stat().st_size)
@@ -273,6 +427,7 @@ class OwnerStorage(unittest.TestCase):
             ("proc/swaps", "Filename Type Size Used Priority", "swap", "active swap", host.Status.UNKNOWN),
             ("proc/swaps", "Filename Type Size Used Priority\n\n", "swap", "active swap", host.Status.UNKNOWN),
             ("proc/swaps", "Filename Type Size Usage Priority\n", "swap", "active swap", host.Status.UNKNOWN),
+            ("proc/sys/kernel/core_pattern", "core.%pX", "core_pattern", "core pattern", host.Status.UNKNOWN),
         )
         for rel, value, field, label, expected in cases:
             with self.subTest(value=value):
@@ -316,6 +471,11 @@ class OwnerStorage(unittest.TestCase):
         profile.write_bytes(prior)
         (self.root / "wrong-mapping-offset").touch()
         self.owner.invoke("setup", status=1, reason="mapping kind, offset, sector size or length differs")
+        self.assertNotIn("mke2fs", self.owner.commands.read_text())
+
+    def test_duplicate_mapping_field_refuses_before_format(self):
+        (self.root / "duplicate-mapping-field").touch()
+        self.owner.invoke("setup", status=1, reason="ambiguous mapping geometry")
         self.assertNotIn("mke2fs", self.owner.commands.read_text())
 
     def test_locked_policy_recheck_leaves_only_runtime_lock(self):
@@ -363,6 +523,7 @@ class OwnerStorage(unittest.TestCase):
         for field, value, pattern in (
             ("version", True, "invalid or stale"),
             ("boot", fixture.fs_uuid(80), "invalid or stale"),
+            ("generations", record["generations"] + [record["generations"][-1]], "invalid or stale"),
             ("generations", record["generations"][::-1], "identity differs"),
         ):
             with self.subTest(field=field):
@@ -377,6 +538,8 @@ class OwnerStorage(unittest.TestCase):
             ("mapping", storage.mapping("verify"), "identity differs"),
             ("formatter", {"version": "fixture-e2fsprogs-1.46.5"}, "formatter evidence"),
             ("geometry", [*record["generations"][0]["geometry"][:2], 1024], "^held: invalid mounted geometry$"),
+            ("geometry", [record["generations"][0]["superblock"][0] + 1,
+                          *record["generations"][0]["geometry"][1:]], "^held: invalid mounted geometry$"),
             ("format_argv", ["-m", "5"], "formatter arguments"),
             ("superblock", [1, 2, 3], "superblock geometry"),
             ("projects", {"live": {}}, "project evidence"),
@@ -386,10 +549,14 @@ class OwnerStorage(unittest.TestCase):
                 candidate["generations"][0][field] = value
                 with self.assertRaisesRegex(host.HostUnknown, pattern):
                     host.bind_storage(wire, storage.encode(candidate), fixture=True)
-        candidate = deepcopy(record)
-        candidate["generations"][0]["projects"]["live"]["used_inodes"] = -1
-        with self.assertRaisesRegex(host.HostUnknown, "invalid project charge or limits"):
-            host.bind_storage(wire, storage.encode(candidate), fixture=True)
+        for field, invalid in (("used_inodes", -1), ("used_bytes", 2816 * 1024**2 + 1)):
+            with self.subTest(field=field):
+                candidate = deepcopy(record)
+                candidate["generations"][0]["projects"]["live"][field] = invalid
+                with self.assertRaisesRegex(host.HostUnknown, "invalid project charge or limits"):
+                    host.bind_storage(wire, storage.encode(candidate), fixture=True)
+        with self.assertRaisesRegex(host.HostUnknown, "storage outside settled owner generation"):
+            host.bind_storage(replace(wire, boot_state=(wire.boot_state[0], "booting")), raw, fixture=True)
         for malformed in (b'{"version":1,"version":1,' + raw[1:], raw[:-1], b"[]"):
             with self.subTest(malformed=malformed[:30]):
                 with self.assertRaises(host.HostUnknown):
@@ -403,21 +570,17 @@ class OwnerStorage(unittest.TestCase):
         self.owner.invoke("open", installed=True)
         self.assertEqual(self.owner.invoke("status").stdout.strip(), "current")
 
-    def test_policy_change_before_secrets_header_or_project_tags(self):
-        for boundary in ("instance-key-before-publish", "instance-key-ready", "mounted-instance"):
-            with self.subTest(boundary=boundary):
-                owner = fixture.Owner()
-                self.addCleanup(owner.doCleanups)
-                owner.setUp()
-                harness = r"""
+    def setup_with_boundary_change(self, owner, boundary, changed_input):
+        harness = r"""
 import hashlib
+import json
 import os
 from pathlib import Path
 import resource
 import sys
 import tempfile
 
-root, boundary = Path(sys.argv[1]), sys.argv[2]
+root, boundary, changed_input = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 assert os.geteuid() != 0 and root.name.startswith("upms-luks-test-")
 assert root.parent == Path(tempfile.gettempdir()).resolve()
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -432,9 +595,21 @@ point = namespace["Tool"].point
 
 def change(self, label):
     point(self, label)
-    if label == boundary:
+    if label != boundary:
+        return
+    if changed_input == "policy":
         (root / "proc/swaps").write_text(
             "Filename Type Size Used Priority\n/fixture/swap file 1 0 -2\n")
+    elif changed_input == "formatter":
+        profile = root / "shims/mke2fs.conf"
+        updated = profile.read_bytes() + b"# changed during setup\n"
+        profile.write_bytes(updated)
+        manifest = profile.with_name("formatter.json")
+        document = json.loads(manifest.read_bytes())
+        document["config_sha256"] = hashlib.sha256(updated).hexdigest()
+        manifest.write_bytes(namespace["storage"].encode(document))
+    else:
+        raise AssertionError(changed_input)
 
 namespace["Tool"].point = change
 try:
@@ -442,8 +617,16 @@ try:
 except ValueError as error:
     raise SystemExit(str(error))
 """
-                result = subprocess.run(("/usr/bin/python3", "-I", "-S", "-c", harness, owner.root, boundary),
-                                        capture_output=True, text=True, timeout=45)
+        return subprocess.run(("/usr/bin/python3", "-I", "-S", "-c", harness, owner.root, boundary, changed_input),
+                              capture_output=True, text=True, timeout=45)
+
+    def test_policy_change_before_secrets_header_or_project_tags(self):
+        for boundary in ("instance-key-before-publish", "instance-key-ready", "mounted-instance"):
+            with self.subTest(boundary=boundary):
+                owner = fixture.Owner()
+                self.addCleanup(owner.doCleanups)
+                owner.setUp()
+                result = self.setup_with_boundary_change(owner, boundary, "policy")
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn("host memory policy violated or unknown", result.stderr)
                 self.assertEqual("cryptsetup luksFormat" in owner.commands.read_text(),
@@ -454,6 +637,25 @@ except ValueError as error:
                         root = owner.root / "mnt/upms/instance" / role
                         self.assertNotIn("user.stub_project", os.listxattr(root))
                 self.assertFalse(owner.ready.exists())
+
+    def test_in_process_formatter_repin_holds_before_format(self):
+        result = self.setup_with_boundary_change(self.owner, "mapped-instance", "formatter")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("formatter binding changed", result.stderr)
+        self.assertNotIn("mke2fs", self.owner.commands.read_text())
+        self.assertFalse(self.owner.ready.exists())
+
+    def test_formatter_version_and_canonical_manifest_refuse_before_setup(self):
+        manifest = self.root / "shims/formatter.json"
+        raw = manifest.read_bytes()
+        document = json.loads(raw)
+        different_version = storage.encode(dict(document, version="fixture-e2fsprogs-1.46.6"))
+        for alternate in (different_version, b" " + raw):
+            with self.subTest(alternate=alternate):
+                manifest.write_bytes(alternate)
+                self.owner.invoke("setup", status=1, reason="fixture formatter binding mismatch")
+                self.assertFalse(self.owner.state.exists())
+                self.assertFalse(self.owner.commands.exists())
 
     def test_installed_formatter_holds_before_reading_inputs(self):
         script = self.owner.source.read_text().split("<<'PYTHON'\n", 1)[1].rsplit("\nPYTHON", 1)[0]
@@ -486,7 +688,12 @@ except ValueError as error:
 
     def test_unapproved_superblock_holds_at_setup(self):
         for control, reason in (("missing-project-feature", "ext4 feature binding differs"),
-                                ("wrong-journal", "ext4 superblock geometry differs")):
+                                ("missing-64bit-feature", "ext4 feature binding differs"),
+                                ("wrong-journal", "ext4 superblock geometry differs"),
+                                ("reserved-blocks", "ext4 superblock geometry differs"),
+                                ("missing-project-inode", "ext4 superblock geometry differs"),
+                                ("wrong-inode-size", "ext4 superblock geometry differs"),
+                                ("duplicate-ext4-field", "ambiguous ext4 field Inode size")):
             with self.subTest(control=control):
                 bundle = fixture.Owner()
                 self.addCleanup(bundle.doCleanups)
@@ -494,7 +701,24 @@ except ValueError as error:
                 (bundle.root / control).touch()
                 bundle.invoke("setup", status=1, reason=reason)
                 self.assertFalse(bundle.ready.exists())
-                self.assertNotIn("mount -o", bundle.commands.read_text().splitlines())
+                self.assertNotIn("mount -o", bundle.commands.read_text())
+
+    def test_mounted_inode_count_must_match_format_before_project_writes(self):
+        (self.root / "wrong-mounted-inodes").touch()
+        self.owner.invoke("setup", status=1, reason="mounted and formatted inode counts differ")
+        live = self.root / "mnt/upms/instance/live"
+        self.assertNotIn("user.stub_project", os.listxattr(live))
+        self.assertFalse(self.owner.ready.exists())
+
+    def test_fresh_instance_rejects_unexpected_saved_geometry(self):
+        self.owner.invoke("setup", status=fixture.KILLED, cut="mounted-instance")
+        state = json.loads(self.owner.state.read_bytes())
+        instance = state["volumes"]["instance"][-1]
+        self.assertEqual(instance["step"], "opening")
+        instance["storage"] = {}
+        self.owner.state.write_bytes(storage.encode(state))
+        self.owner.invoke("setup", status=1, reason="missing or unexpected generation storage evidence")
+        self.assertFalse(self.owner.ready.exists())
 
     def test_private_and_public_geometry_must_agree(self):
         self.owner.invoke("setup")
@@ -512,6 +736,14 @@ except ValueError as error:
         live.mkdir(mode=0o700)
         os.setxattr(live, "user.stub_project", attributes)
         self.owner.invoke("status", status=1, reason="unaccounted setup role content or identity: live")
+
+    def test_readiness_checks_adopted_project_tag_without_quota_writes(self):
+        self.owner.invoke("setup")
+        mount = self.root / "mnt/upms/instance"
+        before = os.getxattr(mount, "user.stub_quota_1")
+        os.removexattr(mount / "live", "user.stub_project")
+        self.owner.invoke("status", status=1, reason="project ID or inheritance differs")
+        self.assertEqual(os.getxattr(mount, "user.stub_quota_1"), before)
 
     def test_legacy_setup_and_open_hold_before_devices(self):
         self.owner.invoke("setup")

@@ -9,7 +9,7 @@ BLOCK_SIZE = 4096
 INODE_SIZE = 256
 INODE_RATIO = 16384
 JOURNAL_BYTES = 64 * 1024**2
-FEATURES = ("dir_index", "dir_nlink", "ext_attr", "extent", "extra_isize", "filetype",
+FEATURES = ("64bit", "dir_index", "dir_nlink", "ext_attr", "extent", "extra_isize", "filetype",
             "flex_bg", "has_journal", "huge_file", "large_file", "metadata_csum",
             "project", "quota", "resize_inode", "sparse_super")
 MIB = 1024**2
@@ -85,7 +85,7 @@ def load_record(raw, boot, expected, *, fixture):
 
 
 def validate_projects(name, projects):
-    # Scratch scope ownership is held for a D3 layout decision. The fixture
+    # Scratch scope ownership is held for the R13 interface successor. The fixture
     # record makes that absence explicit.
     expected = INSTANCE_PROJECTS if name == "instance" else {}
     if type(projects) is not dict or set(projects) != set(expected):

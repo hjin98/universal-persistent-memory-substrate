@@ -134,7 +134,7 @@ elif program in {"mke2fs", "e2fsck"}:
         value = args[args.index("-U") + 1]
         assert [args[args.index(flag) + 1] for flag in ("-b", "-I", "-i", "-J", "-m", "-t", "-T")] == [
             "4096", "256", "16384", "size=64", "0", "ext4", "default"]
-        assert {"quota", "project", "metadata_csum"} <= set(args[args.index("-O") + 1].split(","))
+        assert {"64bit", "quota", "project", "metadata_csum"} <= set(args[args.index("-O") + 1].split(","))
         assert Path(os.environ["MKE2FS_CONFIG"]) == root / "shims/mke2fs.conf"
         expected = {"upms-instance": 2093056, "upms-verify": 2097152,
                     "upms-decompress": 1048576, "upms-diag": 1048576}[path.name]
@@ -160,6 +160,8 @@ elif program == "mount":
     name = Path(target).name
     geometry = {"instance": [2040000, 523264, 4096], "verify": [2045000, 524288, 4096],
                 "decompress": [1020000, 262144, 4096], "diag": [1020000, 262144, 4096]}
+    if name == "instance" and (root / "wrong-mounted-inodes").exists():
+        geometry[name][1] -= 1
     os.setxattr(target, "user.stub_geometry", json.dumps(geometry[name]).encode())
     lost = Path(target) / "lost+found"
     lost.mkdir(mode=0o700)
@@ -226,6 +228,9 @@ case "$program" in
         esac
         [[ ! -f "$root/wrong-mapping-offset" ]] || offset=1
         printf 'active\n  type: %s\n  sector size: 512\n  offset: %s sectors\n  size: %s sectors\n' "$kind" "$offset" "$size"
+        if [[ -f "$root/duplicate-mapping-field" ]]; then
+            printf '  offset: %s sectors\n' "$offset"
+        fi
         ;;
     findmnt)
         mounts='[]'
@@ -244,19 +249,27 @@ case "$program" in
             printf 'UUID=%s\nTYPE=ext4\n' "$uuid"
         else
             [[ ! -f "$root/wrong-feature-uuid" ]] || uuid=wrong
-            features='dir_index dir_nlink ext_attr extent extra_isize filetype flex_bg has_journal huge_file large_file metadata_csum project quota resize_inode sparse_super'
+            features='64bit dir_index dir_nlink ext_attr extent extra_isize filetype flex_bg has_journal huge_file large_file metadata_csum project quota resize_inode sparse_super'
             [[ ! -f "$root/no-metadata-csum" ]] || features=extents
             [[ ! -f "$root/missing-project-feature" ]] || features=${features/ project / }
+            [[ ! -f "$root/missing-64bit-feature" ]] || features=${features#64bit }
             case "${path##*/}" in
                 upms-instance) blocks=2093056 inodes=523264 ;;
                 upms-verify) blocks=2097152 inodes=524288 ;;
                 upms-decompress|upms-diag) blocks=1048576 inodes=262144 ;;
             esac
             printf 'Filesystem UUID: %s\nFilesystem features: %s\n' "$uuid" "$features"
-            printf 'Block count: %s\nInode count: %s\nBlock size: 4096\nInode size: 256\n' "$blocks" "$inodes"
-            journal=16384
+            printf 'Block count: %s\nInode count: %s\nBlock size: 4096\n' "$blocks" "$inodes"
+            inode_size=256 reserved=0 journal=16384 project_inode=12
+            [[ ! -f "$root/wrong-inode-size" ]] || inode_size=128
+            [[ ! -f "$root/reserved-blocks" ]] || reserved=1
             [[ ! -f "$root/wrong-journal" ]] || journal=8192
-            printf 'Reserved block count: 0\nTotal journal blocks: %s\nProject quota inode: 12\n' "$journal"
+            [[ ! -f "$root/missing-project-inode" ]] || project_inode=0
+            printf 'Inode size: %s\nReserved block count: %s\nTotal journal blocks: %s\nProject quota inode: %s\n' \
+                "$inode_size" "$reserved" "$journal" "$project_inode"
+            if [[ -f "$root/duplicate-ext4-field" ]]; then
+                printf 'Inode size: %s\n' "$inode_size"
+            fi
         fi
         ;;
     *) exit 3 ;;
