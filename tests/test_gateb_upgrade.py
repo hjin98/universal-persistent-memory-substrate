@@ -3,6 +3,7 @@
 from contextlib import ExitStack
 from copy import copy
 from dataclasses import replace
+import fcntl
 from hashlib import sha256
 from io import BytesIO
 from math import ceil
@@ -48,6 +49,19 @@ def write_control(path):
     control = path / "global/pg_control"
     control.write_bytes(control_record())
     return control
+
+
+def fixture_project_flags(test, parents):
+    ioctl = fcntl.ioctl
+
+    def read_flags(fd, request, *args):
+        if request != 0x801C581F:
+            return ioctl(fd, request, *args)
+        test.assertIn(Path(os.readlink(f"/proc/self/fd/{fd}")), parents)
+        struct.pack_into("=I", args[0], 0, 0)
+        return 0
+
+    test.enterContext(patch.object(fcntl, "ioctl", read_flags))
 
 
 def no_launch(test):
@@ -486,6 +500,24 @@ class UpgradeEntry(unittest.TestCase):
         box._enrolled_ledger()
         self.cfg = box.cfg
         write_control(box.live)
+        mounts = box.tree.paths.mounts
+        capacity_parents = {*(mounts / name for name in host.ALLOCATIONS), box.ledger.parent}
+        observe_chain = host._observe_chain
+        statvfs = os.fstatvfs
+
+        def observe_geometry(fd, record, paths):
+            geometry = host.MountedGeometry(100_000, 20_000, 4096)
+            return observe_chain(fd, replace(record, mounted_geometry=geometry), paths)
+
+        def physical_counters(fd):
+            if Path(os.readlink(f"/proc/self/fd/{fd}")) in capacity_parents:
+                return SimpleNamespace(f_blocks=100_000, f_files=20_000, f_frsize=4096,
+                                       f_bavail=50_000, f_bfree=60_000, f_favail=10_000, f_ffree=11_000)
+            return statvfs(fd)
+
+        self.enterContext(patch.object(host, "_observe_chain", observe_geometry))
+        self.enterContext(patch.object(os, "fstatvfs", physical_counters))
+        fixture_project_flags(self, capacity_parents)
         # Descriptor sessions duplicate pins. Measure the fixture filesystem
         # UUID by the directory behind the descriptor, not its FD number.
         def fixture_uuid(fd):
@@ -498,12 +530,19 @@ class UpgradeEntry(unittest.TestCase):
         saved = self.stores()
         statvfs = os.fstatvfs
         plan = adapter.SupervisorAdapter.plan
+        physical = host.physical_availability
         require = host.require_capacity
         demands = {}
+        sampled_path = None
 
-        def capture(fd, demand):
-            demands[Path(os.readlink(f"/proc/self/fd/{fd}"))] = demand
-            return require(fd, demand)
+        def sample(fd, **kwargs):
+            nonlocal sampled_path
+            sampled_path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+            return physical(fd, **kwargs)
+
+        def capture(available, demand):
+            demands[sampled_path] = demand
+            return require(available, demand)
 
         class PlannedOnly(Exception):
             pass
@@ -512,11 +551,12 @@ class UpgradeEntry(unittest.TestCase):
             plan(*args, **kwargs)
             raise PlannedOnly
 
-        with (patch.object(host, "require_capacity", capture),
+        with (patch.object(host, "physical_availability", sample),
+              patch.object(host, "require_capacity", capture),
               patch.object(adapter.SupervisorAdapter, "plan", stop_after_plan),
               self.assertRaises(PlannedOnly)):
             upgrade.upgrade(self.cfg)
-        instance = self.box.live.parent / "custody"
+        instance = self.box.live.parent
         scratch = tuple(self.box.tree.paths.mounts / role.removeprefix("scratch:")
                         for role in model.PROFILE_SCRATCH)
         ledger = self.box.ledger.parent
@@ -590,7 +630,7 @@ class UpgradeEntry(unittest.TestCase):
             held.enter_context(LedgerStore(self.box.ledger, entry.lock).serialize())
         before = self.stores()
         confirm = LedgerStore.confirm_durable
-        require = host.require_capacity
+        statvfs = os.fstatvfs
         confirmed = False
 
         def confirm_then_lose_space(store, chains):
@@ -598,22 +638,22 @@ class UpgradeEntry(unittest.TestCase):
             confirm(store, chains)
             confirmed = True
 
-        def capacity(fd, demand):
+        def capacity(fd):
+            counters = statvfs(fd)
             if confirmed and Path(os.readlink(f"/proc/self/fd/{fd}")) == self.box.ledger.parent:
-                raise host.CapacityBoundExceeded(host.Availability(demand.blocks - 1, demand.inodes,
-                                                                   demand.block_size), demand)
-            return require(fd, demand)
+                return SimpleNamespace(**(vars(counters) | {"f_bavail": 0}))
+            return counters
 
         cuts = []
         with (patch.object(LedgerStore, "confirm_durable", confirm_then_lose_space),
-              patch.object(host, "require_capacity", capacity)):
+              patch.object(os, "fstatvfs", capacity)):
             self.box._hold("prepare_capacity_unproved", lambda: upgrade.upgrade(self.cfg, hook=cuts.append))
         self.assertTrue(confirmed)
         self.assertEqual(cuts, [])
         self.assertEqual(self.stores(), before)
 
     def test_E23_capacity_path_loss_refuses_as_target_allocation_unproved(self):
-        require = host.require_capacity
+        physical = host.physical_availability
         ledger_parent = self.box.ledger.parent
         for path in (self.box.live, ledger_parent):
             with self.subTest(path=path.name):
@@ -622,8 +662,8 @@ class UpgradeEntry(unittest.TestCase):
                 cuts = []
                 lost = []
 
-                def sample_then_displace(fd, demand):
-                    availability = require(fd, demand)
+                def sample_then_displace(fd, **kwargs):
+                    availability = physical(fd, **kwargs)
                     if Path(os.readlink(f"/proc/self/fd/{fd}")) == ledger_parent:
                         path.rename(displaced)
                         lost.append(path)
@@ -636,7 +676,7 @@ class UpgradeEntry(unittest.TestCase):
                         if displaced.exists():
                             displaced.rename(path)
 
-                with patch.object(host, "require_capacity", sample_then_displace):
+                with patch.object(host, "physical_availability", sample_then_displace):
                     self.box._hold("target_allocation_unproved", prepare)
                 self.assertEqual(lost, [path])
                 self.assertEqual(cuts, [])
@@ -1143,14 +1183,14 @@ class PrepareCapacity(unittest.TestCase):
             self.assertCountEqual(sizes[allocation], payloads)
         first = len(state.ledger.records)
         for unit in (4096, 512):
-            with patch.object(os, "fstatvfs", return_value=self.counters(unit)):
-                for allocation, payloads in expected_files.items():
-                    with self.subTest(unit=unit, allocation=allocation):
-                        expected = sum(ceil(size / unit) for size in payloads) + len(payloads)
-                        self.assertEqual(gateb_entry._require_prepare_capacity(self.fd, sizes[allocation]),
-                                         (expected, len(payloads), unit))
-                demand = gateb_entry._require_prepare_capacity(self.fd, sizes["external_ledger"],
-                                                                growing_predecessor=predecessor)
+            available = host.Availability(100, 100, unit)
+            for allocation, payloads in expected_files.items():
+                with self.subTest(unit=unit, allocation=allocation):
+                    expected = sum(ceil(size / unit) for size in payloads) + len(payloads)
+                    self.assertEqual(gateb_entry._require_prepare_capacity(available, sizes[allocation]),
+                                     (expected, len(payloads), unit))
+            demand = gateb_entry._require_prepare_capacity(available, sizes["external_ledger"],
+                                                            growing_predecessor=predecessor)
             peaks = []
             for row, before, after in zip(complete.ledger.records[first:], lengths, lengths[1:]):
                 with self.subTest(unit=unit, row=row.kind, tail=row.digest):
@@ -1174,13 +1214,28 @@ class PrepareCapacity(unittest.TestCase):
         acquisition = self.enterContext(locks.acquire(self.root, actor="S", fixture=True))
         ledger_path = self.root / state.ledger_path
         ledger_path.write_bytes(Chains(state.ledger, state.policy_log).encode())
-        allocation = self.root / "allocation"
-        allocation.mkdir()
-        allocation_fd = os.open(allocation, os.O_RDONLY | os.O_DIRECTORY)
-        self.addCleanup(os.close, allocation_fd)
-        pins = dict.fromkeys(("custody", *model.PROFILE_SCRATCH), (allocation, allocation_fd))
+        paths = host.HostPaths(mounts=self.root / "mounts")
+        paths.mounts.mkdir()
+        roots = {name: paths.mounts / name for name in host.ALLOCATIONS}
+        for root in roots.values():
+            root.mkdir()
+        pins = {}
+        for role in model.PROFILE_SCRATCH:
+            root = roots[role.removeprefix("scratch:")]
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            self.addCleanup(os.close, fd)
+            pins[role] = root, fd
         session = self.enterContext(locks.descriptor_session(acquisition, pins, lambda *_: True))
-        entry = gateb_entry._Entry(None, None, acquisition, None, None, None)
+        entry = gateb_entry._Entry(None, paths, acquisition, None, None, None)
+        device = os.fstat(self.fd).st_dev
+        entry.chains = {
+            name: host.ChainObservation("fixture-fs", host.ProtectionIdentity(name, 1, "luks", None, ""),
+                                        (os.major(device), os.minor(device)), 7,
+                                        host.MountedGeometry(100, 100, unit))
+            for name in roots
+        }
+        self.enterContext(patch.object(host, "_mount_id", return_value=7))
+        fixture_project_flags(self, {*roots.values(), ledger_path.parent})
         directories = tuple(model._directory(state, role) for role in model.ROLES)
         ledger_parent = os.fstat(self.fd)
 
@@ -1221,9 +1276,8 @@ class PrepareCapacity(unittest.TestCase):
         self.assertEqual(predecessor, (lengths[0], lengths[-2]))
 
         for unit in (512, 4096):
-            with patch.object(os, "fstatvfs", return_value=self.counters(unit)):
-                demand = gateb_entry._require_prepare_capacity(
-                    self.fd, sizes["external_ledger"], growing_predecessor=predecessor)
+            demand = gateb_entry._require_prepare_capacity(
+                host.Availability(100, 100, unit), sizes["external_ledger"], growing_predecessor=predecessor)
             peaks = [ceil(before / unit) + ceil(after / unit) - ceil(lengths[0] / unit)
                      for before, after in zip(lengths, lengths[1:])]
             for offset, peak in enumerate(peaks):
