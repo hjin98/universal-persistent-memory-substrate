@@ -232,6 +232,9 @@ class DraftSupervisor(Supervisor):
                 raise Held("b3_workload_inventory_unproved")
             args = endpoint.launch_inputs(program, executable, birth, pins, inputs["cwd_role"],
                                           snapshot=snapshot, setting=setting, schema_only=schema_only, restore=restore)
+            if program == "initdb":
+                argv, env = args
+                args = argv, (*env, f"PATH={workload.initializer_path()}")
             if program == "pg_dump" or program == "pg_restore" and restore not in {"event", "tombstone"}:
                 endpoint.check_peer(peer_pid)
             # This is the last observation before the native create call.

@@ -19,7 +19,7 @@ from .committer import Committer, derive_request_key
 from .db import migrate
 from .errors import UpmsError
 from .gateb_b0d_lock import Held
-from .gateb_b3_helper import child_output
+from .gateb_b3_helper import child_output, stream_timeout
 from .gateb_b3_workload import admit_source_catalog, check_source_settings, dump_options
 from .ids import is_id, new_id
 from .objectstore import ObjectStore, ObjectUnavailable
@@ -239,16 +239,11 @@ class _HelperSource:
 
     def require_clean_image_source(self, *, after=False):
         self.require_target(self.cfg.pg_data)
-        with self.launcher.start_source_control(after=after) as child:
-            raw = _probe_output(child)
-        fields = {}
-        for line in raw.decode("ascii").splitlines():
-            field, _, value = line.partition(":")
-            if field in fields:
-                raise _refuse("maintenance_profile")
-            fields[field] = value.strip()
-        if (fields.get("Database cluster state") != "shut down"
-                or fields.get("Database system identifier") != self.system_identifier):
+        try:
+            identifier = self.launcher.read_stopped(self.launcher.source, after=after)
+        except Held as error:
+            raise _refuse(str(error)) from None
+        if identifier != self.system_identifier:
             raise _refuse("maintenance_profile")
 
     def launch(self, *, source_capture):
@@ -480,9 +475,11 @@ def _restore_database(stage, pg_bin: str, image: archive._Range, *, launcher=Non
         else:
             pg = opened.enter_context(launcher.start_restore())
         try:
-            for _ in child_output(pg, image):
+            timeout = 120 if launcher is None else stream_timeout("verify-restore")
+            deadline = time.monotonic() + timeout
+            for _ in child_output(pg, image, timeout=timeout):
                 pass
-            if pg.wait(timeout=10) != 0 or image.left or pg.input_closed_early:
+            if pg.wait(timeout=max(0, deadline - time.monotonic())) != 0 or image.left or pg.input_closed_early:
                 raise _refuse("image_load")
         finally:
             if pg.poll() is None:
@@ -537,6 +534,13 @@ def verify_prepared(cfg, record: dict, captured: Captured, *, kit: archive.Kit, 
             " current_setting('server_version_num') FROM pg_catalog.pg_control_system()").fetchone()
         if (populated or recovery or version != binding["pg_version"] or system_id == anchor_id
                 or str(system_id % (1 << 64)) == record["cluster"]["system_identifier"]):
+            raise _refuse("image_verification_target")
+        if launcher is not None and stage.execute(
+            "SELECT EXISTS (SELECT FROM pg_catalog.pg_class c"
+            " JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace"
+            " WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND left(n.nspname, 3) <> 'pg_')"
+            " OR EXISTS (SELECT FROM pg_catalog.pg_largeobject_metadata)"
+        ).fetchone() != (False,):
             raise _refuse("image_verification_target")
         listen_addresses, = stage.execute("SHOW listen_addresses").fetchone()
         if listen_addresses != "":

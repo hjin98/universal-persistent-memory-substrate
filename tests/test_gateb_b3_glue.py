@@ -1,7 +1,7 @@
 """Isolated D4 tests for the B-3 draft. No enrolled launch or real cgroup."""
 
 import ast
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import ctypes
 import errno
 import fcntl
@@ -19,31 +19,78 @@ import signal
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 from textwrap import dedent
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import psycopg
+from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from upms import gateb_b0d_close as close
 from upms import gateb_b0d_lock as locks
 from upms import gateb_b3_glue as glue
 from upms import gateb_b3_helper as helper
+from upms.gateb_b3_capacity import AnchorPace, stopped_control
+from upms.db import migrate
 from upms import archive, backup, gateb_entry, gateb_protocol, gateb_recovery, restore, upgrade
 from upms import upgrade_capture, upgrade_custody, upgrade_image, upgrade_log, upgrade_roles, upgrade_source
 from upms.committer import Committer
 from upms.gateb_b3_workload import (PROGRAMS, SOURCE_SETTINGS, PostgresEndpoint,
-                                   Workload, admit_source_catalog, check_source_settings)
+                                   Workload, admit_source_catalog, capacity_settings,
+                                   check_capacity_settings, check_source_settings)
 from upms.gateb_b0d_launch import Birth, CLONE_INTO_CGROUP, Pin
 
 from .test_gateb_b0d import FixtureCase, ROLE, fork
 
 
 W = Path(__file__).resolve().parents[1]
+
+
+class FreshFixture:
+    """Run helper tests in an interpreter with a fixture-owned exec environment."""
+
+    def run(self, result=None):
+        if os.environ.get("UPMS_B3_FIXTURE_EXEC") == "1":
+            return super().run(result)
+        result = self.defaultTestResult() if result is None else result
+        result.startTest(self)
+        try:
+            env = {
+                "LC_ALL": "C", "TZ": "UTC", "PATH": os.defpath,
+                "PYTHONPATH": os.pathsep.join(str(Path(entry).resolve()) for entry in sys.path if entry),
+                "PYTHONDONTWRITEBYTECODE": "1", "TMPDIR": os.environ.get("TMPDIR", str(W)),
+                "UPMS_B3_FIXTURE_EXEC": "1",
+            }
+            for name in ("UPMS_B3_RELOCATABLE_PG", "UPMS_B3_PATCHELF"):
+                if name in os.environ:
+                    env[name] = os.environ[name]
+            if self._testMethodName == "test_start_refuses_unset_original_exec_name":
+                env["B3_ORIGINAL_CANARY"] = "fixture-value"
+            run = subprocess.run(
+                (sys.executable, "-m", "tests", self.id()), env=env, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, timeout=240,
+            )
+            if run.returncode:
+                self.fail(run.stdout)
+            if "skipped=1" in run.stdout:
+                result.addSkip(self, run.stdout)
+            else:
+                for line in run.stdout.splitlines():
+                    if line.startswith("E24 ") or line.startswith("B-3 "):
+                        print(line, flush=True)
+                result.addSuccess(self)
+        except self.failureException:
+            result.addFailure(self, sys.exc_info())
+        except Exception:
+            result.addError(self, sys.exc_info())
+        finally:
+            result.stopTest(self)
+        return result
 
 
 def memory_canaries(pid, canaries):
@@ -120,6 +167,12 @@ int main(void)
 class BirthGlue(FixtureCase):
     def supervisor(self, verifier, endpoint="one", instance="same"):
         return glue.DraftSupervisor(self.fixture, verifier, self.parent, endpoint, instance)
+
+    def test_supervisor_admission_requires_preintake_latch(self):
+        candidate = self.supervisor(self.activate())
+        with (patch.object(glue, "key_absent", return_value=False),
+              patch.object(glue.Supervisor, "launch", side_effect=lambda **kw: kw["key_absent"]())):
+            self.assertFalse(candidate.launch(create=Mock(), key_absent=lambda: True))
 
     def pipe(self, stack):
         pair = os.pipe2(os.O_CLOEXEC)
@@ -509,6 +562,25 @@ class LastUseGlue(FixtureCase):
         with patch.object(self.view, "_start", side_effect=exit_before_second_read):
             self.assertEqual(self.view.references(()), ())
 
+    def test_foreign_task_gains_service_uid_or_disappears_during_one_observation(self):
+        tid = self.pid + 1000001
+        task = self.make_task(tid, pid=tid)
+        foreign = (self.fixture.uid + 1,) * 4
+        service = (self.fixture.uid,) * 4
+        with patch.object(self.view, "_uids", side_effect=[foreign, service]):
+            with self.assertRaisesRegex(locks.Held, "b0d_last_use_unproved"):
+                self.view._task_refs(task, tid)
+        start = self.view._start(task, tid)
+        def read_start(*_):
+            if reader.call_count == 2:
+                shutil.rmtree(task)
+                raise ProcessLookupError(errno.ESRCH, "second fixture task read")
+            return start
+
+        with (patch.object(self.view, "_uids", return_value=foreign),
+              patch.object(self.view, "_start", side_effect=read_start) as reader):
+            self.assertEqual(self.view._task_refs(task, tid), (tid, start, foreign, set(), False))
+
     def test_proc_magic_link_is_observed_as_an_object(self):
         descriptor, writer = os.pipe()
         self.addCleanup(os.close, descriptor)
@@ -575,6 +647,125 @@ class EndpointFixtureSupport(FixtureCase):
 
 
 class EndpointFixture(EndpointFixtureSupport):
+    def test_stopped_control_refuses_dirty_geometry_and_checksums(self):
+        clean = (b"Database cluster state: shut down\nDatabase block size: 8192\n"
+                 b"Bytes per WAL segment: 16777216\nData page checksum version: 1\n"
+                 b"Database system identifier: 11101\n")
+        self.assertEqual(stopped_control(clean, "source"), "11101")
+        for bad, reason in ((clean.replace(b"shut down", b"in production"), "stopped_state"),
+                            (clean.replace(b"8192", b"16384"), "stopped_state"),
+                            (clean.replace(b"version: 1", b"version: 0"), "checksums")):
+            with self.assertRaisesRegex(locks.Held, f"b3_postgres_{reason}_unproved"):
+                stopped_control(bad, "source")
+
+    def test_checkpoint_delay_and_missing_completion_hold(self):
+        conn = Mock()
+        pace = AnchorPace(conn, None, seconds=1)
+        with (patch.object(pace, "_sample"),
+              patch.object(pace, "_positions", side_effect=[(20, 30, 25), (20, 30, 25)])):
+            with self.assertRaisesRegex(locks.Held, "b3_anchor_checkpoint_unproved"):
+                pace.boundary()
+        allowed = threading.Event()
+        pace = AnchorPace(conn, None, seconds=0.03)
+        with patch.object(pace, "_checkpoint", side_effect=lambda: allowed.wait(2)):
+            try:
+                with self.assertRaisesRegex(locks.Held, "b3_anchor_checkpoint_timeout"):
+                    pace.boundary()
+                self.assertEqual(pace.pauses, 0)
+            finally:
+                allowed.set()
+                pace.worker.join(2)
+
+    def test_option_a_inventory_requires_owner_binding_and_exact_root(self):
+        for name in ("anchor-data", "anchor-socket", "archive-selection"):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(gateb_protocol.Refused, "recovery_copy_name_unclassifiable"):
+                    gateb_recovery._classify(ROLE, name, None)
+                with patch.object(gateb_recovery, "_OPTION_A_OWNER_DECISION_SHA256", "a" * 64):
+                    self.assertTrue(gateb_recovery._classify(ROLE, name, None).directory)
+                    for root in ("live", "stage", "custody", "scratch:diag", "scratch:decompress"):
+                        with self.assertRaisesRegex(gateb_protocol.Refused, "recovery_copy_at_wrong_root"):
+                            gateb_recovery._classify(root, name, None)
+                    self.assertTrue(gateb_recovery._reserved_copy_name("live", name))
+        parent = self.role_pin(ROLE)
+        for name in ("anchor-data", "archive-selection"):
+            entry = parent.path / name
+            entry.mkdir(mode=0o755)
+            with self.assertRaisesRegex(gateb_protocol.Refused, "recovery_copy_unreadable"):
+                gateb_recovery._check_postgres_scratch(parent.fd, entry.stat())
+            entry.chmod(0o700)
+            gateb_recovery._check_postgres_scratch(parent.fd, entry.stat())
+
+    def test_socket_check_rechecks_hba_bytes(self):
+        endpoint = self.endpoint(socket_directory=False)
+        endpoint._create_socket()
+        path = endpoint.scratch.path / endpoint.socket_name / "pg_hba.conf"
+        path.write_text("local all all reject\n")
+        with self.assertRaisesRegex(locks.Held, "b3_postgres_endpoint_unproved"):
+            endpoint.conninfo()
+
+    def test_selection_limits_and_anchor_and_capture_bindings(self):
+        endpoint = self.endpoint()
+        root = endpoint.scratch.path / "archive-selection"
+        launcher = SimpleNamespace(source=endpoint, anchor=endpoint, write_phase=Mock(),
+                                   require_session=Mock())
+        for decoded, members in ((None, 2), (1024, None)):
+            with self.assertRaises(archive.UpmsError) as refused:
+                archive.validate(None, None, root, pg_bin=None, launcher=launcher,
+                                 maximum_decompressed_bytes=decoded, maximum_members=members)
+            self.assertEqual(refused.exception.fields["part"], "selection")
+        launcher.write_phase.assert_not_called()
+        selected = SimpleNamespace(_selection_launcher=launcher)
+        with self.assertRaises(archive.UpmsError) as refused:
+            archive.test_restore(selected, scratch_conninfo="different", pg_bin=None, launcher=launcher)
+        self.assertEqual(refused.exception.fields["part"], "selection")
+        launcher.write_phase.assert_not_called()
+        with self.assertRaises(archive.UpmsError) as refused:
+            inspect.unwrap(upgrade_capture.capture_prepared)(
+                SimpleNamespace(cfg=None), {}, anchor=None, selected=SimpleNamespace(), archive_name="",
+                store=None, reader=None, kit=None, attested_source_build="", maximum_bytes=1, hit=None,
+                launcher=launcher)
+        self.assertEqual(refused.exception.fields["check"], "image_selection")
+
+    def test_descriptor_relative_selection_ignores_replacement_directory(self):
+        parent = self.role_pin(ROLE)
+        old = parent.path / "archive-selection"
+        old.mkdir(mode=0o700)
+        fd = os.open(old, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        renamed = old.with_name("retained-selection")
+        old.rename(renamed)
+        old.mkdir(mode=0o700)
+        with archive._selection_file(fd, "db/test", "xb") as part:
+            part.write(b"fixture")
+        self.assertEqual((renamed / "db/test").read_bytes(), b"fixture")
+        self.assertFalse((old / "db").exists())
+        with archive._selection_file(fd, "db/test", "rb") as part:
+            stream = archive._PartStream(part, "0" * 64, "db/test")
+            self.assertEqual(stream.read(2), b"fi")
+            with self.assertRaises(archive.UpmsError):
+                stream.require_digest()
+
+    def test_verifier_refuses_early_close_even_when_final_chunk_was_read(self):
+        with ExitStack() as stack:
+            def pipe():
+                read, write = os.pipe()
+                return (stack.enter_context(os.fdopen(read, "rb", buffering=0)),
+                        stack.enter_context(os.fdopen(write, "wb", buffering=0)))
+            reader, stdin = pipe()
+            stdout, writer = pipe()
+            reader.close()
+            writer.close()
+            child = SimpleNamespace(stdin=stdin, stdout=stdout, stderr=None,
+                                    wait=lambda **_: 0, poll=lambda: 0)
+            launch = SimpleNamespace(start_restore=lambda: nullcontext(child))
+            image = archive._Range(BytesIO(b"last bytes"), 0, 10)
+            with self.assertRaises(archive.UpmsError) as refused:
+                upgrade_capture._restore_database(None, None, image, launcher=launch)
+            self.assertEqual(refused.exception.fields["check"], "image_load")
+            self.assertEqual(image.left, 0)
+            self.assertTrue(child.input_closed_early)
+
     def test_reconcile_reads_readiness_with_successor_acquisition(self):
         self.activate()
         with locks.acquire(self.fixture, scope="lifecycle", actor="S", mode="shared") as held:
@@ -589,8 +780,8 @@ class EndpointFixture(EndpointFixtureSupport):
         known_types = {"server": upgrade_capture._HelperSource, "launcher": helper.LaunchHelper}
         program_calls = {"subprocess.Popen", "subprocess.run", "os.fork", "os.execve", "os.posix_spawn"}
         core = {upgrade_capture, upgrade_source, upgrade_roles, upgrade_log, upgrade_image, upgrade_custody,
-                upgrade, archive, backup, restore, helper}
-        seen, operations, connect_calls = set(), set(), set()
+                upgrade, archive, backup, restore, helper, migrate}
+        seen, operations, connect_calls, anchor_calls, raw_calls = set(), set(), set(), set(), set()
         while roots:
             function = inspect.unwrap(roots.pop())
             if function in seen:
@@ -619,10 +810,13 @@ class EndpointFixture(EndpointFixtureSupport):
                         child = parent
                     else:
                         self.fail(f"unfenced program in {function.__qualname__}: {name}")
-                if name == "psycopg.connect" and module is upgrade_capture:
-                    self.fail(f"unbound source connection in {function.__qualname__}")
+                if name == "psycopg.connect":
+                    raw_calls.add(function)
                 if name == "server.connect":
                     connect_calls.add(function)
+                if name == "launcher.connect":
+                    self.assertEqual(ast.unparse(call.args[0]), "launcher.anchor")
+                    anchor_calls.add(function)
                 if name.startswith("launcher.start_"):
                     operations.add(name)
                 if isinstance(call.func, ast.Name):
@@ -639,6 +833,15 @@ class EndpointFixture(EndpointFixtureSupport):
                 if inspect.isfunction(target) and inspect.getmodule(target) in core:
                     roots.append(target)
         self.assertEqual(connect_calls, {inspect.unwrap(upgrade_capture.capture_prepared)})
+        self.assertEqual(anchor_calls, {archive._test_restore, archive.check_test_restore})
+        self.assertEqual(raw_calls, {archive.check_test_restore, migrate.migrate})
+        for function in (archive._test_restore, archive.check_test_restore):
+            tree = ast.parse(dedent(inspect.getsource(function)))
+            legacy = [node for node in ast.walk(tree)
+                      if isinstance(node, (ast.If, ast.IfExp)) and ast.unparse(node.test) == "launcher is None"]
+            legacy_call = "migrate.migrate" if function is archive._test_restore else "psycopg.connect"
+            self.assertTrue(any(legacy_call + "(" in ast.unparse(node) for node in legacy))
+        self.assertIn(migrate.migrate_connection, seen)
         self.assertTrue({"launcher.start_dump", "launcher.start_restore", "launcher.start_selection_read",
                          "launcher.start_anchor_restore", "launcher.start_parser"} <= operations)
         self.assertIn(archive._copy_column, seen)
@@ -857,7 +1060,122 @@ class EndpointFixture(EndpointFixtureSupport):
                             view=view, receipt_seconds=0.1)
 
 
-class HelperDeath(EndpointFixtureSupport):
+class HelperDeath(FreshFixture, EndpointFixtureSupport):
+    def test_start_refuses_unset_original_exec_name(self):
+        self.assertEqual(os.environ.pop("B3_ORIGINAL_CANARY"), "fixture-value")
+        with ExitStack() as stack:
+            with self.assertRaisesRegex(locks.Held, "b3_helper_public_environment_unproved"):
+                helper.start_public_helper(**self.launch_inputs(), stack=stack)
+
+    def test_write_phase_checks_live_helper_under_locks(self):
+        inputs = self.launch_inputs()
+        self.activate()
+        launch = helper.LaunchHelper(None, os.getpid(), -1, inputs["source"], inputs["verification"])
+        with patch.object(launch, "require_healthy", side_effect=locks.Held("b3_helper_lost")):
+            with self.assertRaisesRegex(locks.Held, "b3_helper_lost"):
+                with launch.write_phase(ROLE):
+                    self.fail("write phase entered after helper loss")
+
+    def test_postmaster_pid_refuses_before_socket_provision(self):
+        inputs = self.launch_inputs()
+        source = inputs["source"]
+        (source.data.path / "postmaster.pid").write_text("fixture\n")
+
+        def exercise(launch, _):
+            with ExitStack() as streams:
+                child = None
+                try:
+                    with self.assertRaisesRegex(locks.Held, "b3_postgres_recovery_file_present"):
+                        child = streams.enter_context(launch.start_postmaster(source))
+                    self.assertFalse((source.scratch.path / source.socket_name).exists())
+                finally:
+                    if child is not None:
+                        child.stop()
+                        child.wait(10)
+                    self.population(False)
+                    launch.drain()
+
+        self.wait_ok(fork(lambda: upgrade.run_e24_fixture(launch_inputs=inputs, accept_private=lambda: None,
+                                                         capture=exercise)))
+
+    def test_refusal_stops_child_born_before_the_hold(self):
+        self.check_stranded_child("refusal")
+
+    def test_late_launch_reply_stops_child_after_holder_timeout(self):
+        self.check_stranded_child("timeout")
+
+    def test_non_held_exception_stops_live_child(self):
+        self.check_stranded_child("exception")
+
+    def test_channel_loss_stops_live_child_while_holder_lives(self):
+        self.check_stranded_child("lost-channel")
+
+    def check_stranded_child(self, route):
+        inputs = self.launch_inputs()
+        inputs["attempt"] = route
+        source = inputs["source"]
+        pid_file = self.root / f"born-{route}"
+        # Each subtest owns its own socket, pins and group inside this fork.
+        backend = inputs["backend"]
+        real_create = backend.create
+        real_control = helper._Producer.control
+
+        def create(*args):
+            pid = real_create(*args)
+            pid_file.write_text(str(pid))
+            if route == "timeout":
+                time.sleep(0.5)
+            return pid
+
+        def child_matches(*_):
+            return route != "refusal"
+
+        def control(producer, op, value):
+            if route == "exception" and op == "health":
+                raise KeyError("fixture boundary")
+            return real_control(producer, op, value)
+
+        def exercise(launch, _):
+            with ExitStack() as stack:
+                try:
+                    if route in {"refusal", "timeout"}:
+                        reason = "b0d_postlaunch_identity_unproved" if route == "refusal" else "b3_helper_lost"
+                        with self.assertRaisesRegex(locks.Held, reason):
+                            launch.start_postmaster(source)
+                    else:
+                        stack.enter_context(launch.start_postmaster(source))
+                        if route == "exception":
+                            with self.assertRaisesRegex(locks.Held, "b3_helper_lost"):
+                                launch.require_healthy()
+                        else:
+                            launch._channel.close()
+                    until(pid_file.exists)
+                    fd = helper._open_pidfd(int(pid_file.read_text()))
+                    stack.callback(os.close, fd)
+                    if not helper._ready((fd,), 3):
+                        os.kill(int(pid_file.read_text()), signal.SIGKILL)
+                        self.fail("child remained alive")
+                except ProcessLookupError:
+                    pass  # The helper already reaped this exact fixture child.
+                finally:
+                    self.population(False)
+                    if route == "refusal":
+                        launch.drain()
+                    else:
+                        launch._channel.close()
+                        self.assertTrue(helper._ready((launch._pidfd,), 3))
+                        os.waitpid(launch.pid, 0)
+                    if (source.scratch.path / source.socket_name).exists():
+                        shutil.rmtree(source.scratch.path / source.socket_name)
+                    inputs["verification"].verification_data.path.rmdir()
+
+        backend.create = create
+        inputs["view"].child_matches = child_matches
+        with (patch.object(helper, "_BIRTH_TIMEOUT", 0.15 if route == "timeout" else 5),
+              patch.object(helper._Producer, "control", control)):
+            self.wait_ok(fork(lambda: upgrade.run_e24_fixture(
+                launch_inputs=inputs, accept_private=lambda: None, capture=exercise)))
+
     def test_channel_refuses_the_wrong_peer(self):
         with ExitStack() as stack:
             sender, receiver = (stack.enter_context(channel)
@@ -903,6 +1221,11 @@ class HelperDeath(EndpointFixtureSupport):
                         with self.assertRaisesRegex(upgrade.UpmsError, "schema_unsupported") as held:
                             program(*args, **kwargs)
                         self.assertEqual(held.exception.fields["reason"], "protected_transaction_held_by_b0d")
+                target = SimpleNamespace(names=Mock(side_effect=AssertionError("listed candidate names")),
+                                         fetch=Mock(side_effect=AssertionError("fetched a candidate")))
+                with self.assertRaises(upgrade.UpmsError) as held:
+                    backup.discover(target, None, self.root, pg_bin=cfg.pg_bin)
+                self.assertEqual(held.exception.fields["reason"], "protected_transaction_held_by_b0d")
                 entry = SimpleNamespace(reader_handoff=lambda _: None)
                 with self.assertRaisesRegex(upgrade.UpmsError, "schema_unsupported") as held:
                     upgrade_capture.installed_reader(entry, object())
@@ -1043,13 +1366,14 @@ class HelperDeath(EndpointFixtureSupport):
 
     def test_liveness_is_rechecked_between_receive_and_dispatch(self):
         producer = SimpleNamespace(children={}, supervisor=SimpleNamespace(parent=self.parent))
-        producer.launch = lambda *_: self.fail("dispatched after holder death")
+        producer.launch = Mock()
         with ExitStack() as stack:
             _, reply = (stack.enter_context(item) for item in socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET))
             with (patch.object(helper, "_alive", side_effect=[True, False]),
                   patch.object(helper, "_ready", return_value={reply}),
                   patch.object(helper, "_receive", return_value=(b"source ", []))):
                 helper._serve(reply, (os.getpid(), os.getuid(), os.getgid()), -1, producer)
+        producer.launch.assert_not_called()
 
     def test_holder_refuses_wrong_reply_credentials_or_descriptor_type(self):
         with ExitStack() as stack:
@@ -1144,12 +1468,10 @@ class HelperDeath(EndpointFixtureSupport):
 
     def test_refused_operation_keeps_stop_and_drain_available(self):
         inputs = self.launch_inputs()
-        (inputs["verification"].scratch.path / "verify-socket").mkdir(mode=0o700)
-
         def exercise(launch, _):
             with launch.start_postmaster(launch.source) as child:
                 try:
-                    with self.assertRaisesRegex(locks.Held, "b3_scratch_in_use"):
+                    with self.assertRaisesRegex(locks.Held, "b3_postgres_endpoint_unproved"):
                         launch.start_postmaster(launch.verification)
                     with self.assertRaisesRegex(locks.Held, "b3_helper_child_unproved"):
                         child.kill()
@@ -1216,7 +1538,7 @@ class HelperDeath(EndpointFixtureSupport):
 
 @unittest.skipUnless(os.environ.get("UPMS_B3_RELOCATABLE_PG") and os.environ.get("UPMS_B3_PATCHELF"),
                      "relocatable E24 build and patchelf not supplied")
-class WorkloadFixture(EndpointFixtureSupport):
+class WorkloadFixture(FreshFixture, EndpointFixtureSupport):
     def setUp(self):
         super().setUp()
         self.prefix = self.root / "postgres"
@@ -1286,7 +1608,8 @@ class WorkloadFixture(EndpointFixtureSupport):
             stream.write("\nverifyinstalledshare\n")
         files = {file.relative_to(prefix).as_posix(): sha256(file.read_bytes()).hexdigest()
                  for file in prefix.rglob("*") if file.is_file()}
-        return Workload(self.fixture, prefix, files)
+        (prefix / "empty-path").mkdir(mode=0o755)
+        return Workload(self.fixture, prefix, files, init_shell_sha256=sha256(Path("/bin/sh").read_bytes()).hexdigest())
 
     def test_pinned_postgres_uses_installed_loader_libraries_and_share(self):
         cwd = self.role_pin(ROLE).path
@@ -1338,12 +1661,13 @@ class WorkloadFixture(EndpointFixtureSupport):
         verify = self.verification_endpoint(source.scratch, socket_directory=False)
         anchor = FixtureEndpoint(role=ROLE, data=source.scratch, scratch=source.scratch, port=5461,
                                   database="postgres", anchor=True)
-        for endpoint, data in ((source, source.data.path), (verify, verify.verification_data.path)):
-            result = subprocess.run((self.prefix / "bin/initdb", "-D", ".", "-U", endpoint.account,
-                                     "--no-locale", "--encoding=UTF8", "--auth=peer"), cwd=data,
-                                    env={"LC_ALL": "C", "TZ": "UTC", "TMPDIR": "."},
-                                    capture_output=True, timeout=30)
-            self.assertEqual(result.returncode, 0, result.stderr)
+        result = subprocess.run((self.prefix / "bin/initdb", "-D", ".", "-U", source.account,
+                                 "--no-locale", "--encoding=UTF8", "--auth=peer", "--data-checksums"),
+                                cwd=source.data.path,
+                                env={"LC_ALL": "C", "TZ": "UTC", "TMPDIR": ".",
+                                     "PATH": str(self.prefix / "empty-path")},
+                                capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
         children = set()
         birth_files = self.root / "birth-witness"
@@ -1396,6 +1720,17 @@ class WorkloadFixture(EndpointFixtureSupport):
                       endpoint=self.root / "runtime.sock", instance="e24", source=source, verification=verify,
                       anchor=anchor, workload=self.workload, boot="boot", attempt="image",
                       authorize=lambda _: True, backend=backend, view=view)
+        scope = locks.endpoint_key(inputs["endpoint"])
+        allowed = {self.group, self.group / "boot:image", source.data.path, source.scratch.path,
+                   verify.verification_data.path, source.scratch.path / "anchor-data",
+                   source.scratch.path / "archive-selection", self.artifact,
+                   self.fixture.legacy, self.fixture.locks / "lifecycle",
+                   self.fixture.locks / "launch-barrier", self.fixture.locks / "use-instance",
+                   self.fixture.locks / "use-scratch:verify",
+                   *(self.fixture.locks / "service" / f"{kind}-{scope}" for kind in ("cutover", "lease")),
+                   self.fixture.locks / "service/instance-e24",
+                   *(self.prefix / "bin" / name for name in PROGRAMS)}
+        allowed.update(parent for path in tuple(allowed) for parent in path.parents)
 
         def accept_private():
             canaries = tuple(os.urandom(32).hex().encode() for _ in range(8))
@@ -1421,6 +1756,7 @@ class WorkloadFixture(EndpointFixtureSupport):
 
             def observe_births():
                 index = 0
+                channel = None
                 while not finished.is_set():
                     seen = birth_files / f"{index}.seen"
                     if not seen.exists():
@@ -1431,14 +1767,33 @@ class WorkloadFixture(EndpointFixtureSupport):
                         self.assertEqual(helper, launch.pid)
                         for pid in (helper, child):
                             self.assertEqual(len(memory_canaries(pid, canaries)), 0)
-                            descriptors = Path(f"/proc/{pid}/fd")
-                            listed = []
-                            for entry in sorted(descriptors.iterdir()):
-                                link = os.readlink(entry)
-                                kind = link.split(":", 1)[0] if not link.startswith("/") else "path"
-                                listed.append((int(entry.name), kind))
-                            print(f"E24 birth {index} {'helper' if pid == helper else 'child'} descriptors {listed}",
-                                  flush=True)
+                        descriptors = Path(f"/proc/{helper}/fd")
+                        sockets, pidfds, pipes, named = set(), set(), set(), set()
+                        for entry in descriptors.iterdir():
+                            label = os.readlink(entry)
+                            identity = locks.identity(entry.stat())
+                            if int(entry.name) < 3:
+                                self.assertEqual(identity, locks.identity(Path(os.devnull).stat()))
+                            elif label.startswith("socket:"):
+                                sockets.add(identity)
+                            elif label.startswith("pipe:"):
+                                pipes.add(identity)
+                            elif label == "anon_inode:[pidfd]":
+                                pidfds.add(identity)
+                                self.assertRegex((descriptors.parent / "fdinfo" / entry.name).read_text(),
+                                                 rf"(?m)^Pid:\s+{os.getpid()}$")
+                            else:
+                                path = Path(label)
+                                self.assertIn(path, allowed)
+                                self.assertEqual(identity, locks.identity(path.stat()))
+                                named.add(identity)
+                        self.assertEqual((len(sockets), len(pidfds), len(pipes)), (1, 1, 4))
+                        self.assertTrue({locks.identity(path.stat()) for path in
+                                         (self.group, source.data.path, source.scratch.path,
+                                          verify.verification_data.path, self.fixture.locks / "lifecycle")} <= named)
+                        if channel is None:
+                            channel = sockets
+                        self.assertEqual(sockets, channel)
                         scanned.append(index)
                     except BaseException as error:
                         errors.append(error)
@@ -1452,11 +1807,10 @@ class WorkloadFixture(EndpointFixtureSupport):
                 postmasters = []
                 birth_started = time.monotonic()
                 try:
-                    with launch.start_source_control() as control:
-                        fields = upgrade_capture._probe_output(control)
-                        self.assertRegex(fields, rb"Database cluster state:\s+shut down")
-                        identifier = re.search(rb"Database system identifier:\s+([0-9]+)", fields)[1].decode()
+                    identifier = launch.read_stopped(source)
                     with launch.start_anchor_init() as init:
+                        self.assertIn(b"Success", upgrade_capture._probe_output(init))
+                    with launch.start_verifier_init() as init:
                         self.assertIn(b"Success", upgrade_capture._probe_output(init))
                     anchor_pg = streams.enter_context(launch.start_postmaster(anchor))
                     postmasters.append(anchor_pg)
@@ -1503,19 +1857,29 @@ class WorkloadFixture(EndpointFixtureSupport):
                         selection = launch.prepare_selection()
                         dump_file = selection / "fixture.dump"
                         dump_file.write_bytes(image)
-                        self.assertEqual(archive._copy_column(None, dump_file, "event", ["payload_ref"], launcher=launch),
+                        dump_file.chmod(0o600)
+                        digest_of_dump = sha256(image).hexdigest()
+                        self.assertEqual(archive._copy_column(None, dump_file.name, "event", ["payload_ref"],
+                                                              launcher=launch, digest=digest_of_dump),
                                          [("fixture-payload",)])
-                        self.assertEqual(archive._copy_column(None, dump_file, "tombstone", ["logical_or_revision_id"],
-                                                              launcher=launch), [])
+                        self.assertEqual(archive._copy_column(None, dump_file.name, "tombstone",
+                                                              ["logical_or_revision_id"],
+                                                              launcher=launch, digest=digest_of_dump), [])
                         with launch.connect(anchor) as conn:
                             conn.execute("CREATE SCHEMA canonical")
                             conn.execute("CREATE TABLE canonical.large_cut (id integer PRIMARY KEY, value text NOT NULL)")
                             conn.execute("CREATE TABLE canonical.event (payload_ref text PRIMARY KEY)")
                             conn.execute("CREATE TABLE canonical.tombstone (logical_or_revision_id text PRIMARY KEY)")
                             for part in ("tenant", "canonical"):
-                                with launch.start_anchor_restore(part) as restore:
-                                    list(helper.child_output(restore, BytesIO(image)))
+                                with (launch.connect(anchor) as checkpoint,
+                                      AnchorPace(checkpoint, anchor) as pace,
+                                      launch.start_anchor_restore(part) as restore):
+                                    list(helper.child_output(restore, BytesIO(image), pace=pace))
                                     self.assertEqual(restore.wait(10), 0, restore.notices)
+                                    self.assertFalse(restore.input_closed_early)
+                                    pace.boundary()
+                                    self.assertGreater(pace.pauses, 2)
+                                    print(f"E24 anchor {part} pauses={pace.pauses} sampled_WAL={pace.peak}", flush=True)
                                 self.assertEqual(conn.execute("SELECT count(*) FROM canonical.large_cut").fetchone(), (24000,))
                                 if part == "tenant":
                                     conn.execute("TRUNCATE canonical.large_cut, canonical.event, canonical.tombstone")
@@ -1542,10 +1906,16 @@ class WorkloadFixture(EndpointFixtureSupport):
                     for after in (False, True):
                         with launch.start_parser(verify, after=after) as parser:
                             self.assertTrue(upgrade_capture._probe_output(parser).strip())
+                    self.assertEqual(launch.checksums, {"source": "on", "anchor": "off", "verify": "off"})
+                    print(f"E24 checksum readback {launch.checksums}", flush=True)
                     source_pg.stop()
                     self.assertEqual(source_pg.wait(10), 0)
-                    with launch.start_source_control(after=True) as control:
-                        self.assertIn(identifier.encode(), upgrade_capture._probe_output(control))
+                    self.assertEqual(launch.read_stopped(source, after=True), identifier)
+                    for endpoint, child in ((verify, verify_pg), (anchor, anchor_pg)):
+                        child.stop()
+                        self.assertEqual(child.wait(10), 0)
+                        self.assertEqual(launch.read_stopped(endpoint, after=True), launch.stopped_ids[endpoint.purpose])
+                    self.assertEqual(len(set(launch.stopped_ids.values())), 3)
                     self.assertEqual(len(tuple(self.group.glob("boot:image"))), 1)
                     with self.assertRaisesRegex(locks.Held, "b0d_parent_populated"):
                         launch.drain()
@@ -1578,7 +1948,7 @@ class WorkloadFixture(EndpointFixtureSupport):
         hba.chmod(0o600)
         env = {"LC_ALL": "C", "TZ": "UTC", "TMPDIR": os.path.relpath(verify, live)}
         init = subprocess.run((self.prefix / "bin/initdb", "-D", ".", "-U", endpoint.account,
-                               "--no-locale", "--encoding=UTF8", "--auth=peer"), cwd=live, env=env,
+                               "--no-locale", "--encoding=UTF8", "--auth=peer", "--data-checksums"), cwd=live, env=env,
                               capture_output=True, timeout=30)
         self.assertEqual(init.returncode, 0, init.stderr)
         with (live / "postgresql.conf").open("a") as conf:
@@ -1609,7 +1979,21 @@ class WorkloadFixture(EndpointFixtureSupport):
                                      autocommit=True, connect_timeout=3) as conn:
                     check_source_settings(conn)
                 with psycopg.connect(endpoint.conninfo(), autocommit=True, connect_timeout=3) as conn:
-                    admit_source_catalog(conn)
+                    expected = {**capacity_settings("source"), "block_size": "8192",
+                                "wal_segment_size": "16MB", "listen_addresses": "",
+                                "unix_socket_permissions": "0700", "archive_command": "(disabled)"}
+                    actual = dict(conn.execute(
+                        "SELECT name, current_setting(name) FROM unnest(%s::text[]) AS name", (list(expected),)))
+                    self.assertEqual({name: (actual[name], value) for name, value in expected.items()
+                                      if actual[name] != value}, {})
+                    self.assertEqual(check_capacity_settings(conn, "source"), "on")
+                    self.check_oracle_refusals(conn, endpoint, server.pid)
+                    with self.assertRaisesRegex(locks.Held, "b3_postgres_checksums_unproved"):
+                        check_capacity_settings(conn, "anchor")
+                    conn.execute("SET wal_compression = on")
+                    with self.assertRaisesRegex(locks.Held, "b3_postgres_settings_unproved"):
+                        check_capacity_settings(conn, "source")
+                    conn.execute("RESET wal_compression")
                     self.assertEqual(conn.execute("SHOW server_version_num").fetchone(), ("160015",))
                     self.assertEqual(conn.execute("SHOW listen_addresses").fetchone(), ("",))
                     self.assertEqual(conn.execute(
@@ -1647,6 +2031,49 @@ class WorkloadFixture(EndpointFixtureSupport):
                 if server.poll() is None:
                     server.send_signal(signal.SIGINT)
                     server.wait(timeout=10)
+
+    def check_oracle_refusals(self, conn, endpoint, pid):
+        conn.execute("SET default_transaction_read_only = off")
+        try:
+            conn.execute("CREATE TABLE public.plan_left(id integer PRIMARY KEY)")
+            conn.execute("CREATE TABLE public.no_key(id integer)")
+            conn.execute("CREATE TABLE public.nullable_key(id integer UNIQUE)")
+            conn.execute("CREATE TABLE public.expression_key(id integer NOT NULL)")
+            conn.execute("CREATE UNIQUE INDEX expression_key_idx ON public.expression_key ((id + 1))")
+            conn.execute("INSERT INTO public.plan_left SELECT generate_series(1, 1000)")
+            conn.execute("INSERT INTO public.no_key SELECT generate_series(1, 1000)")
+            with conn.transaction():
+                for name in ("no_key", "nullable_key", "expression_key"):
+                    with self.subTest(table=name), self.assertRaises(archive.UpmsError) as refused:
+                        upgrade_source.ordered_rows(conn, "public", name)
+                    self.assertEqual(refused.exception.fields["check"], "source_unique_key")
+                conn.execute("SET LOCAL enable_mergejoin = off")
+                conn.execute("SET LOCAL enable_nestloop = off")
+                examples = (
+                    ("SELECT id FROM public.no_key ORDER BY id", "Sort"),
+                    ("SELECT a.id FROM public.plan_left a JOIN public.no_key b USING (id)", "Hash"),
+                    ("SELECT id, id IN (SELECT id FROM public.no_key) FROM public.plan_left", "hashed SubPlan"),
+                )
+                for query, node in examples:
+                    plan, = conn.execute("EXPLAIN (VERBOSE, FORMAT JSON) DECLARE fixture NO SCROLL CURSOR FOR "
+                                         + query).fetchone()
+                    self.assertIn(node, str(plan))
+                    with self.subTest(node=node), self.assertRaises(archive.UpmsError) as refused:
+                        upgrade_source.require_streaming(conn, sql.SQL(query))
+                    self.assertEqual(refused.exception.fields["check"], "source_streaming_plan")
+                with self.assertRaises(archive.UpmsError) as refused:
+                    upgrade_source.require_streaming(conn, sql.SQL("SELECT id FROM public.no_key"), ordered=True)
+                self.assertEqual(refused.exception.fields["check"], "source_index_order")
+            conn.execute("CREATE DATABASE oracle_locale TEMPLATE template0 LOCALE 'C.UTF-8'")
+            with psycopg.connect(make_conninfo(endpoint.conninfo(), dbname="oracle_locale")) as other:
+                endpoint.require_session(other, pid)
+                with self.assertRaises(archive.UpmsError) as refused:
+                    upgrade_source.require_c_collation(other)
+                self.assertEqual(refused.exception.fields["check"], "source_collation")
+        finally:
+            conn.execute("DROP DATABASE IF EXISTS oracle_locale")
+            conn.execute("DROP TABLE IF EXISTS public.plan_left, public.no_key, public.nullable_key, public.expression_key")
+            conn.execute("SET default_transaction_read_only = on")
 
     @staticmethod
     def scratch_snapshot(verify):

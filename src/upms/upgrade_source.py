@@ -14,7 +14,6 @@ from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
 from itertools import zip_longest
-from pathlib import Path
 import re
 
 import psycopg
@@ -68,14 +67,17 @@ _STREAM_NODES = frozenset({
 
 
 def require_streaming(conn, query, params=(), *, ordered=False):
-    prefix = sql.SQL("EXPLAIN (FORMAT JSON) DECLARE upms_plan NO SCROLL CURSOR FOR ")
+    # VERBOSE includes Output expressions, where EXPLAIN can show a hashed subplan.
+    prefix = sql.SQL("EXPLAIN (VERBOSE, FORMAT JSON) DECLARE upms_plan NO SCROLL CURSOR FOR ")
     plan = conn.execute(prefix + query, params).fetchone()[0][0]["Plan"]
     pending = [plan]
     while pending:
         node = pending.pop()
         if (node["Node Type"] not in _STREAM_NODES
-                or any(isinstance(value, str) and "hashed SubPlan" in value
-                       for value in node.values())):
+                or any("hashed SubPlan" in expression
+                       for value in node.values()
+                       for expression in (value if isinstance(value, list) else (value,))
+                       if isinstance(expression, str))):
             raise _refuse("source_streaming_plan")
         pending.extend(node.get("Plans", ()))
     if ordered and plan["Node Type"] not in {"Index Scan", "Index Only Scan"}:
@@ -459,7 +461,8 @@ def verify_starting_cut(source: psycopg.Connection, anchor: psycopg.Connection, 
             or frozen[0][2] is None or saved[0][2] is None or saved[0][2] > frozen[0][2]):
         raise _refuse("archive_tenant")
     position, committed_at = frozen[0][1:3]
-    prefix = Path(selected.part("log/log.bin")).read_bytes()
+    with selected.open_part("log/log.bin") as log:
+        prefix = log.read()
     entries = _chain(original_log, log_key)
     archived = _chain(prefix, log_key)
     if len(archived) != manifest["log"]["last"] or not original_log.startswith(prefix):

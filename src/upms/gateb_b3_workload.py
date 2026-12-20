@@ -38,9 +38,38 @@ MAINTENANCE_SETTINGS = MappingProxyType({
     "primary_conninfo": "", "primary_slot_name": "", "archive_cleanup_command": "", "recovery_end_command": "", "shared_preload_libraries": "",
     "session_preload_libraries": "", "local_preload_libraries": "",
 })
-_CATALOG_SETTINGS = ["temp_file_limit", "temp_tablespaces", "work_mem", "hash_mem_multiplier",
-                     "max_parallel_workers", "max_parallel_workers_per_gather",
-                     "max_parallel_maintenance_workers"]
+COMMON_CAPACITY_SETTINGS = MappingProxyType({
+    "wal_log_hints": "off", "full_page_writes": "on", "wal_compression": "off",
+    "wal_init_zero": "on", "min_wal_size": "32MB", "wal_keep_size": "0",
+    "checkpoint_completion_target": "0.5", "max_wal_senders": "0", "max_replication_slots": "0",
+    "old_snapshot_threshold": "-1", "shared_buffers": "128MB", "wal_buffers": "16MB",
+    "max_connections": "8", "superuser_reserved_connections": "1", "maintenance_work_mem": "64MB",
+    "autovacuum": "off", "temp_buffers": "8MB", "huge_pages": "off", "jit": "off",
+    "max_worker_processes": "0", "max_logical_replication_workers": "0", "max_parallel_workers": "0",
+    "max_parallel_workers_per_gather": "0", "max_parallel_maintenance_workers": "0",
+    "max_locks_per_transaction": "640", "max_prepared_transactions": "0",
+    "autovacuum_max_workers": "1", "temp_tablespaces": "", "work_mem": "4MB",
+    "hash_mem_multiplier": "1", "fsync": "on", "synchronous_commit": "local",
+    "synchronous_standby_names": "",
+})
+_CLUSTER_SETTINGS = MappingProxyType({
+    "source": MappingProxyType({"wal_level": "replica", "max_wal_size": "4GB",
+                                "checkpoint_timeout": "1d", "wal_recycle": "off", "temp_file_limit": "0",
+                                "statement_timeout": "5min"}),
+    "anchor": MappingProxyType({"wal_level": "replica", "max_wal_size": "128MB",
+                                "checkpoint_timeout": "5min", "wal_recycle": "on", "temp_file_limit": "640MB"}),
+    "verify": MappingProxyType({"wal_level": "minimal", "wal_skip_threshold": "0",
+                                "max_wal_size": "4GB", "checkpoint_timeout": "1d",
+                                "wal_recycle": "off", "temp_file_limit": "640MB"}),
+})
+
+
+def _check_settings(conn, settings, reason):
+    actual = conn.execute(
+        "SELECT " + ", ".join("pg_catalog.current_setting(%s)" for _ in settings), list(settings)
+    ).fetchone()
+    if actual != tuple(settings.values()):
+        raise Held(reason)
 
 
 def source_options():
@@ -63,17 +92,18 @@ def dump_options(snapshot, *, schema_only):
 
 
 def check_source_settings(conn):
-    expected = tuple(SOURCE_SETTINGS.values())
-    names = list(SOURCE_SETTINGS)
-    actual = conn.execute(
-        "SELECT " + ", ".join("pg_catalog.current_setting(%s)" for _ in names), names
-    ).fetchone()
-    if actual != expected:
-        raise Held("b3_source_settings_unproved")
+    _check_settings(conn, SOURCE_SETTINGS, "b3_source_settings_unproved")
 
 
-def admit_source_catalog(conn):
+def admit_source_catalog(conn, *, capacity=False):
     check_source_settings(conn)
+    if capacity:
+        _check_overrides(conn, capacity_settings("source"), "b3_source_catalog_settings_present")
+        return
+    _check_overrides(conn, SOURCE_SETTINGS, "b3_source_catalog_settings_present")
+
+
+def _check_overrides(conn, settings, reason):
     # Function settings are local to the connected database. Checking all of its
     # routines covers calls made indirectly through views, functions and operators.
     present, = conn.execute(
@@ -85,10 +115,34 @@ def admit_source_catalog(conn):
                SELECT FROM pg_catalog.pg_proc AS p,
                            pg_catalog.unnest(p.proconfig) AS v(entry)
                WHERE pg_catalog.lower(pg_catalog.split_part(entry, '=', 1)) = ANY(%s)
-           )""", (_CATALOG_SETTINGS, _CATALOG_SETTINGS)
+           )""", (list(settings), list(settings))
     ).fetchone()
     if present:
-        raise Held("b3_source_catalog_settings_present")
+        raise Held(reason)
+
+
+def capacity_settings(purpose):
+    return {**MAINTENANCE_SETTINGS, **COMMON_CAPACITY_SETTINGS, **_CLUSTER_SETTINGS[purpose],
+            **(SOURCE_SETTINGS if purpose == "source" else {})}
+
+
+def check_capacity_settings(conn, purpose):
+    checksums = "on" if purpose == "source" else "off"
+    _check_settings(conn, {"data_checksums": checksums}, "b3_postgres_checksums_unproved")
+    _check_settings(conn, {**capacity_settings(purpose), "archive_command": "(disabled)", "block_size": "8192",
+                           "wal_segment_size": "16MB", "listen_addresses": "",
+                           "unix_socket_permissions": "0700"}, "b3_postgres_settings_unproved")
+    if conn.execute(
+        "SELECT pg_catalog.pg_is_in_recovery()"
+        " OR EXISTS (SELECT FROM pg_catalog.pg_replication_slots)"
+        " OR EXISTS (SELECT FROM pg_catalog.pg_prepared_xacts)"
+    ).fetchone() != (False,):
+        raise Held("b3_postgres_state_unproved")
+    if purpose == "source":
+        admit_source_catalog(conn, capacity=True)
+    else:
+        _check_overrides(conn, capacity_settings(purpose), "b3_postgres_catalog_settings_present")
+    return checksums
 
 
 def _interpreter(stream):
@@ -212,8 +266,6 @@ class PostgresEndpoint:
         conn = psycopg.connect(self.conninfo(), connect_timeout=10, autocommit=True)
         try:
             self.require_session(conn, pid)
-            if self.role == "live":
-                admit_source_catalog(conn)
         except BaseException:
             conn.close()
             raise
@@ -268,27 +320,24 @@ class PostgresEndpoint:
                          "-c", f"data_directory={data_path}", "-c", "shared_preload_libraries="))
         elif program == "postgres":
             socket = self._socket()
-            self._require_no_recovery()
+            self._require_no_recovery(stopped=True)
             settings = {
                 "listen_addresses": "", "unix_socket_directories": str(socket),
                 "unix_socket_permissions": "0700", "port": self.port,
                 "temp_tablespaces": "", "logging_collector": "off", "log_destination": "stderr",
-                "external_pid_file": "", "ssl": "off", **MAINTENANCE_SETTINGS,
-                "max_logical_replication_workers": "0", "fsync": "on", "synchronous_commit": "local",
-                "synchronous_standby_names": "", "wal_level": "replica",
+                "external_pid_file": "", "ssl": "off", **capacity_settings(self.purpose),
                 "data_directory": data_path,
                 "config_file": f"{data_path}/postgresql.conf",
                 "hba_file": f"{birth.paths[_VERIFY]}/{self.socket_name}/pg_hba.conf",
             }
-            if self.role == "live":
-                settings.update(SOURCE_SETTINGS)
             args.extend(("-D", data_path))
             for name, value in settings.items():
                 args.extend(("-c", f"{name}={value}"))
         elif program == "pg_controldata":
             self._require_no_recovery(stopped=True)
             args.append(data_path)
-        elif program == "initdb" and self.purpose == "anchor":
+        elif program == "initdb" and self.purpose in {"anchor", "verify"}:
+            self._require_empty_verification_data()
             args.extend(("-D", data_path, "-U", self.account, "--no-locale", "--encoding=UTF8", "--auth=peer"))
         elif program == "pg_restore" and restore in {"event", "tombstone"} and self.purpose == "anchor":
             args.extend(("-f", "-", "--data-only", "-n", "canonical", "-t", restore))
@@ -307,6 +356,11 @@ class PostgresEndpoint:
         else:
             raise Held("b3_workload_inputs_unproved")
         return tuple(args), ("LC_ALL=C", "TZ=UTC", f"TMPDIR={birth.paths[_VERIFY]}")
+
+    def _require_empty_verification_data(self):
+        self._check_verification_data()
+        if os.listdir(self.verification_data.fd):
+            raise Held("b3_scratch_in_use")
 
     def recheck(self, program):
         self.data.check()
@@ -339,16 +393,36 @@ class PostgresEndpoint:
 class Workload:
     """A fixed package inventory on paths that the service cannot replace."""
 
-    def __init__(self, namespace, prefix, files):
+    def __init__(self, namespace, prefix, files, *, init_shell_sha256=None):
         self.namespace = namespace
         self.prefix = Path(prefix)
         self.files = MappingProxyType(dict(files))
+        self.init_shell_sha256 = init_shell_sha256
         if (not self.prefix.is_absolute() or not self.prefix.is_relative_to(namespace.root)
                 or ".." in self.prefix.parts
                 or not {f"bin/{name}" for name in PROGRAMS} <= self.files.keys()
                 or _LOADER not in self.files
                 or "share/postgresql/postgres.bki" not in self.files):
             raise Held("b3_workload_inventory_unproved")
+
+    def initializer_path(self):
+        # PostgreSQL 16.15 invokes /bin/sh directly and the backend invokes
+        # locale by name. The fixture proposal admits the first by fingerprint
+        # and gives that shell a single empty search directory.
+        shell = Path("/bin/sh").resolve(strict=True)
+        with trusted_directory(Path("/"), shell.parent, 0) as parent:
+            fd = os.open(shell.name, _READ, dir_fd=parent)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(fd)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o7022
+                        or file_digest(stream, "sha256").hexdigest() != self.init_shell_sha256
+                        or not os.path.samestat(info, Path("/bin/sh").stat())):
+                    raise Held("b3_initializer_shell_unproved")
+        empty = self.prefix / "empty-path"
+        with trusted_directory(self.namespace.root, empty, self.namespace.owner_uid) as directory:
+            if os.listdir(directory):
+                raise Held("b3_initializer_path_unproved")
+        return empty
 
     def _file(self, path, digest, mode=None, interpreter=None):
         with trusted_directory(self.namespace.root, path.parent, self.namespace.owner_uid) as parent:

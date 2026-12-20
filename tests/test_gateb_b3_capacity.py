@@ -1,0 +1,149 @@
+"""Isolated schema-44 load and heavyweight lock controls for B-3."""
+
+from contextlib import ExitStack
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import threading
+import unittest
+
+import psycopg
+
+from upms.db import migrate
+from upms.gateb_b0d_lock import Held
+from upms.gateb_b3_workload import capacity_settings, check_capacity_settings
+
+from .pgcluster import Cluster
+from .test_gateb_b3_glue import until
+
+
+class ScratchCluster(Cluster):
+    def start_for(self, role, overrides):
+        self._run("initdb", "-D", self.data, "-A", "trust", "-E", "UTF8", "--locale=C",
+                  "-U", self.superuser)
+        settings = {**capacity_settings(role), "listen_addresses": "", "unix_socket_directories": self.sock,
+                    "unix_socket_permissions": "0700", **overrides}
+        args = shlex.join([part for name, value in settings.items() for part in ("-c", f"{name}={value}")])
+        self._run("pg_ctl", "-D", self.data, "-w", "-l", os.path.join(self.root, "log"), "-o", args, "start")
+        return self
+
+
+@unittest.skipUnless(os.environ.get("UPMS_PG_BIN"), "requires the schema-44 PostgreSQL fixture build")
+class LockCapacity(unittest.TestCase):
+    migrations = tuple(item for item in migrate.MIGRATIONS if item.version <= 44)
+
+    def cluster(self, role=None, **overrides):
+        cluster = ScratchCluster() if role else Cluster()
+        self.addCleanup(cluster.stop)
+        return cluster.start_for(role, overrides) if role else cluster.start()
+
+    def test_verifier_refuses_wrong_startup_pin_before_load(self):
+        target = self.cluster("verify", max_locks_per_transaction="128")
+        with psycopg.connect(target.conninfo(), autocommit=True) as conn:
+            with self.assertRaisesRegex(Held, "b3_postgres_settings_unproved"):
+                check_capacity_settings(conn, "verify")
+            self.assertEqual(conn.execute("SELECT to_regnamespace('canonical') IS NULL").fetchone(), (True,))
+
+    def dump(self, source, *options):
+        with psycopg.connect(source.conninfo(), autocommit=True) as keeper, keeper.transaction():
+            keeper.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            snapshot, = keeper.execute("SELECT pg_export_snapshot()").fetchone()
+            return subprocess.check_output(
+                (Path(source.bin) / "pg_dump", "--format=custom", "--compress=none", "--no-password",
+                 "--snapshot", snapshot, "--dbname", source.conninfo(), *options), timeout=45,
+            )
+
+    def seed(self):
+        source = self.cluster()
+        migrate.migrate(source.conninfo(), self.migrations)
+        with psycopg.connect(source.conninfo(), autocommit=True) as conn:
+            conn.execute("INSERT INTO upms_meta.tenant(tenant_id) VALUES ('lock-fixture')")
+            conn.execute("CREATE TABLE canonical.lock_fixture(id int PRIMARY KEY, payload text)")
+            conn.execute("INSERT INTO canonical.lock_fixture SELECT i, repeat(md5(i::text), 100)"
+                         " FROM generate_series(1, 1024) AS g(i)")
+            conn.execute("CREATE INDEX lock_fixture_payload_idx ON canonical.lock_fixture (md5(payload))")
+        return source
+
+    def restore(self, destination, dump, *mode):
+        result = subprocess.run(
+            (Path(destination.bin) / "pg_restore", "--no-password", "--exit-on-error", "--single-transaction",
+             "--no-tablespaces", "--dbname", destination.conninfo(), *mode),
+            input=dump, timeout=45, capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+
+    def test_verifier_full_schema_rows_and_indexes_with_lock_schedule(self):
+        source = self.seed()
+        target = self.cluster("verify")
+        with psycopg.connect(target.conninfo(), autocommit=True) as conn:
+            conn.execute("CREATE ROLE upms_owner NOLOGIN; CREATE ROLE upms_core LOGIN;"
+                         " CREATE ROLE upms_worker LOGIN; CREATE ROLE upms_backup LOGIN REPLICATION")
+        self.restore(target, self.dump(source))
+        self.check_locks(target, "verify")
+
+    def test_anchor_migrations_then_serial_tenant_and_canonical_loads_with_lock_schedule(self):
+        source = self.seed()
+        target = self.cluster("anchor")
+        migrate.migrate(target.conninfo(), self.migrations)
+        with psycopg.connect(target.conninfo(), autocommit=True) as anchor:
+            anchor.execute("CREATE TABLE canonical.lock_fixture(id int PRIMARY KEY, payload text)")
+            anchor.execute("CREATE INDEX lock_fixture_payload_idx ON canonical.lock_fixture (md5(payload))")
+            anchor.execute("CHECKPOINT")
+            for selector in (("--table", "upms_meta.tenant"), ("--schema", "canonical")):
+                self.restore(target, self.dump(source, "--data-only", *selector), "--data-only", "--disable-triggers")
+                anchor.execute("CHECKPOINT")
+        self.check_locks(target, "anchor")
+
+    def check_locks(self, target, role):
+        with ExitStack() as stack:
+            sessions = [stack.enter_context(psycopg.connect(target.conninfo(), autocommit=True)) for _ in range(8)]
+            monitor, writer, reader = sessions[:3]
+            self.assertEqual(check_capacity_settings(monitor, role), "off")
+            self.assertEqual(monitor.execute("SELECT count(*) FROM canonical.lock_fixture").fetchone(), (1024,))
+            self.assertEqual(monitor.execute(
+                "SELECT to_regclass('canonical.lock_fixture_payload_idx') IS NOT NULL").fetchone(), (True,))
+            self.assertEqual(monitor.execute("SELECT tenant_id FROM upms_meta.tenant").fetchone(), ("lock-fixture",))
+            self.assertEqual(monitor.execute(
+                "SELECT max(version) FROM upms_migration.record").fetchone(), (44,))
+            if role == "anchor":
+                sessions[-1].execute("CHECKPOINT")
+            with self.assertRaises(psycopg.OperationalError):
+                psycopg.connect(target.conninfo(), connect_timeout=3).close()
+            # Separate stress control. These synthetic distinct tags exercise
+            # the shared table at the planned object count.
+            offset = 0
+            for connection, count in zip(sessions, (128, 1408, 1024, 1024, 1024, 128, 128, 384)):
+                connection.execute("BEGIN")
+                connection.execute("SELECT pg_advisory_xact_lock(id) FROM generate_series(%s::int,%s::int) AS g(id)",
+                                   (offset + 1, offset + count))
+                offset += count
+            self.assertEqual(offset, 5248)
+            self.assertEqual(monitor.execute(
+                "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND granted").fetchone(), (5248,))
+            reader.execute("SELECT id FROM canonical.lock_fixture LIMIT 1")
+            lookup = ("SELECT granted, fastpath FROM pg_locks WHERE relation = "
+                      "'canonical.lock_fixture'::regclass AND pid = %s")
+            self.assertEqual(monitor.execute(lookup, (reader.info.backend_pid,)).fetchone(), (True, True))
+            errors = []
+
+            def wait_for_relation():
+                try:
+                    writer.execute("LOCK TABLE canonical.lock_fixture IN ACCESS EXCLUSIVE MODE")
+                except Exception as error:
+                    errors.append(error)
+
+            writer.execute("SET LOCAL lock_timeout = '5s'")
+            waiter = threading.Thread(target=wait_for_relation, daemon=True)
+            waiter.start()
+            try:
+                until(lambda: monitor.execute(lookup, (writer.info.backend_pid,)).fetchone() == (False, False), 3)
+                self.assertEqual(monitor.execute(lookup, (reader.info.backend_pid,)).fetchone(), (True, False))
+            finally:
+                reader.execute("ROLLBACK")
+                waiter.join(6)
+            self.assertFalse(errors)
+            self.assertEqual(monitor.execute(lookup, (writer.info.backend_pid,)).fetchone(), (True, False))
+            for connection in sessions:
+                connection.execute("ROLLBACK")
+            print(f"E24 {role} lock fixture observed 5248 held tags, one waiter and fast-path promotion", flush=True)

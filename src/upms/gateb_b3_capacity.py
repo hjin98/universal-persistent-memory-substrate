@@ -1,0 +1,156 @@
+"""Fixture mechanisms for the proposed Gate B PostgreSQL capacity pins."""
+
+import os
+import re
+import stat
+import threading
+import time
+from concurrent.futures import Future
+
+from .gateb_b0d_lock import Held
+from .gateb_b3_workload import ANCHOR_DATA
+
+MIB = 1024 * 1024
+_DIR = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC
+
+
+def stopped_control(raw, purpose):
+    fields = {}
+    for line in raw.decode("ascii").splitlines():
+        name, separator, value = line.partition(":")
+        if not separator or name in fields:
+            raise Held("b3_postgres_stopped_state_unproved")
+        fields[name] = value.strip()
+    if (fields.get("Database cluster state") != "shut down"
+            or fields.get("Database block size") != "8192"
+            or fields.get("Bytes per WAL segment") != str(16 * MIB)):
+        raise Held("b3_postgres_stopped_state_unproved")
+    if fields.get("Data page checksum version") != ("1" if purpose == "source" else "0"):
+        raise Held("b3_postgres_checksums_unproved")
+    identifier = fields.get("Database system identifier", "")
+    if not identifier.isascii() or not identifier.isdecimal() or not 0 < int(identifier) < 1 << 64:
+        raise Held("b3_postgres_stopped_state_unproved")
+    return identifier
+
+
+class AnchorPace:
+    """Gate the next pipe write on a completed and measured anchor checkpoint."""
+
+    def __init__(self, conn, endpoint, *, slice_bytes=8 * MIB, trigger=64 * MIB, seconds=30):
+        self.conn, self.endpoint = conn, endpoint
+        self.slice_bytes, self.trigger, self.seconds = slice_bytes, trigger, seconds
+        self.remaining = slice_bytes
+        self.pending = None
+        self.peak = 0
+        self.pauses = 0
+
+    def __enter__(self):
+        self.conn.execute("SELECT pg_catalog.set_config('statement_timeout', %s, false)",
+                          (f"{int(self.seconds * 1000)}ms",))
+        self.boundary()
+        return self
+
+    def __exit__(self, *_):
+        if self.pending is not None:
+            self.worker.join(self.seconds)
+
+    def _sample(self, required=()):
+        # Use the stopped-role sink's held parent to avoid measuring an
+        # unrelated WAL directory. This is a sample of allocated blocks.
+        self.endpoint.scratch.check()
+        anchor = os.open(ANCHOR_DATA, _DIR, dir_fd=self.endpoint.scratch.fd)
+        try:
+            info = os.fstat(anchor)
+            if (info.st_uid != os.fstat(self.endpoint.scratch.fd).st_uid
+                    or stat.S_IMODE(info.st_mode) != 0o700
+                    or self.endpoint.scratch.fixture.mount_id(anchor)
+                    != self.endpoint.scratch.fixture.mount_id(self.endpoint.scratch.fd)):
+                raise Held("b3_anchor_wal_inventory_unproved")
+            wal = os.open("pg_wal", _DIR, dir_fd=anchor)
+            try:
+                allocated = 0
+                segments = set()
+                for name in os.listdir(wal):
+                    info = os.stat(name, dir_fd=wal, follow_symlinks=False)
+                    if stat.S_ISREG(info.st_mode):
+                        allocated += info.st_blocks * 512
+                        if re.fullmatch(r"[0-9A-F]{24}", name) and info.st_size == 16 * MIB:
+                            segments.add(name)
+                    elif name not in {"archive_status", "summaries"} or not stat.S_ISDIR(info.st_mode):
+                        raise Held("b3_anchor_wal_inventory_unproved")
+                if not set(required) <= segments:
+                    raise Held("b3_anchor_wal_inventory_unproved")
+            finally:
+                os.close(wal)
+        finally:
+            os.close(anchor)
+        self.peak = max(self.peak, allocated)
+        if self.peak > 288 * MIB:
+            raise Held("b3_anchor_wal_peak_exceeded")
+
+    def _positions(self):
+        redo, inserted, checkpoint = self.conn.execute(
+            "SELECT redo_lsn - '0/0'::pg_lsn, pg_catalog.pg_current_wal_insert_lsn() - '0/0'::pg_lsn,"
+            " checkpoint_lsn - '0/0'::pg_lsn FROM pg_catalog.pg_control_checkpoint()"
+        ).fetchone()
+        if not 0 < redo <= checkpoint <= inserted:
+            raise Held("b3_anchor_checkpoint_unproved")
+        return redo, inserted, checkpoint
+
+    def _checkpoint(self):
+        self._sample()
+        _, _, before = self._positions()
+        self.conn.execute("CHECKPOINT")
+        redo, _, after = self._positions()
+        if after <= before:
+            raise Held("b3_anchor_checkpoint_unproved")
+        names = self.conn.execute(
+            "SELECT pg_catalog.pg_walfile_name(redo_lsn + 1),"
+            " pg_catalog.pg_walfile_name(pg_catalog.pg_current_wal_insert_lsn())"
+            " FROM pg_catalog.pg_control_checkpoint()"
+        ).fetchone()
+        self._sample(names)
+        return redo
+
+    def _pause(self):
+        self.pending = Future()
+        self.deadline = time.monotonic() + self.seconds
+
+        def checkpoint():
+            try:
+                redo = self._checkpoint()
+            except Exception as error:
+                self.pending.set_exception(error)
+            else:
+                self.pending.set_result(redo)
+
+        self.worker = threading.Thread(target=checkpoint, daemon=True)
+        self.worker.start()
+
+    def boundary(self):
+        self._pause()
+        self.worker.join(self.seconds)
+        if not self.resume():
+            raise Held("b3_anchor_checkpoint_timeout")
+
+    def delivered(self, count):
+        self.remaining -= count
+        self._sample()
+        redo, inserted, _ = self._positions()
+        # Never grant extra runway because an automatic checkpoint advanced
+        # the observable redo position while the supervisor was feeding input.
+        if self.remaining and inserted - min(self.redo, redo) < self.trigger:
+            return False
+        self._pause()
+        return True
+
+    def resume(self):
+        if time.monotonic() > self.deadline:
+            raise Held("b3_anchor_checkpoint_timeout")
+        if not self.pending.done():
+            return False
+        self.redo = self.pending.result()
+        self.pending = None
+        self.remaining = self.slice_bytes
+        self.pauses += 1
+        return True

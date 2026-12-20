@@ -98,7 +98,8 @@ def _basename(name):
 
 def _reserved_copy_name(role, name):
     return (bool(_NAME.fullmatch(name)) or name.startswith(("upms-b8-", "upgrade-", ".upms-b1-"))
-            or name in SOCKET_DIRECTORIES.values() or is_projection_temporary(role, name))
+            or name in _OPTION_A_NAMES or name in SOCKET_DIRECTORIES.values()
+            or is_projection_temporary(role, name))
 
 
 def prospective_copies(enrollment, attempt, *, generations):
@@ -133,7 +134,18 @@ def _checked_namespace(acquisition, descriptor_session, endpoint, cutover, lease
     return pins
 
 
+_OPTION_A_NAMES = frozenset({ANCHOR_DATA, ARCHIVE_SELECTION, SOCKET_DIRECTORIES["anchor"]})
+# Set only in a reviewed revision that binds the exact owner record choosing
+# SC-R4-1 option (a) and authorizing these inventory rows.
+_OPTION_A_OWNER_DECISION_SHA256 = None
+
+
 def _classify(role, name, tag):
+    if name in _OPTION_A_NAMES:
+        require(role == "scratch:verify", "recovery_copy_at_wrong_root")
+        decision = _OPTION_A_OWNER_DECISION_SHA256
+        require(isinstance(decision, str) and re.fullmatch("[0-9a-f]{64}", decision),
+                "recovery_copy_name_unclassifiable")
     if name in SOCKET_DIRECTORIES.values():
         require(role == "scratch:verify", "recovery_copy_at_wrong_root")
         return Copy(role, name, "postgres-socket", 0, True)
@@ -289,8 +301,7 @@ def _observe_inventory(acquisition, observed, endpoint, cutover, lease, enrollme
                         _socket_sidecars(fd, name, info)
                         continue
                     if copy.kind == "postgres-scratch":
-                        require(info.st_dev == os.fstat(fd).st_dev and stat.S_IMODE(info.st_mode) == 0o700,
-                                "recovery_copy_unreadable")
+                        _check_postgres_scratch(fd, info)
                         continue
                     copies.append(replace(copy, generation=generations.get(role)))
                     if not copy.directory:
@@ -306,6 +317,11 @@ def _observe_inventory(acquisition, observed, endpoint, cutover, lease, enrollme
         return Inventory(tuple(copies), tuple(obligations), observed)
     except (OSError, locks.LockUnavailable) as error:
         raise model.Refused("recovery_copy_inventory_unproved") from error
+
+
+def _check_postgres_scratch(fd, info):
+    require(info.st_dev == os.fstat(fd).st_dev and stat.S_IMODE(info.st_mode) == 0o700,
+            "recovery_copy_unreadable")
 
 
 def verify_partial_alias(acquisition, descriptor_session, endpoint, cutover, lease, enrollment, final_name,

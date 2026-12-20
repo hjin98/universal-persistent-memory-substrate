@@ -18,8 +18,9 @@ import time
 from .gateb_b0d_cutover import Cutover
 from .gateb_b0d_launch import Pin, empty_parent
 from .gateb_b0d_lock import Held, acquire, allocation, endpoint_key
+from .gateb_b3_capacity import stopped_control
 from .gateb_b3_glue import DraftSupervisor, _fixture, key_absent
-from .gateb_b3_workload import ANCHOR_DATA, ARCHIVE_SELECTION, check_source_settings
+from .gateb_b3_workload import ANCHOR_DATA, ARCHIVE_SELECTION, check_capacity_settings, check_source_settings
 
 _LAUNCHES = {
     "source": ("source", "postgres"),
@@ -36,11 +37,16 @@ _LAUNCHES = {
     "selection-tombstone": ("anchor", "pg_restore"),
     "source-clean-before": ("source", "pg_controldata"),
     "source-clean-after": ("source", "pg_controldata"),
+    "anchor-clean-before": ("anchor", "pg_controldata"),
+    "anchor-clean-after": ("anchor", "pg_controldata"),
+    "verify-clean-before": ("verify", "pg_controldata"),
+    "verify-clean-after": ("verify", "pg_controldata"),
     "source-config": ("source", "postgres"),
     "anchor-config": ("anchor", "postgres"),
     "verify-config-before": ("verify", "postgres"),
     "verify-config-after": ("verify", "postgres"),
     "anchor-init": ("anchor", "initdb"),
+    "verify-init": ("verify", "initdb"),
 }
 _POSTMASTERS = frozenset({"source", "verify", "anchor"})
 _DUMPS = frozenset(name for name, (_, program) in _LAUNCHES.items() if program == "pg_dump")
@@ -52,18 +58,32 @@ _FDS = array("i").itemsize
 _CONTROL_TIMEOUT = 5
 _START_TIMEOUT = 30
 _BIRTH_TIMEOUT = 120
+def stream_timeout(operation):
+    """Fixture proposal using 8 MiB/s for input and final relation sync."""
+    # Keep fixed tool/catalog work separate from the admitted transfer size.
+    # Verifier commit sync can write all 1,536 MiB after input stops.
+    if operation == "verify-restore":
+        return 120 + (320 + 1536) // 8
+    if operation in {"anchor-tenant", "anchor-canonical"}:
+        return 120 + (384 + 192) // 8 + 120
+    if operation in _SELECTION:
+        return 60 + 384 // 8
+    if operation == "source-data":
+        return 120 + 320 // 8
+    return 120
 _REFUSALS = frozenset({
     "b3_helper_operation_held", "b3_helper_request_unproved", "b3_helper_child_unproved",
     "b3_postgres_endpoint_unproved", "b3_postgres_peer_unproved", "b3_postgres_recovery_file_present",
     "b3_workload_inventory_unproved", "b3_scratch_in_use", "b0d_placement_unproved",
     "b0d_postlaunch_identity_unproved", "b0d_postlaunch_hold", "b0d_pin_unproved",
+    "b3_initializer_shell_unproved", "b3_initializer_path_unproved",
 })
-# The fixture bootstrap forks closures and pin objects. Its caller must start
-# with public memory and an exec environment free of credentials.
-_PRIVATE_ENV = re.compile(
-    r"^(?:AGE|AWS|AZURE|GOOGLE_APPLICATION_CREDENTIALS|KMS|UPMS_(?:KMS|RECOVERY|SIGNING)|PGPASSWORD|PGPASSFILE|VAULT|SSH_AUTH_SOCK)(?:_|$)"
-    r"|(?:^|_)(?:CREDENTIALS?|KEY|PASSWORD|PASSWD|SECRET|TOKEN)(?:_|$)"
-)
+# The fixture bootstrap forks closures and pins. Its dedicated runner starts
+# with public memory and supplies these assignments from public fixture inputs.
+_PUBLIC_ENV = frozenset({
+    "LC_ALL", "PATH", "PYTHONPATH", "PYTHONDONTWRITEBYTECODE", "TMPDIR", "TZ",
+    "UPMS_B3_FIXTURE_EXEC", "UPMS_B3_PATCHELF", "UPMS_B3_RELOCATABLE_PG", "UPMS_FIXTURE_SITE",
+})
 _started_pid = None
 
 
@@ -190,13 +210,22 @@ class _Producer:
             if self.selection is None:
                 raise Held("b3_postgres_endpoint_unproved")
             self.selection.check()
-        if operation == "anchor" and ("anchor-init" not in self.children or self.status("anchor-init") != 0):
-            raise Held("b3_postgres_endpoint_unproved")
-        if operation.startswith("source-clean") and "source" in self.children and self.status("source") is None:
-            raise Held("b3_postgres_endpoint_unproved")
+        if operation in {"anchor", "verify"}:
+            producer = f"{operation}-init"
+            control = f"{operation}-clean-before"
+            if (producer not in self.children or self.status(producer) != 0
+                    or control not in self.children or self.status(control) != 0):
+                raise Held("b3_postgres_endpoint_unproved")
+        if "-clean-" in operation:
+            if role in self.children and self.status(role) is None:
+                raise Held("b3_postgres_endpoint_unproved")
+            if role != "source" and (f"{role}-init" not in self.children or self.status(f"{role}-init") != 0):
+                raise Held("b3_postgres_endpoint_unproved")
         self.used.add(operation)
         if operation in _POSTMASTERS:
             endpoint._require_no_recovery(stopped=True)
+        if operation == "verify-init":
+            endpoint._require_empty_verification_data()
         if operation == "anchor-init" or operation in _POSTMASTERS:
             self.provision(endpoint, operation)
         setting = "data_directory" if "-config" in operation else None
@@ -224,11 +253,25 @@ class _Producer:
                     cwd_role=endpoint.role if operation in _POSTMASTERS else "scratch:verify",
                     peer_pid=peer, snapshot=snapshot or None, setting=setting,
                     schema_only=operation.endswith("-catalog"), restore=restore, observe_child=born, **self.inputs)
-            except (Held, OSError):
+            except Exception:
                 if operation in self.children:
                     self.control("stop" if operation in _POSTMASTERS else "cancel", operation)
                 raise
-            _send(channel, str(child).encode("ascii"), (supply, output, notices))
+            try:
+                _send(channel, str(child).encode("ascii"), (supply, output, notices))
+            except (OSError, Held) as error:
+                raise EOFError("birth reply not delivered") from error
+
+    def stop_on_disconnect(self, holder):
+        # Signal clients first so they do not keep feeding the postmasters.
+        # Preserve the holder-death watch rule when that is what lost the channel.
+        for slot in sorted(self.children, key=_POSTMASTERS.__contains__):
+            if not _alive(holder):
+                return
+            try:
+                self.control("stop" if slot in _POSTMASTERS else "cancel", slot)
+            except (OSError, ValueError):
+                continue
 
     def status(self, slot):
         child, status = self.children[slot]
@@ -290,6 +333,9 @@ def _serve(channel, peer, holder, producer):
                     producer.launch(operation, value, channel)
                     continue
                 result = producer.control(operation, value)
+                if operation == "selection":
+                    _send(channel, result, (producer.selection.fd,))
+                    continue
             except Held as error:
                 reason = str(error)
                 result = b"!" + (reason if reason in _REFUSALS else "b3_helper_operation_held").encode("ascii")
@@ -298,12 +344,13 @@ def _serve(channel, peer, holder, producer):
             _send(channel, result)
             if operation == "drain" and result == b"ok":
                 return
-    except (EOFError, OSError, ValueError, KeyError):
+    except Exception:
         pass
     finally:
         channel.close()
-    # An abandoned channel grants no stop, cleanup or release. The parent
-    # remains decisive, even for a birth whose PID was never sent back.
+        if producer.children and _alive(holder):
+            producer.stop_on_disconnect(holder)
+    # Signals give no drain or release proof. The parent remains decisive.
     while True:
         try:
             for child in producer.children:
@@ -315,9 +362,9 @@ def _serve(channel, peer, holder, producer):
         time.sleep(0.1)
 
 
-def child_output(process, source=None, *, timeout=120):
+def child_output(process, source=None, *, timeout=None, pace=None):
     """Drain both outputs while optionally sending one bounded-size chunk at a time."""
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + (stream_timeout(getattr(process, "slot", None)) if timeout is None else timeout)
     streams = {process.stdout.fileno(): True}
     if process.stderr is not None:
         streams[process.stderr.fileno()] = False
@@ -335,23 +382,34 @@ def child_output(process, source=None, *, timeout=120):
     notices = bytearray()
     process.input_closed_early = False
     pending = memoryview(b"")
+    paused = False
     try:
         while streams or supply is not None:
             remaining = deadline - time.monotonic()
-            if remaining <= 0 or not (ready := poll.poll(int(remaining * 1000) + 1)):
+            if remaining <= 0:
                 raise Held("b3_helper_child_timeout")
+            if paused and pace.resume():
+                if supply is not None:
+                    poll.register(supply, select.POLLOUT)
+                paused = False
+            wait = min(remaining, 0.05) if paused else remaining
+            ready = poll.poll(int(wait * 1000) + 1)
             for fd, _ in ready:
                 if fd == supply:
                     if not pending:
                         pending = memoryview(source.read(65536))
                     if pending:
                         try:
-                            pending = pending[os.write(fd, pending):]
+                            sent = os.write(fd, pending if pace is None else pending[:pace.remaining])
+                            pending = pending[sent:]
                         except BlockingIOError:
                             continue
                         except BrokenPipeError:
                             process.input_closed_early = True
                         else:
+                            if pace is not None and pace.delivered(sent):
+                                poll.unregister(supply)
+                                paused = True
                             continue
                     poll.unregister(supply)
                     process.stdin.close()
@@ -430,13 +488,18 @@ class Child:
 class LaunchHelper:
     """The key holder can use only this proxy, never a local birth backend."""
 
-    def __init__(self, channel, pid, pidfd, source, verification, anchor=None):
+    def __init__(self, channel, pid, pidfd, source, verification, anchor=None, stack=None):
         self._channel, self.pid, self._pidfd = channel, pid, pidfd
         self._peer = pid, os.getuid(), os.getgid()
         self._owner = os.getpid(), threading.get_ident()
         self.source, self.verification, self.anchor = source, verification, anchor
         self._postmasters = {}
         self._source_session = None
+        self.checksums = {}
+        self.stopped_ids = {}
+        self._initializers = set()
+        self._stack = stack
+        self.selection_fd = None
 
     def _call(self, operation, value=""):
         packet = _request(operation, value)  # Reject before any byte is sent.
@@ -452,7 +515,8 @@ class LaunchHelper:
             if self._channel not in ready:
                 raise Held("b3_helper_lost")
             with ExitStack() as received:
-                data, fds = _receive(self._channel, self._peer, (0, 3) if launch else 0, received)
+                count = (0, 3) if launch else (0, 1) if operation == "selection" else 0
+                data, fds = _receive(self._channel, self._peer, count, received)
                 if operation != "drain" and not _alive(self._pidfd):
                     raise Held("b3_helper_lost")
                 if not fds and data.startswith(b"!") and data[1:].decode("ascii") in _REFUSALS:
@@ -462,7 +526,9 @@ class LaunchHelper:
                             or any(not stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in fds)):
                         raise Held("b3_helper_channel_unproved")
                     return Child(self, operation, int(data), fds)
-                elif operation in {"health", "selection"} and data == b"ok":
+                elif operation == "selection" and data == b"ok" and len(fds) == 1:
+                    return os.dup(fds[0])
+                elif operation == "health" and data == b"ok":
                     return data
                 elif operation == "drain" and data in {b"ok", b"populated"}:
                     return data
@@ -485,7 +551,10 @@ class LaunchHelper:
         raise Held("b3_postgres_endpoint_unproved")
 
     def start_postmaster(self, endpoint):
-        child = self._call(self._role(endpoint))
+        role = self._role(endpoint)
+        if role in self._initializers and role not in self.stopped_ids:
+            self.read_stopped(endpoint)
+        child = self._call(role)
         self._postmasters[endpoint] = child.pid
         return child
 
@@ -495,6 +564,12 @@ class LaunchHelper:
                 and self._source_session is not None and not self._source_session.closed):
             raise Held("b3_postgres_endpoint_unproved")
         conn = endpoint.connect(self._postmasters[endpoint])
+        try:
+            role = self._role(endpoint)
+            self.checksums[role] = check_capacity_settings(conn, role)
+        except BaseException:
+            conn.close()
+            raise
         if endpoint is self.source:
             self._source_session = conn
         return conn
@@ -504,6 +579,8 @@ class LaunchHelper:
         if endpoint not in self._postmasters:
             raise Held("b3_postgres_endpoint_unproved")
         endpoint.require_session(conn, self._postmasters[endpoint])
+        role = self._role(endpoint)
+        self.checksums[role] = check_capacity_settings(conn, role)
 
     def start_dump(self, endpoint, snapshot, *, schema_only=False):
         role = self._role(endpoint)
@@ -513,13 +590,43 @@ class LaunchHelper:
             if self._source_session is None or self._source_session.closed:
                 raise Held("b3_source_settings_unproved")
             check_source_settings(self._source_session)
+            check_capacity_settings(self._source_session, role)
         return self._call(role + ("-catalog" if schema_only else "-data"), snapshot)
 
     def start_restore(self):
         return self._call("verify-restore")
 
     def start_anchor_init(self):
-        return self._call("anchor-init")
+        child = self._call("anchor-init")
+        self._initializers.add("anchor")
+        return child
+
+    def start_verifier_init(self):
+        child = self._call("verify-init")
+        self._initializers.add("verify")
+        return child
+
+    def read_stopped(self, endpoint, *, after=False):
+        role = self._role(endpoint)
+        slot = f"{role}-clean-{'after' if after else 'before'}"
+        with self._call(slot) as child:
+            try:
+                data = bytearray()
+                for chunk in child_output(child, timeout=20):
+                    data.extend(chunk)
+                    if len(data) > 65536:
+                        raise Held("b3_postgres_stopped_state_unproved")
+                if child.wait(10):
+                    raise Held("b3_postgres_stopped_state_unproved")
+            finally:
+                if child.poll() is None:
+                    child.kill()
+        identifier = stopped_control(data, role)
+        if ((after and self.stopped_ids.get(role) != identifier)
+                or any(other != role and value == identifier for other, value in self.stopped_ids.items())):
+            raise Held("b3_postgres_stopped_state_unproved")
+        self.stopped_ids[role] = identifier
+        return identifier
 
     def start_anchor_restore(self, part):
         if part not in {"tenant", "canonical"}:
@@ -532,9 +639,22 @@ class LaunchHelper:
         return self._call(f"selection-{table}")
 
     def prepare_selection(self):
-        self._call("selection")
         self.anchor.scratch.check()
-        return self.anchor.scratch.path / ARCHIVE_SELECTION
+        fd = self._call("selection")
+        def release():
+            self.selection_fd = None
+            os.close(fd)
+
+        self._stack.callback(release)
+        opened = os.fstat(fd)
+        scratch = self.anchor.scratch
+        entry = os.stat(ARCHIVE_SELECTION, dir_fd=scratch.fd, follow_symlinks=False)
+        if (not os.path.samestat(opened, entry) or opened.st_mode != stat.S_IFDIR | 0o700
+                or opened.st_uid != scratch.fixture.uid
+                or scratch.fixture.mount_id(fd) != scratch.fixture.mount_id(scratch.fd)):
+            raise Held("b3_postgres_endpoint_unproved")
+        self.selection_fd = fd
+        return scratch.path / ARCHIVE_SELECTION
 
     def require_healthy(self):
         self._call("health")
@@ -550,9 +670,6 @@ class LaunchHelper:
                 locks.enter_context(acquire(fixture, scope="use", target=target, actor="S", mode="shared"))
             self.require_healthy()
             yield
-
-    def start_source_control(self, *, after=False):
-        return self._call("source-clean-after" if after else "source-clean-before")
 
     def start_parser(self, endpoint, *, after=False):
         role = self._role(endpoint)
@@ -590,8 +707,8 @@ def start_public_helper(*, fixture, expected, parent, endpoint, instance, source
     # Check both current assignments and the original exec environment, which
     # can still be visible in the fork even after an assignment is unset.
     with open("/proc/self/environ", "rb") as original:
-        names = {os.fsdecode(item.partition(b"=")[0]) for item in original.read().split(b"\0")}
-    if any(_PRIVATE_ENV.search(name.upper()) for name in names | os.environ.keys()):
+        names = {os.fsdecode(item.partition(b"=")[0]) for item in original.read().split(b"\0") if item}
+    if not (names | os.environ.keys()) <= _PUBLIC_ENV:
         raise Held("b3_helper_public_environment_unproved")
     if (source.role != "live" or verification.role != "scratch:verify"
             or source.scratch is not verification.scratch
@@ -652,4 +769,4 @@ def start_public_helper(*, fixture, expected, parent, endpoint, instance, source
                 raise Held("b3_helper_start_unproved") from None
         if ready != b"ready" or not _alive(pidfd):
             raise Held("b3_helper_start_unproved")
-        return LaunchHelper(client, pid, pidfd, source, verification, anchor)
+        return LaunchHelper(client, pid, pidfd, source, verification, anchor, stack)

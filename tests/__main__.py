@@ -15,4 +15,5 @@ if __name__ == "__main__":
     if violations.exists():
         print(violations.read_text(), end="", file=sys.stderr)
         sys.exit(1)
+    print("Fixture sentinel: zero real-host probes")
     sys.exit(0 if result.wasSuccessful() else 1)

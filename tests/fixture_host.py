@@ -13,7 +13,7 @@ SITE_SOURCE = Path(sitecustomize.__file__)
 
 
 def make_site(directory):
-    directory = Path(directory)
+    directory = Path(directory).resolve()
     root = directory / "host"
     for name in ("run", "etc", "mnt/upms", "proc", "sys", "dev", "home"):
         (root / name).mkdir(parents=True, exist_ok=True)

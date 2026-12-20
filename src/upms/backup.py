@@ -1682,6 +1682,9 @@ def discover(target: Target, kit: archive.Kit, workdir: str, *,
     valid one with the greatest cut (then the latest creation), and every candidate with its
     outcome. A name is only a hint: a candidate whose name or content fails is rejected without
     stopping the scan (F-I5B-10, F-I5R-08). Ordering uses only validated manifest fields."""
+    from .upgrade import require_legacy_programs
+
+    require_legacy_programs()
     names = [n for n in target.names() if archive.NAME.fullmatch(n)]
     epoch = _dt.datetime.min.replace(tzinfo=_dt.timezone.utc)
     names.sort(key=lambda n: (archive.name_time(n) or epoch, n), reverse=True)
