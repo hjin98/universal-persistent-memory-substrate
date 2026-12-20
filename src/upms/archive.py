@@ -115,7 +115,8 @@ ZSTD_LEVEL = 3                       # §22
 PIN_SECONDS = 2 * 3600               # §14.5 step 2, initial default
 PREFIX_DEADLINE_SECONDS = 600        # §14.5 step 4, initial default
 KEYS_PART = "keys/keys.json.age"     # encrypted to the recovery key on its own (F-I5B-03)
-REQUIRED_PARTS = ("db/canonical.dump", "db/tenant.dump", KEYS_PART, "log/log.bin",
+_DB_DUMP_PARTS = ("db/canonical.dump", "db/tenant.dump")
+REQUIRED_PARTS = (*_DB_DUMP_PARTS, KEYS_PART, "log/log.bin",
                   "config/backup_config.json", "config/instance.json")
 _ARCHIVE_ID = re.compile(r"^[0-9a-f]{32}$")
 NAME = re.compile(r"^upms-(?P<instance>[A-Za-z0-9-]{1,64})-(?P<ts>\d{8}T\d{6}Z)-(?P<id8>[0-9a-f]{8})\.upmsarc$")
@@ -1080,6 +1081,8 @@ def _validate(path, kit, workdir, pg_bin, bind_file, maximum_decompressed_bytes,
     Beyond the signature, decryption, identities and digests, it checks the manifest's schema
     and that the archive holds exactly the payload objects the database part references,
     read from the dump itself rather than from another summary (F-I5R-09)."""
+    from .gateb_b3_capacity import ORDINARY_DUMP_CEILING
+
     # Image selection binds the exact protected ordinary archive bytes as
     # well as their signed contents. Its caller excludes archive writers.
     if bind_file:
@@ -1105,6 +1108,7 @@ def _validate(path, kit, workdir, pg_bin, bind_file, maximum_decompressed_bytes,
     root = os.path.join(workdir, "parts")
     os.mkdir(root if selection is None else "parts", 0o700, dir_fd=selection)
     files: list[str] = []
+    dump_bytes = 0
     try:
         with work_file(plain, "rb") as raw, zstandard.ZstdDecompressor().stream_reader(raw) as decoded:
             stream = (_ExpansionLimit(decoded, maximum_decompressed_bytes)
@@ -1119,6 +1123,11 @@ def _validate(path, kit, workdir, pg_bin, bind_file, maximum_decompressed_bytes,
                         if selection is None:
                             os.makedirs(os.path.join(root, m.name), mode=0o700, exist_ok=True)
                         continue
+                    if launcher is not None and m.name in _DB_DUMP_PARTS:
+                        dump_bytes += m.size
+                        if m.size < 0 or dump_bytes > ORDINARY_DUMP_CEILING:
+                            raise UpmsError("archive_failed", reason="verification_failed",
+                                            part="ordinary_dump_ceiling")
                     name = "parts/" + m.name
                     if selection is None:
                         os.makedirs(os.path.dirname(os.path.join(workdir, name)), mode=0o700, exist_ok=True)

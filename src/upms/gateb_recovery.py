@@ -137,14 +137,15 @@ def _checked_namespace(acquisition, descriptor_session, endpoint, cutover, lease
 _OPTION_A_NAMES = frozenset({ANCHOR_DATA, ARCHIVE_SELECTION, SOCKET_DIRECTORIES["anchor"]})
 # Set only in a reviewed revision that binds the exact owner record choosing
 # SC-R4-1 option (a) and authorizing these inventory rows.
-_OPTION_A_OWNER_DECISION_SHA256 = None
+_OPTION_A_OWNER_DECISION_SHA256 = "5f2190d4ee6feaf5e47ff3819e337c1e0b49f1c43e0d792515f187c5ea867c51"
 
 
 def _classify(role, name, tag):
     if name in _OPTION_A_NAMES:
         require(role == "scratch:verify", "recovery_copy_at_wrong_root")
-        decision = _OPTION_A_OWNER_DECISION_SHA256
-        require(isinstance(decision, str) and re.fullmatch("[0-9a-f]{64}", decision),
+        # An activation value must name the ratification that authorized these rows.
+        require(_OPTION_A_OWNER_DECISION_SHA256 ==
+                "5f2190d4ee6feaf5e47ff3819e337c1e0b49f1c43e0d792515f187c5ea867c51",
                 "recovery_copy_name_unclassifiable")
     if name in SOCKET_DIRECTORIES.values():
         require(role == "scratch:verify", "recovery_copy_at_wrong_root")

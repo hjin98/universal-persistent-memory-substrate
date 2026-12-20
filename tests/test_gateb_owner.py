@@ -1,5 +1,6 @@
 """B-0b witnesses through the isolated owner entry and command shims."""
 
+import ast
 import hashlib
 import fcntl
 import json
@@ -229,6 +230,29 @@ FIXTURE_PARENT = Path(os.environ.get("TMPDIR") or "/tmp").resolve()
 
 
 @unittest.skipIf(os.geteuid() == 0, "owner fixture must run unprivileged")
+class OwnerDispatch(unittest.TestCase):
+    def test_installed_provision_refuses_before_owner_effects(self):
+        script = (R / "ops-draft/upms-luks.sh").read_text()
+        embedded = script.split("<<'PYTHON'\n", 1)[1].rsplit("\nPYTHON", 1)[0]
+        tree = ast.parse(embedded)
+        dispatch = ast.Module([node for node in tree.body if isinstance(node, ast.FunctionDef)
+                               and node.name in {"require", "main"}], type_ignores=[])
+
+        def past_early_dispatch(*args):
+            raise AssertionError("reached owner initialization")
+
+        namespace = {"STUB": False, "ARGS": ["provision-b0d"],
+                     "resource": SimpleNamespace(RLIMIT_CORE=0, getrlimit=past_early_dispatch)}
+        exec(compile(dispatch, "fixture owner dispatch", "exec"), namespace)
+        with self.assertRaisesRegex(ValueError, "^held: fixture provisioning only$"):
+            namespace["main"]()
+        for stub, args in ((True, ["--stub", "fixture", "provision-b0d"]), (False, ["open"])):
+            with self.subTest(stub=stub, args=args):
+                namespace.update(STUB=stub, ARGS=args)
+                with self.assertRaisesRegex(AssertionError, "^reached owner initialization$"):
+                    namespace["main"]()
+
+
 class Owner(unittest.TestCase):
     def setUp(self):
         self.addCleanup(os.umask, os.umask(0o022))

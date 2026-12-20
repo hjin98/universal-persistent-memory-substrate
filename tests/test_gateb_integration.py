@@ -3,12 +3,14 @@
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 import errno
+import fcntl
 from hashlib import sha256
 from io import StringIO
 import json
 import os
 from pathlib import Path
 import stat
+import struct
 from threading import Lock
 from types import SimpleNamespace
 import unittest
@@ -118,7 +120,18 @@ binding = "conservative"
 
     def simulate_kernel(self):
         original_acquire = locks.acquire
+        original_observe = host._observe_chain
+        original_ioctl = fcntl.ioctl
+        original_statvfs = os.fstatvfs
         self.inode_generations = {}
+        self.mounted_geometry = dict.fromkeys(NAMES, host.MountedGeometry(100_000, 20_000, 4096))
+        self.capacity_counters = {
+            path: SimpleNamespace(f_blocks=100_000, f_files=20_000, f_frsize=4096,
+                                  f_bavail=50_000, f_bfree=60_000, f_favail=10_000, f_ffree=11_000)
+            for path in (*(self.paths.mounts / name for name in NAMES), self.ledger.parent)
+        }
+        self.capacity_ioctl = {}
+        self.capacity_trace = []
 
         def acquire(root, *args, **kwargs):
             if root == self.root:
@@ -160,6 +173,31 @@ binding = "conservative"
             return host.DirectoryObjectWitness("ext4-inode-generation",
                                                self.inode_generations.get(info.st_ino, 123))
 
+        def observe(fd, record, paths):
+            if paths == self.paths:
+                record = replace(record, mounted_geometry=self.mounted_geometry.get(record.name))
+            return original_observe(fd, record, paths)
+
+        def capacity_ioctl(fd, request, *args):
+            if request != 0x801C581F:
+                return original_ioctl(fd, request, *args)
+            path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+            self.assertIn(path, self.capacity_counters)
+            self.assertFalse(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_PATH)
+            self.capacity_trace.append(("ioctl", path, fd))
+            flags = self.capacity_ioctl.get(path, 0)
+            if isinstance(flags, OSError):
+                raise flags
+            struct.pack_into("=I", args[0], 0, flags)
+            return 0
+
+        def capacity_statvfs(fd):
+            path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+            if path not in self.capacity_counters:
+                return original_statvfs(fd)
+            self.capacity_trace.append(("statvfs", path, fd))
+            return self.capacity_counters[path]
+
         for owner, name, implementation in (
             (locks, "acquire", acquire),
             (entry, "_paths", lambda: self.paths),
@@ -167,6 +205,9 @@ binding = "conservative"
             (host, "_source_stat", source_stat),
             (host, "_mount_id", lambda fd, _: 100 + NAMES.index(role(fd))),
             (host, "_ext4_uuid", fs_uuid),
+            (host, "_observe_chain", observe),
+            (host.fcntl, "ioctl", capacity_ioctl),
+            (host.os, "fstatvfs", capacity_statvfs),
             (host, "directory_object_witness", generation),
             (host, "_dumpable", lambda: False),
             (host, "_core_limit_is_nonzero", lambda: False),
@@ -821,14 +862,14 @@ binding = "conservative"
         self.enroll()
         enrolled = self.ledger.read_bytes()
         attempts = []
-        demands = {}
+        demands = []
         planned = adapter.SupervisorAdapter.plan
         random_bytes = upgrade.secrets.token_bytes
         require_capacity = host.require_capacity
 
-        def record_capacity(fd, demand):
-            demands[Path(os.readlink(f"/proc/self/fd/{fd}"))] = demand
-            return require_capacity(fd, demand)
+        def record_capacity(available, demand):
+            demands.append(demand)
+            return require_capacity(available, demand)
 
         def capture_plan(*args, **kwargs):
             result = planned(*args, **kwargs)
@@ -836,10 +877,9 @@ binding = "conservative"
                 preparation = result.step.after.ledger.records[-1]
                 before = result.step.before
                 directories = (*before.container.directories, *(slot.directory for slot in before.scratches))
-                paths = (self.custody, *(self.paths.mounts / name for name in NAMES[1:]), self.ledger.parent)
-                capacity = tuple((name, demands[path].blocks, demands[path].inodes, demands[path].block_size)
-                                 for name, path in zip(("instance", *model.PROFILE_SCRATCH, "external_ledger"),
-                                                       paths, strict=True))
+                names = ("instance", *model.PROFILE_SCRATCH, "external_ledger")
+                capacity = tuple((name, demand.blocks, demand.inodes, demand.block_size)
+                                 for name, demand in zip(names, demands[-len(names):], strict=True))
                 payload = dict(domain="upms.gate-b.attestation", version=1, check=model.Check.PREPARE.value,
                                origin="supervisor", instance=before.instance, enrollment=ENROLLMENT,
                                attempt=preparation.attempt, cut=before.ledger.tail, stopped=True,
@@ -865,6 +905,43 @@ binding = "conservative"
         left, right = (tuple(bytes.fromhex(binding.nonce) for binding in item.data[1]) for item in attempts)
         self.assertEqual(len(set(left + right)), 2 * len(model.ROLES))
         self.assertTrue(all(len(value) == 32 for value in left + right))
+
+    def test_prepare_physical_capacity_samples_only_held_roots_and_ledger_parent(self):
+        self.enroll()
+        self.capacity_trace.clear()
+        self.command()
+        paths = (*(self.paths.mounts / name for name in NAMES), self.ledger.parent)
+        self.assertGreaterEqual(len(self.capacity_trace), 2 * len(paths))
+        pairs = zip(self.capacity_trace[::2], self.capacity_trace[1::2], strict=True)
+        for index, (checked, sampled) in enumerate(pairs):
+            with self.subTest(sample=index):
+                self.assertEqual(checked[0], "ioctl")
+                self.assertEqual(sampled[0], "statvfs")
+                self.assertEqual(checked[1:], sampled[1:])
+                self.assertEqual(sampled[1], paths[index % len(paths)])
+
+    def test_prepare_physical_capacity_refuses_before_writes(self):
+        self.enroll()
+        no_launch(self)
+        before = self.preparation_stores(), self.owner.snapshot_files()
+        root = self.paths.mounts / "instance"
+        for path in (root, self.paths.mounts / "verify", self.ledger.parent):
+            for flags in (0x200, OSError(errno.ENOTTY, "no project flags")):
+                with self.subTest(path=path.name, flags=flags):
+                    self.capacity_trace.clear()
+                    with patch.dict(self.capacity_ioctl, {path: flags}):
+                        self.command(status=3, reason="prepare_capacity_unproved")
+                    self.assertEqual((self.preparation_stores(), self.owner.snapshot_files()), before)
+                    self.assertNotIn(path, [seen for call, seen, _ in self.capacity_trace if call == "statvfs"])
+        counters = self.capacity_counters[root]
+        for field in ("f_blocks", "f_files", "f_frsize", "f_bavail", "f_favail"):
+            value = 0 if field in ("f_bavail", "f_favail") else getattr(counters, field) + 1
+            with self.subTest(field=field), patch.object(counters, field, value):
+                self.command(status=3, reason="prepare_capacity_unproved")
+                self.assertEqual((self.preparation_stores(), self.owner.snapshot_files()), before)
+        with patch.dict(self.mounted_geometry, {"instance": None}):
+            self.command(status=3, reason="prepare_capacity_unproved")
+            self.assertEqual((self.preparation_stores(), self.owner.snapshot_files()), before)
 
     def _enter_ordinary(self):
         with self.ordinary():

@@ -22,7 +22,7 @@ from psycopg.pq import ExecStatus
 from .gateb_b0d_cutover import Cutover
 from .gateb_b0d_launch import Pin, empty_parent
 from .gateb_b0d_lock import Held, acquire, allocation, endpoint_key
-from .gateb_b3_capacity import ANCHOR_SLICE, CHECKPOINT_SECONDS, MIB, stopped_control
+from .gateb_b3_capacity import ANCHOR_SLICE, CHECKPOINT_SECONDS, MIB, ORDINARY_DUMP_CEILING, stopped_control
 from .gateb_b3_glue import DraftSupervisor, _fixture, key_absent
 from .gateb_b3_workload import (ANCHOR_DATA, ARCHIVE_SELECTION, check_capacity_settings, check_source_settings,
                                 verifier_inventory_empty)
@@ -71,7 +71,7 @@ _STAGE_TEMPLATE_BYTES = 32 * MIB
 def stream_timeout(operation):
     """Fixture outer stream budgets using an assumed 8 MiB/s transfer floor."""
     if operation in {"anchor-tenant", "anchor-canonical"}:
-        dump_bytes = 192 * MIB
+        dump_bytes = ORDINARY_DUMP_CEILING
         return 120 + dump_bytes // (8 * MIB) + (dump_bytes // ANCHOR_SLICE) * CHECKPOINT_SECONDS
     if operation in _SELECTION:
         return 60 + 384 // 8

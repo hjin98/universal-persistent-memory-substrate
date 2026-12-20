@@ -94,10 +94,8 @@ def _prepare_file_sizes(state, history, head, attempt, directories):
     return files, (visible_bytes, predecessor_bytes)
 
 
-def _require_prepare_capacity(fd, sizes, *, growing_predecessor=None):
-    block_size = os.fstatvfs(fd).f_frsize
-    if type(block_size) is not int or block_size <= 0:
-        raise host.HostUnknown("capacity: invalid allocation unit")
+def _require_prepare_capacity(available, sizes, *, growing_predecessor=None):
+    block_size = available.block_size
     # Round each file independently. Keep a fragment for each new directory
     # entry as well as the file's contents and its inode.
     blocks = sum((size + block_size - 1) // block_size + 1 for size in sizes)
@@ -106,7 +104,7 @@ def _require_prepare_capacity(fd, sizes, *, growing_predecessor=None):
         blocks += ((predecessor_bytes + block_size - 1) // block_size
                    - (visible_bytes + block_size - 1) // block_size)
     demand = host.CapacityDemand(blocks, len(sizes), block_size)
-    host.require_capacity(fd, demand)
+    host.require_capacity(available, demand)
     return demand.blocks, demand.inodes, demand.block_size
 
 
@@ -465,18 +463,21 @@ class _Entry:
     def _prepare_capacity(self, state, history, head, attempt, directories, session, acquisition):
         files, ledger_predecessor = _prepare_file_sizes(state, history, head, attempt, directories)
         store = LedgerStore(acquisition.root / state.ledger_path.lstrip("/"), acquisition)
-        with store._document() as ledger:
+        with store._document() as ledger, ExitStack() as held:
             ledger.check()
-            pins = session.pins
-            descriptors = {"instance": pins["custody"][1],
-                           **{role: pins[role][1] for role in model.PROFILE_SCRATCH},
-                           "external_ledger": ledger.parent}
             try:
+                instance = host._open_directory(self.paths.mounts / "instance")
+                held.callback(os.close, instance)
+                roots = (("instance", instance), *((role, session.pins[role][1]) for role in model.PROFILE_SCRATCH))
                 capacity = tuple(
                     (name, *_require_prepare_capacity(
-                        fd, files[name], growing_predecessor=ledger_predecessor if name == "external_ledger" else None))
-                    for name, fd in descriptors.items()
+                        host.allocation_availability(fd, self.chains[name.removeprefix("scratch:")], self.paths),
+                        files[name]))
+                    for name, fd in roots
                 )
+                capacity += (("external_ledger", *_require_prepare_capacity(
+                    host.physical_availability(ledger.parent), files["external_ledger"],
+                    growing_predecessor=ledger_predecessor)),)
             except (OSError, host.HostUnknown, host.CapacityBoundExceeded):
                 raise model.Refused("prepare_capacity_unproved") from None
             ledger.check()

@@ -751,34 +751,82 @@ class MemoryPolicy(unittest.TestCase):
 
 
 class Capacity(unittest.TestCase):
+    def test_allocation_availability_rejects_unproved_mount_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = gate.HostPaths(mounts=Path(directory))
+            root = paths.mounts / "instance"
+            child = root / "custody"
+            child.mkdir(parents=True)
+            fd, child_fd = gate._open_directory(root), gate._open_directory(child)
+            self.addCleanup(os.close, fd)
+            self.addCleanup(os.close, child_fd)
+            info = os.fstat(fd)
+            device = os.major(info.st_dev), os.minor(info.st_dev)
+            chain = gate.ChainObservation(fs_uuid(0), gate.ProtectionIdentity("instance", 1, "", None, ""),
+                                          device, 7, gate.MountedGeometry(300, 200, 4096))
+            with (patch.object(gate, "_mount_id", return_value=7) as mount_id,
+                  patch.object(gate, "physical_availability") as read):
+                self.assertIs(gate.allocation_availability(fd, chain, paths), read.return_value)
+                read.assert_called_once_with(fd, geometry=chain.mounted_geometry)
+                read.reset_mock()
+                for descriptor, expected, held_mount, visible_mount in (
+                    (child_fd, chain, 7, 7), (fd, replace(chain, device=(device[0], device[1] + 1)), 7, 7),
+                    (fd, chain, 8, 7), (fd, chain, 7, 8),
+                ):
+                    with self.subTest(descriptor=descriptor, expected=expected,
+                                      held_mount=held_mount, visible_mount=visible_mount):
+                        mount_id.side_effect = lambda observed, _: held_mount if observed == descriptor else visible_mount
+                        with self.assertRaisesRegex(gate.HostUnknown, "^capacity: allocation mount root unproved$"):
+                            gate.allocation_availability(descriptor, expected, paths)
+                read.assert_not_called()
+
+    def test_physical_capacity_refuses_unproved_inherit_flag_before_statvfs(self):
+        def inherited(_, __, value):
+            struct.pack_into("=I", value, 0, 0x200)
+            return 0
+
+        with (patch.object(gate.fcntl, "ioctl") as ioctl,
+              patch.object(gate.os, "fstatvfs") as statvfs):
+            for response in (inherited, OSError(errno.ENOTTY, "unavailable"), lambda *args: 1):
+                with self.subTest(response=response):
+                    ioctl.side_effect = response
+                    reason = "set" if response is inherited else "unreadable"
+                    with self.assertRaisesRegex(gate.HostUnknown, f"^capacity: project inheritance {reason}$"):
+                        gate.physical_availability(123)
+            statvfs.assert_not_called()
+
     def test_capacity_bound_and_write_fault_are_distinct(self):
         counters = SimpleNamespace(f_frsize=4096, f_bavail=200, f_bfree=220, f_blocks=300,
                                    f_favail=2, f_ffree=3, f_files=200)
         with tempfile.TemporaryDirectory() as directory:
             fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
             self.addCleanup(os.close, fd)
-            with patch.object(gate.os, "fstatvfs", return_value=counters) as statvfs:
-                self.assertEqual(gate.require_capacity(fd, gate.CapacityDemand(200, 2, 4096)),
+            with (patch.object(gate.fcntl, "ioctl", return_value=0) as ioctl,
+                  patch.object(gate.os, "fstatvfs", return_value=counters) as statvfs):
+                available = gate.physical_availability(fd)
+                self.assertEqual(available.bytes, 200 * 4096)
+                self.assertEqual(gate.require_capacity(available, gate.CapacityDemand(200, 2, 4096)),
                                  gate.Availability(200, 2, 4096))
+                ioctl.assert_called_once_with(fd, 0x801C581F, bytearray(28))
                 statvfs.assert_called_once_with(fd)
                 for demand in (gate.CapacityDemand(201, 1, 4096), gate.CapacityDemand(1, 3, 4096)):
                     with self.subTest(demand=demand):
                         with self.assertRaises(gate.CapacityBoundExceeded) as refused:
-                            gate.require_capacity(fd, demand)
+                            gate.require_capacity(available, demand)
                         self.assertEqual(refused.exception.demand, demand)
                         self.assertEqual(refused.exception.available, gate.Availability(200, 2, 4096))
                 with self.assertRaisesRegex(gate.HostUnknown, "wrong allocation unit"):
-                    gate.require_capacity(fd, gate.CapacityDemand(1, 1, 512))
+                    gate.require_capacity(available, gate.CapacityDemand(1, 1, 512))
                 counters.f_favail = -1
                 with self.assertRaisesRegex(gate.HostUnknown, "invalid statvfs counters"):
-                    gate.require_capacity(fd, gate.CapacityDemand(1, 1, 4096))
+                    gate.physical_availability(fd)
                 counters.f_favail = 2
                 statvfs.side_effect = OSError(errno.EIO, "no counters")
                 with self.assertRaisesRegex(gate.HostUnknown, "statvfs unavailable"):
-                    gate.require_capacity(fd, gate.CapacityDemand(1, 1, 4096))
+                    gate.physical_availability(fd)
                 statvfs.side_effect = None
                 writer = unittest.mock.Mock(side_effect=OSError(errno.ENOSPC, "injected at writer"))
-                gate.require_capacity(fd, gate.CapacityDemand(1, 1, 4096))
+                gate.require_capacity(available, gate.CapacityDemand(1, 1, 4096))
                 with self.assertRaises(OSError) as failure:
                     writer(fd)
                 self.assertEqual(failure.exception.errno, errno.ENOSPC)

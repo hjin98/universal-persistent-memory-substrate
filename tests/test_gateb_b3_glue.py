@@ -24,12 +24,13 @@ import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 from textwrap import dedent
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, call, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import psycopg
 from psycopg import sql
@@ -971,16 +972,20 @@ class EndpointFixture(EndpointFixtureSupport):
         self.assertFalse(pace.worker.is_alive())
 
     def test_option_a_inventory_requires_owner_binding_and_exact_root(self):
+        ratification = W / "workplans/active/UPMS_Owner_Ratification_Gate_B_Package_2026-12-20.md"
+        digest = sha256(ratification.read_bytes()).hexdigest()
+        self.assertEqual(digest, gateb_recovery._OPTION_A_OWNER_DECISION_SHA256)
         for name in ("anchor-data", "anchor-socket", "archive-selection"):
             with self.subTest(name=name):
-                with self.assertRaisesRegex(gateb_protocol.Refused, "recovery_copy_name_unclassifiable"):
-                    gateb_recovery._classify(ROLE, name, None)
-                with patch.object(gateb_recovery, "_OPTION_A_OWNER_DECISION_SHA256", "a" * 64):
-                    self.assertTrue(gateb_recovery._classify(ROLE, name, None).directory)
-                    for root in ("live", "stage", "custody", "scratch:diag", "scratch:decompress"):
-                        with self.assertRaisesRegex(gateb_protocol.Refused, "recovery_copy_at_wrong_root"):
-                            gateb_recovery._classify(root, name, None)
-                    self.assertTrue(gateb_recovery._reserved_copy_name("live", name))
+                self.assertTrue(gateb_recovery._classify(ROLE, name, None).directory)
+                for other in (None, "", "a" * 64, digest.upper()):
+                    with patch.object(gateb_recovery, "_OPTION_A_OWNER_DECISION_SHA256", other):
+                        with self.assertRaisesRegex(gateb_protocol.Refused, "^recovery_copy_name_unclassifiable$"):
+                            gateb_recovery._classify(ROLE, name, None)
+                for root in ("live", "stage", "custody", "scratch:diag", "scratch:decompress"):
+                    with self.assertRaisesRegex(gateb_protocol.Refused, "^recovery_copy_at_wrong_root$"):
+                        gateb_recovery._classify(root, name, None)
+                self.assertTrue(gateb_recovery._reserved_copy_name("live", name))
         parent = self.role_pin(ROLE)
         for name in ("anchor-data", "archive-selection"):
             entry = parent.path / name
@@ -989,6 +994,26 @@ class EndpointFixture(EndpointFixtureSupport):
                 gateb_recovery._check_postgres_scratch(parent.fd, entry.stat())
             entry.chmod(0o700)
             gateb_recovery._check_postgres_scratch(parent.fd, entry.stat())
+
+    def test_option_a_preserves_installed_reader_and_initializer_holds(self):
+        head = SimpleNamespace(digest="prepared", attempt=1)
+        history = SimpleNamespace(head=head, fact=lambda _: SimpleNamespace(data=(head.digest, ())))
+        state = SimpleNamespace(ledger=None, enrollment=SimpleNamespace(identity="fixture"), scratches=())
+        entry = gateb_entry._Entry(None, None, SimpleNamespace(root=W), None, None, ())
+        entry.session = SimpleNamespace(revalidate=Mock(), pins={ROLE: None})
+        with (patch.object(gateb_entry, "_successor_selection", return_value={"F-capture", "F-launch"}),
+              patch.object(gateb_entry, "_uses_successor_locks", return_value=True),
+              patch.object(gateb_protocol, "_history", return_value=history),
+              patch.object(gateb_entry, "prospective_copies", return_value=[SimpleNamespace(role=ROLE)])):
+            with self.assertRaisesRegex(gateb_protocol.Refused, "^reader_full_demand_unproved$"):
+                upgrade_capture.installed_reader(entry, state)
+        entry.session.revalidate.assert_called_once_with(entry.lock)
+
+        with self.assertRaisesRegex(locks.Held, "^b3_fixture_binding_required$"):
+            helper.start_public_helper(
+                fixture=SimpleNamespace(root=W, uid=os.geteuid()), expected=None, parent=None,
+                endpoint=None, instance=None, source=None, verification=None, workload=None,
+                boot=None, attempt=None, authorize=None, backend=None, view=None, stack=None, anchor=None)
 
     def test_socket_check_rechecks_hba_bytes(self):
         endpoint = self.endpoint(socket_directory=False)
@@ -1020,6 +1045,68 @@ class EndpointFixture(EndpointFixtureSupport):
                 store=None, reader=None, kit=None, attested_source_build="", maximum_bytes=1, hit=None,
                 launcher=launcher)
         self.assertEqual(refused.exception.fields["check"], "image_selection")
+
+    def test_selection_enforces_combined_ordinary_dump_ceiling(self):
+        archive_id = "a" * 32
+        parts = {name: b"fixture" for name in archive.REQUIRED_PARTS}
+        stamp = "2026-12-20T00:00:00Z"
+        manifest = dict(format=archive.FORMAT, archive_id=archive_id, instance="fixture", tenant_id="fixture",
+                        cut=0, cut_at=stamp, created_at=stamp, effective_mode="archive",
+                        log=dict(first=0, last=0, undecided=[]), closure={"closure": "closed"},
+                        schema=[[1, "fixture"]], row_counts={}, payloads=0, payload_bytes=0, payload_units=[],
+                        parts={name: sha256(data).hexdigest() for name, data in parts.items()}, targets=[])
+        parts["manifest.json"] = json.dumps(manifest).encode()
+        sealed = self.root / "fixture.arc"
+        sealed.touch()
+        kit = SimpleNamespace(instance="fixture", recovery_identity="fixture", signing_public_key="fixture")
+        compressed = archive.zstandard.ZstdCompressor().compress(b"")
+        ceiling = 192 * 1024**2
+        for canonical, tenant, gate_b, accepted in ((ceiling // 2, ceiling // 2, True, True),
+                                                     (ceiling // 2, ceiling // 2 + 1, True, False),
+                                                     (-1, ceiling + 1, True, False),
+                                                     (ceiling // 2, ceiling // 2 + 1, False, True)):
+            with self.subTest(canonical=canonical, tenant=tenant, gate_b=gate_b), ExitStack() as held:
+                scratch = self.root / f"selection-{tenant}-{gate_b}"
+                root = scratch / "archive-selection"
+                launcher = None
+                if gate_b:
+                    root.mkdir(mode=0o700, parents=True)
+                    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+                    held.callback(os.close, fd)
+                    launcher = SimpleNamespace(source=SimpleNamespace(scratch=SimpleNamespace(path=scratch)),
+                                               selection_fd=fd, write_phase=lambda _: nullcontext(),
+                                               prepare_selection=lambda: None)
+                else:
+                    held.enter_context(patch.object(upgrade, "require_legacy_programs"))
+                sizes = {"db/canonical.dump": canonical, "db/tenant.dump": tenant}
+                members = [tarfile.TarInfo(name) for name in parts]
+                for member in members:
+                    member.size = sizes.get(member.name, len(parts[member.name]))
+                tar = MagicMock()
+                tar.__iter__.return_value = iter(members)
+                tar.extractfile.side_effect = lambda member: BytesIO(parts[member.name])
+                held.enter_context(patch.object(archive.tarfile, "open", return_value=nullcontext(tar)))
+                held.enter_context(patch.object(archive, "verify_signature", return_value=archive_id))
+                held.enter_context(patch.object(archive, "read_header", return_value=(None, 0, 0, None)))
+                held.enter_context(patch.object(archive, "x25519", SimpleNamespace(
+                    Identity=SimpleNamespace(from_str=lambda _: object()))))
+                held.enter_context(patch.object(archive.pyrage, "decrypt_io",
+                                                side_effect=lambda _, out, __: out.write(compressed)))
+                select = held.enter_context(patch.object(archive, "snapshot_payload_units", return_value=[]))
+                held.enter_context(patch.object(archive.Validated, "keys"))
+                args = dict(pg_bin=None, launcher=launcher, maximum_decompressed_bytes=640 * 1024**2,
+                            maximum_members=11_000)
+                if accepted:
+                    self.assertEqual(archive.validate(sealed, kit, root, **args).archive_id, archive_id)
+                    select.assert_called_once()
+                else:
+                    with self.assertRaises(archive.UpmsError) as refused:
+                        archive.validate(sealed, kit, root, **args)
+                    self.assertEqual(refused.exception.fields["part"], "ordinary_dump_ceiling")
+                    self.assertFalse((root / "parts/db/tenant.dump").exists())
+                    refused_dump = members[0 if canonical < 0 else 1]
+                    self.assertNotIn(call(refused_dump), tar.extractfile.call_args_list)
+                    select.assert_not_called()
 
     def test_descriptor_relative_selection_ignores_replacement_directory(self):
         parent = self.role_pin(ROLE)
@@ -1286,6 +1373,22 @@ class EndpointFixture(EndpointFixtureSupport):
         with patch.object(workload_module, "trusted_directory", side_effect=ValueError("outside trust root")):
             with self.assertRaisesRegex(locks.Held, "^b3_initializer_shell_unproved$"):
                 workload.initializer_path()
+
+    def test_initializer_maps_missing_shell(self):
+        prefix, inventory, pins, paths = self.initializer_fixture()
+        workload = Workload(self.fixture, prefix, inventory, initializer_fingerprints=pins)
+        paths["shell"].unlink()
+        with self.assertRaisesRegex(locks.Held, "^b3_initializer_shell_unproved$") as refused:
+            workload.initializer_path()
+        self.assertIsInstance(refused.exception.__cause__, FileNotFoundError)
+
+    def test_initializer_maps_missing_empty_path(self):
+        prefix, inventory, pins, _ = self.initializer_fixture()
+        workload = Workload(self.fixture, prefix, inventory, initializer_fingerprints=pins)
+        (prefix / "empty-path").rmdir()
+        with self.assertRaisesRegex(locks.Held, "^b3_initializer_path_unproved$") as refused:
+            workload.initializer_path()
+        self.assertIsInstance(refused.exception.__cause__, FileNotFoundError)
 
     def test_initializer_maps_cyclic_runtime_locator(self):
         prefix, inventory, pins, paths = self.initializer_fixture()

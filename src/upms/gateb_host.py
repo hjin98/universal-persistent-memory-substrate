@@ -36,6 +36,10 @@ _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _EXT4_IOC_GETFSUUID = 0x8008662C
 # Linux x86-64 FS_IOC_GETVERSION is encoded with sizeof(long); ext4 returns u32.
 _FS_IOC_GETVERSION = 0x80087601
+# Linux asm-generic _IOR('X', 31, struct fsxattr), as on the x86-64 host.
+_FS_IOC_FSGETXATTR = 0x801C581F
+_FS_XFLAG_PROJINHERIT = 0x00000200
+_FSXATTR = struct.Struct("=I24x")
 _CORE_FILE = re.compile(r"/?(?:[A-Za-z0-9_.+-]|%[%cCdDeEfFgGhHiIpPstu])+(?:/(?:[A-Za-z0-9_.+-]|%[%cCdDeEfFgGhHiIpPstu])+)*")
 
 
@@ -100,6 +104,13 @@ class Manifest:
 
 
 @dataclass(frozen=True)
+class MountedGeometry:
+    blocks: int
+    inodes: int
+    block_size: int
+
+
+@dataclass(frozen=True)
 class CurrentGeneration:
     protection: ProtectionIdentity
     filesystem_uuid: str
@@ -108,6 +119,7 @@ class CurrentGeneration:
     preallocated: bool = False
     tainted: bool = False
     metadata_csum: bool = False
+    mounted_geometry: MountedGeometry | None = None
 
     @property
     def name(self) -> str:
@@ -192,6 +204,7 @@ class ChainObservation:
     protection: ProtectionIdentity
     device: tuple[int, int]
     mount_id: int
+    mounted_geometry: MountedGeometry | None = None
 
 
 @dataclass(frozen=True)
@@ -214,6 +227,10 @@ class Availability:
     blocks: int
     inodes: int
     block_size: int
+
+    @property
+    def bytes(self) -> int:
+        return self.blocks * self.block_size
 
 
 @dataclass(frozen=True)
@@ -700,7 +717,7 @@ def _observe_chain(fd: int, record: CurrentGeneration, paths: HostPaths) -> tupl
         os.close(visible)
     fs = _ext4_uuid(fd)
     _require(fs == record.filesystem_uuid, "filesystem UUID differs from manifest")
-    return ChainObservation(fs, protection, device, mount_id), info.st_ino
+    return ChainObservation(fs, protection, device, mount_id, record.mounted_geometry), info.st_ino
 
 
 def _registered_nonce(fd: int, name: str) -> bytes:
@@ -931,14 +948,33 @@ def sample_memory_policy(paths: HostPaths = HostPaths()) -> dict[str, Status]:
     return result
 
 
-def require_capacity(fd: int, demand: CapacityDemand) -> Availability:
-    """Refuse before a writer if its stated bound does not fit this allocation.
+def allocation_availability(fd: int, chain: ChainObservation, paths: HostPaths) -> Availability:
+    """Read capacity from the held root of the generation proved by readiness."""
+    geometry = chain.mounted_geometry
+    _require(geometry is not None, "capacity: mounted geometry unbound")
+    target = paths.mounts / chain.protection.allocation
+    with ExitStack() as held:
+        visible = _open_directory(target)
+        held.callback(os.close, visible)
+        info = _descriptor_stat(fd)
+        _require(os.path.samestat(info, _descriptor_stat(visible))
+                 and info.st_dev == os.makedev(*chain.device)
+                 and _mount_id(fd, paths) == chain.mount_id
+                 and _mount_id(visible, paths) == chain.mount_id,
+                 "capacity: allocation mount root unproved")
+        return physical_availability(fd, geometry=geometry)
 
-    A writer's OSError (including an injected ENOSPC) belongs to that writer.
-    """
-    _require(type(demand.blocks) is int and type(demand.inodes) is int and type(demand.block_size) is int
-             and demand.blocks >= 0 and demand.inodes >= 0 and demand.block_size > 0,
-             "capacity: invalid remaining demand")
+
+def physical_availability(fd: int, *, geometry: MountedGeometry | None = None) -> Availability:
+    """Read physical counters from a pinned allocation root or external ledger parent."""
+    value = bytearray(_FSXATTR.size)
+    try:
+        result = fcntl.ioctl(fd, _FS_IOC_FSGETXATTR, value)
+    except OSError as error:
+        raise HostUnknown("capacity: project inheritance unreadable") from error
+    _require(result == 0, "capacity: project inheritance unreadable")
+    flags, = _FSXATTR.unpack(value)
+    _require(not flags & _FS_XFLAG_PROJINHERIT, "capacity: project inheritance set")
     try:
         fs = os.fstatvfs(fd)
     except OSError as error:
@@ -946,8 +982,17 @@ def require_capacity(fd: int, demand: CapacityDemand) -> Availability:
     _require(fs.f_frsize > 0 and 0 <= fs.f_bavail <= fs.f_bfree <= fs.f_blocks
              and 0 <= fs.f_favail <= fs.f_ffree <= fs.f_files,
              "capacity: invalid statvfs counters")
-    _require(demand.block_size == fs.f_frsize, "capacity: demand uses the wrong allocation unit")
-    available = Availability(fs.f_bavail, fs.f_favail, fs.f_frsize)
-    if demand.blocks > available.blocks or demand.inodes > available.inodes:
+    _require(geometry is None or geometry == MountedGeometry(fs.f_blocks, fs.f_files, fs.f_frsize),
+             "capacity: mounted geometry differs")
+    return Availability(fs.f_bavail, fs.f_favail, fs.f_frsize)
+
+
+def require_capacity(available: Availability, demand: CapacityDemand) -> Availability:
+    """Refuse before a writer if its remaining demand exceeds this sample."""
+    _require(type(demand.blocks) is int and type(demand.inodes) is int and type(demand.block_size) is int
+             and demand.blocks >= 0 and demand.inodes >= 0 and demand.block_size > 0,
+             "capacity: invalid remaining demand")
+    _require(demand.block_size == available.block_size, "capacity: demand uses the wrong allocation unit")
+    if demand.blocks * demand.block_size > available.bytes or demand.inodes > available.inodes:
         raise CapacityBoundExceeded(available, demand)
     return available

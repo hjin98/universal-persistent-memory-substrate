@@ -1988,6 +1988,7 @@ def load_b0d_lock(root):
 
 
 def main():
+    require(STUB or ARGS[:1] != ["provision-b0d"], "held: fixture provisioning only")
     require(resource.getrlimit(resource.RLIMIT_CORE) == (0, 0), "core limits must both be zero")
     prctl = ctypes.CDLL(None, use_errno=True).prctl
     prctl.argtypes = (ctypes.c_int,) + (ctypes.c_ulong,) * 4

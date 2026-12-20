@@ -13,6 +13,7 @@ from .gateb_b0d_lock import Held
 from .gateb_b3_workload import ANCHOR_DATA
 
 MIB = 1024 * 1024
+ORDINARY_DUMP_CEILING = 192 * MIB
 ANCHOR_SLICE = 8 * MIB
 CHECKPOINT_SECONDS = 30
 _DIR = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC
