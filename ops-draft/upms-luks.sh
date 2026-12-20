@@ -1,6 +1,6 @@
 #!/bin/bash
 # Gate B owner tool, format 8 (B-0b implementation revision 6).
-# Before setup, stage the reviewed gateb_protocol.py and gateb_lock.py as
+# Before setup, stage the reviewed protocol, lock, policy, storage and quota modules as
 # root-owned mode 0644 in R/usr/local/lib/upms-gateb. The interpreter loads
 # exactly the verified bytes. Setup installs the exact reviewed script bytes.
 # The boot entry is "open". Enrolled close, replacement and teardown are held.
@@ -66,10 +66,13 @@ DEFERRED = frozenset(("authorize-reregister", "terminal", "reregister"))
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 FS_IOC_GETVERSION = 0x80087601  # ext4 on Linux x86-64 returns a native u32
-CORE_FILE = re.compile(r"/?(?:[A-Za-z0-9_.+-]|%[%cCdDeEfFgGhHiIpPstu])+(?:/(?:[A-Za-z0-9_.+-]|%[%cCdDeEfFgGhHiIpPstu])+)*")
 MODEL_SHA256 = "7b1cad4112846cdb1ab9a2c8835dec96245d00318e35df383efb344f1f2ef2f2"
 LOCK_SHA256 = "94b25b6bce81285be7138477097b8aa8e4a41b8a446c4c1ef6dfce29fcdba8f9"
 B0D_LOCK_SHA256 = "5445e112e543ba93c5acf1ed7a211711dd52f41380d34781c561c16665b0ab51"
+POLICY_SHA256 = "421375281302b221d0980125a5d3af46b9255259f3a55589d61cdd75e1327706"
+STORAGE_SHA256 = "c6607ff51fd1bd426df28d922795e0aae11da5e3717b6469ac28565feedaac1d"
+QUOTA_SHA256 = "5b0d0ecbc6fa63bc8997d014504d16f3bc83a0e70a5e8064afd054e7fe70c461"
+QUOTA_STUB_SHA256 = "f6728cb62960c9cf6939972da80ac5060311736a9afd5f5dadc40065dc0448eb"
 UNIT_NAME = "upms-luks.service"
 UNIT_TEMPLATE = """[Unit]
 Description=UPMS Gate B test allocations (host-managed unlock)
@@ -214,12 +217,6 @@ def read_regular(path, uid, mode=None, *, parent=None):
         return data
 
 
-def core_file_pattern(pattern):
-    return (CORE_FILE.fullmatch(pattern) is not None
-            and (pattern.startswith("/") or "/" not in pattern)
-            and pattern.rsplit("/", 1)[-1] not in (".", ".."))
-
-
 def directory_generation(fd):
     value = bytearray(4)
     try:
@@ -336,6 +333,7 @@ class Tool:
         self.journal = self.pub / locks.OWNER_PUBLICATION
         self.state_file = self.keys / "owner-v8.json"
         self.serials = self.pub / "serials.tsv"
+        self.storage_record = self.pub / storage.RECORD
         self.ready = self.run / "ready"
         self.key = self.keys / "instance.key"
         self.installed = root / "usr/local/sbin/upms-luks"
@@ -352,6 +350,8 @@ class Tool:
             executable = self.root / "shims" / program
             require(executable.is_file(), f"missing required stub: {program}")
             env = {"PATH": PATH, "LC_ALL": "C", "UPMS_STUB_ROOT": str(self.root)}
+            if program == "mke2fs":
+                env["MKE2FS_CONFIG"] = str(self.root / "shims/mke2fs.conf")
         else:
             executable = program
             env = {"PATH": PATH, "LC_ALL": "C"}
@@ -359,7 +359,9 @@ class Tool:
         # Children inherit the lock so the next owner cannot race a surviving
         # child if this process is killed during a command.
         if self.b0d is not None:
-            require(program in {"findmnt", "blkid", "dumpe2fs"}, "held: B-0d owner helper is read-only")
+            require(program in {"findmnt", "blkid", "dumpe2fs"}
+                    or (program == "cryptsetup" and args[0] == "status"),
+                    "held: B-0d owner helper is read-only")
             self.acquisition.check()
             inherited = ()
         else:
@@ -397,6 +399,8 @@ class Tool:
             sealed = stat.S_IMODE(legacy.lstat().st_mode) == 0
         except FileNotFoundError:
             sealed = False
+        if not sealed and action in ("setup", "open"):
+            self.preflight_boot()
         self.b0d = load_b0d_lock(self.root) if sealed or action == "provision-b0d" else None
         if sealed:
             namespace = self.b0d.Namespace.observe(self.root, owner_uid=os.geteuid(), owner_gid=os.getegid())
@@ -436,11 +440,14 @@ class Tool:
         self.check_legacy_and_public_gate(action)
         if action == "setup":
             self.check_setup_gate()
-        if STUB and action == "setup":
+        incident_only = action in ("setup", "open") and self.preflight_boot(locked=True)
+        if incident_only:
+            require(self.read_publication() is None, "held: owner publication unresolved")
+        if STUB and action == "setup" and not incident_only:
             self.store.parent.mkdir(parents=True, exist_ok=True)
-        self.store_fd = trusted_dir(self.root, self.store, create_last=action == "setup")
+        self.store_fd = trusted_dir(self.root, self.store, create_last=action == "setup" and not incident_only)
         require(stat.S_IMODE(os.fstat(self.store_fd).st_mode) == 0o700, "unexpected backing store mode")
-        if action == "setup":
+        if action == "setup" and not incident_only:
             for path, mode in ((self.keys, 0o700), (self.pub, 0o755), (self.mounts, 0o755)):
                 directory(path, mode)
         for path, mode in ((self.keys, 0o700), (self.pub, 0o755), (self.mounts, 0o755)):
@@ -449,7 +456,7 @@ class Tool:
                 require(stat.S_IMODE(os.fstat(fd).st_mode) == mode, "unexpected owner directory mode")
             finally:
                 os.close(fd)
-        if action == "setup":
+        if action == "setup" and not incident_only:
             # Persist the names of both metadata directories before relying on
             # a journal in one to order a rename in the other.
             sync_dir(self.pub.parent)
@@ -457,6 +464,8 @@ class Tool:
         self.read_config()
         self.check_history()
         self.inner_gate(action)
+        if incident_only:
+            self.policy(failures=incident_only)
         if action == "status":
             print(self.observe_readiness().status)
         elif action == "teardown":
@@ -517,7 +526,7 @@ class Tool:
                 "store_identity": identity(os.fstat(self.store_fd)), "backings": {}, "preallocated": [],
                 "volumes": {name: [] for name in NAMES}, "requests": {}, "restores": [],
                 "restore_serial": 0, "generation_serials": dict.fromkeys(SCRATCH, 1),
-                "owner_account": self.account, "install_sha256": args[1],
+                "owner_account": self.account, "install_sha256": args[1], "formatter": self.formatter,
             }
             serial = self.read_optional(self.serials)
             private_residue = list(self.keys.iterdir())
@@ -558,6 +567,11 @@ class Tool:
         if action == "setup":
             require(self.state["install_sha256"] == args[1], "setup SHA-256 differs from owner state")
         self.check_store()
+        if action in ("setup", "open"):
+            require(all(item["step"] != "current" or "storage" in item
+                        for name in NAMES for item in self.state["volumes"][name]),
+                    "held: legacy generation storage unbound")
+            require(self.state.get("formatter") == self.formatter, "held: formatter binding differs from setup")
         if self.state.get("teardown") and action == "teardown":
             require(self.state["teardown_boot"] == self.boot, "held: later-boot teardown")
             require(journal is None, JOURNAL_HOLD)
@@ -958,32 +972,67 @@ class Tool:
             require(not self.state["restores"], "held: owner_restore_pending_provenance")
 
     def policy_failures(self):
-        proc = self.root / "proc"
-        def check(path, predicate):
-            try:
-                return predicate(path.read_text())
-            except (OSError, UnicodeError):
-                return False
-        return [name for name, path, predicate in (
-            ("active swap", proc / "swaps", lambda text: text.split() ==
-             ["Filename", "Type", "Size", "Used", "Priority"]),
-            ("resume device", self.sys / "power/resume", lambda text: text == "0:0\n"),
-            ("hibernation", self.sys / "power/state", lambda text: bool(text.split())
-             and set(text.split()) <= {"freeze", "standby", "mem", "disk"} and ("disk" not in text.split()
-             or check(self.sys / "power/disk", lambda value: value == "[disabled]\n"))),
-            ("crash kernel", self.sys / "kernel/kexec_crash_loaded", lambda text: text == "0\n"),
-            ("core pattern", proc / "sys/kernel/core_pattern",
-             lambda text: text.endswith("\n") and core_file_pattern(text[:-1])),
-        ) if not check(path, predicate)]
+        labels = {"swap": "active swap", "resume": "resume device", "hibernation": "hibernation",
+                  "crash_kernel": "crash kernel", "core_pattern": "core pattern"}
+        return [labels[name] for name, status in
+                memory_policy.sample_memory_policy(self.root / "proc", self.sys).items()
+                if status is not memory_policy.Status.OK]
 
-    def policy(self, *, check_only=True):
+    def preflight_boot(self, *, locked=False):
+        failures = self.policy_failures()
+        if failures:
+            # A previously exposed prefix must follow the existing incident
+            # route under O. A fresh refusal may not reach that route.
+            prior = None
+            try:
+                if locked:
+                    prior = locks.read_owner_file(self.acquisition, self.state_file, mode=0o600)
+                else:
+                    parent = trusted_dir(self.root, self.keys)
+                    try:
+                        prior = read_regular(self.state_file.name, os.geteuid(), 0o600, parent=parent)
+                    finally:
+                        os.close(parent)
+            except FileNotFoundError:
+                pass
+            self.check_exposure(prior, failures)
+        self.pin_formatter()
+        return failures
+
+    def check_exposure(self, prior, failures):
+        if prior is None:
+            self.refuse_policy(failures)
+        state = json.loads(prior, object_pairs_hook=unique_object)
+        if not (self.ready.exists() or any(
+            item["boot"] == self.boot and item.get("mount_intent") and item["step"] != "retired"
+            for name in SCRATCH for item in state["volumes"][name]
+        )):
+            self.refuse_policy(failures)
+
+    def pin_formatter(self):
+        # A fixture pin is never accepted as an installed formatter binding.
+        require(STUB, "held: installed formatter and project scope binding absent")
+        directory = self.root / "shims"
+        binary, profile = directory / "mke2fs", directory / "mke2fs.conf"
+        manifest = read_regular(directory / "formatter.json", os.geteuid(), 0o644)
+        facts = json.loads(manifest, object_pairs_hook=unique_object)
+        require(set(facts) == {"binary", "sha256", "config_sha256", "version"}
+                and facts["binary"] == "/fixture/mke2fs"
+                and facts["sha256"] == digest(binary.read_bytes())
+                and facts["config_sha256"] == digest(read_regular(profile, os.geteuid(), 0o644))
+                and facts["version"] == "fixture-e2fsprogs-1.46.5"
+                and manifest == storage.encode(facts), "held: fixture formatter binding mismatch")
+        require(getattr(self, "formatter", facts) == facts, "held: formatter binding changed")
+        self.formatter = facts
+
+    def policy(self, *, check_only=True, failures=None):
         require(not self.state.get("sampling"), "held: interrupted owner policy sample")
         require(not self.state.get("policy_sample"), "held: policy incident requires exact projection")
         require(not model._pending_supervisor_incident(self.snapshot(physical=False)),
                 "held: supervisor_policy_incident_awaiting_owner_projection")
-        failures = None
         if check_only:
-            failures = self.policy_failures()
+            if failures is None:
+                failures = self.policy_failures()
             if not failures:
                 return
             if not self.ready.exists() and not model._policy_affected(self.snapshot(physical=False)):
@@ -1163,6 +1212,7 @@ class Tool:
             if not generation.get("key_ready"):
                 if not self.key.exists():
                     self.point("instance-key-before-publish")
+                    self.policy()
                     create_key(self.key, self.point)
                 self.check_key()
                 self.sync_file(self.key)
@@ -1175,6 +1225,7 @@ class Tool:
                                  allowed=(0, 1))
             if status != 0:
                 require(not self.mapper("instance").exists(), "unidentified instance mapping before format")
+                self.policy()
                 self.cmd("cryptsetup", "luksFormat", "--batch-mode", "--type", "luks2",
                          "--label", "upms-instance", "--uuid", generation["luks"],
                          "--key-file", self.key, self.backing("instance"))
@@ -1277,9 +1328,14 @@ class Tool:
         self.point("mapped-" + name)
         device = self.mapped(name, generation)
         require(device is not None and not self.mount_state(name, device), "unverified new mapping")
+        self.verify_mapping_geometry(name)
         fs = self.probe_fs(name)
         if format_fs and fs is None:
-            self.cmd("mkfs.ext4", "-q", "-L", "upms-" + name, "-U", generation["fs"], "-m", "0", path)
+            failures = self.policy_failures()
+            if failures:
+                self.refuse_policy(failures)
+            self.pin_formatter()
+            self.cmd("mke2fs", *storage.format_args(name, generation["fs"], path))
             self.sync_file(path)
             self.point("formatted-" + name)
         require(self.probe_fs(name) == generation["fs"], f"wrong filesystem UUID: {name}")
@@ -1292,7 +1348,7 @@ class Tool:
         if not generation.get("mount_intent"):
             generation["mount_intent"] = True
             self.save("mount-intent-" + name)
-        self.cmd("mount", "-o", "nodev,nosuid", path, target)
+        self.cmd("mount", "-o", "nodev,nosuid,prjquota", path, target)
         if format_fs and name in SCRATCH:
             mounted_fd = os.open(target, DIR_FLAGS)
             try:
@@ -1311,13 +1367,105 @@ class Tool:
         self.sync_file(target)
         self.point("mounted-" + name)
 
-    def qualify_fs(self, name, generation):
-        _, features = self.cmd("dumpe2fs", "-h", self.mapper(name))
-        headers = [line.partition(":") for line in features.splitlines()]
-        require([value.strip() for key, _, value in headers if key == "Filesystem UUID"] == [generation["fs"]],
-                f"ext4 feature measurement UUID differs: {name}")
-        measured = [value.split() for key, _, value in headers if key == "Filesystem features"]
-        require(len(measured) == 1 and "metadata_csum" in measured[0], f"ext4 metadata_csum is absent: {name}")
+    def verify_mapping_geometry(self, name):
+        _, raw = self.cmd("cryptsetup", "status", "upms-" + name)
+        bound = storage.mapping(name)
+        fields = {}
+        for line in raw.splitlines()[1:]:
+            field, separator, value = line.strip().partition(":")
+            if separator and field in {"type", "sector size", "offset", "size"}:
+                require(field not in fields, "held: ambiguous mapping geometry")
+                fields[field] = value.strip()
+        require(fields == {"type": bound["kind"].upper(), "sector size": str(bound["sector_size"]),
+                           "offset": str(bound["offset"] // 512) + " sectors",
+                           "size": str(bound["length"] // 512) + " sectors"},
+                "held: mapping kind, offset, sector size or length differs")
+
+    def qualify_fs(self, name, generation, *, mounted=False):
+        _, raw = self.cmd("dumpe2fs", "-h", self.mapper(name))
+        headers = [line.partition(":") for line in raw.splitlines()]
+
+        def value(field):
+            matches = [text.strip() for key, _, text in headers if key == field]
+            require(len(matches) == 1, "held: ambiguous ext4 field " + field)
+            return matches[0]
+
+        require(value("Filesystem UUID") == generation["fs"], f"ext4 feature measurement UUID differs: {name}")
+        features = value("Filesystem features").split()
+        if mounted and "needs_recovery" in features:
+            features.remove("needs_recovery")
+        require("metadata_csum" in features, f"ext4 metadata_csum is absent: {name}")
+        require(sorted(features) == list(storage.FEATURES), f"held: ext4 feature binding differs: {name}")
+        blocks, inodes = int(value("Block count")), int(value("Inode count"))
+        require(blocks == storage.mapping(name)["length"] // storage.BLOCK_SIZE
+                and inodes > 0 and value("Block size") == str(storage.BLOCK_SIZE)
+                and value("Inode size") == str(storage.INODE_SIZE) and value("Reserved block count") == "0"
+                and value("Total journal blocks") == str(storage.JOURNAL_BYTES // storage.BLOCK_SIZE)
+                and int(value("Project quota inode")) > 0, f"held: ext4 superblock geometry differs: {name}")
+        return [blocks, inodes, storage.JOURNAL_BYTES]
+
+    def measure_storage(self, name, generation, *, fresh=False, verify_limits=False):
+        device = self.mapped(name, generation)
+        require(device is not None and self.mount_state(name, device), "held: storage mount absent")
+        self.verify_mapping_geometry(name)
+        superblock = self.qualify_fs(name, generation, mounted=True)
+        fd = os.open(self.mounts / name, DIR_FLAGS)
+        try:
+            # STUB mapper files are regular files. Keep their geometry in the
+            # kernel double and still use held directories for inode evidence.
+            info = os.fstat(fd)
+            require(STUB or f"{os.major(info.st_dev)}:{os.minor(info.st_dev)}" == device,
+                    "held: storage mount descriptor differs")
+            if STUB:
+                kernel = quota_stub.Kernel(fd)
+                quota = project_quota.ProjectQuota(fd, ioctl=kernel.ioctl, control=kernel.control)
+                measured = json.loads(os.getxattr(fd, "user.stub_geometry"))
+            else:
+                quota = project_quota.ProjectQuota(fd)
+                counts = os.fstatvfs(fd)
+                measured = [counts.f_blocks, counts.f_files, counts.f_frsize]
+            quota.check_mount()
+            storage.validate_geometry(name, measured)
+            require(measured[1] == superblock[1], "held: mounted and formatted inode counts differ")
+            saved = generation.get("storage")
+            require(fresh == (saved is None), "held: missing or unexpected generation storage evidence")
+            projects = {}
+            if name == "instance":
+                for role, (project, mib, inodes) in storage.INSTANCE_PROJECTS.items():
+                    role_error = f"held: unaccounted setup role content or identity: {role}"
+                    try:
+                        child = os.open(role, DIR_FLAGS, dir_fd=fd)
+                    except OSError:
+                        raise ValueError(role_error) from None
+                    try:
+                        if not fresh:
+                            require(os.fstat(child).st_ino == saved["projects"][role]["inode"], role_error)
+                        if fresh:
+                            failures = self.policy_failures()
+                            if failures:
+                                self.refuse_policy(failures)
+                        if fresh or verify_limits:
+                            projects[role] = quota.apply(child, project, mib * 256, inodes,
+                                                         fresh=fresh, stage=role == "stage")
+                        else:
+                            quota.check_tag(child, project)
+                            projects[role] = saved["projects"][role]
+                    finally:
+                        os.close(child)
+            evidence = {"name": name, "generation": generation["number"], "filesystem": generation["fs"],
+                        "mapping": storage.mapping(name), "formatter": self.formatter, "geometry": measured,
+                        "format_argv": list(storage.format_args(name, generation["fs"], "/dev/mapper/upms-" + name)),
+                        "superblock": superblock, "projects": projects, "root_inode": info.st_ino}
+            if not fresh:
+                require(all(evidence[field] == saved[field] for field in evidence if field != "projects"),
+                        "held: mounted generation geometry or formatter differs")
+            return evidence
+        finally:
+            os.close(fd)
+
+    def storage_bytes(self):
+        return storage.encode({"version": 1, "boot": self.boot, "fixture": STUB,
+                               "generations": [self.active(name)["storage"] for name in NAMES]})
 
     def close_generation(self, name, generation, label):
         device = self.mapped(name, generation)
@@ -1347,7 +1495,7 @@ class Tool:
                 return "absent", None
             if not self.mount_state(name, device) or self.probe_fs(name) != generation["fs"]:
                 return "incomplete", None
-            self.qualify_fs(name, generation)
+            self.qualify_fs(name, generation, mounted=True)
             return "usable", self.observe_directory(name, generation, device)
         except (OSError, ValueError, KeyError):
             return "ambiguous", None
@@ -1574,7 +1722,9 @@ class Tool:
                 target = self.mounts / "instance" / role
                 directory(target, 0o700)
                 os.chown(target, self.owner, self.group)
-                fd = os.open(target, DIR_FLAGS)
+            instance["storage"] = self.measure_storage("instance", instance, fresh=True)
+            for role in model.PERSISTENT_ROLES:
+                fd = os.open(self.mounts / "instance" / role, DIR_FLAGS)
                 try:
                     os.fsync(fd)
                     roots[role] = os.fstat(fd).st_ino
@@ -1584,6 +1734,8 @@ class Tool:
             sync_dir(self.mounts / "instance")
             self.state["setup_roles"] = roots
             self.state["setup_role_generations"] = generations
+        else:
+            self.measure_storage("instance", instance, verify_limits=True)
         instance.update(step="current", boot=self.boot, metadata_csum=True)
         instance.pop("reopen_boot", None)
         self.publish("instance-current")
@@ -1596,6 +1748,8 @@ class Tool:
         self.policy()
         if self.state["phase"] == "ready" and self.state["boot"] == self.boot:
             require(self.observe_readiness().status == "current", "held: readiness is unavailable")
+            for name in NAMES:
+                self.measure_storage(name, self.active(name), verify_limits=True)
             return
         for name in NAMES:
             if setup:
@@ -1629,6 +1783,11 @@ class Tool:
             self.validate(step, evidence=evidence, replan=plan)
             if not self.state["installed"]:
                 self.install()
+            for name in NAMES:
+                self.measure_storage(name, self.active(name))
+            record = self.storage_bytes()
+            self.replace_file(self.storage_record, record, "generation-storage")
+            require(self.read_optional(self.storage_record) == record, "held: generation storage readback differs")
             self.state["phase"] = "ready"
             self.publish("boot-settled")
             rows = [(name, self.active(name)["number"], self.active(name)["fs"]) for name in NAMES]
@@ -1671,6 +1830,7 @@ class Tool:
             item["step"] = "opening"
             self.fresh_intents.add(name)
         elif op == "publish_generation":
+            item["storage"] = self.measure_storage(name, item, fresh="storage" not in item)
             item.update(step="current", at=utc(), metadata_csum=True)
         elif op in ("record_restart_retirement", "retire_interrupted_open"):
             item.update(step="retired", reason=slot.generations[-1].retired_by, request="-", at=utc())
@@ -1699,6 +1859,13 @@ class Tool:
                     "held: generation not ready")
             self.preallocation(name)
             rows.append((name, gen["number"], gen["fs"]))
+        self.pin_formatter()
+        require(all("storage" in self.active(name) for name in NAMES), "held: legacy generation storage unbound")
+        raw = self.read_optional(self.storage_record)
+        require(raw == self.storage_bytes(), "held: generation storage readback differs")
+        storage.load_record(raw, self.boot, rows, fixture=STUB)
+        for name in NAMES:
+            self.measure_storage(name, self.active(name))
         require(marker == locks.readiness_bytes(self.boot, rows), "held: readiness projection differs")
         return self.boot, rows, ()
 
@@ -1931,7 +2098,7 @@ class Tool:
         self.point("teardown-unit-removed")
         if unit or self.state.get("teardown_unit", self.state["installed"]):
             self.cmd("systemctl", "daemon-reload")
-        for path in (self.installed, self.key, self.ready, self.manifest, self.serials, self.journal):
+        for path in (self.installed, self.key, self.ready, self.manifest, self.serials, self.journal, self.storage_record):
             remove_owner_file(path)
         # Clear the latch last so each earlier cleanup step can retry.
         remove_owner_file(self.state_file)
@@ -1987,6 +2154,18 @@ def load_b0d_lock(root):
     return pinned_module(root, "gateb_b0d_lock", B0D_LOCK_SHA256, qualified="upms.gateb_b0d_lock")
 
 
+def load_core_modules(root):
+    global model, locks, OWNER, memory_policy, storage, project_quota, quota_stub
+    model = pinned_module(root, "gateb_protocol", MODEL_SHA256)
+    locks = pinned_module(root, "gateb_lock", LOCK_SHA256)
+    memory_policy = pinned_module(root, "gateb_policy", POLICY_SHA256)
+    storage = pinned_module(root, "gateb_storage", STORAGE_SHA256)
+    project_quota = pinned_module(root, "gateb_project_quota", QUOTA_SHA256)
+    if STUB:
+        quota_stub = pinned_module(root, "gateb_quota_stub", QUOTA_STUB_SHA256)
+    OWNER = model.Actor.OWNER_TOOL
+
+
 def main():
     require(STUB or ARGS[:1] != ["provision-b0d"], "held: fixture provisioning only")
     require(resource.getrlimit(resource.RLIMIT_CORE) == (0, 0), "core limits must both be zero")
@@ -2009,10 +2188,7 @@ def main():
         root = Path("/")
         require(bool(ARGS), "missing owner operation")
         action, *args = ARGS
-    global model, locks, OWNER
-    model = pinned_module(root, "gateb_protocol", MODEL_SHA256)
-    locks = pinned_module(root, "gateb_lock", LOCK_SHA256)
-    OWNER = model.Actor.OWNER_TOOL
+    load_core_modules(root)
     commands = {"setup": 2, "open": 0, "status": 0, "restore": 1, "teardown": 0,
                 "policy-check": 0, "project-policy": 0, "authorize": 1, "activate": 0,
                 "disposition": 2, "provision-b0d": 0, **dict.fromkeys(GATED | DEFERRED, 0), "rekey": 1}

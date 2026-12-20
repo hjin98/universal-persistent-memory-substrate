@@ -20,7 +20,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from upms import gateb_host as host
+from upms import gateb_host as host, gateb_storage as storage
 from upms import gateb_protocol as model
 from tests.test_gateb_host import BOOT, fs_uuid, put
 
@@ -40,6 +40,8 @@ assert resource.getrlimit(resource.RLIMIT_CORE) == (0, 0)
 root = Path(os.environ["UPMS_STUB_ROOT"])
 program = Path(sys.argv[0]).name
 args = sys.argv[1:]
+if program == "driver":
+    program = args.pop(0)
 fd = os.open(root / "run/upms-luks/lifecycle.lock", os.O_RDONLY)
 try:
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -125,11 +127,22 @@ elif program == "fallocate":
         replace_source.unlink()
     with open(args[-1], "r+b") as stream:
         stream.write(bytes(int(args[1].rstrip("G")) * 4096))
-elif program in {"mkfs.ext4", "e2fsck"}:
-    path = Path(args[-1])
+elif program in {"mke2fs", "e2fsck"}:
+    path = Path(args[-2] if program == "mke2fs" else args[-1])
     fs = (sys_devices / path.read_text()) / "fs"
-    if program == "mkfs.ext4":
+    if program == "mke2fs":
         value = args[args.index("-U") + 1]
+        assert [args[args.index(flag) + 1] for flag in ("-b", "-I", "-i", "-J", "-m", "-t", "-T")] == [
+            "4096", "256", "16384", "size=64", "0", "ext4", "default"]
+        assert {"quota", "project", "metadata_csum"} <= set(args[args.index("-O") + 1].split(","))
+        assert Path(os.environ["MKE2FS_CONFIG"]) == root / "shims/mke2fs.conf"
+        expected = {"upms-instance": 2093056, "upms-verify": 2097152,
+                    "upms-decompress": 1048576, "upms-diag": 1048576}[path.name]
+        assert int(args[-1]) == expected
+        sparse = root / "format-images" / (path.name + ".img")
+        sparse.parent.mkdir(exist_ok=True)
+        with sparse.open("wb") as stream:
+            stream.truncate(expected * 4096)
         assert not fs.exists()
         put(fs, value)
         if path.name == "upms-instance":
@@ -143,6 +156,11 @@ elif program == "mount":
     rows.append({"target": target, "source": source, "fsroot": "/", "fstype": "ext4",
                  "maj:min": Path(source).read_text()})
     mounts.write_text(json.dumps(rows))
+    assert args[:2] == ["-o", "nodev,nosuid,prjquota"]
+    name = Path(target).name
+    geometry = {"instance": [2040000, 523264, 4096], "verify": [2045000, 524288, 4096],
+                "decompress": [1020000, 262144, 4096], "diag": [1020000, 262144, 4096]}
+    os.setxattr(target, "user.stub_geometry", json.dumps(geometry[name]).encode())
     lost = Path(target) / "lost+found"
     lost.mkdir(mode=0o700)
     # This unprivileged shim cannot chown to root. Model the formatter's
@@ -155,11 +173,14 @@ elif program == "mount":
         (root / "proc/swaps").write_bytes(trigger.read_bytes())
         trigger.unlink()
     if Path(target).name == "instance":
-        offline = Path(target).with_suffix(".offline")
+        target = Path(target)
+        offline = target.with_suffix(".offline")
         if offline.exists():
-            for role in ("live", "stage", "custody"):
-                (offline / role).rename(Path(target) / role)
-            offline.rmdir()
+            shutil.rmtree(target)
+            offline.rename(target)
+            lost = target / "lost+found"
+            lost.mkdir(mode=0o700)
+            os.setxattr(lost, "user.stub_uid_gid", b"0:0")
 elif program == "umount":
     assert any(row["target"] == args[0] for row in rows)
     mounts.write_text(json.dumps([row for row in rows if row["target"] != args[0]]))
@@ -190,8 +211,22 @@ OWNER_QUERY_SHIM = r"""#!/bin/bash
 set -eu
 root=$UPMS_STUB_ROOT
 program=${0##*/}
-printf '%s %s\n' "$program" "$1" >> "$root/commands"
+if [[ "$program" != cryptsetup || "$1" = status ]]; then
+    printf '%s %s\n' "$program" "$1" >> "$root/commands"
+fi
 case "$program" in
+    cryptsetup)
+        if [[ "$1" != status ]]; then exec "$root/shims/driver" cryptsetup "$@"; fi
+        kind=PLAIN offset=0
+        case "$2" in
+            upms-instance) kind=LUKS2 offset=32768 size=16744448 ;;
+            upms-verify) size=16777216 ;;
+            upms-decompress|upms-diag) size=8388608 ;;
+            *) exit 7 ;;
+        esac
+        [[ ! -f "$root/wrong-mapping-offset" ]] || offset=1
+        printf 'active\n  type: %s\n  sector size: 512\n  offset: %s sectors\n  size: %s sectors\n' "$kind" "$offset" "$size"
+        ;;
     findmnt)
         mounts='[]'
         if [[ -f "$root/mounts.json" ]]; then
@@ -209,9 +244,19 @@ case "$program" in
             printf 'UUID=%s\nTYPE=ext4\n' "$uuid"
         else
             [[ ! -f "$root/wrong-feature-uuid" ]] || uuid=wrong
-            features='extents metadata_csum'
+            features='dir_index dir_nlink ext_attr extent extra_isize filetype flex_bg has_journal huge_file large_file metadata_csum project quota resize_inode sparse_super'
             [[ ! -f "$root/no-metadata-csum" ]] || features=extents
+            [[ ! -f "$root/missing-project-feature" ]] || features=${features/ project / }
+            case "${path##*/}" in
+                upms-instance) blocks=2093056 inodes=523264 ;;
+                upms-verify) blocks=2097152 inodes=524288 ;;
+                upms-decompress|upms-diag) blocks=1048576 inodes=262144 ;;
+            esac
             printf 'Filesystem UUID: %s\nFilesystem features: %s\n' "$uuid" "$features"
+            printf 'Block count: %s\nInode count: %s\nBlock size: 4096\nInode size: 256\n' "$blocks" "$inodes"
+            journal=16384
+            [[ ! -f "$root/wrong-journal" ]] || journal=8192
+            printf 'Reserved block count: 0\nTotal journal blocks: %s\nProject quota inode: 12\n' "$journal"
         fi
         ;;
     *) exit 3 ;;
@@ -221,7 +266,7 @@ esac
 
 R = Path(__file__).resolve().parents[1]
 NAMES = ("instance", "verify", "decompress", "diag")
-COMMANDS = ("cryptsetup", "findmnt", "fallocate", "blkid", "mkfs.ext4", "e2fsck",
+COMMANDS = ("cryptsetup", "findmnt", "fallocate", "blkid", "mke2fs", "e2fsck",
             "dumpe2fs", "mount", "umount", "systemctl")
 KILLED = -signal.SIGKILL
 PUBLISH_CUTS = ("before-file-sync", "after-file-sync", "after-rename", "after-parent-sync")
@@ -241,7 +286,7 @@ class OwnerDispatch(unittest.TestCase):
         def past_early_dispatch(*args):
             raise AssertionError("reached owner initialization")
 
-        namespace = {"STUB": False, "ARGS": ["provision-b0d"],
+        namespace = {"STUB": False, "ARGS": ["provision-b0d", "--owner-user", "fixture-owner"],
                      "resource": SimpleNamespace(RLIMIT_CORE=0, getrlimit=past_early_dispatch)}
         exec(compile(dispatch, "fixture owner dispatch", "exec"), namespace)
         with self.assertRaisesRegex(ValueError, "^held: fixture provisioning only$"):
@@ -266,13 +311,21 @@ class Owner(unittest.TestCase):
         self.code.mkdir(parents=True)
         for name in ("gateb_protocol.py", "gateb_lock.py"):
             shutil.copyfile(R / "src/upms" / name, self.code / name)
+        for name in ("gateb_policy.py", "gateb_storage.py", "gateb_project_quota.py"):
+            shutil.copyfile(R / "src/upms" / name, self.code / name)
+        shutil.copyfile(R / "tests/gateb_quota_stub.py", self.code / "gateb_quota_stub.py")
         shim = put(self.root / "shims/driver", OWNER_SHIM)
         shim.chmod(0o700)
         query = put(self.root / "shims/query", OWNER_QUERY_SHIM)
         query.chmod(0o700)
         for command in COMMANDS:
-            target = query if command in ("findmnt", "blkid", "dumpe2fs") else shim
+            target = query if command in ("findmnt", "blkid", "dumpe2fs", "cryptsetup") else shim
             (shim.parent / command).symlink_to(target.name)
+        profile = put(shim.parent / "mke2fs.conf", "[defaults]\nbase_features = none\n")
+        (shim.parent / "formatter.json").write_bytes(storage.encode({
+            "binary": "/fixture/mke2fs", "sha256": hashlib.sha256(shim.read_bytes()).hexdigest(),
+            "config_sha256": hashlib.sha256(profile.read_bytes()).hexdigest(), "version": "fixture-e2fsprogs-1.46.5",
+        }))
         (self.root / "sys/block").mkdir(parents=True)
         (self.root / "dev/mapper").mkdir(parents=True)
         put(self.root / "dev/urandom", "")
@@ -286,6 +339,7 @@ class Owner(unittest.TestCase):
         self.public = self.root / "etc/upms-luks.d"
         self.manifest = self.public / "manifest.tsv"
         self.serials = self.public / "serials.tsv"
+        self.storage_record = self.public / storage.RECORD
         self.journal = self.public / "publication.json"
         self.state = self.root / "etc/upms-luks/owner-v8.json"
         self.trace = self.root / "trace"
@@ -382,11 +436,13 @@ class Owner(unittest.TestCase):
 
     def snapshot_files(self):
         return {path: path.read_bytes() for path in
-                (self.manifest, self.serials, self.ready, self.state, self.trace, self.journal)
+                (self.manifest, self.serials, self.ready, self.state, self.trace, self.journal, self.storage_record)
                 if path.exists()}
 
     def restore_files(self, saved):
         self.journal.unlink(missing_ok=True)
+        if self.storage_record not in saved:
+            self.storage_record.unlink(missing_ok=True)
         for path, data in saved.items():
             path.write_bytes(data)
         if self.journal in saved:
@@ -1827,10 +1883,8 @@ class Owner(unittest.TestCase):
         namespace = {"__name__": "owner_fixture"}
         with patch.object(sys, "argv", ["fixture", str(self.source), "--stub", str(self.root), "status"]):
             exec(compile(raw, str(self.source), "exec"), namespace)
-        protocol = namespace["pinned_module"](self.root, "gateb_protocol", namespace["MODEL_SHA256"])
-        lock = namespace["pinned_module"](self.root, "gateb_lock", namespace["LOCK_SHA256"])
-        namespace.update(model=protocol, locks=lock, OWNER=protocol.Actor.OWNER_TOOL)
-        return namespace["Tool"](self.root, None), protocol, lock
+        namespace["load_core_modules"](self.root)
+        return namespace["Tool"](self.root, None), namespace["model"], namespace["locks"]
 
     def test_W02_owner_revalidates_actor_state_lock_and_first_proof(self):
         self.ledger()
@@ -2075,10 +2129,7 @@ sys.argv = ["fixture", str(source), "--stub", str(root), "disposition"]
 raw = source.read_text().split("<<'PYTHON'\n", 1)[1].rsplit("\nPYTHON", 1)[0]
 ns = {"__name__": "owner_fixture"}
 exec(compile(raw, str(source), "exec"), ns)
-pinned = ns["pinned_module"]
-ns["model"] = pinned(root, "gateb_protocol", ns["MODEL_SHA256"])
-ns["locks"] = pinned(root, "gateb_lock", ns["LOCK_SHA256"])
-ns["OWNER"] = ns["model"].Actor.OWNER_TOOL
+ns["load_core_modules"](root)
 tool = ns["Tool"](root, None)
 tool.disposition_proof = lambda state, role, number, incident: "b"*64
 tool.locked("disposition", ["verify", "1"])

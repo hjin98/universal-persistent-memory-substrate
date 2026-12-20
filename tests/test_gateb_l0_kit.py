@@ -230,7 +230,7 @@ class L0Kit(unittest.TestCase):
         # Load the exact embedded Python with its command entry disabled.
         # Call only the predicate method with the same fixture paths.
         source = OWNER_TOOL.read_text().split("<<'PYTHON'\n", 1)[1].rsplit("\nPYTHON\n", 1)[0]
-        namespace = {"__name__": "l0_fixture_owner_policy"}
+        namespace = {"__name__": "l0_fixture_owner_policy", "memory_policy": gateb_host.gateb_policy}
         with patch.object(sys, "argv", ["fixture", str(OWNER_TOOL), "--stub"]):
             exec(compile(source, str(OWNER_TOOL), "exec"), namespace)
         policy_failures = namespace["Tool"].policy_failures
@@ -269,13 +269,13 @@ class L0Kit(unittest.TestCase):
             for name, changes, expected in cases:
                 with self.subTest(case=name):
                     self.assertEqual(compare(changes), (expected, expected))
-            # Known parser differences. Keep both observed verdicts visible.
+            # N4 differential cases now share the supervisor's parser.
             with self.subTest(case="disabled mode with trailing space"):
                 self.assertEqual(compare(enabled | {"sys/power/disk": "[disabled] \n"}),
-                                 (set(), {"hibernation"}))
+                                 (set(), set()))
             with self.subTest(case="duplicate power state"):
                 self.assertEqual(compare({"sys/power/state": "freeze mem mem\n"}),
-                                 ({"hibernation"}, set()))
+                                 ({"hibernation"}, {"hibernation"}))
 
     def test_missing_or_changed_boot_holds_a_clean_sample(self):
         for after in ("invalid", "9d40ab79-3867-4b52-8d44-bb04f2249792"):

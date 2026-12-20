@@ -10,7 +10,6 @@ import ctypes
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, fields as dataclass_fields, replace
 from datetime import datetime
-from enum import StrEnum
 import fcntl
 import hashlib
 import json
@@ -22,14 +21,17 @@ import stat
 import struct
 import uuid
 
-from upms import gateb_b0d_lock as successor_lock, gateb_lock
+from upms import gateb_b0d_lock as successor_lock, gateb_lock, gateb_policy, gateb_storage
+from upms.gateb_policy import (
+    HostUnknown, Status, _absolute_path, _decode_mount_field, _device, _lines,
+    _number, _positive_number, _require, _single_line,
+)
 from upms.gateb_protocol import Directory, PERSISTENT_ROLES, RETIREMENTS, _record_bytes
 
 ALLOCATIONS = ("instance", "verify", "decompress", "diag")
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _REQUEST_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
-_MOUNT_ESCAPE = {"040": " ", "011": "\t", "012": "\n", "134": "\\"}
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 # Linux asm-generic _IOR('f', 44, struct fsuuid), as on the qualified x86-64 host.
@@ -40,19 +42,6 @@ _FS_IOC_GETVERSION = 0x80087601
 _FS_IOC_FSGETXATTR = 0x801C581F
 _FS_XFLAG_PROJINHERIT = 0x00000200
 _FSXATTR = struct.Struct("=I24x")
-_CORE_FILE = re.compile(r"/?(?:[A-Za-z0-9_.+-]|%[%cCdDeEfFgGhHiIpPstu])+(?:/(?:[A-Za-z0-9_.+-]|%[%cCdDeEfFgGhHiIpPstu])+)*")
-
-
-class Status(StrEnum):
-    OK = "OK"
-    VIOLATION = "VIOLATION"
-    UNKNOWN = "UNKNOWN"
-
-
-class HostUnknown(RuntimeError):
-    """A required host fact could not be established. Refuse this sample."""
-
-    status = Status.UNKNOWN
 
 
 class CapacityBoundExceeded(RuntimeError):
@@ -120,6 +109,7 @@ class CurrentGeneration:
     tainted: bool = False
     metadata_csum: bool = False
     mounted_geometry: MountedGeometry | None = None
+    storage_root_inode: int | None = None
 
     @property
     def name(self) -> str:
@@ -243,55 +233,8 @@ class _Mount:
     source: str
 
 
-def _require(condition: bool, detail: str) -> None:
-    if not condition:
-        raise HostUnknown(detail)
-
-
-def _lines(raw: bytes, source: str) -> list[str]:
-    try:
-        body = raw.decode("utf-8")
-    except UnicodeError as error:
-        raise HostUnknown(f"{source}: invalid UTF-8") from error
-    _require(body.endswith("\n") and all(c in "\n\t" or c.isprintable() for c in body),
-             f"{source}: incomplete or malformed text")
-    lines = body[:-1].split("\n")
-    _require(all(lines), f"{source}: empty line")
-    return lines
-
-
-def _single_line(path: Path) -> str:
-    lines = _lines(path.read_bytes(), path.name)
-    _require(len(lines) == 1, f"{path.name}: expected one line")
-    return lines[0]
-
-
-def _number(value: str) -> int:
-    _require(re.fullmatch(r"[0-9]{1,20}", value) is not None, "expected ASCII decimal number")
-    return int(value)
-
-
-def _positive_number(value: str) -> int:
-    number = _number(value)
-    _require(number > 0, "expected a positive number")
-    return number
-
-
-def _device(value: str) -> tuple[int, int]:
-    fields = value.split(":")
-    _require(len(fields) == 2, "malformed device number")
-    return _number(fields[0]), _number(fields[1])
-
-
 def _uuid(value: str) -> str:
     _require(_UUID.fullmatch(value) is not None, "expected canonical UUID")
-    return value
-
-
-def _absolute_path(value: str) -> str:
-    _require(value == "/" or (value.startswith("/") and all(
-        part not in ("", ".", "..") for part in value[1:].split("/")
-    )), "expected a canonical absolute path")
     return value
 
 
@@ -558,7 +501,7 @@ def parse_manifest(raw: bytes) -> Manifest:
                     tuple(receipts.values()), tuple(dispositions.values()), replacement)
 
 
-def _owner_file(path: Path) -> bytes:
+def _owner_file(path: Path, *, optional=False) -> bytes | None:
     try:
         with os.fdopen(os.open(path, _FILE_FLAGS), "rb") as file:
             info = os.fstat(file.fileno())
@@ -567,21 +510,44 @@ def _owner_file(path: Path) -> bytes:
                      f"{path.name}: expected a world-readable root-owned regular file")
             return file.read()
     except OSError as error:
+        if optional and isinstance(error, FileNotFoundError):
+            return None
         raise HostUnknown(f"{path.name}: unreadable owner file") from error
 
 
+def bind_storage(manifest, raw, *, fixture=False):
+    if raw is None:
+        return manifest  # Legacy readiness carries no geometry or PREPARE authority.
+    _require(manifest.revision == 8 and manifest.boot_state is not None
+             and manifest.boot_state[1] == "ready", "ready: storage outside settled owner generation")
+    try:
+        rows = tuple((entry.name, entry.protection.generation, entry.filesystem_uuid)
+                     for entry in manifest.current)
+        geometry = gateb_storage.load_record(raw, manifest.boot_state[0], rows, fixture=fixture)
+    except (ValueError, KeyError, TypeError) as error:
+        raise HostUnknown(str(error)) from error
+    return replace(manifest, current=tuple(
+        replace(entry, mounted_geometry=MountedGeometry(*geometry[entry.name][0]),
+                storage_root_inode=geometry[entry.name][1])
+        for entry in manifest.current))
+
+
+def read_storage(acquisition, directory, manifest):
+    if manifest.revision != 8 or manifest.boot_state is None or manifest.boot_state[1] != "ready":
+        return None
+    try:
+        return gateb_lock.read_owner_file(acquisition, directory / gateb_storage.RECORD)
+    except FileNotFoundError:
+        return None
+
+
 def read_manifest(paths: HostPaths = HostPaths()) -> Manifest:
-    return parse_manifest(_owner_file(paths.etc / "upms-luks.d/manifest.tsv"))
-
-
-def _decode_mount_field(value: str, *, strict: bool = True) -> str:
-    def decode(match: re.Match[str]) -> str:
-        code = match[0][1:]
-        if strict:
-            _require(code in _MOUNT_ESCAPE, "invalid mount table escape")
-        return _MOUNT_ESCAPE.get(code, match[0])
-
-    return re.sub(r"\\.{0,3}", decode, value)
+    directory = paths.etc / "upms-luks.d"
+    manifest = parse_manifest(_owner_file(directory / "manifest.tsv"))
+    if manifest.revision != 8 or manifest.boot_state is None or manifest.boot_state[1] != "ready":
+        return manifest
+    raw = _owner_file(directory / gateb_storage.RECORD, optional=True)
+    return bind_storage(manifest, raw, fixture=paths.etc != Path("/etc"))
 
 
 def _mounts(path: Path, descriptor_id: int, target: str, device: tuple[int, int]) -> dict[int, _Mount]:
@@ -712,6 +678,8 @@ def _observe_chain(fd: int, record: CurrentGeneration, paths: HostPaths) -> tupl
 
     visible = _open_directory(target)
     try:
+        _require(record.storage_root_inode is None or _descriptor_stat(visible).st_ino == record.storage_root_inode,
+                 "mountinfo: storage generation root inode differs")
         _require(_mount_id(visible, paths) == mount_id, "mountinfo: allocation mount is not visible")
     finally:
         os.close(visible)
@@ -850,6 +818,8 @@ def _verify_readiness(paths, acquisition, marker):
         _serials(serial_raw, manifest)
         _require(manifest.boot_state == (current_boot, "ready"), "ready: boot state differs")
         _require(marker == gateb_lock.readiness_bytes(current_boot, rows), "ready: generation set differs from manifest")
+    storage_raw = read_storage(acquisition, manifest_path.parent, manifest)
+    manifest = bind_storage(manifest, storage_raw, fixture=acquisition.root != Path("/"))
     with ExitStack() as descriptors:
         observed = []
         for entry in manifest.current:
@@ -863,47 +833,12 @@ def _verify_readiness(paths, acquisition, marker):
             observed.append(observation)
         _require(_single_line(boot_path) == current_boot
                  and gateb_lock.read_owner_file(acquisition, manifest_path) == manifest_raw
-                 and (manifest.revision == 7 or gateb_lock.read_owner_file(acquisition, serial_path) == serial_raw),
+                 and (manifest.revision == 7 or gateb_lock.read_owner_file(acquisition, serial_path) == serial_raw)
+                 and read_storage(acquisition, manifest_path.parent, manifest) == storage_raw,
                  "ready: publication changed during observation")
         if manifest.revision == 8:
             gateb_lock.check_owner_publication(acquisition, manifest_path.parent)
     return current_boot, rows, observed
-
-
-def _swap_enabled(paths: HostPaths) -> bool:
-    header, *rows = _lines((paths.proc / "swaps").read_bytes(), "swaps")
-    _require(header.split() == ["Filename", "Type", "Size", "Used", "Priority"], "swaps: malformed header")
-    for row in rows:
-        fields = row.split()
-        _require(len(fields) == 5, "swaps: wrong field count")
-        filename, kind, size, used, priority = fields
-        _absolute_path(_decode_mount_field(filename))
-        _require(kind in ("file", "partition") and _number(used) <= _positive_number(size)
-                 and re.fullmatch(r"-?[0-9]{1,20}", priority) is not None, "swaps: malformed row")
-    return bool(rows)
-
-
-def _hibernation_enabled(paths: HostPaths) -> bool:
-    states = _single_line(paths.sys / "power/state").split()
-    _require(bool(states) and len(states) == len(set(states)) and
-             set(states) <= {"freeze", "standby", "mem", "disk"}, "power/state: unexpected states")
-    if "disk" not in states:
-        return False
-    modes = _single_line(paths.sys / "power/disk").split()
-    if modes == ["[disabled]"]:
-        return False
-    plain = [mode.removeprefix("[").removesuffix("]") for mode in modes]
-    _require(len(plain) == len(set(plain)) and set(plain) <= {"platform", "shutdown", "reboot", "suspend", "test_resume"}
-             and sum(mode == f"[{value}]" for mode, value in zip(modes, plain)) == 1
-             and all(mode in (value, f"[{value}]") for mode, value in zip(modes, plain)),
-             "power/disk: unexpected modes")
-    return True
-
-
-def _crash_kernel_loaded(paths: HostPaths) -> bool:
-    loaded = _single_line(paths.sys / "kernel/kexec_crash_loaded")
-    _require(loaded in ("0", "1"), "kexec_crash_loaded: expected 0 or 1")
-    return loaded == "1"
 
 
 def _dumpable() -> bool:
@@ -915,37 +850,15 @@ def _dumpable() -> bool:
     return flag != 0
 
 
-def _core_pattern_is_non_file(paths: HostPaths) -> bool:
-    raw = (paths.proc / "sys/kernel/core_pattern").read_bytes()
-    _require(raw.endswith(b"\n"), "core_pattern: incomplete input")
-    pattern = raw[:-1].decode("ascii", errors="replace")
-    return (_CORE_FILE.fullmatch(pattern) is None
-            or "/" in pattern and not pattern.startswith("/")
-            or pattern.rsplit("/", 1)[-1] in (".", ".."))
-
-
 def _core_limit_is_nonzero() -> bool:
     return resource.getrlimit(resource.RLIMIT_CORE) != (0, 0)
 
 
 def sample_memory_policy(paths: HostPaths = HostPaths()) -> dict[str, Status]:
     """Check effective settings without modifying them or accepting secrets."""
-    checks = {
-        "swap": lambda: _swap_enabled(paths),
-        "resume": lambda: _device(_single_line(paths.sys / "power/resume")) != (0, 0),
-        "hibernation": lambda: _hibernation_enabled(paths),
-        "crash_kernel": lambda: _crash_kernel_loaded(paths),
-        "core_pattern": lambda: _core_pattern_is_non_file(paths),
-        "dumpable": _dumpable,
-        "core_limit": _core_limit_is_nonzero,
-    }
-    result = {}
-    for name, check in checks.items():
-        try:
-            result[name] = Status.VIOLATION if check() else Status.OK
-        except (OSError, HostUnknown, AttributeError, ValueError):
-            result[name] = Status.UNKNOWN
-    return result
+    return gateb_policy.sample_memory_policy(paths.proc, paths.sys, local_checks=(
+        ("dumpable", _dumpable), ("core_limit", _core_limit_is_nonzero),
+    ))
 
 
 def allocation_availability(fd: int, chain: ChainObservation, paths: HostPaths) -> Availability:
