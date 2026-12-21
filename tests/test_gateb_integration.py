@@ -1,6 +1,6 @@
 """Gate B stage M witnesses on the revision-8 owner fixture."""
 
-from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 import errno
 import fcntl
@@ -27,7 +27,7 @@ from upms.gateb_nonce import NoncePublisher, RegisteredAllocation, _PHYSICAL
 from upms.gateb_project_quota import FSGETXATTR, PROJINHERIT
 from upms.gateb_recovery import NONCE_NAMES, prospective_copies
 
-from . import test_gateb_owner as owner_fixture
+from . import gateb_sparse, test_gateb_owner as owner_fixture
 from . import test_gateb_protocol as cases
 from .test_gateb_host import put
 from .test_gateb_upgrade import kill_at, no_launch
@@ -57,6 +57,11 @@ class EnrolledHost(unittest.TestCase):
         self.live, self.stage, self.custody = fixture.live, fixture.stage, fixture.custody
         self.system_identifier = fixture.system_identifier
         self.mount_rows = fixture.mount_rows
+        self.restore_stores()
+        self.owner.pattern.write_text("core.%p\n")
+        self.simulate_kernel()
+
+    def restore_stores(self):
         self.owner.restore_files(self.initial_owner)
         self.ledger.write_bytes(self.empty_ledger)
         for directory in (self.live, self.stage, self.custody, *(self.paths.mounts / name for name in NAMES[1:])):
@@ -64,8 +69,6 @@ class EnrolledHost(unittest.TestCase):
                 (directory / name).unlink(missing_ok=True)
         for path in (self.custody / "authority", self.custody / "journal", self.stage / "marker"):
             path.unlink(missing_ok=True)
-        self.owner.pattern.write_text("core.%p\n")
-        self.simulate_kernel()
 
     def build_host(self):
         owner = self.owner = owner_fixture.Owner()
@@ -1069,6 +1072,60 @@ binding = "conservative"
         self.assertTrue(foreign.is_file())
         self.command()
         self.assertEqual(self.read().ledger.records[-1].kind, "prepared")
+
+    def test_sparse_prepare_agrees_with_first(self):
+        self.enroll()
+        before = self.preparation_stores(), self.owner.snapshot_files()
+        with gateb_sparse.refused(self.live) as cases:
+            for case in cases:
+                with self.subTest(refused=case):
+                    self.command(status=3, reason="live_instance_inventory_unproved")
+                    self.assertEqual((self.preparation_stores(), self.owner.snapshot_files()), before)
+        with gateb_sparse.admitted(self.live) as cases:
+            for case in cases:
+                with self.subTest(admitted=case):
+                    self.restore_stores()
+                    self.enroll()
+                    self.command()
+                    self.assertEqual(self.read().ledger.records[-1].kind, "prepared")
+
+    def test_sparse_prepare_admits_a_recovered_cluster(self):
+        self.enroll()
+        with gateb_sparse.recovered(self.live, self.owner.pg_bin):
+            self.assertEqual(gateb_sparse.sparse_files(self.live), {gateb_sparse.SEGMENT})
+            self.command()
+        self.assertEqual(self.read().ledger.records[-1].kind, "prepared")
+
+    def test_sparse_prepare_needs_the_stop_after_the_walk(self):
+        self.enroll()
+        before = self.preparation_stores(), self.owner.snapshot_files()
+        walked, pid, control = (entry.check_live_project, self.live / "pg/postmaster.pid",
+                                self.live / "pg/global/pg_control")
+        clean = control.read_bytes()
+        running = bytearray(clean)
+        struct.pack_into("<I", running, 16, 6)
+        struct.pack_into("<I", running, 288, first_write._crc32c(running[:288]))
+
+        def after_the_walk(change):
+            def walk(live):
+                walked(live)
+                change()
+            return patch.object(entry, "check_live_project", walk)
+
+        with gateb_sparse.residents(self.live, gateb_sparse.SEGMENT):
+            gateb_sparse.holed(self.live / gateb_sparse.SEGMENT, 2 * gateb_sparse.PAGE)
+            for name, change in (("pid", lambda: put(pid, "1\n")), ("state", lambda: control.write_bytes(running))):
+                for late in (False, True):
+                    with self.subTest(change=name, late=late):
+                        try:
+                            if not late:
+                                change()
+                            with after_the_walk(change) if late else nullcontext():
+                                self.command(status=3, reason="stopped_source_unproved")
+                        finally:
+                            pid.unlink(missing_ok=True)
+                            control.write_bytes(clean)
+                        self.assertEqual((self.preparation_stores(), self.owner.snapshot_files()), before)
 
     @contextmanager
     def foreign_live_project(self, path):

@@ -22,6 +22,7 @@ from unittest.mock import patch
 
 from upms import gateb_host as host, gateb_storage as storage
 from upms import gateb_protocol as model
+from tests import gateb_sparse
 from tests.test_gateb_host import BOOT, fs_uuid, put
 
 
@@ -881,6 +882,7 @@ class Owner(unittest.TestCase):
         pg_bin = os.getenv("UPMS_PG_BIN")
         initdb = str(Path(pg_bin) / "initdb") if pg_bin else shutil.which("initdb")
         self.assertIsNotNone(initdb, "set UPMS_PG_BIN to the PostgreSQL 16 bin directory")
+        self.pg_bin = Path(initdb).parent
         pg = live / "pg"
         subprocess.run([initdb, "-D", pg, "--no-sync", "-A", "trust", "--locale=C"],
                        check=True, capture_output=True, timeout=45)
@@ -976,6 +978,48 @@ class Owner(unittest.TestCase):
             record.write_bytes(original)
         self.invoke(*args)
         self.assertEqual(self.read().enrollment[-1], "pending")
+
+    def test_sparse_first_admits_only_a_status_segment(self):
+        live = self.stopped_live_fixture()
+        args = ("authorize", "enrollment-a")
+        charge = "held: A5 resident type or charge unproved"
+        with gateb_sparse.refused(live) as cases:
+            for case in cases:
+                with self.subTest(refused=case):
+                    self.assert_first_refuses(args, charge, exact=True)
+        before = self.snapshot_files()
+        with gateb_sparse.admitted(live) as cases:
+            for case in cases:
+                with self.subTest(admitted=case):
+                    self.invoke(*args)
+                    self.assertEqual(self.read().enrollment[-1], "pending")
+                    self.restore_files(before)
+            # The last of these segments is still in place.
+            self.assertTrue(gateb_sparse.sparse_files(live))
+            self.check_stopped_source_refusals(args, live)
+            tool, _, _ = self.fixture_tool()
+            walk = tool.fixture_first_live.__globals__["instance_layout"]
+            walked, pid = walk.resident_use, live / "pg/postmaster.pid"
+
+            def started(*observed):
+                result = walked(*observed)
+                put(pid, "1\n")
+                return result
+
+            with (patch.object(walk, "resident_use", started),
+                  self.assertRaisesRegex(ValueError, "^held: stopped source unproved: postmaster.pid present$")):
+                tool.locked(args[0], [args[1]])
+            pid.unlink()
+            self.assertEqual(self.snapshot_files(), before)
+
+    def test_sparse_first_admits_a_recovered_cluster(self):
+        live = self.stopped_live_fixture()
+        gateb_sparse.crash_and_recover(live / "pg", self.pg_bin)
+        self.assertEqual(gateb_sparse.sparse_files(live), {gateb_sparse.SEGMENT})
+        extents = gateb_sparse.extents(live / gateb_sparse.SEGMENT)
+        self.invoke("authorize", "enrollment-a")
+        self.assertEqual(self.read().enrollment[-1], "pending")
+        self.assertEqual(gateb_sparse.extents(live / gateb_sparse.SEGMENT), extents)
 
     def test_layout_a5_over_budget_refuses_before_enrollment(self):
         self.stopped_live_fixture()

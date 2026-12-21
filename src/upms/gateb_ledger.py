@@ -240,6 +240,7 @@ class LedgerStore:
             return Chains.decode(raw)
 
     def confirm_durable(self, current):
+        self._require_off_scratch()
         with self._document() as document:
             document.confirm_durable(current.encode())
 
@@ -253,9 +254,9 @@ class LedgerStore:
     def serialize(self):
         # The owner-configured per-instance locator is shared by every
         # supervisor invocation and every attempt. O reads under lifecycle EX.
+        self._require_off_scratch()
         with self._document() as document:
             require(document.read() is not None, "ledger_missing_or_chain_broken")
-            self._require_off_scratch()
             if self.acquisition.protocol == successor_lock.PROTOCOL:
                 context = successor_lock.acquire(self.acquisition.fixture, scope=".lease", actor="S",
                                                  mode="exclusive", target=successor_lock.endpoint_key(self.path))
@@ -269,6 +270,7 @@ class LedgerStore:
         require(lease.root == self.acquisition.root and lease.actor == "S" and lease.mode == "exclusive"
                 and successor_lock.endpoint_matches(self.acquisition, lease, self.path, ".lease"),
                 "ledger_writer_lease_required")
+        self._require_off_scratch()
         with self._document() as document:
             old = document.read()
             require(old is not None, "ledger_missing_or_chain_broken")

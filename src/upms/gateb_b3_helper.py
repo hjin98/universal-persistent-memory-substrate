@@ -241,12 +241,14 @@ class _Producer:
                 raise Held("b3_postgres_stopped_state_unproved")
             try:
                 endpoint.data.check()
-                stopped_system_identifier(endpoint.data.fd)
+                identifier = stopped_system_identifier(endpoint.data.fd)
                 from .gateb_recovery import check_live_project
                 from .instance_layout import check_live_inventory
 
                 check_live_inventory(endpoint.data.live.fd, endpoint.data.fd)
                 check_live_project(endpoint.data.live.fd)
+                if stopped_system_identifier(endpoint.data.fd) != identifier:
+                    raise Held("b3_postgres_stopped_state_unproved")
             except (OSError, ValueError):
                 raise Held("b3_postgres_stopped_state_unproved") from None
         self.used.add(operation)

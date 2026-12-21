@@ -1825,8 +1825,11 @@ class ProductionRouting(unittest.TestCase):
         mapper.unlink()
         with self.entry.admit(self.cfg):
             pass
-        mapper.symlink_to(mapper)
-        self._hold("target_allocation_unproved", self._ordinary)
+        for leads_to in (mapper, mapper.with_name("gone")):
+            mapper.symlink_to(leads_to)
+            with self.subTest(leads_to=leads_to.name):
+                self._hold("target_allocation_unproved", self._ordinary)
+            mapper.unlink()
 
     def test_U0_serving_stop_logs_the_refusal_reason_and_no_path(self):
         from upms import daemon
@@ -2062,7 +2065,21 @@ class ProductionRouting(unittest.TestCase):
                 store.serialize().__enter__()
             self.assertEqual((self.ledger.read_bytes(), parent.stat().st_mtime_ns), before)
             self.assertEqual([path.name for path in parent.iterdir()], ["ledger.json"])
+            current = store.read()
+            with self._on_device(parent, "diag"), patch.object(Document, "read") as read:
+                for opens in (lambda: store.confirm_durable(current), lambda: store.serialize().__enter__()):
+                    with self.assertRaisesRegex(model.Refused, "^scratch_target_unadmitted$"):
+                        opens()
+                read.assert_not_called()
             with store.serialize() as lease:
+                with (self._on_device(parent, "diag"), patch.object(Document, "read") as read,
+                      self.assertRaisesRegex(model.Refused, "^scratch_target_unadmitted$")):
+                    store.compare_and_append(tails, row, lease, policy=True)
+                read.assert_not_called()
+                # The place is read again just before the write.
+                with (patch("upms.gateb_entry.scratch_refusal", side_effect=(None, "scratch_target_unadmitted")),
+                      self.assertRaisesRegex(model.Refused, "^scratch_target_unadmitted$")):
+                    store.compare_and_append(tails, row, lease, policy=True)
                 before = self.ledger.read_bytes(), parent.stat().st_mtime_ns
                 with (self._on_device(parent, "diag"),
                       self.assertRaisesRegex(model.Refused, "^scratch_target_unadmitted$")):

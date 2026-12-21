@@ -19,7 +19,7 @@ from .gateb_ledger import check_supervisor_lifecycle, is_projection_temporary, r
 from .gateb_project_quota import ProjectQuota
 from .gateb_storage import INSTANCE_PROJECTS
 from .ids import is_id
-from .instance_layout import NONCE_NAMES, READ as _READ, lookup
+from .instance_layout import NONCE_NAMES, READ as _READ, lookup, resident_use
 
 
 _FORMS = {
@@ -48,12 +48,7 @@ def check_live_project(live):
     quota = ProjectQuota(live, ioctl=fcntl.ioctl)
     quota.check_tag(live, project)
     quota.check_descendants(live, os.fstat(live).st_dev, project)
-    uid = os.geteuid()
-    for _, directories, files, parent in os.fwalk(".", dir_fd=live, follow_symlinks=False):
-        for name in (*directories, *files):
-            info = os.stat(name, dir_fd=parent, follow_symlinks=False)
-            require(info.st_uid == uid and (not stat.S_ISREG(info.st_mode) or info.st_blocks * 512 >= info.st_size),
-                    "live_instance_inventory_unproved")
+    resident_use(live, os.geteuid())
 
 
 @dataclass(frozen=True)

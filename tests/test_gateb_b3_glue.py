@@ -57,6 +57,7 @@ from upms.gateb_lock import trusted_directory
 from upms.gateb_first_write import _crc32c, stopped_system_identifier, system_identifier
 from upms.gateb_project_quota import FSGETXATTR, PROJINHERIT
 
+from . import gateb_sparse
 from .test_gateb_b0d import FixtureCase, ROLE, fork
 
 
@@ -1849,9 +1850,17 @@ class HelperDeath(FreshFixture, EndpointFixtureSupport):
         log = source.data.live.path / "log/local.log"
         ioctl = fcntl.ioctl
 
+        walked = gateb_recovery.check_live_project
+
+        def walk(live):
+            walked(live)
+            if "user.fixture_starts_after_walk" in os.listxattr(log):
+                control.write_bytes(dirty)
+
         def read_project(fd, request, *args):
             result = ioctl(fd, request, *args)
-            if request == FSGETXATTR and Path(os.readlink(f"/proc/self/fd/{fd}")) == log and os.listxattr(fd):
+            if (request == FSGETXATTR and Path(os.readlink(f"/proc/self/fd/{fd}")) == log
+                    and "user.fixture_project_foreign" in os.listxattr(fd)):
                 struct.pack_into("=I", args[0], 12, 2)
             return result
 
@@ -1881,6 +1890,11 @@ class HelperDeath(FreshFixture, EndpointFixtureSupport):
             refuses_before_socket()
             self.assertEqual(control.read_bytes(), dirty)
             control.write_bytes(original)
+            os.setxattr(log, "user.fixture_starts_after_walk", b"yes")
+            refuses_before_socket()
+            self.assertEqual(control.read_bytes(), dirty)
+            os.removexattr(log, "user.fixture_starts_after_walk")
+            control.write_bytes(original)
             with launch.start_postmaster(source) as child:
                 self.assertTrue(socket_dir.is_dir())
                 child.stop()
@@ -1888,7 +1902,8 @@ class HelperDeath(FreshFixture, EndpointFixtureSupport):
             self.population(False)
             launch.drain()
 
-        with patch.object(fcntl, "ioctl", side_effect=read_project):
+        with (patch.object(fcntl, "ioctl", side_effect=read_project),
+              patch.object(gateb_recovery, "check_live_project", walk)):
             self.wait_ok(fork(lambda: upgrade.run_e24_fixture(launch_inputs=inputs, accept_private=lambda: None,
                                                              capture=exercise)))
 
@@ -2458,7 +2473,10 @@ class WorkloadFixture(FreshFixture, EndpointFixtureSupport):
     def test_layout_source_unproved_stop_preserves_live_residents(self):
         self.layout_source_stop(immediate=True)
 
-    def layout_source_stop(self, *, immediate):
+    def test_sparse_source_runs_over_a_recovered_cluster(self):
+        self.layout_source_stop(immediate=False, recovered=True)
+
+    def layout_source_stop(self, *, immediate, recovered=False):
         source = self.endpoint(socket_directory=False)
         verification = self.verification_endpoint(source.scratch, socket_directory=False)
         pg = source.data.path
@@ -2467,6 +2485,11 @@ class WorkloadFixture(FreshFixture, EndpointFixtureSupport):
                         "--encoding=UTF8", "--auth=peer", "--data-checksums"), cwd=pg, check=True,
                        env={"LC_ALL": "C", "TZ": "UTC", "PATH": str(self.prefix / "empty-path")},
                        capture_output=True, timeout=30)
+        live, segment = source.data.live.path, source.data.live.path / gateb_sparse.SEGMENT
+        if recovered:
+            gateb_sparse.crash_and_recover(pg, self.prefix / "bin", account=source.account)
+            self.assertEqual(gateb_sparse.sparse_files(live), {gateb_sparse.SEGMENT})
+            holes, use = gateb_sparse.extents(segment), segment.stat().st_blocks * 512
         children = set()
 
         def create(birth, executable, pins, argv, env, receipt):
@@ -2533,6 +2556,10 @@ class WorkloadFixture(FreshFixture, EndpointFixtureSupport):
 
         self.wait_ok(fork(lambda: upgrade.run_e24_fixture(launch_inputs=inputs, accept_private=lambda: None,
                                                          capture=capture)))
+        if recovered:
+            self.assertEqual(gateb_sparse.sparse_files(live), {gateb_sparse.SEGMENT})
+            self.assertEqual(gateb_sparse.extents(segment)[:len(holes)], holes)
+            self.assertLessEqual(segment.stat().st_blocks * 512, use + gateb_sparse.PAGE)
 
     def install_postgres(self):
         prefix = self.prefix

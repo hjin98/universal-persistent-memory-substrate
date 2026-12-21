@@ -24,6 +24,8 @@ _PG_DIRECTORIES = frozenset((
 ))
 _PG_FILES = frozenset(("PG_VERSION", "pg_hba.conf", "pg_ident.conf", "postgresql.auto.conf",
                        "postgresql.conf", "postmaster.opts"))
+_STATUS_SEGMENT = re.compile(r"[0-9A-F]{4}")
+_PAGE = 8192
 _LIVE_DIRECTORIES = frozenset(("pg", "keys", "objects", "log"))
 _LIVE_OPTIONAL_DIRECTORIES = frozenset(("credentials", "tokenizer", "archive-staging"))
 
@@ -128,3 +130,28 @@ def check_live_inventory(live, pg):
         _require(lookup(pg, name, directory=name in _PG_DIRECTORIES, empty=name == "pg_tblspc")
                 is not None)
     _require(names == set(os.listdir(live)) and cluster == set(os.listdir(pg)))
+
+
+def resident_use(live, owner):
+    """Return each resident's allocated bytes. The caller proves the clean stop.
+
+    A hole reads as zeros, so a sparse file holds. Layout rule SP-3 excepts a
+    segment of pg_subtrans, which nothing reads after a clean stop without
+    prepared transactions.
+    """
+    residents = {}
+    sparse, prepared = False, None
+    for path, directories, files, parent in os.fwalk(".", dir_fd=live, follow_symlinks=False):
+        if path == "./pg/pg_twophase":
+            prepared = bool(directories or files)
+        for name in (None, *directories, *files):
+            info = os.fstat(parent) if name is None else os.stat(name, dir_fd=parent, follow_symlinks=False)
+            _require(info.st_uid == owner)
+            allocated = info.st_blocks * 512
+            if stat.S_ISREG(info.st_mode) and allocated < info.st_size:
+                _require(path == "./pg/pg_subtrans" and _STATUS_SEGMENT.fullmatch(name) and info.st_nlink == 1
+                         and info.st_size % _PAGE == 0 and info.st_size <= 32 * _PAGE)
+                sparse = True
+            residents[(info.st_dev, info.st_ino)] = allocated
+    _require(not sparse or prepared is False)
+    return residents

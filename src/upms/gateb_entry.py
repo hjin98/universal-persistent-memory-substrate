@@ -307,11 +307,9 @@ def _scratch_devices(paths, slots):
     """Devices mounted at a slot, and scratch mappings mounted anywhere."""
     devices = set()
     for name, places in slots.items():
-        try:
-            source = (paths.dev / f"mapper/upms-{name}").resolve(strict=True)
-            mapping = host._source_stat(source).st_rdev
-        except FileNotFoundError:
-            mapping = None
+        # A name that leads nowhere is unresolved, not absent.
+        node = paths.dev / f"mapper/upms-{name}"
+        mapping = host._source_stat(node.resolve(strict=True)).st_rdev if _present(node) else None
         # Without a mapping, an absent slot carries no mount.
         for slot in places:
             if mapping is None and not _present(Path(slot)):
