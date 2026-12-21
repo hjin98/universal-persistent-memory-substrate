@@ -1007,6 +1007,15 @@ binding = "conservative"
             self.fail("reached a refused entry's effect")
 
         cfg = self.cfg
+        transfer_cfg = replace(cfg, data_dir=str(self.live))
+        transfer_pg = Path(transfer_cfg.pg_data)
+        transfer_pg.mkdir()
+        self.addCleanup(transfer_pg.rmdir)
+        private = Path(transfer_cfg.owner_dir) / "backup"
+        private.mkdir(parents=True, exist_ok=True)
+        self.assertFalse(private.resolve().is_relative_to(self.paths.mounts))
+        transfer_operations = archive_ops.ArchiveOperations.__new__(archive_ops.ArchiveOperations)
+        transfer_operations.instance = SimpleNamespace(cfg=transfer_cfg)
         committer = SimpleNamespace(data_dir=cfg.data_dir, tenant_id="fixture", kms=object(),
                                     conninfo="fixture", internal=first_effect)
         instance = SimpleNamespace(cfg=cfg, fenced=SimpleNamespace(is_set=lambda: False),
@@ -1040,6 +1049,7 @@ binding = "conservative"
         with (patch.object(daemon, "disable_dumps"), patch.object(daemon, "_run_instance", side_effect=first_effect),
               patch.object(worker, "disable_dumps"), patch.object(worker, "Guard", side_effect=first_effect),
               patch.object(restore_command, "sweep_staging", side_effect=first_effect),
+              patch.object(backup_worker, "_start", side_effect=first_effect),
               patch.object(daemon.psycopg, "connect", side_effect=first_effect)):
             for running, reason in ((False, "protected_transaction_held_by_b0d"),
                                     (True, "directory_continuity_unproved")):
@@ -1113,7 +1123,8 @@ binding = "conservative"
             self.assertEqual(refused(overlapping_distinct), expected("distinct_target_unproved"))
             calls_with_protected_launch = (
                 ("E19", lambda: replica_backup.Repository.tick(SimpleNamespace(_tick=first_effect), instance)),
-                ("E19 transfer", lambda: backup_worker.start(str(self.live / "rclone.conf"), "fixture", -1).__enter__()),
+                ("E19 transfer", lambda: transfer_operations._transfer(-1).__enter__()),
+                ("E19 restore reader", lambda: restore_command._transfer(transfer_cfg, self.root, True).__enter__()),
                 ("E24", lambda: upgrade_capture.capture_prepared(SimpleNamespace(cfg=cfg), {})),
                 ("E24 verify", lambda: upgrade_capture.verify_prepared(
                     cfg, {}, None, kit=None, scratch=None, stage=None, anchor=None, selected=None,
@@ -1125,9 +1136,15 @@ binding = "conservative"
                     self.assertEqual(refused(run), expected("protected_transaction_held_by_b0d"))
             self.assertEqual(refused(lambda: physical_restore.run(cfg, None, None, None)),
                              expected("protected_transaction_held_by_b0d"))
-            with patch.object(backup_worker, "_run", side_effect=first_effect):
-                self.assertEqual(backup_worker.main(["--socket-fd", "9", "--lock-fd", "10", "--tenant", "fixture",
-                    "--config", str(self.live / "bridge-fixture.conf"), "--rclone", "fixture"]), 3)
+            self.assertFalse((private / (".restore-reader-" + cfg.tenant)).exists())
+            self.assertFalse((self.root / "transfer.lock").exists())
+            with (patch.object(backup_worker, "_run", side_effect=first_effect),
+                  redirect_stderr(StringIO()) as stderr):
+                self.assertEqual(backup_worker.main(["--socket-fd", "9", "--lock-fd", "10",
+                    "--tenant", transfer_cfg.tenant, "--config", str(private / "rclone.conf"),
+                    "--data-dir", transfer_cfg.data_dir, "--subject", backup_worker._subject(transfer_cfg.data_dir),
+                    "--rclone", "fixture"]), 3)
+                self.assertIn(expected("protected_transaction_held_by_b0d"), stderr.getvalue())
             if closed:
                 for options in ((), ("--enroll",), ("--reconcile-gate-b",), ("--abandon-prepared",)):
                     self.command(*options, status=3, reason=outer)

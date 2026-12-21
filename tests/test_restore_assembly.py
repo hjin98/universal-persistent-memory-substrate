@@ -998,8 +998,11 @@ class ArchiveRestoreCommands(ProcessFixture, unittest.TestCase):
             self.assertEqual(client.call("backup_inventory", rescan=True)["copies"][-1]["state"], "current")
         _, stale = backup._snapshot_config(str(conf), self.product_cfg.tenant + "-restore")
         self.assertTrue(Path(stale).is_dir())
-        report = self.result(self.archive_command(f"fixture:{remote / published['name']}", "test"))
+        published_input = remote / published["name"]
+        input_digest = backup._sha256(published_input)
+        report = self.result(self.archive_command(f"fixture:{published_input}", "test"))
         self.assertTrue(report["ok"])
+        self.assertEqual(backup._sha256(published_input), input_digest)
         self.assertFalse(Path(stale).exists())
 
     def test_BK5_I154_only_pre_restore_units_and_keys_have_restore_holds(self):

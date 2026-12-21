@@ -116,7 +116,7 @@ class ArchiveOperations:
         location = os.path.join(cfg.owner_dir, "backup", "rclone.conf")
         if os.path.commonpath([os.path.realpath(location), os.path.realpath(cfg.data_dir)]) == os.path.realpath(cfg.data_dir):
             raise UpmsError("archive_failed", reason="target_unavailable")
-        with backup_worker.start(location, cfg.tenant, lock_fd) as session:
+        with backup_worker.start(location, cfg.tenant, nullcontext(lock_fd), data_dir=cfg.data_dir) as session:
             self.transfer = session
             try:
                 self.check()

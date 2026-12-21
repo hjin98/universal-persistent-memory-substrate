@@ -310,17 +310,22 @@ def _transfer(cfg, work, needed):
         yield None
         return
     location = os.path.join(cfg.owner_dir, "backup", "rclone.conf")
+    lock = _transfer_lock(Path(location).parent, Path(work), cfg.tenant)
+    with backup_worker.start(location, cfg.tenant, lock, data_dir=cfg.data_dir, restore_reader=True) as session:
+        yield session
+
+
+@contextlib.contextmanager
+def _transfer_lock(private, work, tenant):
     # All readers of this provider configuration share the snapshot namespace.
     # A dead parent leaves the lock with the worker until the transfer has stopped.
-    private = Path(location).parent
-    lock_path = Path(work) / "transfer.lock"
+    lock_path = work / "transfer.lock"
     if not private.is_symlink() and private.is_dir():
-        lock_path = private / (".restore-reader-" + cfg.tenant)
+        lock_path = private / (".restore-reader-" + tenant)
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        with backup_worker.start(location, cfg.tenant, fd, restore_reader=True) as session:
-            yield session
+        yield fd
     finally:
         os.close(fd)
 

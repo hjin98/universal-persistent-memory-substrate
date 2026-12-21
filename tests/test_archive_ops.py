@@ -187,7 +187,11 @@ class TransferProcess(unittest.TestCase):
                 self.skipTest("Unix socket data transfer unavailable in this environment")
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            config, sealed, dest = root / "rclone.conf", root / "sealed", root / "target"
+            private = root / "owner" / "backup"
+            private.mkdir(mode=0o700, parents=True)
+            config, sealed, dest = private / "rclone.conf", root / "sealed", root / "target"
+            data_dir = root / "data"
+            (data_dir / "pg").mkdir(parents=True)
             config.write_text("[fixture]\ntype = local\n")
             config.chmod(0o600)
             dest.mkdir()
@@ -196,7 +200,7 @@ class TransferProcess(unittest.TestCase):
             name = archive.archive_name("fixture", dt.datetime.now(UTC), archive.new_archive_id())
             with (root / "archive.lock").open("ab") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
-                with backup_worker.start(str(config), "fixture", lock.fileno()) as child:
+                with backup_worker.start(str(config), "fixture", nullcontext(lock.fileno()), data_dir=data_dir) as child:
                     self.assertNotEqual(child.process.pid, os.getpid())
                     self.assertEqual(child.config_dump(), {"fixture": {"type": "local", "remote": None}})
                     target = child.target({"target_id": new_id(), "class": "remote", "policy": "single",
@@ -212,7 +216,7 @@ class TransferProcess(unittest.TestCase):
                     target.delete(name)
                     self.assertEqual(target.names(), [])
                 self.assertEqual(child.process.returncode, 0)
-            self.assertEqual(list(root.glob(".upms-run-*")), [])
+            self.assertEqual(list(private.glob(".upms-run-*")), [])
 
 
 @unittest.skipUnless(PG_BIN, "requires PostgreSQL")

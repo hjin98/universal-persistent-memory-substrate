@@ -1,7 +1,11 @@
 """Isolated host-reader and B-1 admission composition for Gate B routing."""
 
+from contextlib import ExitStack, nullcontext, redirect_stderr
 from dataclasses import replace
+from datetime import datetime, timezone
+from io import StringIO
 import os
+from pathlib import Path
 import stat
 from types import SimpleNamespace
 import unittest
@@ -10,6 +14,7 @@ from unittest.mock import patch
 from tests import test_gateb_host as host_fixture, test_gateb_owner as owner_fixture
 from tests.test_gateb_host import put
 from upms import gateb_adapter as adapter, gateb_host as host, gateb_lock as locks, gateb_protocol as model
+from upms.errors import UpmsError
 from upms.gateb_ledger import Chains, Document, Projections
 from upms.gateb_owner_records import ScratchObservation
 
@@ -311,8 +316,6 @@ class ProductionRouting(unittest.TestCase):
         self.ledger.write_bytes(Chains(model.Ledger((record,), record.digest), model.Ledger()).encode())
 
     def _hold(self, reason, operation, *, code=None):
-        from upms.errors import UpmsError
-
         observed = tuple(path.read_bytes() if path.exists() else None for path in
                          (self.tree.marker_path, self.tree.manifest_path, self.ledger))
         with self.assertRaises(UpmsError) as caught:
@@ -349,6 +352,19 @@ class ProductionRouting(unittest.TestCase):
         self.assertEqual(operation(data_dir), "effect")
         pg_data.rmdir()
 
+        # P4: PGDATA resolves out of the allocation. With an alias even its
+        # configured name is outside the slot, so the data directory is decisive.
+        separate_pg = self.root / "unmanaged-pg"
+        separate_pg.mkdir()
+        protected = self.live / "configured-data"
+        protected.mkdir()
+        (protected / "pg").symlink_to(separate_pg, target_is_directory=True)
+        alias = self.root / "data-alias"
+        alias.symlink_to(protected, target_is_directory=True)
+        for directory in (protected, alias):
+            with self.subTest(data_dir=directory):
+                self._hold("gate_b_enablement_closed", lambda: operation(directory))
+
         for name, target in (("dangling", data_dir / "absent"), ("loop", pg_data)):
             with self.subTest(pg_data=name):
                 pg_data.symlink_to(target)
@@ -371,6 +387,28 @@ class ProductionRouting(unittest.TestCase):
         put(self.switch, "enabled\n")
         with self.entry.endpoint_scope(serving, ()):
             self._hold("target_allocation_unproved", lambda: operation(nested))
+
+    def test_path_device_refuses_alias_retargeted_during_open(self):
+        first, second = self.root / "first", self.root / "second"
+        first.mkdir()
+        second.mkdir()
+        alias = self.root / "alias"
+        alias.symlink_to(first, target_is_directory=True)
+        native_open = os.open
+
+        def retarget(path, flags, *args, **kwargs):
+            self.assertEqual(path, first)
+            self.assertTrue(flags & os.O_PATH)
+            alias.unlink()
+            alias.symlink_to(second, target_is_directory=True)
+            return native_open(path, flags, *args, **kwargs)
+
+        with (ExitStack() as held, patch.object(self.entry.os, "open", side_effect=retarget) as opened):
+            with self.assertRaises(UpmsError) as caught:
+                self.entry._path_device(alias, held, directory=True)
+            self.assertEqual(caught.exception.fields["reason"], "target_allocation_unproved")
+            opened.assert_called_once()
+            self.assertEqual(alias.resolve(strict=True), second)
 
     def test_W11_production_ordinary_checks_marker_and_each_mount(self):
         tree = self.tree
@@ -950,7 +988,7 @@ class ProductionRouting(unittest.TestCase):
         self.assertEqual(stop.wait.call_count, 2)
 
     def test_W12_early_admission_keeps_effects_out_of_real_entries(self):
-        from upms import archive_ops, backup_worker, cli, daemon, deletion, keys, physical_restore
+        from upms import archive, archive_ops, backup, backup_worker, cli, daemon, deletion, keys, physical_restore
         from upms import purge, replica_backup, restore_command, upgrade_capture
         from upms.ids import new_id
 
@@ -978,6 +1016,12 @@ class ProductionRouting(unittest.TestCase):
         writer = archives.writer(controlled=False)
         archives.writer = first_effect
         writer.copies = first_effect
+        writer.locked = first_effect
+        target_path = self.root / "archive-destination"
+        target_path.mkdir()
+        target = backup.LocalTarget("fixture", str(target_path))
+        target.names = first_effect
+        txn = SimpleNamespace(_committer=committer, tenant_id=committer.tenant_id, conn=object())
         controller = purge.Controller.__new__(purge.Controller)
         controller.committer = committer
         repository = SimpleNamespace(_tick=first_effect, _record_failure=lambda error: None)
@@ -1018,14 +1062,38 @@ class ProductionRouting(unittest.TestCase):
             ("E32 disable markers", archives.publish_disable_markers),
             ("E33 direct archive recovery", lambda: writer.recover({"target_id": "fixture"}, None)),
             ("E34 restore parent", lambda: cli._restore_job("fixture", restore_args)),
-            ("E19 transfer parent", lambda: backup_worker.start(str(self.live / "rclone.conf"), "t", -1).__enter__()),
+        )
+        private = Path(cfg.owner_dir) / "backup"
+        private.mkdir(parents=True)
+        self.assertFalse(private.resolve().is_relative_to(self.tree.paths.mounts))
+        transfer_cfg = SimpleNamespace(**(vars(cfg) | {"data_dir": str(self.live), "pg_data": str(self.live / "pg")}))
+        Path(transfer_cfg.pg_data).mkdir()
+        transfer_archive = archive_ops.ArchiveOperations.__new__(archive_ops.ArchiveOperations)
+        transfer_archive.instance = SimpleNamespace(cfg=transfer_cfg)
+        added = (
+            ("E19 transfer parent", "protected_transaction_held_by_b0d",
+             lambda: transfer_archive._transfer(-1).__enter__()),
+            ("E22 complete destructions", "recovery_copy_namespace_exclusion_unproved",
+             lambda: keys.complete_destructions(committer)),
+            ("E22 destroy retired", "recovery_copy_namespace_exclusion_unproved",
+             lambda: keys.destroy_retired(txn)),
+            ("E33 remove claimed", "recovery_copy_namespace_exclusion_unproved",
+             lambda: writer._remove_claimed({"claimed": []}, target, reason="fixture", attempt=None)),
+            ("E17 writer run", "protected_transaction_held_by_b0d", writer.run),
         )
         with (patch.object(cli.config, "load", return_value=cfg),
               patch.object(cli.subprocess, "run", side_effect=AssertionError("restore child spawned")),
+              patch.object(backup_worker, "_start", side_effect=first_effect),
+              patch.object(archive, "pinned", side_effect=first_effect),
               patch.object(daemon.psycopg, "connect", side_effect=first_effect)):
             for name, operation in calls:
                 with self.subTest(entry=name):
                     self._hold("gate_b_enablement_closed", operation)
+            for state in ("disabled", "enabled"):
+                put(self.switch, state + "\n")
+                for name, reason, operation in added:
+                    with self.subTest(entry=name, switch=state):
+                        self._hold("gate_b_enablement_closed" if state == "disabled" else reason, operation)
 
     def test_W12_RPC_refusal_precedes_dispatch_credentials_and_handlers(self):
         from upms import daemon
@@ -1047,9 +1115,112 @@ class ProductionRouting(unittest.TestCase):
     def test_W12_E19_direct_transfer_refuses_unclassifiable_private_directory(self):
         from upms import backup_worker
 
-        with patch.object(backup_worker, "_run", side_effect=AssertionError("used inherited descriptors before gate")):
-            self.assertEqual(backup_worker.main(["--socket-fd", "9", "--lock-fd", "10",
-                "--tenant", "tenant-a", "--config", str(self.root / "missing/rclone.conf"), "--rclone", "fixture"]), 3)
+        data_dir = self.root / "unmanaged"
+        (data_dir / "pg").mkdir(parents=True)
+        with (patch.object(backup_worker, "_run", side_effect=AssertionError("used inherited descriptors before gate")),
+              redirect_stderr(StringIO()) as stderr):
+            self.assertEqual(backup_worker.main(["--socket-fd", "9", "--lock-fd", "10", "--tenant", "tenant-a",
+                "--config", str(self.root / "missing/rclone.conf"), "--rclone", "fixture",
+                "--data-dir", str(data_dir), "--subject", backup_worker._subject(data_dir)]), 3)
+        self.assertEqual(stderr.getvalue().strip(), "upms-backup: refused target_allocation_unproved")
+
+    def test_E19_direct_and_aliased_subjects_refuse_before_both_effects(self):
+        from upms import archive, backup_worker
+
+        private = Path(self.cfg.owner_dir) / "backup"
+        private.mkdir(parents=True)
+        location = str(private / "rclone.conf")
+        put(self.switch, "disabled\n")
+        # Model another name for the allocation device. Both configured PGDATA
+        # names and the resolved PGDATA are off-allocation in this case.
+        data_dir = self.root / "alternate-mount"
+        data_dir.mkdir()
+        pg_data = self.root / "unmanaged-pg"
+        pg_data.mkdir()
+        (data_dir / "pg").symlink_to(pg_data, target_is_directory=True)
+        alias = self.root / "alias"
+        alias.symlink_to(data_dir, target_is_directory=True)
+        descriptor_stat = host._descriptor_stat
+
+        def observe(fd):
+            if os.path.samefile(f"/proc/self/fd/{fd}", data_dir):
+                return SimpleNamespace(st_dev=os.makedev(253, host.ALLOCATIONS.index("instance")))
+            return descriptor_stat(fd)
+
+        archive_id = archive.new_archive_id()
+        archive_name = archive.archive_name(self.cfg.tenant, datetime.now(timezone.utc), archive_id)
+        residue = put(data_dir / "archive-staging" / archive_id / archive_name,
+                      "builder work-directory residue")
+        prospective = self.live / "not-created"
+        unresolved = self.root / "unresolved"
+        unresolved.symlink_to(unresolved)
+        args = ["--socket-fd", "9", "--lock-fd", "10", "--tenant", self.cfg.tenant,
+                "--config", location, "--rclone", "fixture"]
+        bound = backup_worker._subject(data_dir)
+        prospective_subject = backup_worker._subject(prospective)
+        effect = AssertionError("E19 crossed its first effect")
+        with (patch.object(host, "_descriptor_stat", side_effect=observe),
+              patch.object(backup_worker, "_start", side_effect=effect) as start,
+              patch.object(backup_worker, "_run", side_effect=effect) as run):
+            for directory, subject, expected in (
+                (data_dir, bound, "gate_b_enablement_closed"),
+                (alias, bound, "gate_b_enablement_closed"),
+                (prospective, prospective_subject, "target_allocation_unproved"),
+                (unresolved, "unused", "target_allocation_unproved"),
+                ("relative", "unused", "target_allocation_unproved"),
+                (None, "unused", "target_allocation_unproved"),
+            ):
+                with self.subTest(data_dir=directory):
+                    self._hold(expected, lambda: backup_worker.start(
+                        location, self.cfg.tenant, nullcontext(-1), data_dir=directory).__enter__())
+                    if directory is None:
+                        with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as missing:
+                            backup_worker.main([*args, "--subject", "unused"])
+                        self.assertEqual(missing.exception.code, 2)
+                        continue
+                    with redirect_stderr(StringIO()) as stderr:
+                        self.assertEqual(backup_worker.main(
+                            [*args, "--data-dir", str(directory), "--subject", subject]), 3)
+                    self.assertEqual(stderr.getvalue().strip(), f"upms-backup: refused {expected}")
+            start.assert_not_called()
+            run.assert_not_called()
+        self.assertFalse(prospective.exists())
+        self.assertEqual(residue.read_text(), "builder work-directory residue")
+
+    def test_E19_child_rechecks_the_parent_subject_from_its_arguments(self):
+        from upms import backup_worker
+
+        private = Path(self.cfg.owner_dir) / "backup"
+        private.mkdir(parents=True)
+        data_dir = self.root / "parent-data"
+        (data_dir / "pg").mkdir(parents=True)
+        other = self.root / "other-data"
+        (other / "pg").mkdir(parents=True)
+        alias = self.root / "same-data"
+        alias.symlink_to(data_dir, target_is_directory=True)
+        location = str(private / "rclone.conf")
+        with patch.object(backup_worker.subprocess, "Popen", side_effect=OSError) as spawn:
+            self._hold("target_unavailable", lambda: backup_worker.start(
+                location, self.cfg.tenant, nullcontext(-1), data_dir=data_dir).__enter__())
+        spawn.assert_called_once()
+        args = spawn.call_args.args[0][4:]
+        dir_index = args.index("--data-dir") + 1
+        self.assertEqual(Path(args[dir_index]), data_dir)
+        with patch.object(backup_worker, "_run", return_value=0) as run:
+            args[dir_index] = str(alias)
+            self.assertEqual(backup_worker.main(args), 0)
+            args[dir_index] = str(other)
+            with redirect_stderr(StringIO()) as different:
+                self.assertEqual(backup_worker.main(args), 3)
+            # The data-directory identity still agrees, but PGDATA was replaced.
+            args[dir_index] = str(data_dir)
+            (data_dir / "pg").rename(data_dir / "old-pg")
+            (data_dir / "pg").symlink_to(other / "pg", target_is_directory=True)
+            with redirect_stderr(StringIO()) as replaced:
+                self.assertEqual(backup_worker.main(args), 3)
+            run.assert_called_once()
+        for stderr in (different, replaced):
+            self.assertEqual(stderr.getvalue().strip(), "upms-backup: refused target_allocation_unproved")
 
     def test_E24_reconciliation_result_has_no_legacy_restart_prefix(self):
         from upms import upgrade

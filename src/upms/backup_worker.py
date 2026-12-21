@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import select
 import signal
@@ -11,9 +12,11 @@ import subprocess
 import sys
 import threading
 from contextlib import contextmanager
+from pathlib import Path
 
 from . import egress, gateb_entry
 from . import archive, backup, disable_marker
+from .config import pg_data_path
 from .errors import UpmsError
 from .process import disable_dumps
 from .protocol import ProtocolError, read_frame, write_frame
@@ -94,21 +97,56 @@ class Remote:
             os.close(fd)
 
 
+def _directory_subject(path):
+    # A legacy restore may name a prospective directory. Bind its existing
+    # ancestor and the exact missing suffix. An existing dangling link holds.
+    ancestor = path
+    while True:
+        try:
+            ancestor.lstat()
+        except FileNotFoundError:
+            if ancestor == ancestor.parent:
+                raise
+            ancestor = ancestor.parent
+        else:
+            break
+    info = ancestor.stat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise NotADirectoryError
+    return info.st_dev, info.st_ino, str(path.relative_to(ancestor))
+
+
+def _subject(data_dir):
+    if data_dir is None or not os.path.isabs(data_dir) or ".." in Path(data_dir).parts:
+        raise gateb_entry.refusal("target_allocation_unproved")
+    try:
+        return json.dumps([_directory_subject(Path(data_dir)),
+                           _directory_subject(Path(pg_data_path(data_dir)))])
+    except (OSError, ValueError):
+        raise gateb_entry.refusal("target_allocation_unproved") from None
+
+
 @contextmanager
-def start(config, tenant, lock_fd, *, rclone="rclone", restore_reader=False):
+def start(config, tenant, lock, *, data_dir=None, rclone="rclone", restore_reader=False):
+    subject = _subject(data_dir)
     with gateb_entry.admit(transaction=gateb_entry.Transaction.LAUNCH,
-                          extra=(os.path.dirname(config),), require_existing=True):
-        with _start(config, tenant, lock_fd, rclone=rclone, restore_reader=restore_reader) as session:
-            yield session
+                          data_dir=data_dir, extra=(os.path.dirname(config),), require_existing=True):
+        if _subject(data_dir) != subject:
+            raise gateb_entry.refusal("target_allocation_unproved")
+        with lock as lock_fd:
+            with _start(config, tenant, lock_fd, data_dir=data_dir, subject=subject,
+                        rclone=rclone, restore_reader=restore_reader) as session:
+                yield session
 
 
 @contextmanager
-def _start(config, tenant, lock_fd, *, rclone, restore_reader):
+def _start(config, tenant, lock_fd, *, data_dir, subject, rclone, restore_reader):
     parent, child = socket.socketpair()
     with parent, child:
         try:
             command = [sys.executable, "-B", "-m", "upms.backup_worker", "--socket-fd", str(child.fileno()),
-                       "--lock-fd", str(lock_fd), "--tenant", tenant, "--config", config, "--rclone", rclone]
+                       "--lock-fd", str(lock_fd), "--tenant", tenant, "--config", config,
+                       "--data-dir", data_dir, "--subject", subject, "--rclone", rclone]
             if restore_reader:
                 command.append("--restore-reader")
             role_fds = egress.backup_role_fds()
@@ -233,12 +271,16 @@ def main(argv=None):
     parser.add_argument("--lock-fd", type=int, required=True)
     parser.add_argument("--tenant", required=True)
     parser.add_argument("--config", required=True)
+    parser.add_argument("--data-dir", required=True)
+    parser.add_argument("--subject", required=True)
     parser.add_argument("--rclone", required=True)
     parser.add_argument("--restore-reader", action="store_true")
     args = parser.parse_args(argv)
     try:
         with gateb_entry.admit(transaction=gateb_entry.Transaction.LAUNCH,
-                              extra=(os.path.dirname(args.config),), require_existing=True):
+                              data_dir=args.data_dir, extra=(os.path.dirname(args.config),), require_existing=True):
+            if _subject(args.data_dir) != args.subject:
+                raise gateb_entry.refusal("target_allocation_unproved")
             return _run(args)
     except UpmsError as error:
         print(f"upms-backup: refused {error.fields.get('reason', error.code)}", file=sys.stderr)
