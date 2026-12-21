@@ -19,7 +19,7 @@ from .gateb_ledger import check_supervisor_lifecycle, is_projection_temporary, r
 from .gateb_project_quota import ProjectQuota
 from .gateb_storage import INSTANCE_PROJECTS
 from .ids import is_id
-from .instance_layout import NONCE_NAMES, READ as _READ, lookup, resident_use
+from .instance_layout import NONCE_NAMES, READ as _READ, confirm_sparse, lookup, resident_use
 
 
 _FORMS = {
@@ -43,12 +43,13 @@ _NON_COPY = {
 _lookup = partial(lookup, refused=model.Refused)
 
 
-def check_live_project(live):
+def check_live_project(live, pg):
     project = INSTANCE_PROJECTS["live"][0]
     quota = ProjectQuota(live, ioctl=fcntl.ioctl)
     quota.check_tag(live, project)
+    _, sparse = resident_use(live, os.geteuid())
     quota.check_descendants(live, os.fstat(live).st_dev, project)
-    resident_use(live, os.geteuid())
+    confirm_sparse(pg, sparse)
 
 
 @dataclass(frozen=True)

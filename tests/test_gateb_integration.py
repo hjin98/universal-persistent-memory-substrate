@@ -1,6 +1,6 @@
 """Gate B stage M witnesses on the revision-8 owner fixture."""
 
-from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 import errno
 import fcntl
@@ -1098,29 +1098,26 @@ binding = "conservative"
 
     def test_sparse_prepare_needs_the_stop_after_the_walk(self):
         self.enroll()
-        before = self.preparation_stores(), self.owner.snapshot_files()
-        walked, pid, control = (entry.check_live_project, self.live / "pg/postmaster.pid",
-                                self.live / "pg/global/pg_control")
+        pid, control = self.live / "pg/postmaster.pid", self.live / "pg/global/pg_control"
         clean = control.read_bytes()
         running = bytearray(clean)
         struct.pack_into("<I", running, 16, 6)
         struct.pack_into("<I", running, 288, first_write._crc32c(running[:288]))
 
-        def after_the_walk(change):
-            def walk(live):
-                walked(live)
-                change()
-            return patch.object(entry, "check_live_project", walk)
-
         with gateb_sparse.residents(self.live, gateb_sparse.SEGMENT):
             gateb_sparse.holed(self.live / gateb_sparse.SEGMENT, 2 * gateb_sparse.PAGE)
+            with gateb_sparse.at_walk(entry, "check_live_project", 0, None) as calls:
+                self.command()
+            self.restore_stores()
+            self.enroll()
+            before = self.preparation_stores(), self.owner.snapshot_files()
             for name, change in (("pid", lambda: put(pid, "1\n")), ("state", lambda: control.write_bytes(running))):
-                for late in (False, True):
-                    with self.subTest(change=name, late=late):
+                for number in range(len(calls) + 1):
+                    with self.subTest(change=name, walk=number):
                         try:
-                            if not late:
+                            if number == 0:
                                 change()
-                            with after_the_walk(change) if late else nullcontext():
+                            with gateb_sparse.at_walk(entry, "check_live_project", number, change):
                                 self.command(status=3, reason="stopped_source_unproved")
                         finally:
                             pid.unlink(missing_ok=True)

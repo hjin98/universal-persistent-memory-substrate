@@ -73,7 +73,7 @@ POLICY_SHA256 = "421375281302b221d0980125a5d3af46b9255259f3a55589d61cdd75e132770
 STORAGE_SHA256 = "37a041c211b03afe8ba225532a2682f4a4f11a1bff53dcf459f7ac288ec1b24d"
 QUOTA_SHA256 = "2b0080ddf42f227b82582ef0bcfccbd2960d9829ceb55b2e644becbffbc7158f"
 QUOTA_STUB_SHA256 = "cdf4d7ecee452f35089ead5e7b1b3e9f1ded30cae7264838b836063b7b2db56c"
-LAYOUT_SHA256 = "a380fd17ab9495ebf8f61cb26bb86184580bbd8ffabed2b8fb08157e884405c8"
+LAYOUT_SHA256 = "1feea1164095622d0a41f54dcdb87e339e5d736456b16544be330407bc03aa03"
 UNIT_NAME = "upms-luks.service"
 UNIT_TEMPLATE = """[Unit]
 Description=UPMS Gate B test allocations (host-managed unlock)
@@ -2000,13 +2000,20 @@ class Tool:
                 instance_layout.check_live_inventory(live, pg)
             except (OSError, ValueError):
                 raise ValueError("held: A5 live instance inventory unproved") from None
+            charge = "held: A5 resident type or charge unproved"
+            try:
+                residents, sparse = instance_layout.resident_use(live, self.owner)
+            except (OSError, ValueError):
+                raise ValueError(charge) from None
+            quota.check_descendants(live, os.fstat(live).st_dev, project)
+            try:
+                instance_layout.confirm_sparse(pg, sparse)
+            except (OSError, ValueError):
+                raise ValueError(charge) from None
+            require(stopped_source(pg, self.owner, os.listdir(pg)) == identifier,
+                    "held: A5 stopped instance proof changed")
         finally:
             os.close(pg)
-        quota.check_descendants(live, os.fstat(live).st_dev, project)
-        try:
-            residents = instance_layout.resident_use(live, self.owner)
-        except (OSError, ValueError):
-            raise ValueError("held: A5 resident type or charge unproved") from None
         require(sum(residents.values()) <= mib * 1024**2 and len(residents) <= inodes,
                 "held: A5 live block or inode fit unproved")
         # The STUB deliberately has no installed adoption or revision producer.

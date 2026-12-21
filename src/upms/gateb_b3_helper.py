@@ -246,7 +246,7 @@ class _Producer:
                 from .instance_layout import check_live_inventory
 
                 check_live_inventory(endpoint.data.live.fd, endpoint.data.fd)
-                check_live_project(endpoint.data.live.fd)
+                check_live_project(endpoint.data.live.fd, endpoint.data.fd)
                 if stopped_system_identifier(endpoint.data.fd) != identifier:
                     raise Held("b3_postgres_stopped_state_unproved")
             except (OSError, ValueError):

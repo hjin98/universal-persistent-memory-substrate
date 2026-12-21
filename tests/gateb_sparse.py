@@ -11,6 +11,7 @@ import socket
 import subprocess
 import tempfile
 import time
+from unittest.mock import patch
 
 import psycopg
 
@@ -47,6 +48,26 @@ def sparse_files(live):
 
 
 @contextmanager
+def at_walk(module, name, number, change):
+    """Make a change right after the numbered call of a walk. Yield the list of calls."""
+    walk, calls = getattr(module, name), []
+
+    def walked(*observed):
+        result = walk(*observed)
+        calls.append(observed)
+        if len(calls) == number:
+            change()
+        return result
+
+    with patch.object(module, name, walked):
+        yield calls
+
+
+def allocated(live):
+    return sum(path.lstat().st_blocks * 512 for path in live.rglob("*"))
+
+
+@contextmanager
 def residents(live, *names):
     """Set any named files aside, and remove what the case made in their place."""
     with tempfile.TemporaryDirectory() as aside:
@@ -70,7 +91,8 @@ def admitted(live):
                                      ("hole between pages", 32 * PAGE, ((0, PAGE), (31 * PAGE, PAGE))),
                                      ("all hole", PAGE, ()), ("half a page", PAGE, ((4096, 4096),))):
             holed(live / SEGMENT, size, written)
-            assert SEGMENT in sparse_files(live), label
+            info = (live / SEGMENT).stat()
+            assert info.st_blocks * 512 < info.st_size, label
             yield label
     with residents(live, SEGMENT):
         yield cases()

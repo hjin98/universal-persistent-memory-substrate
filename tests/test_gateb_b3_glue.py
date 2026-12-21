@@ -1852,8 +1852,8 @@ class HelperDeath(FreshFixture, EndpointFixtureSupport):
 
         walked = gateb_recovery.check_live_project
 
-        def walk(live):
-            walked(live)
+        def walk(*observed):
+            walked(*observed)
             if "user.fixture_starts_after_walk" in os.listxattr(log):
                 control.write_bytes(dirty)
 
@@ -1891,7 +1891,9 @@ class HelperDeath(FreshFixture, EndpointFixtureSupport):
             self.assertEqual(control.read_bytes(), dirty)
             control.write_bytes(original)
             os.setxattr(log, "user.fixture_starts_after_walk", b"yes")
-            refuses_before_socket()
+            with gateb_sparse.residents(source.data.live.path, gateb_sparse.SEGMENT):
+                gateb_sparse.holed(source.data.live.path / gateb_sparse.SEGMENT, 2 * gateb_sparse.PAGE)
+                refuses_before_socket()
             self.assertEqual(control.read_bytes(), dirty)
             os.removexattr(log, "user.fixture_starts_after_walk")
             control.write_bytes(original)
@@ -2489,7 +2491,7 @@ class WorkloadFixture(FreshFixture, EndpointFixtureSupport):
         if recovered:
             gateb_sparse.crash_and_recover(pg, self.prefix / "bin", account=source.account)
             self.assertEqual(gateb_sparse.sparse_files(live), {gateb_sparse.SEGMENT})
-            holes, use = gateb_sparse.extents(segment), segment.stat().st_blocks * 512
+            written, before = gateb_sparse.extents(segment), gateb_sparse.allocated(live)
         children = set()
 
         def create(birth, executable, pins, argv, env, receipt):
@@ -2534,6 +2536,13 @@ class WorkloadFixture(FreshFixture, EndpointFixtureSupport):
                     self.assertEqual(system_identifier(source.data.fd), identifier)
                     with launch.connect(source) as connection:
                         self.assertEqual(connection.execute("SELECT 1").fetchone(), (1,))
+                        if recovered:
+                            # Everything below the counter's page is behind it. Some of that is a hole.
+                            counter = int(connection.execute(
+                                "SELECT pg_snapshot_xmax(pg_current_snapshot())").fetchone()[0])
+                            self.assertLess(sum(end - start for start, end in written),
+                                            counter // 2048 * gateb_sparse.PAGE)
+                            self.assertEqual(written[-1][1], (counter // 2048 + 1) * gateb_sparse.PAGE)
                     if immediate:
                         os.kill(child.pid, signal.SIGQUIT)
                     else:
@@ -2558,8 +2567,9 @@ class WorkloadFixture(FreshFixture, EndpointFixtureSupport):
                                                          capture=capture)))
         if recovered:
             self.assertEqual(gateb_sparse.sparse_files(live), {gateb_sparse.SEGMENT})
-            self.assertEqual(gateb_sparse.extents(segment)[:len(holes)], holes)
-            self.assertLessEqual(segment.stat().st_blocks * 512, use + gateb_sparse.PAGE)
+            self.assertEqual(gateb_sparse.extents(segment), written)
+            # Capacity r6 section 4 allows the source postmaster 1,024 MiB of growth on the instance.
+            self.assertLessEqual(gateb_sparse.allocated(live) - before, 1024 * capacity.MIB)
 
     def install_postgres(self):
         prefix = self.prefix

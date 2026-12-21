@@ -5,14 +5,83 @@ from dataclasses import replace
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
-from tests import test_gateb_protocol as cases
+from tests import gateb_sparse, test_gateb_protocol as cases
 from upms import gateb_lock as locks, gateb_protocol as p
-from upms import gateb_recovery as r
+from upms import gateb_recovery as r, instance_layout
 from upms.gateb_adapter import HostObservation, SupervisorAdapter
 from upms.gateb_owner_records import ScratchObservation
+
+
+class SparseMoment(unittest.TestCase):
+    """The conditions of layout rule SP-3 hold together, not one after another."""
+
+    def setUp(self):
+        self.live = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="upms-sparse-")))
+        for name in ("pg_subtrans", "pg_twophase"):
+            (self.live / "pg" / name).mkdir(parents=True, mode=0o700)
+        self.segment = self.live / gateb_sparse.SEGMENT
+        gateb_sparse.holed(self.segment, gateb_sparse.PAGE)
+        self.prepared = self.live / "pg/pg_twophase/00000001"
+
+    def observe(self, change):
+        with ExitStack() as held:
+            live, pg = (os.open(path, os.O_RDONLY | os.O_DIRECTORY) for path in (self.live, self.live / "pg"))
+            held.callback(os.close, live)
+            held.callback(os.close, pg)
+            _, sparse = instance_layout.resident_use(live, os.geteuid())
+            self.assertEqual(set(sparse), {"pg_subtrans/0000"})
+            change()
+            instance_layout.confirm_sparse(pg, sparse)
+
+    def test_sparse_segment_and_no_prepared_transaction_share_a_moment(self):
+        def replaced():
+            copy = self.live / "copy"
+            gateb_sparse.holed(copy, gateb_sparse.PAGE)
+            copy.replace(self.segment)
+
+        changes = {"prepared": lambda: self.prepared.write_bytes(b"1"),
+                   "linked": lambda: os.link(self.segment, self.segment.with_name("0001")),
+                   "grown": lambda: os.truncate(self.segment, 2 * gateb_sparse.PAGE), "replaced": replaced,
+                   "tagged": lambda: os.setxattr(self.segment, "user.project", b"2"), "gone": self.segment.unlink}
+        for name, change in changes.items():
+            with self.subTest(change=name):
+                for path in self.segment.parent.iterdir():
+                    path.unlink()
+                gateb_sparse.holed(self.segment, gateb_sparse.PAGE)
+                self.prepared.unlink(missing_ok=True)
+                self.observe(lambda: None)
+                time.sleep(0.02)
+                with self.assertRaises((OSError, ValueError)):
+                    self.observe(change)
+
+    def test_sparse_transaction_prepared_during_the_walk_holds(self):
+        # The segment is dense until pg_twophase has been seen empty.
+        gateb_sparse.holed(self.segment, gateb_sparse.PAGE, ((0, gateb_sparse.PAGE),))
+        entries = os.fwalk
+
+        def walk(*args, **options):
+            def order(item):
+                return item[0] == "./pg/pg_subtrans"
+            seen = [(path, names, files, os.dup(fd)) for path, names, files, fd in entries(*args, **options)]
+            for item in sorted(seen, key=order):
+                if order(item):
+                    self.prepared.write_bytes(b"1")
+                    gateb_sparse.holed(self.segment, gateb_sparse.PAGE)
+                yield item
+                os.close(item[3])
+
+        with patch.object(os, "fwalk", walk), self.assertRaisesRegex(ValueError, "unclassifiable"):
+            self.observe(lambda: None)
+
+    def test_sparse_walk_refuses_a_directory_it_cannot_read(self):
+        self.prepared.parent.chmod(0)
+        self.addCleanup(self.prepared.parent.chmod, 0o700)
+        with self.assertRaises(PermissionError):
+            self.observe(lambda: None)
 
 
 ENROLLMENT = "fixture-enrollment"

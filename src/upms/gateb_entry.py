@@ -566,9 +566,11 @@ class _Entry:
         live, pg = self.session.pins["live"][1], self.session.pins[LIVE_PG][1]
         try:
             check_live_inventory(live, pg)
-            check_live_project(live)
+            check_live_project(live, pg)
         except (OSError, ValueError):
             raise model.Refused("live_instance_inventory_unproved") from None
+        if stopped_system_identifier(pg) != identifier:
+            raise model.Refused("stopped_source_unproved")
         self.session.revalidate(self.lock)
 
     def _directory(self, role):

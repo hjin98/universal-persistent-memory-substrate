@@ -133,17 +133,17 @@ def check_live_inventory(live, pg):
 
 
 def resident_use(live, owner):
-    """Return each resident's allocated bytes. The caller proves the clean stop.
+    """Return each resident's allocated bytes, and the sparse files to confirm.
 
     A hole reads as zeros, so a sparse file holds. Layout rule SP-3 excepts a
     segment of pg_subtrans, which nothing reads after a clean stop without
     prepared transactions.
     """
-    residents = {}
-    sparse, prepared = False, None
-    for path, directories, files, parent in os.fwalk(".", dir_fd=live, follow_symlinks=False):
-        if path == "./pg/pg_twophase":
-            prepared = bool(directories or files)
+    def fail(error):
+        raise error
+
+    residents, sparse = {}, {}
+    for path, directories, files, parent in os.fwalk(".", dir_fd=live, follow_symlinks=False, onerror=fail):
         for name in (None, *directories, *files):
             info = os.fstat(parent) if name is None else os.stat(name, dir_fd=parent, follow_symlinks=False)
             _require(info.st_uid == owner)
@@ -151,7 +151,19 @@ def resident_use(live, owner):
             if stat.S_ISREG(info.st_mode) and allocated < info.st_size:
                 _require(path == "./pg/pg_subtrans" and _STATUS_SEGMENT.fullmatch(name) and info.st_nlink == 1
                          and info.st_size % _PAGE == 0 and info.st_size <= 32 * _PAGE)
-                sparse = True
+                sparse[os.path.relpath(os.path.join(path, name), "pg")] = info
             residents[(info.st_dev, info.st_ino)] = allocated
-    _require(not sparse or prepared is False)
-    return residents
+    return residents, sparse
+
+
+def confirm_sparse(pg, sparse):
+    """Bind the conditions of SP-3 to one moment. Run this after every other rule for the entries.
+
+    No transaction is prepared now, and each segment is unchanged since before
+    now. The caller proves the clean stop before the walk and after this.
+    """
+    if sparse:
+        _require(lookup(pg, "pg_twophase", directory=True, empty=True) is not None)
+    for name, info in sparse.items():
+        current = os.stat(name, dir_fd=pg, follow_symlinks=False)
+        _require(os.path.samestat(current, info) and current.st_ctime_ns == info.st_ctime_ns)

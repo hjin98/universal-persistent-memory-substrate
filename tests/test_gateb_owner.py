@@ -998,19 +998,22 @@ class Owner(unittest.TestCase):
             self.assertTrue(gateb_sparse.sparse_files(live))
             self.check_stopped_source_refusals(args, live)
             tool, _, _ = self.fixture_tool()
-            walk = tool.fixture_first_live.__globals__["instance_layout"]
-            walked, pid = walk.resident_use, live / "pg/postmaster.pid"
-
-            def started(*observed):
-                result = walked(*observed)
-                put(pid, "1\n")
-                return result
-
-            with (patch.object(walk, "resident_use", started),
-                  self.assertRaisesRegex(ValueError, "^held: stopped source unproved: postmaster.pid present$")):
+            layout, pid = tool.fixture_first_live.__globals__["instance_layout"], live / "pg/postmaster.pid"
+            prepared = live / "pg/pg_twophase/00000001"
+            with gateb_sparse.at_walk(layout, "resident_use", 0, None) as calls:
                 tool.locked(args[0], [args[1]])
-            pid.unlink()
-            self.assertEqual(self.snapshot_files(), before)
+            self.assertEqual(self.read().enrollment[-1], "pending")
+            for item, reason in ((pid, "held: stopped source unproved: postmaster.pid present"), (prepared, charge)):
+                for number in range(1, len(calls) + 1):
+                    self.restore_files(before)
+                    tool, _, _ = self.fixture_tool()
+                    layout = tool.fixture_first_live.__globals__["instance_layout"]
+                    with (self.subTest(appears=item.name, walk=number),
+                          gateb_sparse.at_walk(layout, "resident_use", number, lambda: put(item, "1\n")),
+                          self.assertRaisesRegex(ValueError, f"^{reason}$")):
+                        tool.locked(args[0], [args[1]])
+                    item.unlink()
+                    self.assertIsNone(self.read().enrollment)
 
     def test_sparse_first_admits_a_recovered_cluster(self):
         live = self.stopped_live_fixture()
