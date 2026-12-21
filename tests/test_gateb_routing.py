@@ -330,6 +330,48 @@ class ProductionRouting(unittest.TestCase):
     def _ready_held(self, reason):
         self._hold(reason, self._ordinary)
 
+    def test_path_only_entry_classifies_the_configured_pgdata(self):
+        data_dir = self.root / "configured-data"
+        data_dir.mkdir()
+        pg_data = data_dir / "pg"
+        put(self.switch, "disabled\n")
+
+        @self.entry.guarded(data_dir=lambda directory: directory)
+        def operation(directory):
+            return "effect"
+
+        pg_data.symlink_to(self.live, target_is_directory=True)
+        self._hold("gate_b_enablement_closed", lambda: operation(data_dir))
+        pg_data.unlink()
+
+        # An existing, distinct PostgreSQL directory keeps the unmanaged route.
+        pg_data.mkdir()
+        self.assertEqual(operation(data_dir), "effect")
+        pg_data.rmdir()
+
+        for name, target in (("dangling", data_dir / "absent"), ("loop", pg_data)):
+            with self.subTest(pg_data=name):
+                pg_data.symlink_to(target)
+                self._hold("target_allocation_unproved", lambda: operation(data_dir))
+                pg_data.unlink()
+        for directory in (data_dir, "relative", None):
+            with self.subTest(data_dir=directory):
+                self._hold("target_allocation_unproved", lambda: operation(directory))
+        pg_data.touch()
+        self._hold("target_allocation_unproved", lambda: operation(data_dir))
+        pg_data.unlink()
+
+        # A nested data directory with a different PGDATA cannot borrow the
+        # serving endpoint's acquisitions based on containment alone.
+        pg_data.symlink_to(self.live, target_is_directory=True)
+        nested = data_dir / "nested"
+        nested.mkdir()
+        (nested / "pg").symlink_to(self.live.with_name("stage"), target_is_directory=True)
+        serving = SimpleNamespace(data_dir=str(data_dir), pg_data=str(pg_data))
+        put(self.switch, "enabled\n")
+        with self.entry.endpoint_scope(serving, ()):
+            self._hold("target_allocation_unproved", lambda: operation(nested))
+
     def test_W11_production_ordinary_checks_marker_and_each_mount(self):
         tree = self.tree
         tree.marker_path.unlink()
@@ -908,26 +950,33 @@ class ProductionRouting(unittest.TestCase):
         self.assertEqual(stop.wait.call_count, 2)
 
     def test_W12_early_admission_keeps_effects_out_of_real_entries(self):
-        from upms import archive_ops, backup, backup_worker, cli, daemon, deletion, keys, physical_restore
+        from upms import archive_ops, backup_worker, cli, daemon, deletion, keys, physical_restore
         from upms import purge, replica_backup, restore_command, upgrade_capture
         from upms.ids import new_id
 
         put(self.switch, "disabled\n")
-        cfg = self.cfg
-        inst = SimpleNamespace(cfg=cfg, replica=SimpleNamespace(startup_replay=False))
-        committer = SimpleNamespace(data_dir=cfg.data_dir, tenant_id="fixture", kms=object(), conninfo="fixture")
-        ops = SimpleNamespace(committer=committer)
         def first_effect(*args, **kwargs):
             self.fail("entry reached its first effect before admission")
 
+        data_dir = self.tree.paths.mounts.parent
+        pg_data = data_dir / "pg"
+        pg_data.symlink_to(self.live, target_is_directory=True)
+        cfg = SimpleNamespace(**(vars(self.cfg) | {"data_dir": str(data_dir), "pg_data": str(pg_data),
+                                                   "pg_bin": "fixture", "allocation_bytes": None}))
+        committer = SimpleNamespace(data_dir=cfg.data_dir, tenant_id="fixture", kms=object(),
+                                    conninfo="fixture", internal=first_effect)
+        ops = SimpleNamespace(committer=committer)
+        inst = SimpleNamespace(cfg=cfg, replica=SimpleNamespace(startup_replay=False),
+                               logged=ops, kms=committer.kms, store=object(), _log_key=b"fixture")
         archives = archive_ops.ArchiveOperations.__new__(archive_ops.ArchiveOperations)
         archives.instance = inst
         archives.closing = SimpleNamespace(is_set=lambda: False)
         archives.busy = SimpleNamespace(acquire=lambda **_: self.fail("archive dispatch crossed the gate"))
+        archives.deadline = None
+        archives.principal = "fixture"
+        archives.hook = first_effect
+        writer = archives.writer(controlled=False)
         archives.writer = first_effect
-        writer = backup.Writer.__new__(backup.Writer)
-        writer.staging_root = cfg.data_dir
-        writer.rclone_config = None
         writer.copies = first_effect
         controller = purge.Controller.__new__(purge.Controller)
         controller.committer = committer
@@ -969,7 +1018,7 @@ class ProductionRouting(unittest.TestCase):
             ("E32 disable markers", archives.publish_disable_markers),
             ("E33 direct archive recovery", lambda: writer.recover({"target_id": "fixture"}, None)),
             ("E34 restore parent", lambda: cli._restore_job("fixture", restore_args)),
-            ("E19 transfer parent", lambda: backup_worker.start(cfg.data_dir + "/rclone.conf", "t", -1).__enter__()),
+            ("E19 transfer parent", lambda: backup_worker.start(str(self.live / "rclone.conf"), "t", -1).__enter__()),
         )
         with (patch.object(cli.config, "load", return_value=cfg),
               patch.object(cli.subprocess, "run", side_effect=AssertionError("restore child spawned")),

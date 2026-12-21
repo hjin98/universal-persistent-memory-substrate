@@ -77,7 +77,7 @@ def _noop(_: str) -> None:
     pass
 
 
-@gateb_entry.guarded(paths=lambda committer, *args, **kwargs: (committer.data_dir,))
+@gateb_entry.guarded(data_dir=lambda committer, *args, **kwargs: committer.data_dir)
 def rotate_scope_key(committer: Committer, scope_id: str, *,
                      hook: Callable[[str], None] = _noop) -> dict:
     """Rotate ``scope_id``'s scope key (§15; readings I-62, I-67).
@@ -231,7 +231,7 @@ def _staging_holding(conn: psycopg.Connection, tenant: str, created: int, retire
         (tenant, created, retired, retired)).fetchall()]
 
 
-@gateb_entry.guarded(paths=lambda committer, *args, **kwargs: (committer.data_dir,))
+@gateb_entry.guarded(data_dir=lambda committer, *args, **kwargs: committer.data_dir)
 def destroy_scope_key(committer: Committer, scope_key_ref: str) -> dict:
     """Destroy one retired scope-key version (§15, R11; reading I-64).
 
@@ -296,7 +296,7 @@ def destroy_scope_key(committer: Committer, scope_key_ref: str) -> dict:
     return out
 
 
-@gateb_entry.guarded(paths=lambda committer: (committer.data_dir,))
+@gateb_entry.guarded(data_dir=lambda committer: committer.data_dir)
 def reclaim_scope_wrappers(committer: Committer) -> None:
     """Retry retired wrappers when the inventory no longer holds their versions."""
     tenant = committer.tenant_id
@@ -325,7 +325,7 @@ def _remove(kms: crypto.Kms, ref: str) -> bool:
         return False
 
 
-@gateb_entry.guarded(paths=lambda committer: (committer.data_dir,))
+@gateb_entry.guarded(data_dir=lambda committer: committer.data_dir)
 def complete_destructions(committer: Committer) -> list[str]:
     """Finish what destructions and failed rotations left (readings I-64, I-67): abandon every
     candidate still ``pending``, then remove from the KMS every destroyed or abandoned version it
@@ -595,7 +595,7 @@ def retirement_plan(conn, tenant, after):
     return ready, rows[-1][:2] if len(rows) == RETIRE_BATCH else ("", 0)
 
 
-@gateb_entry.guarded(paths=lambda txn, **kwargs: (txn._committer.data_dir,))
+@gateb_entry.guarded(data_dir=lambda txn, **kwargs: txn._committer.data_dir)
 def destroy_retired(txn, *, after=("", 0), planned=None):
     """Recheck and finalize retired versions after the last listed copy has left."""
     from .replica import custody_window

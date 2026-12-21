@@ -85,7 +85,6 @@ class EnrolledHost(unittest.TestCase):
             data = self.live
             (data / "pg").symlink_to(".", target_is_directory=True)
         else:
-            # Path-only operations under the mount tree share the serving endpoint.
             data = root / "mnt"
             (data / "pg").symlink_to(self.live, target_is_directory=True)
         pg_bin = (Path(os.environ["UPMS_PG_BIN"]) if "UPMS_PG_BIN" in os.environ else
@@ -977,7 +976,7 @@ binding = "conservative"
         self.check_enrolled_entry_refusals(closed=True)
 
     def check_enrolled_entry_refusals(self, *, closed=False):
-        from upms import archive_ops, backup, backup_worker, deletion, keys, physical_restore
+        from upms import archive_ops, backup_worker, deletion, keys, physical_restore
         from upms import purge, replica_backup, restore_command, worker
 
         self.enroll()
@@ -1008,20 +1007,23 @@ binding = "conservative"
             self.fail("reached a refused entry's effect")
 
         cfg = self.cfg
+        committer = SimpleNamespace(data_dir=cfg.data_dir, tenant_id="fixture", kms=object(),
+                                    conninfo="fixture", internal=first_effect)
         instance = SimpleNamespace(cfg=cfg, fenced=SimpleNamespace(is_set=lambda: False),
-                                   replica=SimpleNamespace(startup_replay=False))
+                                   replica=SimpleNamespace(startup_replay=False),
+                                   logged=SimpleNamespace(committer=committer), kms=committer.kms,
+                                   store=object(), _log_key=b"fixture")
         service = SimpleNamespace(instance=instance, _admission=Lock(), _quiescing=False,
                                   _active_requests=0, recheck_configuration=first_effect)
-        # The path-only entries below target the protected allocation itself.
-        committer = SimpleNamespace(data_dir=str(self.live), tenant_id="fixture", kms=object(), conninfo="fixture")
         operations = archive_ops.ArchiveOperations.__new__(archive_ops.ArchiveOperations)
         operations.instance = instance
         operations.closing = SimpleNamespace(is_set=lambda: False)
         operations.busy = SimpleNamespace(acquire=first_effect)
+        operations.deadline = None
+        operations.principal = "fixture"
+        operations.hook = first_effect
+        writer = operations.writer(controlled=False)
         operations.writer = first_effect
-        writer = backup.Writer.__new__(backup.Writer)
-        writer.staging_root = str(self.live)
-        writer.rclone_config = None
         writer.copies = first_effect
         purge_control = purge.Controller.__new__(purge.Controller)
         purge_control.committer = committer

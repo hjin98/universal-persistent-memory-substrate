@@ -99,8 +99,11 @@ class Enablement(unittest.TestCase):
 
     def test_G02_open_holds_for_pgdata_alias_inside_live_quota_scope(self):
         fixture = self.host(pg_alias_inside_live=True)
-        fixture.owner.invoke("open", installed=True, status=1,
-                             reason="held: symlink in project quota scope")
+        owner = fixture.owner
+        owner.reboot()
+        owner.invoke("open", installed=True, status=1, reason="held: symlink in project quota scope")
+        self.assertEqual(owner.read().boot_state, (owner.boot.read_text().strip(), "booting"))
+        fixture.require_ordinary_hold()
 
     def test_W01_installed_owner_bytes_model_and_lock_binding(self):
         fixture = self.host()

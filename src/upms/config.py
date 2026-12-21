@@ -69,6 +69,10 @@ def local_log_path(data_dir: str) -> str:
     return os.path.join(data_dir, "log", "local.log")
 
 
+def pg_data_path(data_dir: str) -> str:
+    return os.path.join(data_dir, "pg")
+
+
 class ConfigError(ValueError):
     """The configuration file is invalid; the start stops (§17)."""
 
@@ -132,7 +136,7 @@ class Config:
 
     @property
     def pg_data(self) -> str:
-        return os.path.join(self.data_dir, "pg")
+        return pg_data_path(self.data_dir)
 
     def core_conninfo(self) -> str:
         return make_conninfo(host=self.pg_socket_dir, dbname=self.database, user="upms_core")

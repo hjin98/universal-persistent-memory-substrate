@@ -377,7 +377,7 @@ class Controller:
             raise Unfinished
         return None
 
-    @gateb_entry.guarded(paths=lambda self: (self.committer.data_dir,))
+    @gateb_entry.guarded(data_dir=lambda self: self.committer.data_dir)
     def tick(self):
         """Process schedules and at most one catalogued segment per tick."""
         from .reads import read_snapshot

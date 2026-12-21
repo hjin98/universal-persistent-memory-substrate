@@ -15,6 +15,7 @@ import stat
 import sys
 
 from . import gateb_b0d_lock, gateb_host as host, gateb_lock as locks, gateb_protocol as model
+from .config import pg_data_path
 from .errors import UpmsError
 from .gateb_adapter import HostObservation, SupervisorAdapter, Target, Transaction
 from .gateb_ledger import Chains, Document, LedgerStore, Projections, check_supervisor_lifecycle
@@ -213,22 +214,28 @@ def _read_owner(lock, paths):
     return read_owner_records(lock)
 
 
-def _path_device(path, stack):
+def _path_device(path, stack, *, directory=False):
     """Pin the existing object or the deepest existing ancestor of a fresh path."""
     configured = Path(path)
-    resolved = path = configured.resolve()
+    resolved = path = configured.resolve(strict=directory)
+    flags = os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC
+    if directory:
+        flags |= os.O_DIRECTORY
     while True:
         try:
-            fd = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+            fd = os.open(path, flags)
         except FileNotFoundError:
+            if directory:
+                raise
             path = path.parent
             continue
         stack.callback(os.close, fd)
         info = os.fstat(fd)
-        if (stat.S_ISLNK(info.st_mode) or configured.resolve() != resolved
-                or not os.path.samestat(info, path.stat())):
+        visible = configured if directory else path
+        if (stat.S_ISLNK(info.st_mode) or configured.resolve(strict=directory) != resolved
+                or not os.path.samestat(info, visible.stat())):
             raise refusal("target_allocation_unproved")
-        return host._descriptor_stat(fd).st_dev
+        return resolved, host._descriptor_stat(fd).st_dev
 
 
 def _readiness(lock):
@@ -280,17 +287,24 @@ def _require_distinct(cfg, entry):
         raise refusal("target_allocation_unproved") from None
 
 
-def _classify(paths, targets, lock, stack):
+def _classify(paths, targets, lock, stack, *, pg_data=None):
     if not targets:
         raise refusal("target_allocation_unproved")
     # A missing mount under a known slot is still a managed target.
     slots = tuple(paths.mounts / name for name in host.ALLOCATIONS)
+    pg_device = None
+    if pg_data is not None:
+        # PGDATA must name an existing directory. Unlike an output path, it
+        # cannot be classified by falling back to an existing parent.
+        resolved, pg_device = _path_device(pg_data, stack, directory=True)
+        if any(pg_data.is_relative_to(slot) or resolved.is_relative_to(slot) for slot in slots):
+            return True
     if any(Path(path).is_relative_to(slot) or Path(path).resolve().is_relative_to(slot)
            for path in targets for slot in slots):
         return True
     observed = _readiness(lock)
     devices = {os.makedev(*chain.device) for chain in observed.values()}
-    return any(_path_device(path, stack) in devices for path in targets)
+    return pg_device in devices or any(_path_device(path, stack)[1] in devices for path in targets)
 
 
 def _targets(cfg, extra):
@@ -700,7 +714,8 @@ class _Entry:
 
 
 @contextmanager
-def route(cfg=None, *, extra=(), endpoint_locks=None, distinct=False, require_existing=False, blocking=True):
+def route(cfg=None, *, extra=(), data_dir=None, endpoint_locks=None, distinct=False,
+          require_existing=False, blocking=True):
     """Keep the installed lifecycle acquisition through the caller's effect."""
     paths = _paths()
     root = paths.run.parent
@@ -729,13 +744,23 @@ def route(cfg=None, *, extra=(), endpoint_locks=None, distinct=False, require_ex
                     if require_existing and any(not Path(path).is_absolute() or not Path(path).is_dir()
                                                 for path in extra):
                         raise refusal("target_allocation_unproved")
-                    if _classify(paths, _targets(cfg, extra), lock, stack):
+                    pg_data = None
+                    targets = _targets(cfg, extra)
+                    if data_dir is not None:
+                        if not Path(data_dir).is_absolute():
+                            raise refusal("target_allocation_unproved")
+                        pg_data = Path(pg_data_path(data_dir))
+                        targets += (data_dir,)
+                    if _classify(paths, targets, lock, stack, pg_data=pg_data):
                         if not locks.read_gate_b_switch(lock):
                             raise refusal("gate_b_enablement_closed")
                         if endpoint_locks is None:
-                            endpoint_locks = endpoint_locks_for(cfg, extra)
+                            endpoint_locks = endpoint_locks_for(
+                                cfg, extra if data_dir is None else (data_dir,))
                             if cfg is None and endpoint_locks is not None:
                                 cfg = _endpoint_scope.get()[0]
+                                if pg_data is not None and not os.path.samefile(pg_data, cfg.pg_data):
+                                    raise refusal("target_allocation_unproved")
                         entry = _Entry(cfg, paths, lock, owner, stack, endpoint_locks)
                     if distinct:
                         _require_distinct(cfg, entry)
@@ -776,14 +801,15 @@ def admit_direct(cfg, transaction, *, extra=(), distinct=False, new_runtime=Fals
         yield enrolled_host
 
 
-def guarded(configure=None, transaction=Transaction.IN_PROCESS, *, paths=None):
+def guarded(configure=None, transaction=Transaction.IN_PROCESS, *, paths=None, data_dir=None):
     """Keep ordinary admission through the decorated service operation."""
     def decorate(function):
         @wraps(function)
         def guarded_operation(*args, **kwargs):
             cfg = configure(*args, **kwargs) if configure is not None else None
             extra = tuple(filter(None, paths(*args, **kwargs))) if paths is not None else ()
-            with admit(cfg, transaction, extra=extra):
+            configured_dir = (data_dir(*args, **kwargs) or "") if data_dir is not None else None
+            with admit(cfg, transaction, extra=extra, data_dir=configured_dir):
                 return function(*args, **kwargs)
         return guarded_operation
     return decorate
