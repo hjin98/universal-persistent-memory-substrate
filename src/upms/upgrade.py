@@ -232,10 +232,12 @@ class Server:
     def cluster_identity(self, *, registration=None) -> dict:
         if registration is not None:
             self.require_target(self.cfg.pg_data)
-            current = self._control_field("Database system identifier")
-            registration.require_current(self._data, "live", endpoint=self.cfg.socket, system_identifier=current)
+            current = gateb_first_write.system_identifier(self._data)
+            proof = registration.require_current(self._data, "live", endpoint=self.cfg.socket,
+                                                 system_identifier=current, pg_data=True)
             if current != self.system_identifier:
                 raise _refuse("cluster_target_unverified")
+            return {"device": os.fstat(self._data).st_dev, "inode": proof.live.inode, "system_identifier": current}
         directory = os.fstat(self._data)
         return {"device": directory.st_dev, "inode": directory.st_ino, "system_identifier": self.system_identifier}
 
@@ -422,12 +424,11 @@ def checked_intent(cfg: config.Config, cluster: dict, *, registration=None, sour
     if registration is not None:
         if source is None or source.cfg != cfg:
             raise _refuse("cluster_target_unverified")
-        # The lower legacy consumer uses a PostgreSQL status child. The
-        # enrolled upgrade entry reconciles in-process through gateb_entry.
+        # The enrolled upgrade entry reconciles in-process through gateb_entry.
         with gateb_entry.admit(cfg, Transaction.LAUNCH):
             source.require_target(cfg.pg_data)
-            current = source._control_field("Database system identifier")
-            return registration.reconcile(source._data, endpoint=cfg.socket, system_identifier=current)
+            current = gateb_first_write.system_identifier(source._data)
+            return registration.reconcile(source._data, endpoint=cfg.socket, system_identifier=current, pg_data=True)
     previous = daemon.read_launch_record(cfg)
     if previous is not None and (
         type(previous.get("version")) is not int or previous.get("version") != 1 or previous.get("cluster") != cluster
@@ -476,15 +477,21 @@ def take_upgrade_lease(cfg: config.Config, stack: ExitStack) -> int:
     return lease
 
 
-def _gate_b_upgrade(cfg, stack):
+def _gate_b_upgrade(cfg, stack, *, require_pg=True):
     entry, _ = stack.enter_context(gateb_entry.route(cfg))
     if entry is not None:
         try:
+            entry.require_configured_locator(require_pg=require_pg)
+            entry.require_external_endpoints(measure_devices=require_pg)
+            if require_pg:
+                entry._bind(full_identity=True)
             entry.endpoint_locks = daemon.endpoint_acquisitions(cfg, stack)
         except UpmsError as error:
             if error.fields.get("reason") != "instance_running":
                 raise
             raise _refuse("instance_busy") from None
+        except (OSError, ValueError, RuntimeError):
+            raise gateb_entry.refusal("target_allocation_unproved") from None
     return entry
 
 
@@ -497,7 +504,7 @@ def enroll(cfg, *, hook=None):
 
 
 def _upgrade_observer(entry):
-    entry._bind()
+    entry._bind(full_identity=True)
     target = Target(entry.owner.instance, entry._directory("live"))
 
     def observe(current, acquisition, *, preparing=False):
@@ -512,7 +519,7 @@ def _upgrade_observer(entry):
 def reconcile_gate_b(cfg, *, hook=None):
     hit = hook or (lambda _: None)
     with ExitStack() as stack:
-        entry = _gate_b_upgrade(cfg, stack)
+        entry = _gate_b_upgrade(cfg, stack, require_pg=False)
         if entry is None:
             raise gateb_entry.refusal("no_owner_authorization")
         try:

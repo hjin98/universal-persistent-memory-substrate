@@ -238,7 +238,10 @@ class DraftSupervisor(Supervisor):
             if program == "pg_dump" or program == "pg_restore" and restore not in {"event", "tombstone"}:
                 endpoint.check_peer(peer_pid)
             # This is the last observation before the native create call.
-            endpoint.recheck(program)
+            if setting is None:
+                endpoint.recheck(program)
+            else:
+                endpoint.recheck(program, setting=setting)
             return args
 
         return self.start(executable=executable, digest=digest, argv=(str(executable),), env=(),

@@ -23,9 +23,10 @@ from upms import gateb_entry, gateb_host as host
 from upms import gateb_lock as locks, gateb_protocol as model, physical_restore, restore_command
 from upms import upgrade, upgrade_capture, upgrade_image
 from upms.errors import UpmsError
+from upms.gateb_b0d_launch import LIVE_PG
 from upms.gateb_ledger import Chains, LedgerStore, _authority
 from upms.gateb_owner_records import ScratchObservation
-from upms.gateb_recovery import NONCE_NAMES, observe_disposition_inventory, prospective_copies
+from upms.gateb_recovery import NONCE_NAMES, _PG_DIRECTORIES, observe_disposition_inventory, prospective_copies
 from upms.ids import new_id
 
 from . import FIXTURE_ROOT
@@ -44,9 +45,18 @@ def control_record(*, identifier=SYSTEM_IDENTIFIER, version=1300, catalog=202307
 
 
 def write_control(path):
-    (path / "global").mkdir()
-    (path / "PG_VERSION").write_bytes(b"16\n")
-    control = path / "global/pg_control"
+    pg = path / "pg"
+    pg.mkdir(mode=0o700, exist_ok=True)
+    for name in _PG_DIRECTORIES:
+        (pg / name).mkdir(mode=0o700)
+    for name in ("keys", "log", "objects", "objects/objects", "objects/staging"):
+        (path / name).mkdir(mode=0o700)
+    (path / "keys/kms.json").touch(mode=0o600)
+    (path / "log/local.log").touch(mode=0o600)
+    for name in ("postgresql.conf", "pg_hba.conf"):
+        (pg / name).touch(mode=0o600)
+    (pg / "PG_VERSION").write_bytes(b"16\n")
+    control = pg / "global/pg_control"
     control.write_bytes(control_record())
     return control
 
@@ -57,7 +67,10 @@ def fixture_project_flags(test, parents):
     def read_flags(fd, request, *args):
         if request != 0x801C581F:
             return ioctl(fd, request, *args)
-        test.assertIn(Path(os.readlink(f"/proc/self/fd/{fd}")), parents)
+        path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        if path not in parents and "live" in path.parts:
+            return ioctl(fd, request, *args)
+        test.assertIn(path, parents)
         struct.pack_into("=I", args[0], 0, 0)
         return 0
 
@@ -133,9 +146,13 @@ class FirstWrite(unittest.TestCase):
         box = self.box = fixture.AdapterFixture()
         self.addCleanup(box.doCleanups)
         box.setUp()
-        box.connect()
         self.live = box.pins["live"][0]
         self.control = write_control(self.live)
+        self.pg = self.live / "pg"
+        fd = os.open(self.pg, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        self.addCleanup(os.close, fd)
+        box.pins[LIVE_PG] = self.pg, fd
+        box.connect()
         original = box.dirs[0]
         identifier = str(SYSTEM_IDENTIFIER)
         object_id = locks.directory_object_id(original.filesystem, original.protection, original.protection_identity,
@@ -204,28 +221,56 @@ class FirstWrite(unittest.TestCase):
                 self.control.write_bytes(bad)
                 if name != "other system identifier":
                     with self.assertRaisesRegex(model.Refused, "^stopped_source_unproved$"):
-                        producer.stopped_system_identifier(self.box.pins["live"][1])
+                        producer.stopped_system_identifier(self.box.pins[LIVE_PG][1])
                 self.assertIsNone(self.produce().migration_writes)
         self.control.write_bytes(good)
         for kind in ("pid", "pg_version", "symlink"):
             with self.subTest(kind=kind):
                 if kind == "pid":
-                    path = self.live / "postmaster.pid"
+                    path = self.pg / "postmaster.pid"
                     path.write_bytes(b"stale")
                 elif kind == "pg_version":
-                    path = self.live / "PG_VERSION"
+                    path = self.pg / "PG_VERSION"
                     path.write_bytes(b"15\n")
                 else:
                     path = self.control
                     path.unlink()
-                    sibling = self.live / "other-control"
+                    sibling = self.box.root / "other-control"
                     sibling.write_bytes(good)
                     path.symlink_to(sibling)
                 self.assertIsNone(self.produce().migration_writes)
                 path.unlink()
-                (self.live / "PG_VERSION").write_bytes(b"16\n")
+                (self.pg / "PG_VERSION").write_bytes(b"16\n")
                 self.control.write_bytes(good)
         self.assertEqual(self.produce().migration_writes, ())
+
+    def test_layout_stop_rechecks_pid_after_control_read(self):
+        fd = self.box.session.pins[LIVE_PG][1]
+        self.assertEqual(producer.stopped_system_identifier(fd), str(SYSTEM_IDENTIFIER))
+        read = producer._read
+        pid = self.pg / "postmaster.pid"
+
+        def late_pid(*args):
+            data = read(*args)
+            if args[1] == "pg_control":
+                pid.touch(mode=0o600)
+            return data
+
+        with patch.object(producer, "_read", side_effect=late_pid):
+            with self.assertRaisesRegex(model.Refused, "^stopped_source_unproved$"):
+                producer.stopped_system_identifier(fd)
+        self.assertTrue(pid.exists())
+
+        def disappearing_pid(*args):
+            data = read(*args)
+            if args[1] == "pg_control":
+                pid.unlink()
+            return data
+
+        with patch.object(producer, "_read", side_effect=disappearing_pid):
+            with self.assertRaisesRegex(model.Refused, "^stopped_source_unproved$"):
+                producer.stopped_system_identifier(fd)
+        self.assertTrue(pid.exists())
 
     def test_FW01_exact_independent_peers_or_unknown(self):
         c = self.prepared.container
@@ -376,7 +421,7 @@ class FirstWrite(unittest.TestCase):
             with self.subTest(action=action):
                 self.snapshot(state)
                 box.adapter.plan(action, box.target, box.acquisition, box.observe)
-                (self.live / "postmaster.pid").touch()
+                (self.pg / "postmaster.pid").touch()
                 try:
                     before = box.store_snapshot()
                     with self.assertRaisesRegex(model.Refused, "^protocol_not_settled$"):
@@ -385,7 +430,7 @@ class FirstWrite(unittest.TestCase):
                     self.assertEqual((refusal.admitted, refusal.reason), (False, "migration_write_observation_unknown"))
                     self.assertEqual(box.store_snapshot(), before)
                 finally:
-                    (self.live / "postmaster.pid").unlink()
+                    (self.pg / "postmaster.pid").unlink()
 
         before_prepare = replace(self.prepared, ledger=model.Ledger(
             self.prepared.ledger.records[:1], self.prepared.ledger.records[0].digest),
@@ -408,7 +453,7 @@ class FirstWrite(unittest.TestCase):
             self.assertIs(planned.step.operation, expected)
             box.execute(planned)
         self.assertIs(self.classify().plan.step.operation, model.Operation.BEGIN_NONCE_REGISTRATION)
-        (self.live / "postmaster.pid").touch()
+        (self.pg / "postmaster.pid").touch()
         self.assertEqual(self.classify().reason, "migration_write_observation_unknown")
 
         # READER's independent B-0d gate precedes this model guard in the adapter.
@@ -701,15 +746,15 @@ class UpgradeEntry(unittest.TestCase):
         self.assertEqual(self.stores(), saved)
 
     def test_E23_prepare_requires_control_file(self):
-        (self.box.live / "global/pg_control").unlink()
+        (self.box.live / "pg/global/pg_control").unlink()
         self.assert_stopped_source_hold()
 
     def test_E23_prepare_requires_pid_file_absence(self):
-        (self.box.live / "postmaster.pid").touch()
+        (self.box.live / "pg/postmaster.pid").touch()
         self.assert_stopped_source_hold()
 
     def test_E23_prepare_requires_stopped_control_state(self):
-        (self.box.live / "global/pg_control").write_bytes(control_record(state=6))
+        (self.box.live / "pg/global/pg_control").write_bytes(control_record(state=6))
         self.assert_stopped_source_hold()
 
     def test_E23_prepare_pid_appears_during_measurement(self):
@@ -718,7 +763,7 @@ class UpgradeEntry(unittest.TestCase):
         def read_with_late_pid(*args):
             raw = read(*args)
             if args[1] == "pg_control":
-                (self.box.live / "postmaster.pid").touch()
+                (self.box.live / "pg/postmaster.pid").touch()
             return raw
 
         # Check the first measurement itself. A later PID check on a different
@@ -727,8 +772,8 @@ class UpgradeEntry(unittest.TestCase):
             entry = upgrade._gate_b_upgrade(self.cfg, held)
             with patch.object(producer, "_read", side_effect=read_with_late_pid):
                 target, _ = upgrade._upgrade_observer(entry)
-            self.assertEqual(target.live.system_identifier, "")
-        pid = self.box.live / "postmaster.pid"
+            self.assertEqual(target.live.system_identifier, str(SYSTEM_IDENTIFIER))
+        pid = self.box.live / "pg/postmaster.pid"
         self.assertTrue(pid.exists())
         pid.unlink()
         with patch.object(producer, "_read", side_effect=read_with_late_pid):
@@ -740,7 +785,7 @@ class UpgradeEntry(unittest.TestCase):
         def change_after_plan(*args, **kwargs):
             planned = plan(*args, **kwargs)
             self.assertEqual(planned.target.live.system_identifier, str(SYSTEM_IDENTIFIER))
-            (self.box.live / "global/pg_control").write_bytes(control_record(identifier=SYSTEM_IDENTIFIER + 1))
+            (self.box.live / "pg/global/pg_control").write_bytes(control_record(identifier=SYSTEM_IDENTIFIER + 1))
             return planned
 
         with patch.object(adapter.SupervisorAdapter, "plan", change_after_plan):
@@ -992,7 +1037,7 @@ class UpgradeEntry(unittest.TestCase):
     def test_SC1_restricted_observation_requires_configured_live(self):
         self.absent_disposition(generation=1)
         self.unmap_fixture_scratch()
-        cfg = SimpleNamespace(**(vars(self.cfg) | {"pg_data": str(self.box.live.with_name("stage"))}))
+        cfg = SimpleNamespace(**(vars(self.cfg) | {"data_dir": str(self.box.live.with_name("stage"))}))
         before = self.stores()
         self.box._hold("target_allocation_unproved", lambda: upgrade.reconcile_gate_b(cfg))
         self.assertEqual(self.stores(), before)
@@ -1013,7 +1058,7 @@ class UpgradeEntry(unittest.TestCase):
                                                  *supervisor.endpoint_locks, self.box.line[1])
 
         with ExitStack() as held:
-            supervisor = upgrade._gate_b_upgrade(self.cfg, held)
+            supervisor = upgrade._gate_b_upgrade(self.cfg, held, require_pg=False)
             supervisor._bind(disposition_only=True)
             self.assertEqual(set(supervisor.session.pins), set(model.ROLES))
             with self.assertRaisesRegex(model.Refused, "^recovery_copy_allocation_unavailable$"):
@@ -1021,7 +1066,7 @@ class UpgradeEntry(unittest.TestCase):
 
         self.unmap_fixture_scratch()
         with ExitStack() as held:
-            supervisor = upgrade._gate_b_upgrade(self.cfg, held)
+            supervisor = upgrade._gate_b_upgrade(self.cfg, held, require_pg=False)
             supervisor._bind(disposition_only=True)
             measured = supervisor._measure_directories(supervisor.lock, scratches)
             self.assertEqual(scan(supervisor, measured).capture_residue, ())

@@ -849,6 +849,8 @@ class Owner(unittest.TestCase):
         marker = self.ready.read_bytes()
         self.invoke("authorize", "enrollment-a", status=1, reason="switch closed")
         put(self.public / "gate-b-enable", "enabled\n")
+        self.assert_first_refuses(("authorize", "enrollment-a"), "held: empty live root outside FIRST")
+        self.populate_live_fixture()
         self.invoke("authorize", "enrollment-a")
         line = self.read().enrollment
         self.assertEqual(line[-1], "pending")
@@ -872,17 +874,29 @@ class Owner(unittest.TestCase):
         self.ledger()
         self.invoke("setup")
         put(self.public / "gate-b-enable", "enabled\n")
+        return self.populate_live_fixture()
+
+    def populate_live_fixture(self):
         live = self.root / "mnt/upms/instance/live"
         pg_bin = os.getenv("UPMS_PG_BIN")
         initdb = str(Path(pg_bin) / "initdb") if pg_bin else shutil.which("initdb")
         self.assertIsNotNone(initdb, "set UPMS_PG_BIN to the PostgreSQL 16 bin directory")
-        subprocess.run([initdb, "-D", live, "--no-sync", "-A", "trust", "--locale=C"],
+        pg = live / "pg"
+        subprocess.run([initdb, "-D", pg, "--no-sync", "-A", "trust", "--locale=C"],
                        check=True, capture_output=True, timeout=45)
+        for name in ("keys", "log", "objects", "objects/objects", "objects/staging"):
+            (live / name).mkdir(mode=0o700)
+        put(live / "keys/kms.json", "{}\n").chmod(0o600)
+        put(live / "log/local.log", "").chmod(0o600)
+        identifier, = struct.unpack_from("<Q", (pg / "global/pg_control").read_bytes())
+        record = {"data_dir": str(live), "revision": 1, "digest": hashlib.sha256(os.fsencode(live)).hexdigest(),
+                  "system_identifier": str(identifier)}
+        put(self.public / "fixture-a5.json", json.dumps(record)).chmod(0o600)
         return live
 
     def test_W10a_first_enrollment_and_activation_admit_stopped_postgresql(self):
         live = self.stopped_live_fixture()
-        control = (live / "global/pg_control").read_bytes()
+        control = (live / "pg/global/pg_control").read_bytes()
         self.assert_teardown_held("unaccounted setup role content or identity: live")
         self.invoke("authorize", "enrollment-a")
         line = self.read().enrollment
@@ -890,7 +904,26 @@ class Owner(unittest.TestCase):
         self.ledger((model._record("enrolled", 0, line[:4], model.ZERO),))
         self.invoke("activate")
         self.assertEqual(self.read().enrollment, (*line[:4], "active"))
-        self.assertEqual((live / "global/pg_control").read_bytes(), control)
+        self.assertEqual((live / "pg/global/pg_control").read_bytes(), control)
+
+    def test_layout_a5_requires_matching_committed_revision(self):
+        live = self.stopped_live_fixture()
+        record = self.public / "fixture-a5.json"
+        original = record.read_bytes()
+        changed = json.loads(original)
+        changed["data_dir"] = str(live.with_name("original"))
+        record.write_text(json.dumps(changed))
+        self.assert_first_refuses(("authorize", "enrollment-a"), "held: A5 committed configuration unproved")
+        record.write_bytes(original)
+        self.invoke("authorize", "enrollment-a")
+        line = self.read().enrollment
+        self.ledger((model._record("enrolled", 0, line[:4], model.ZERO),))
+        changed = json.loads(original)
+        changed["revision"] += 1
+        record.write_text(json.dumps(changed))
+        self.assert_first_refuses(("activate",), "pending_enrollment_unverified")
+        record.write_bytes(original)
+        self.invoke("activate")
 
     def assert_first_refuses(self, args, reason):
         before = self.snapshot_files()
@@ -898,6 +931,7 @@ class Owner(unittest.TestCase):
         self.assertEqual(self.snapshot_files(), before)
 
     def check_stopped_source_refusals(self, args, live):
+        live = live / "pg"
         control = live / "global/pg_control"
         pid = put(live / "postmaster.pid", f"{os.getpid()}\n{live}\n")
         self.assert_first_refuses(args, "postmaster.pid present")
@@ -962,16 +996,14 @@ class Owner(unittest.TestCase):
         live = self.stopped_live_fixture()
         tool, _, _ = self.fixture_tool()
         observe_file = tool.first_scope.__func__.__globals__["stopped_source_file"]
-        fd = os.open(live / "global", os.O_RDONLY | os.O_DIRECTORY)
+        fd = os.open(live / "pg/global", os.O_RDONLY | os.O_DIRECTORY)
         self.addCleanup(os.close, fd)
         self.assertEqual(len(observe_file(fd, "pg_control", os.getuid(), 8192)), 8192)
         with self.assertRaisesRegex(ValueError, "unreadable stopped-source pg_control"):
             observe_file(fd, "pg_control", os.getuid() + 1, 8192)
 
     def test_W10a_role_mode_and_symlink_refuse_with_setup_identity(self):
-        self.ledger()
-        self.invoke("setup")
-        put(self.public / "gate-b-enable", "enabled\n")
+        self.stopped_live_fixture()
         instance = self.root / "mnt/upms/instance"
         args = ("authorize", "enrollment-a")
         for role in model.PERSISTENT_ROLES:
@@ -996,10 +1028,7 @@ class Owner(unittest.TestCase):
         self.invoke(*args)
 
     def test_W10a_role_generation_refuses_reused_inode(self):
-        self.ledger()
-        self.invoke("setup")
-        put(self.public / "gate-b-enable", "enabled\n")
-        live = self.root / "mnt/upms/instance/live"
+        live = self.stopped_live_fixture()
         setup = json.loads(self.state.read_bytes())
         generation = setup["setup_role_generations"]["live"]
         if generation is None:
@@ -1298,9 +1327,8 @@ class Owner(unittest.TestCase):
         self.assert_no_close()
 
     def test_W04f_W02_owner_enrollment_cuts_and_independent_readback(self):
-        self.ledger()
-        self.invoke("setup")
-        switch = put(self.public / "gate-b-enable", "enabled\n")
+        self.stopped_live_fixture()
+        switch = self.public / "gate-b-enable"
         original = self.snapshot_files()
         for store in ("journal", "state", "manifest"):
             for cut in PUBLISH_CUTS:
@@ -1417,9 +1445,7 @@ class Owner(unittest.TestCase):
         self.assert_no_close()
 
     def test_W04f_active_manifest_and_private_state_publication_cuts(self):
-        self.ledger()
-        self.invoke("setup")
-        put(self.public / "gate-b-enable", "enabled\n")
+        self.stopped_live_fixture()
         self.invoke("authorize", "enrollment-a")
         line = self.read().enrollment
         self.ledger((model._record("enrolled", 0, tuple(line[:4]), model.ZERO),))
@@ -1605,9 +1631,7 @@ class Owner(unittest.TestCase):
                 self.assertFalse(self.journal.exists())
             with self.subTest(recovery="rollback", cut=cut):
                 self.setUp()
-                self.ledger()
-                self.invoke("setup")
-                put(self.public / "gate-b-enable", "enabled\n")
+                self.stopped_live_fixture()
                 prefix = self.state.read_bytes(), self.manifest.read_bytes(), self.ready.read_bytes()
                 self.invoke("authorize", "enrollment-a", status=KILLED,
                             cut="authorize_first_enrollment-state-after-rename")
@@ -1643,9 +1667,7 @@ class Owner(unittest.TestCase):
         self.assert_no_close()
 
     def test_W04i_W04k_forged_or_mismatched_journal_holds(self):
-        self.ledger()
-        self.invoke("setup")
-        put(self.public / "gate-b-enable", "enabled\n")
+        self.stopped_live_fixture()
         self.invoke("authorize", "enrollment-a", status=KILLED,
                     cut="authorize_first_enrollment-state-after-rename")
         original = self.snapshot_files()
@@ -1886,9 +1908,8 @@ class Owner(unittest.TestCase):
         self.assert_no_close()
 
     def test_W02_W10a_withdraw_switch_after_valid_owner_plan(self):
-        self.ledger()
-        self.invoke("setup")
-        switch = put(self.public / "gate-b-enable", "enabled\n")
+        self.stopped_live_fixture()
+        switch = self.public / "gate-b-enable"
         before = self.manifest.read_bytes(), self.ready.read_bytes(), self.state.read_bytes()
         put(self.root / "switch-off-after", "plan-authorize_first_enrollment\n")
         self.invoke("authorize", "enrollment-a", status=1, reason="switch closed")
@@ -1908,9 +1929,7 @@ class Owner(unittest.TestCase):
         return namespace["Tool"](self.root, None), namespace["model"], namespace["locks"]
 
     def test_W02_owner_revalidates_actor_state_lock_and_first_proof(self):
-        self.ledger()
-        self.invoke("setup")
-        put(self.public / "gate-b-enable", "enabled\n")
+        self.stopped_live_fixture()
         before = self.manifest.read_bytes(), self.ready.read_bytes(), self.state.read_bytes()
         for change, reason in (("actor", "wrong owner actor"), ("state", "owner state changed after observation"),
                                ("lock", "owner acquisition changed"),
@@ -1972,9 +1991,7 @@ class Owner(unittest.TestCase):
         self.assert_owner_steps("activate_enrollment")
 
     def test_W02_after_plan_policy_change_records_safety_and_blocks_enrollment(self):
-        self.ledger()
-        self.invoke("setup")
-        put(self.public / "gate-b-enable", "enabled\n")
+        self.stopped_live_fixture()
         tool, _, _ = self.fixture_tool()
         point = tool.point
         def after_plan(label):

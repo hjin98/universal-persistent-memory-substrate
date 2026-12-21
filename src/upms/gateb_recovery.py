@@ -1,19 +1,26 @@
 """Gate B recovery-copy observations on the existing held namespaces."""
 
 from collections import defaultdict
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
-from hashlib import sha256
+import fcntl
+from hashlib import file_digest, sha256
 import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
 
 from . import gateb_lock as locks, gateb_protocol as model
+from .bootstrap import SERVICES
+from .embedding import TOKENIZER_SHA256
 from .gateb_b0d_lock import endpoint_matches
 from .gateb_b3_workload import ANCHOR_DATA, ARCHIVE_SELECTION, SOCKET_DIRECTORIES
 from .gateb_adapter import CustodyView, HostObservation
 from .gateb_ledger import check_supervisor_lifecycle, is_projection_temporary, require
+from .gateb_project_quota import ProjectQuota
+from .gateb_storage import INSTANCE_PROJECTS
 from .ids import is_id
+from .objectstore import _STAGED
 
 
 _FORMS = {
@@ -30,21 +37,106 @@ _NAME = re.compile(r"upms-b8-([0-9a-f]{64})-([1-9][0-9]*)(" + _SUFFIXES + ")")
 _PG_SOCKET = re.compile(r"\.s\.PGSQL\.([1-9][0-9]{0,4})(\.lock)?")
 _ROOTS = frozenset(role for role, _, _ in _FORMS.values())
 NONCE_NAMES = (".upms-nonce", ".upms-nonce.tmp")
-_STAGE_DIRECTORIES = (
+_PG_DIRECTORIES = frozenset((
     "base", "global", "pg_commit_ts", "pg_dynshmem", "pg_logical", "pg_multixact", "pg_notify",
     "pg_replslot", "pg_serial", "pg_snapshots", "pg_stat", "pg_stat_tmp", "pg_subtrans", "pg_tblspc",
     "pg_twophase", "pg_wal", "pg_xact",
-)
+))
+_PG_FILES = frozenset(("PG_VERSION", "pg_hba.conf", "pg_ident.conf", "postgresql.auto.conf",
+                       "postgresql.conf", "postmaster.opts"))
+_LIVE_DIRECTORIES = frozenset(("pg", "keys", "objects", "log"))
+_LIVE_OPTIONAL_DIRECTORIES = frozenset(("credentials", "tokenizer", "archive-staging"))
 _NON_COPY = {
     "custody": dict.fromkeys(("authority", "journal"), False),
-    "stage": {
-        **dict.fromkeys(_STAGE_DIRECTORIES, True),
-        **dict.fromkeys(("marker", "PG_VERSION", "pg_hba.conf", "pg_ident.conf", "postgresql.auto.conf",
-                         "postgresql.conf", "postmaster.opts"), False),
-    },
+    "stage": {"marker": False},
     **{role: {"lost+found": True} for role in model.PROFILE_SCRATCH},
 }
 _READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+
+
+def _check_objects(root, names):
+    reason = "live_instance_inventory_unproved"
+    require(names == {"objects", "staging"}, reason)
+    with ExitStack() as held:
+        staging = os.open("staging", _READ | os.O_DIRECTORY, dir_fd=root)
+        held.callback(os.close, staging)
+        for entry in os.listdir(staging):
+            require(_STAGED.fullmatch(entry) and _lookup(staging, entry, directory=False), reason)
+        objects = os.open("objects", _READ | os.O_DIRECTORY, dir_fd=root)
+        held.callback(os.close, objects)
+        for name in os.listdir(objects):
+            require(re.fullmatch(r"[a-z2-7]{2}", name), reason)
+            shard = os.open(name, _READ | os.O_DIRECTORY, dir_fd=objects)
+            try:
+                for unit in os.listdir(shard):
+                    require(is_id(unit) and unit.startswith(name) and _lookup(shard, unit, directory=False), reason)
+            finally:
+                os.close(shard)
+
+
+def check_live_inventory(live, pg):
+    """Check the stopped live instance layout beneath the role and PGDATA pins."""
+    reason = "live_instance_inventory_unproved"
+    names = set(os.listdir(live))
+    require(_LIVE_DIRECTORIES <= names <= (_LIVE_DIRECTORIES | _LIVE_OPTIONAL_DIRECTORIES
+                                          | {"pg.log", *NONCE_NAMES}), reason)
+    require(os.path.samestat(os.fstat(pg), os.stat("pg", dir_fd=live, follow_symlinks=False)), reason)
+    for name in sorted(names & (_LIVE_DIRECTORIES | _LIVE_OPTIONAL_DIRECTORIES)):
+        directory = os.open(name, _READ | os.O_DIRECTORY, dir_fd=live)
+        try:
+            info = os.fstat(directory)
+            require(info.st_uid == os.geteuid() and info.st_dev == os.fstat(live).st_dev
+                    and stat.S_IMODE(info.st_mode) == 0o700, reason)
+            entries = set(os.listdir(directory))
+            if name == "keys":
+                require(entries == {"kms.json"}, reason)
+                stored = _lookup(directory, "kms.json", directory=False)
+                require(stored is not None and stat.S_IMODE(stored.st_mode) == 0o600, reason)
+            elif name == "log":
+                require(entries == {"local.log"} and _lookup(directory, "local.log", directory=False)
+                        is not None, reason)
+            elif name == "tokenizer":
+                require(entries == {"tokenizer.json"} and _lookup(directory, "tokenizer.json", directory=False)
+                        is not None, reason)
+                with os.fdopen(os.open("tokenizer.json", _READ, dir_fd=directory), "rb") as content:
+                    first = os.fstat(content.fileno())
+                    require(file_digest(content, "sha256").hexdigest() == TOKENIZER_SHA256
+                            and first.st_ctime_ns == os.fstat(content.fileno()).st_ctime_ns
+                            and os.path.samestat(first, os.stat("tokenizer.json", dir_fd=directory,
+                                                               follow_symlinks=False)), reason)
+            elif name == "credentials":
+                require(entries <= {f"{service}.credential" for service in SERVICES}, reason)
+                for entry in entries:
+                    stored = _lookup(directory, entry, directory=False)
+                    require(stored is not None and stat.S_IMODE(stored.st_mode) == 0o600, reason)
+            elif name == "objects":
+                _check_objects(directory, entries)
+            require(os.path.samestat(info, os.stat(name, dir_fd=live, follow_symlinks=False)), reason)
+        finally:
+            os.close(directory)
+    if "pg.log" in names:
+        info = _lookup(live, "pg.log", directory=False)
+        require(info is not None and info.st_nlink == 1, reason)
+    cluster = set(os.listdir(pg))
+    require(_PG_DIRECTORIES <= cluster <= _PG_DIRECTORIES | _PG_FILES
+            and {"PG_VERSION", "postgresql.conf", "pg_hba.conf"} <= cluster, reason)
+    for name in sorted(cluster):
+        require(_lookup(pg, name, directory=name in _PG_DIRECTORIES, empty=name == "pg_tblspc")
+                is not None, reason)
+    require(names == set(os.listdir(live)) and cluster == set(os.listdir(pg)), reason)
+
+
+def check_live_project(live):
+    project = INSTANCE_PROJECTS["live"][0]
+    quota = ProjectQuota(live, ioctl=fcntl.ioctl)
+    quota.check_tag(live, project)
+    quota.check_descendants(live, os.fstat(live).st_dev, project)
+    uid = os.geteuid()
+    for _, directories, files, parent in os.fwalk(".", dir_fd=live, follow_symlinks=False):
+        for name in (*directories, *files):
+            info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            require(info.st_uid == uid and (not stat.S_ISREG(info.st_mode) or info.st_blocks * 512 >= info.st_size),
+                    "live_instance_inventory_unproved")
 
 
 @dataclass(frozen=True)

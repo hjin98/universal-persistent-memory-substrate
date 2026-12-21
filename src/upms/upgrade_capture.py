@@ -230,10 +230,11 @@ class _HelperSource:
         self.pin = launcher.source.data
         self.system_identifier = system_identifier
         self.child = None
+        self.stop_confirmed = None
 
     def cluster_identity(self):
         self.pin.check()
-        info = os.fstat(self.pin.fd)
+        info = os.fstat(self.pin.live.fd)
         return {"device": info.st_dev, "inode": info.st_ino, "system_identifier": self.system_identifier}
 
     def require_target(self, path):
@@ -273,12 +274,14 @@ class _HelperSource:
 
     def stop(self):
         if self.child is None:
-            return True
+            return self.stop_confirmed is not False
+        self.stop_confirmed = False
         with self.child as child:
             self.child = None
             if child.poll() is None:
                 child.stop()
-            return child.wait(upgrade.STOP_SECONDS) == 0
+            self.stop_confirmed = child.wait(upgrade.STOP_SECONDS) == 0
+            return self.stop_confirmed
 
 
 def _probe_output(child):

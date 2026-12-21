@@ -65,6 +65,11 @@ GATED = frozenset(("rekey", "retire", "close", "destroy", "withdraw-retirement-r
 DEFERRED = frozenset(("authorize-reregister", "terminal", "reregister"))
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+PG_DIRS = frozenset(("base", "global", "pg_commit_ts", "pg_dynshmem", "pg_logical", "pg_multixact",
+                     "pg_notify", "pg_replslot", "pg_serial", "pg_snapshots", "pg_stat", "pg_stat_tmp",
+                     "pg_subtrans", "pg_tblspc", "pg_twophase", "pg_wal", "pg_xact"))
+PG_FILES = frozenset(("PG_VERSION", "pg_hba.conf", "pg_ident.conf", "postgresql.auto.conf",
+                      "postgresql.conf", "postmaster.opts"))
 FS_IOC_GETVERSION = 0x80087601  # ext4 on Linux x86-64 returns a native u32
 MODEL_SHA256 = "7b1cad4112846cdb1ab9a2c8835dec96245d00318e35df383efb344f1f2ef2f2"
 LOCK_SHA256 = "94b25b6bce81285be7138477097b8aa8e4a41b8a446c4c1ef6dfce29fcdba8f9"
@@ -293,6 +298,7 @@ def stopped_source(live, owner, names):
             "held: ambiguous stopped-source pg_control checksum or system identifier")
     require(state == 1, "held: stopped-source pg_control is not DB_SHUTDOWNED")
     require(set(os.listdir(live)) == set(names), "held: stopped-source directory changed during observation")
+    return str(system_id)
 
 
 def owner_account(name, root):
@@ -1873,23 +1879,27 @@ class Tool:
 
     def first_scope(self):
         self.acquisition.check()
-        self.check_setup_roots(first=True)
+        proof = self.check_setup_roots(first=True)
         self.acquisition.check()
+        require(proof is not None, "held: empty live root outside FIRST")
+        return proof
 
     def enroll(self, action, args):
+        require(STUB, "held: installed A5 procedure unbound")
         require(locks.read_gate_b_switch(self.acquisition), "held: Gate B enrollment switch closed")
         require(bool(self.ledger_path), "held: known external ledger slot required")
         self.policy()
         state = self.snapshot()
         identity_value = args[0] if args else state.enrollment.identity if state.enrollment else ""
         require(ID.fullmatch(identity_value), "held: invalid enrollment identity")
+        first = self.first_scope()
         digest = hashlib.sha256(canonical(["upms-first-v1", self.instance, self.ledger_path,
-                                          identity_value])).hexdigest()
+                                          identity_value, first])).hexdigest()
         line = model.Enrollment(self.instance, identity_value, self.ledger_path, digest, "pending")
         def evidence(current):
             require(locks.read_gate_b_switch(self.acquisition), "held: Gate B enrollment switch closed")
             self.policy()
-            self.first_scope()
+            require(self.first_scope() == first, "held: A5 stopped instance proof changed")
             return self.evidence(current, owner_line=line, policy_sample_clean=True,
                                  attestations=(model.Attestation(model.Check.FIRST, OWNER, digest),))
         def plan(current, measured):
@@ -1975,7 +1985,77 @@ class Tool:
             expected = "decompress" if extension == "staging" else "custody"
             require(scope == expected, "held: recovery-copy name in wrong allocation")
 
+    def fixture_first_live(self, mount, live, names):
+        require(names, "held: empty live root outside FIRST")
+        required = {"pg", "keys", "objects", "log"}
+        require(required <= set(names) <= required | {"pg.log"}, "held: A5 live instance inventory unproved")
+        path = self.mounts / "instance/live"
+        kernel = quota_stub.Kernel(mount)
+        quota = project_quota.ProjectQuota(mount, ioctl=kernel.ioctl, control=kernel.control)
+        project, mib, inodes = storage.INSTANCE_PROJECTS["live"]
+        quota.check_mount()
+        quota.check_tag(live, project)
+        quota.check_limits(project, (mib * 1024, 0, inodes, 0))
+        for name, expected in (("keys", "kms.json"), ("log", "local.log"), ("objects", None), ("pg", None)):
+            fd = os.open(name, DIR_FLAGS, dir_fd=live)
+            try:
+                info = os.fstat(fd)
+                require(info.st_uid == self.owner and stat.S_IMODE(info.st_mode) == 0o700,
+                        "held: A5 live directory type unproved")
+                if expected is not None:
+                    require(os.listdir(fd) == [expected], "held: A5 live instance inventory unproved")
+                    leaf = os.stat(expected, dir_fd=fd, follow_symlinks=False)
+                    require(stat.S_ISREG(leaf.st_mode) and leaf.st_uid == self.owner
+                            and (name != "keys" or stat.S_IMODE(leaf.st_mode) == 0o600),
+                            "held: A5 live file type unproved")
+                if name == "pg":
+                    pg_names = os.listdir(fd)
+                    identifier = stopped_source(fd, self.owner, pg_names)
+                    require(PG_DIRS <= set(pg_names) <= PG_DIRS | PG_FILES,
+                            "held: A5 PostgreSQL inventory unproved")
+                    for child in pg_names:
+                        leaf = os.stat(child, dir_fd=fd, follow_symlinks=False)
+                        expected_type = stat.S_IFDIR if child in PG_DIRS else stat.S_IFREG
+                        require(stat.S_IFMT(leaf.st_mode) == expected_type, "held: A5 PostgreSQL type unproved")
+                    for child in ("pg_wal", "pg_tblspc"):
+                        child_fd = os.open(child, DIR_FLAGS, dir_fd=fd)
+                        try:
+                            if child == "pg_tblspc":
+                                require(not os.listdir(child_fd), "held: A5 PostgreSQL tablespace present")
+                        finally:
+                            os.close(child_fd)
+                require(identity(info) == identity(os.stat(name, dir_fd=live, follow_symlinks=False)),
+                        "held: A5 live directory changed")
+            finally:
+                os.close(fd)
+        if "pg.log" in names:
+            info = os.stat("pg.log", dir_fd=live, follow_symlinks=False)
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == self.owner and info.st_nlink == 1,
+                    "held: A5 diagnostic file type unproved")
+        quota.check_descendants(live, os.fstat(live).st_dev, project)
+        residents = {}
+        for _, subdirectories, files, directory in os.fwalk(".", dir_fd=live, follow_symlinks=False):
+            for info in (os.fstat(directory), *(os.stat(name, dir_fd=directory, follow_symlinks=False)
+                                                for name in (*subdirectories, *files))):
+                require(info.st_uid == self.owner and (not stat.S_ISREG(info.st_mode)
+                        or info.st_blocks * 512 >= info.st_size), "held: A5 resident type or charge unproved")
+                residents[(info.st_dev, info.st_ino)] = info.st_blocks * 512
+        require(sum(residents.values()) <= mib * 1024**2 and len(residents) <= inodes,
+                "held: A5 live block or inode fit unproved")
+        # The STUB deliberately has no installed adoption or revision producer.
+        # Its private input binds the stopped cluster to a fixture revision receipt.
+        revision = self.read_optional(self.pub / "fixture-a5.json", mode=0o600)
+        require(revision is not None, "held: A5 committed configuration unproved")
+        row = json.loads(revision)
+        require(type(row) is dict and set(row) == {"data_dir", "revision", "digest", "system_identifier"}
+                and row["data_dir"] == str(path) and type(row["revision"]) is int and row["revision"] > 0
+                and DIGEST.fullmatch(row["digest"]) and row["system_identifier"] == identifier,
+                "held: A5 committed configuration unproved")
+        require(set(names) == set(os.listdir(live)), "held: A5 live instance inventory changed")
+        return [row["revision"], row["digest"], identifier, os.fstat(live).st_ino]
+
     def check_setup_roots(self, *, first=False):
+        proof = None
         for name, records in self.state["volumes"].items():
             # A prior generation may have held registrations we can no longer inspect.
             require(len(records) <= 1 and (not records or records[0]["step"] != "retired"),
@@ -2031,7 +2111,7 @@ class Tool:
                                             or entry.startswith((".upms-nonce", ".upms-b1-"))
                                             or LEGACY_COPY.fullmatch(entry) for entry in names),
                                     "held: reserved stopped-source residue")
-                            stopped_source(fd, self.owner, names)
+                            proof = self.fixture_first_live(root, fd, names)
                     finally:
                         os.close(fd)
                 entry = os.stat("lost+found", dir_fd=root, follow_symlinks=False)
@@ -2055,6 +2135,7 @@ class Tool:
                     os.close(lost)
             finally:
                 os.close(root)
+        return proof
 
     def teardown(self):
         require(not self.state["restores"], "held: teardown has owner restore history")

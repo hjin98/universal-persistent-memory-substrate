@@ -51,8 +51,11 @@ from upms.ids import new_id
 from upms.gateb_b3_workload import (PROGRAMS, SOURCE_SETTINGS, PostgresEndpoint,
                                    Workload, admit_source_catalog, capacity_settings,
                                    check_capacity_settings, check_source_settings)
-from upms.gateb_b0d_launch import Birth, CLONE_INTO_CGROUP, Pin
+from upms.gateb_b0d_launch import (Birth, CLONE_INTO_CGROUP, LIVE_PG, SOURCE_SOCKET, SOURCE_SOCKETS,
+                                  SOURCE_TMP, LivePgPin, Pin)
 from upms.gateb_lock import trusted_directory
+from upms.gateb_first_write import system_identifier
+from upms.gateb_project_quota import FSGETXATTR, PROJINHERIT
 
 from .test_gateb_b0d import FixtureCase, ROLE, fork
 
@@ -620,21 +623,54 @@ class FixtureEndpoint(PostgresEndpoint):
     def _socket_address(self, verified_path):
         if len(os.fsencode(verified_path / f".s.PGSQL.{self.port}")) <= 107:
             return verified_path
-        alias = Path("/proc") / str(self._fixture_pid) / "fd" / str(self.scratch.fd) / self.socket_name
+        alias = Path("/proc") / str(self._fixture_pid) / "fd" / str(self.socket_parent.fd) / self.socket_name
         if not os.path.samefile(verified_path, alias):
             raise AssertionError("fixture socket alias moved")
         return alias
 
 
 class EndpointFixtureSupport(FixtureCase):
+    def setUp(self):
+        super().setUp()
+        original = fcntl.ioctl
+
+        def project(fd, request, *args):
+            if request == FSGETXATTR:
+                path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+                scope = {"pg": 1, "scope-sockets": 14, "source-socket": 14, "scope-tmp": 15}
+                if path.is_relative_to(self.root) and path.name in scope:
+                    struct.pack_into("=IIIII", args[0], 0, PROJINHERIT, 0, 0, scope[path.name], 0)
+                    return 0
+                if path.is_relative_to(self.root / "mnt/upms/instance/live"):
+                    struct.pack_into("=IIIII", args[0], 0, PROJINHERIT, 0, 0, 1, 0)
+                    return 0
+            return original(fd, request, *args)
+
+        self.enterContext(patch.object(fcntl, "ioctl", side_effect=project))
+
     def endpoint(self, *, socket_directory=True):
         live = self.role_pin("live")
         verify = self.role_pin(ROLE)
-        endpoint = FixtureEndpoint(role="live", data=live, scratch=verify, port=5417,
-                                    database="postgres")
-        socket = verify.path / endpoint.socket_name
+        for name in ("keys", "log", "objects", "objects/objects", "objects/staging"):
+            (live.path / name).mkdir(mode=0o700)
+        (live.path / "keys/kms.json").touch(mode=0o600)
+        (live.path / "log/local.log").touch(mode=0o600)
+        (live.path / "pg").mkdir(mode=0o700)
+        data = LivePgPin(live)
+        self.addCleanup(data.close)
+        self.addCleanup((data.path / "postgresql.conf").unlink, missing_ok=True)
+        scopes = {}
+        for scope in (SOURCE_SOCKETS, SOURCE_TMP):
+            path = verify.path / scope[-1]
+            path.mkdir(mode=0o700)
+            scopes[scope] = Pin(self.fixture, path)
+            self.addCleanup(scopes[scope].close)
+        endpoint = FixtureEndpoint(role="live", data=data, scratch=verify, port=5417, database="postgres",
+                                   source_tmp=scopes[SOURCE_TMP], source_sockets=scopes[SOURCE_SOCKETS])
         if socket_directory:
-            socket.mkdir(mode=0o700)
+            endpoint._create_socket()
+            self.addCleanup(endpoint.source_socket.close)
+            (data.path / "postgresql.conf").touch(mode=0o600)
         return endpoint
 
     def verification_endpoint(self, scratch, *, socket_directory=True):
@@ -649,9 +685,18 @@ class EndpointFixtureSupport(FixtureCase):
         return endpoint
 
     @staticmethod
+    def endpoint_pins(endpoint):
+        pins = {endpoint.data_role: endpoint.data, ROLE: endpoint.scratch}
+        if endpoint.role == "live":
+            pins.update({"live": endpoint.data.live, SOURCE_TMP: endpoint.source_tmp})
+            if endpoint.source_socket is not None:
+                pins.update({SOURCE_SOCKETS: endpoint.socket_parent, SOURCE_SOCKET: endpoint.source_socket})
+        return pins
+
+    @staticmethod
     def birth(endpoint, cwd):
-        paths = {"live": os.path.relpath(endpoint.data.path, cwd.path),
-                 ROLE: os.path.relpath(endpoint.scratch.path, cwd.path)}
+        pins = EndpointFixtureSupport.endpoint_pins(endpoint)
+        paths = {role: os.path.relpath(pin.path, cwd.path) for role, pin in pins.items()}
         return Birth(CLONE_INTO_CGROUP, -1, cwd.fd, (), paths)
 
 
@@ -990,6 +1035,7 @@ class EndpointFixture(EndpointFixtureSupport):
         for name in ("anchor-data", "archive-selection"):
             entry = parent.path / name
             entry.mkdir(mode=0o755)
+            entry.chmod(0o755)
             with self.assertRaisesRegex(gateb_protocol.Refused, "recovery_copy_unreadable"):
                 gateb_recovery._check_postgres_scratch(parent.fd, entry.stat())
             entry.chmod(0o700)
@@ -998,15 +1044,18 @@ class EndpointFixture(EndpointFixtureSupport):
     def test_option_a_preserves_installed_reader_and_initializer_holds(self):
         head = SimpleNamespace(digest="prepared", attempt=1)
         history = SimpleNamespace(head=head, fact=lambda _: SimpleNamespace(data=(head.digest, ())))
-        state = SimpleNamespace(ledger=None, enrollment=SimpleNamespace(identity="fixture"), scratches=())
+        state = SimpleNamespace(ledger=None, enrollment=SimpleNamespace(identity="fixture"), scratches=(),
+                                container=SimpleNamespace(directories=(SimpleNamespace(system_identifier="1"),)))
         entry = gateb_entry._Entry(None, None, SimpleNamespace(root=W), None, None, ())
         entry.session = SimpleNamespace(revalidate=Mock(), pins={ROLE: None})
         with (patch.object(gateb_entry, "_successor_selection", return_value={"F-capture", "F-launch"}),
               patch.object(gateb_entry, "_uses_successor_locks", return_value=True),
               patch.object(gateb_protocol, "_history", return_value=history),
-              patch.object(gateb_entry, "prospective_copies", return_value=[SimpleNamespace(role=ROLE)])):
+              patch.object(gateb_entry, "prospective_copies", return_value=[SimpleNamespace(role=ROLE)]),
+              patch.object(entry, "_require_stopped_live") as stopped):
             with self.assertRaisesRegex(gateb_protocol.Refused, "^reader_full_demand_unproved$"):
                 upgrade_capture.installed_reader(entry, state)
+        stopped.assert_called_once_with("1")
         entry.session.revalidate.assert_called_once_with(entry.lock)
 
         with self.assertRaisesRegex(locks.Held, "^b3_fixture_binding_required$"):
@@ -1018,7 +1067,7 @@ class EndpointFixture(EndpointFixtureSupport):
     def test_socket_check_rechecks_hba_bytes(self):
         endpoint = self.endpoint(socket_directory=False)
         endpoint._create_socket()
-        path = endpoint.scratch.path / endpoint.socket_name / "pg_hba.conf"
+        path = endpoint.socket_parent.path / endpoint.socket_name / "pg_hba.conf"
         path.write_text("local all all reject\n")
         with self.assertRaisesRegex(locks.Held, "b3_postgres_endpoint_unproved"):
             endpoint.conninfo()
@@ -1512,9 +1561,9 @@ class EndpointFixture(EndpointFixtureSupport):
 
     def test_only_socket_paths_are_absolute(self):
         endpoint = self.endpoint()
-        pins = {"live": endpoint.data, ROLE: endpoint.scratch}
+        pins = self.endpoint_pins(endpoint)
         birth = self.birth(endpoint, endpoint.data)
-        args, env = endpoint.launch_inputs("postgres", self.root / "postgres", birth, pins, "live")
+        args, env = endpoint.launch_inputs("postgres", self.root / "postgres", birth, pins, LIVE_PG)
         settings = dict(item.split("=", 1) for item in args[4::2])
         self.assertEqual(args[1:3], ("-D", "."))
         absolute = {key for key, value in settings.items() if Path(value).is_absolute()}
@@ -1524,7 +1573,7 @@ class EndpointFixture(EndpointFixtureSupport):
         self.assertEqual(settings["listen_addresses"], "")
         self.assertEqual(settings["unix_socket_permissions"], "0700")
         self.assertEqual((endpoint.data.path / env[2].removeprefix("TMPDIR=")).resolve(),
-                         endpoint.scratch.path)
+                         endpoint.source_tmp.path)
         self.assertNotIn("-C", args)
         self.assertEqual({name: settings[name] for name in SOURCE_SETTINGS}, dict(SOURCE_SETTINGS))
         for name in ("restore_command", "archive_cleanup_command", "recovery_end_command",
@@ -1533,12 +1582,12 @@ class EndpointFixture(EndpointFixtureSupport):
 
     def test_packet_rejects_unbound_cwd_setting_snapshot_and_live_restore(self):
         endpoint = self.endpoint()
-        pins = {"live": endpoint.data, ROLE: endpoint.scratch}
+        pins = self.endpoint_pins(endpoint)
         for program, cwd, options, reason in (
                 ("postgres", ROLE, {}, "b3_postgres_endpoint_unproved"),
-                ("postgres", ROLE, {"setting": "restore_command"}, "b3_postgres_setting_unproved"),
-                ("pg_dump", ROLE, {"snapshot": "bad snapshot"}, "b3_postgres_snapshot_unproved"),
-                ("pg_restore", ROLE, {}, "b3_postgres_endpoint_unproved")):
+                ("postgres", LIVE_PG, {"setting": "restore_command"}, "b3_postgres_setting_unproved"),
+                ("pg_dump", SOURCE_TMP, {"snapshot": "bad snapshot"}, "b3_postgres_snapshot_unproved"),
+                ("pg_restore", SOURCE_TMP, {}, "b3_postgres_endpoint_unproved")):
             with self.subTest(program=program, cwd=cwd, options=options):
                 with self.assertRaisesRegex(locks.Held, reason):
                     endpoint.launch_inputs(program, self.root / program,
@@ -1550,9 +1599,10 @@ class EndpointFixture(EndpointFixtureSupport):
         for endpoint, program, kwargs in (
                 (source, "pg_dump", {"snapshot": "00000003-000001D4-1"}),
                 (verify, "pg_restore", {})):
-            pins = {endpoint.role: endpoint.data, ROLE: endpoint.scratch}
+            pins = self.endpoint_pins(endpoint)
+            cwd = SOURCE_TMP if endpoint.role == "live" else ROLE
             args, env = endpoint.launch_inputs(program, self.root / program,
-                                               self.birth(endpoint, endpoint.scratch), pins, ROLE, **kwargs)
+                                               self.birth(endpoint, pins[cwd]), pins, cwd, **kwargs)
             dsn = conninfo_to_dict(args[args.index("--dbname") + 1])
             self.assertEqual({name: value for name, value in dsn.items() if "/" in value},
                              {"host": str(endpoint._socket())})
@@ -1565,21 +1615,21 @@ class EndpointFixture(EndpointFixtureSupport):
 
     def test_socket_inventory_refuses_unrecognized_children(self):
         source = self.endpoint()
-        root = source.scratch.path / source.socket_name
-        gateb_recovery._socket_sidecars(source.scratch.fd, source.socket_name, root.stat())
+        root = source.socket_parent.path / source.socket_name
+        gateb_recovery._socket_sidecars(source.socket_parent.fd, source.socket_name, root.stat())
         (root / "unexpected").touch(mode=0o600)
         with self.assertRaisesRegex(gateb_protocol.Refused, "recovery_copy_name_unclassifiable"):
-            gateb_recovery._socket_sidecars(source.scratch.fd, source.socket_name, root.stat())
+            gateb_recovery._socket_sidecars(source.socket_parent.fd, source.socket_name, root.stat())
 
     def test_socket_sidecar_ports_links_types_and_modes(self):
         endpoint = self.endpoint()
-        directory = endpoint.scratch.path / endpoint.socket_name
+        directory = endpoint.socket_parent.path / endpoint.socket_name
         config = directory / "pg_hba.conf"
         config.write_text("fixture\n")
         config.chmod(0o600)
 
         def observe():
-            gateb_recovery._socket_sidecars(endpoint.scratch.fd, endpoint.socket_name, directory.stat())
+            gateb_recovery._socket_sidecars(endpoint.socket_parent.fd, endpoint.socket_name, directory.stat())
 
         observe()
         for port in (5417, 5418):
@@ -1611,7 +1661,7 @@ class EndpointFixture(EndpointFixtureSupport):
             FixtureEndpoint(role=ROLE, data=source.scratch, scratch=source.scratch, port=5400,
                             database="postgres", verification_data=pin)
         source._socket()
-        path = source.scratch.path / source.socket_name
+        path = source.socket_parent.path / source.socket_name
         path.rename(path.with_suffix(".old"))
         path.mkdir(mode=0o700)
         with self.assertRaisesRegex(locks.Held, "b3_postgres_endpoint_unproved"):
@@ -1621,9 +1671,9 @@ class EndpointFixture(EndpointFixtureSupport):
         endpoint = self.endpoint()
         with patch.dict(os.environ, {"PGHOST": "@wrong", "PGHOSTADDR": "127.0.0.1",
                                     "PGOPTIONS": "-c temp_file_limit=-1", "PGREQUIREPEER": "other"}):
-            pins = {"live": endpoint.data, ROLE: endpoint.scratch}
+            pins = self.endpoint_pins(endpoint)
             args, env = endpoint.launch_inputs("pg_dump", self.root / "pg_dump",
-                                              self.birth(endpoint, endpoint.scratch), pins, ROLE,
+                                              self.birth(endpoint, endpoint.source_tmp), pins, SOURCE_TMP,
                                               snapshot="00000003-000001D4-1")
         dsn = conninfo_to_dict(args[args.index("--dbname") + 1])
         self.assertEqual(dsn["host"], str(endpoint._socket()))
@@ -1635,12 +1685,13 @@ class EndpointFixture(EndpointFixtureSupport):
         self.assertFalse(any(item.startswith("PG") for item in env))
         with self.assertRaises(TypeError):
             endpoint.launch_inputs("postgres", self.root / "postgres",
-                                   self.birth(endpoint, endpoint.data), pins, "live",
+                                   self.birth(endpoint, endpoint.data), pins, LIVE_PG,
                                    temp_file_limit=-1)
 
     def test_linked_socket_directory_refuses(self):
         endpoint = self.endpoint()
-        path = endpoint.scratch.path / endpoint.socket_name
+        path = endpoint.socket_parent.path / endpoint.socket_name
+        (path / "pg_hba.conf").unlink()
         path.rmdir()
         for target in (endpoint.data.path, Path("@abstract"), Path("localhost")):
             with self.subTest(target=target):
@@ -1693,8 +1744,8 @@ class EndpointFixture(EndpointFixtureSupport):
                     with self.assertRaisesRegex(locks.Held, "b0d_pin_unproved"):
                         supervisor.start_postgres(
                             workload=workload, program="postgres", endpoint=endpoint,
-                            boot="boot", attempt=drift, reachable={"live": endpoint.data, ROLE: endpoint.scratch},
-                            cwd_role="live", pipes=tuple(pair[0] for pair in pipes),
+                            boot="boot", attempt=drift, reachable=self.endpoint_pins(endpoint),
+                            cwd_role=LIVE_PG, pipes=tuple(pair[0] for pair in pipes),
                             authorize=lambda _: True, key_absent=lambda: True, backend=backend,
                             view=view, receipt_seconds=0.1)
 
@@ -1726,7 +1777,7 @@ class HelperDeath(FreshFixture, EndpointFixtureSupport):
                 try:
                     with self.assertRaisesRegex(locks.Held, "b3_postgres_recovery_file_present"):
                         child = streams.enter_context(launch.start_postmaster(source))
-                    self.assertFalse((source.scratch.path / source.socket_name).exists())
+                    self.assertFalse((source.socket_parent.path / source.socket_name).exists())
                 finally:
                     if child is not None:
                         child.stop()
@@ -1758,16 +1809,20 @@ class HelperDeath(FreshFixture, EndpointFixtureSupport):
         backend = inputs["backend"]
         real_create = backend.create
         real_control = helper._Producer.control
+        controls = set()
 
         def create(*args):
             pid = real_create(*args)
+            if args[3][1:] == (".",):
+                controls.add(pid)
+                return pid
             pid_file.write_text(str(pid))
             if route == "timeout":
                 time.sleep(0.5)
             return pid
 
-        def child_matches(*_):
-            return route != "refusal"
+        def child_matches(pid, *_):
+            return pid in controls or route != "refusal"
 
         def control(producer, op, value):
             if route == "exception" and op == "health":
@@ -1804,8 +1859,8 @@ class HelperDeath(FreshFixture, EndpointFixtureSupport):
                         launch._channel.close()
                         self.assertTrue(helper._ready((launch._pidfd,), 3))
                         os.waitpid(launch.pid, 0)
-                    if (source.scratch.path / source.socket_name).exists():
-                        shutil.rmtree(source.scratch.path / source.socket_name)
+                    if (source.socket_parent.path / source.socket_name).exists():
+                        shutil.rmtree(source.socket_parent.path / source.socket_name)
                     inputs["verification"].verification_data.path.rmdir()
 
         backend.create = create
@@ -1873,21 +1928,30 @@ class HelperDeath(FreshFixture, EndpointFixtureSupport):
     def launch_inputs(self):
         source = self.endpoint(socket_directory=False)
         verify = self.verification_endpoint(source.scratch, socket_directory=False)
+        pg_bin = Path(sys.executable).parent
+        subprocess.run((pg_bin / "initdb", "-D", source.data.path, "--no-sync", "--data-checksums", "--locale=C"),
+                       check=True, capture_output=True, timeout=30)
+        stopped = subprocess.check_output((pg_bin / "pg_controldata", source.data.path))
         executable = self.root / "workload"
         executable.write_bytes(b"\x7fELF fixture")
         executable.chmod(0o555)
         digest = sha256(executable.read_bytes()).hexdigest()
         children = set()
 
-        def create(birth, _executable, _pins, _args, _env, receipt):
+        def create(birth, _executable, _pins, argv, _env, receipt):
+            control = argv[1:] == (".",)
             child = os.fork()
             if child == 0:
+                if control:
+                    os.write(birth.pipes[1], stopped)
+                    os._exit(0)
                 signal.signal(signal.SIGINT, signal.SIG_DFL)
                 os.closerange(3, resource.getrlimit(resource.RLIMIT_NOFILE)[0])
                 while True:
                     signal.pause()
             children.add(child)
-            self.population(True)
+            if not control:
+                self.population(True)
             os.write(receipt, b"1")
             return child
 
@@ -2100,7 +2164,7 @@ class HelperDeath(FreshFixture, EndpointFixtureSupport):
         def exercise(launch, _):
             with self.assertRaisesRegex(locks.Held, "b3_postgres_recovery_file_present"):
                 launch.start_postmaster(launch.source)
-            self.assertFalse((launch.source.scratch.path / launch.source.socket_name).exists())
+            self.assertFalse((launch.source.socket_parent.path / launch.source.socket_name).exists())
             launch.drain()
 
         self.wait_ok(fork(lambda: upgrade.run_e24_fixture(launch_inputs=inputs, accept_private=lambda: None,
@@ -2207,6 +2271,88 @@ class WorkloadFixture(FreshFixture, EndpointFixtureSupport):
         self.source = Path(os.environ["UPMS_B3_RELOCATABLE_PG"])
         self.patch_elf = os.environ["UPMS_B3_PATCHELF"]
         self.workload = self.install_postgres()
+
+    def test_layout_source_uses_the_pg_child_through_clear_stop(self):
+        self.layout_source_stop(immediate=False)
+
+    def test_layout_source_unproved_stop_preserves_live_residents(self):
+        self.layout_source_stop(immediate=True)
+
+    def layout_source_stop(self, *, immediate):
+        source = self.endpoint(socket_directory=False)
+        verification = self.verification_endpoint(source.scratch, socket_directory=False)
+        pg = source.data.path
+        self.assertEqual(pg, source.data.live.path / "pg")
+        subprocess.run((self.prefix / "bin/initdb", "-D", ".", "-U", source.account, "--no-locale",
+                        "--encoding=UTF8", "--auth=peer", "--data-checksums"), cwd=pg, check=True,
+                       env={"LC_ALL": "C", "TZ": "UTC", "PATH": str(self.prefix / "empty-path")},
+                       capture_output=True, timeout=30)
+        children = set()
+
+        def create(birth, executable, pins, argv, env, receipt):
+            def execute():
+                os.fchdir(birth.cwd_fd)
+                for fd, pipe in enumerate(birth.pipes):
+                    os.dup2(pipe, fd)
+                os.write(receipt, b"1")
+                os.closerange(3, resource.getrlimit(resource.RLIMIT_NOFILE)[0])
+                os.execve(executable, argv, dict(item.split("=", 1) for item in env))
+
+            pid = fork(execute)
+            children.add(pid)
+            return pid
+
+        inputs = dict(fixture=self.fixture, expected=self.expected, parent=self.parent,
+                      endpoint=self.root / "runtime.sock", instance="layout-l1", source=source,
+                      verification=verification, workload=self.workload, boot="boot", attempt="layout",
+                      authorize=lambda _: True, backend=SimpleNamespace(fixture=self.fixture, create=create),
+                      view=SimpleNamespace(fixture=self.fixture, child_matches=lambda pid, *_: pid in children))
+
+        def capture(launch, _):
+            identifier = launch.read_stopped(source)
+            with self.assertRaisesRegex(locks.Held, "^b3_postgres_stopped_state_unproved$"):
+                launch.read_stopped(source, after=True)
+            with launch.start_parser(source) as parser:
+                self.assertTrue(upgrade_capture._probe_output(parser).strip())
+            self.assertFalse((source.socket_parent.path / source.socket_name).exists())
+            try:
+                with launch.start_postmaster(source) as child:
+                    file = pg / "postmaster.pid"
+
+                    def ready():
+                        try:
+                            return file.read_bytes().splitlines()[-1].strip() == b"ready"
+                        except (FileNotFoundError, IndexError):
+                            return False
+
+                    until(ready)
+                    self.assertFalse((source.data.live.path / "postmaster.pid").exists())
+                    self.assertTrue(os.path.samefile(f"/proc/{child.pid}/cwd", pg))
+                    self.assertEqual(system_identifier(source.data.fd), identifier)
+                    with launch.connect(source) as connection:
+                        self.assertEqual(connection.execute("SELECT 1").fetchone(), (1,))
+                    if immediate:
+                        os.kill(child.pid, signal.SIGQUIT)
+                    else:
+                        child.stop()
+                    child.wait(10)
+                if immediate:
+                    control = (pg / "global/pg_control").read_bytes()
+                    before = {path.relative_to(pg): (path.stat().st_ino, path.stat().st_blocks)
+                              for path in pg.rglob("*")}
+                    with self.assertRaisesRegex(locks.Held, "^b3_postgres_stopped_state_unproved$"):
+                        launch.read_stopped(source, after=True)
+                    self.assertEqual((pg / "global/pg_control").read_bytes(), control)
+                    self.assertEqual({path.relative_to(pg): (path.stat().st_ino, path.stat().st_blocks)
+                                      for path in pg.rglob("*")}, before)
+                    self.assertGreater(sum(blocks for _, blocks in before.values()), 0)
+                else:
+                    self.assertEqual(launch.read_stopped(source, after=True), identifier)
+            finally:
+                launch.drain()
+
+        self.wait_ok(fork(lambda: upgrade.run_e24_fixture(launch_inputs=inputs, accept_private=lambda: None,
+                                                         capture=capture)))
 
     def install_postgres(self):
         prefix = self.prefix
@@ -2371,8 +2517,8 @@ class WorkloadFixture(FreshFixture, EndpointFixtureSupport):
                     lines = (data / "postmaster.pid").read_text().splitlines()
                     if len(lines) > 7 and lines[0] == str(process.pid) and lines[7].strip() == "ready":
                         endpoint.check_peer(process.pid)
-                        gateb_recovery._socket_sidecars(endpoint.scratch.fd, endpoint.socket_name,
-                                                       (endpoint.scratch.path / endpoint.socket_name).stat())
+                        gateb_recovery._socket_sidecars(endpoint.socket_parent.fd, endpoint.socket_name,
+                                                       (endpoint.socket_parent.path / endpoint.socket_name).stat())
                         return
                 except FileNotFoundError:
                     pass
@@ -2385,6 +2531,8 @@ class WorkloadFixture(FreshFixture, EndpointFixtureSupport):
                       authorize=lambda _: True, backend=backend, view=view)
         scope = locks.endpoint_key(inputs["endpoint"])
         allowed = {self.group, self.group / "boot:image", source.data.path, source.scratch.path,
+                   source.source_tmp.path, source.socket_parent.path,
+                   source.socket_parent.path / source.socket_name,
                    verify.verification_data.path, source.scratch.path / "anchor-data",
                    source.scratch.path / "archive-selection", self.artifact,
                    self.fixture.legacy, self.fixture.locks / "lifecycle",
@@ -2452,7 +2600,7 @@ class WorkloadFixture(FreshFixture, EndpointFixtureSupport):
                                 named.add(identity)
                         self.assertEqual((len(sockets), len(pidfds), len(pipes)), (1, 1, 4))
                         self.assertTrue({locks.identity(path.stat()) for path in
-                                         (self.group, source.data.path, source.scratch.path,
+                                         (self.group, source.data.path, source.data.live.path, source.scratch.path,
                                           verify.verification_data.path, self.fixture.locks / "lifecycle")} <= named)
                         if channel is None:
                             channel = sockets
@@ -2662,7 +2810,8 @@ class WorkloadFixture(FreshFixture, EndpointFixtureSupport):
     def test_source_packets_admission_dump_and_no_spill(self):
         endpoint = self.endpoint()
         live, verify = endpoint.data.path, endpoint.scratch.path
-        hba = verify / endpoint.socket_name / "pg_hba.conf"
+        (live / "postgresql.conf").unlink()
+        hba = endpoint.socket_parent.path / endpoint.socket_name / "pg_hba.conf"
         hba.write_text(f'local all "{endpoint.account}" peer\n')
         hba.chmod(0o600)
         env = {"LC_ALL": "C", "TZ": "UTC", "TMPDIR": os.path.relpath(verify, live)}
@@ -2674,9 +2823,9 @@ class WorkloadFixture(FreshFixture, EndpointFixtureSupport):
             conf.write("\nwork_mem = '64kB'\nhash_mem_multiplier = 4\nlog_temp_files = 0\n")
             conf.write("listen_addresses = '*'\ntemp_file_limit = -1\n")
         executable, _ = self.workload.verify("postgres")
-        pins = {"live": endpoint.data, ROLE: endpoint.scratch}
+        pins = self.endpoint_pins(endpoint)
         argv, assignments = endpoint.launch_inputs(
-            "postgres", executable, self.birth(endpoint, endpoint.data), pins, "live")
+            "postgres", executable, self.birth(endpoint, endpoint.data), pins, LIVE_PG)
         env = dict(item.split("=", 1) for item in assignments)
         log = self.role_pin("scratch:diag").path / "postgres.log"
         with log.open("wb") as stderr, subprocess.Popen(
@@ -2724,11 +2873,11 @@ class WorkloadFixture(FreshFixture, EndpointFixtureSupport):
                             endpoint.check_peer(server.pid)
                             args, settings = endpoint.launch_inputs(
                                 "pg_dump", self.workload.verify("pg_dump")[0],
-                                self.birth(endpoint, endpoint.scratch), pins, ROLE, snapshot=snapshot,
+                                self.birth(endpoint, endpoint.source_tmp), pins, SOURCE_TMP, snapshot=snapshot,
                                 schema_only=schema_only)
                             with patch.dict(os.environ, {"PGHOSTADDR": "127.0.0.1",
                                                         "PGOPTIONS": "-c temp_file_limit=-1"}):
-                                dump = subprocess.run(args, cwd=verify,
+                                dump = subprocess.run(args, cwd=endpoint.source_tmp.path,
                                                       env=dict(item.split("=", 1) for item in settings),
                                                       capture_output=True, timeout=20)
                             self.assertEqual(dump.returncode, 0, dump.stderr)

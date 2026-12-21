@@ -9,6 +9,7 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import struct
 from threading import Lock
@@ -22,6 +23,7 @@ from upms import gateb_protocol as model, upgrade, upgrade_capture
 from upms.errors import UpmsError
 from upms.gateb_ledger import Chains, LedgerStore
 from upms.gateb_nonce import NoncePublisher, RegisteredAllocation, _PHYSICAL
+from upms.gateb_project_quota import FSGETXATTR, PROJINHERIT
 from upms.gateb_recovery import NONCE_NAMES, prospective_copies
 
 from . import test_gateb_owner as owner_fixture
@@ -64,7 +66,7 @@ class EnrolledHost(unittest.TestCase):
         self.owner.pattern.write_text("core.%p\n")
         self.simulate_kernel()
 
-    def build_host(self, *, pg_alias_inside_live=False):
+    def build_host(self):
         owner = self.owner = owner_fixture.Owner()
         self.addCleanup(owner.doCleanups)
         owner.setUp()
@@ -77,22 +79,14 @@ class EnrolledHost(unittest.TestCase):
         self.stage = self.live.with_name("stage")
         self.custody = self.live.with_name("custody")
         self.config_file = root / "upms.toml"
-        endpoint = root / "endpoint"
+        endpoint = root / "e"
         endpoint.mkdir(mode=0o700)
-        # The public schema derives PGDATA from a canonical data directory.
-        # Keep its alias to the pinned live role outside the quota walk by default.
-        if pg_alias_inside_live:
-            data = self.live
-            (data / "pg").symlink_to(".", target_is_directory=True)
-        else:
-            data = root / "mnt"
-            (data / "pg").symlink_to(self.live, target_is_directory=True)
         pg_bin = (Path(os.environ["UPMS_PG_BIN"]) if "UPMS_PG_BIN" in os.environ else
                   Path(os.fsdecode(os.environ["PATH"].split(os.pathsep)[0])))
         put(self.config_file, f"""schema = 1
 tenant = "fixture"
-data_dir = "{data}"
-socket = "{endpoint / 'upms.sock'}"
+data_dir = "{self.live}"
+socket = "{endpoint / 's'}"
 pg_socket_dir = "{endpoint / 'pg'}"
 database = "upms"
 pg_bin = "{pg_bin.resolve()}"
@@ -183,11 +177,14 @@ binding = "conservative"
             return original_observe(fd, record, paths)
 
         def capacity_ioctl(fd, request, *args):
-            if request != 0x801C581F:
+            if request != FSGETXATTR:
                 return original_ioctl(fd, request, *args)
             path = Path(os.readlink(f"/proc/self/fd/{fd}"))
-            self.assertIn(path, self.capacity_counters)
             self.assertFalse(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_PATH)
+            if path.is_relative_to(self.live):
+                struct.pack_into("=IIIII", args[0], 0, PROJINHERIT, 0, 0, 1, 0)
+                return 0
+            self.assertIn(path, self.capacity_counters)
             self.capacity_trace.append(("ioctl", path, fd))
             flags = self.capacity_ioctl.get(path, 0)
             if isinstance(flags, OSError):
@@ -402,7 +399,7 @@ binding = "conservative"
         enrolled, = self.read().ledger.records
         self.assertEqual(enrolled.data, line[:-1])
         if negative_activation:
-            pid = self.live / "postmaster.pid"
+            pid = self.live / "pg/postmaster.pid"
             pid.touch()
             try:
                 self.owner.invoke("activate", status=1, reason="postmaster.pid present")
@@ -420,7 +417,7 @@ binding = "conservative"
     @property
     def identifier(self):
         with ExitStack() as held:
-            fd = os.open(self.live, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            fd = os.open(self.live / "pg", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             held.callback(os.close, fd)
             return first_write.stopped_system_identifier(fd)
 
@@ -448,14 +445,7 @@ binding = "conservative"
         original = self.live.with_name("w18-original-live")
         self.live.rename(original)
         try:
-            self.live.mkdir(mode=0o700)
-            (self.live / "global").mkdir(mode=0o700)
-            for name in ("PG_VERSION", "global/pg_control", *NONCE_NAMES):
-                source = original / name
-                if source.exists():
-                    destination = self.live / name
-                    destination.write_bytes(source.read_bytes())
-                    destination.chmod(0o600)
+            shutil.copytree(original, self.live)
             inode = self.live.stat().st_ino
             self.assertNotEqual(inode, binding.inode)
             for generation in (binding.inode_generation, binding.inode_generation + 1):
@@ -473,10 +463,7 @@ binding = "conservative"
                         self.assertEqual(self.preparation_stores(), prefix)
             self.inode_generations.pop(inode)
         finally:
-            for name in ("PG_VERSION", "global/pg_control", *NONCE_NAMES):
-                (self.live / name).unlink(missing_ok=True)
-            (self.live / "global").rmdir()
-            self.live.rmdir()
+            shutil.rmtree(self.live)
             original.rename(self.live)
 
     def test_W10_P04_W04f_real_FIRST_and_missing_or_changed_enrollment(self):
@@ -788,20 +775,15 @@ binding = "conservative"
         self.owner.pattern.write_text("|fixture-pipe\n")
         pg = Path(self.cfg.pg_data)
         before = self.read()
-        pg.unlink()
-        pg.symlink_to(self.stage, target_is_directory=True)
-        try:
-            self.command("--reconcile-gate-b", status=3, reason="target_allocation_unproved")
-            self.assertEqual(self.read(), before)
-        finally:
-            pg.unlink()
-            pg.symlink_to(self.live, target_is_directory=True)
+        hidden = pg.with_name("saved-pg")
+        pg.rename(hidden)
         mountinfo = self.paths.proc / "self/mountinfo"
         original = mountinfo.read_bytes()
         mountinfo.write_bytes(original.splitlines(keepends=True)[0])
         try:
             self.assertEqual(self.command("--reconcile-gate-b"), {"state": "projected"})
         finally:
+            hidden.rename(pg)
             mountinfo.write_bytes(original)
         after = self.read()
         self.assertEqual(after.ledger, before.ledger)
@@ -849,17 +831,112 @@ binding = "conservative"
         with patch.object(host, "require_capacity", side_effect=host.HostUnknown("fixture statvfs unavailable")):
             self.command(status=3, reason="prepare_capacity_unproved")
         pg = Path(self.cfg.pg_data)
-        pg.unlink()
+        hidden = pg.with_name("saved-pg")
+        pg.rename(hidden)
         pg.symlink_to(self.stage, target_is_directory=True)
         try:
             self.command(status=3, reason="target_allocation_unproved")
             self.hold("target_allocation_unproved", lambda: self._enter_ordinary())
         finally:
             pg.unlink()
-            pg.symlink_to(self.live, target_is_directory=True)
+            hidden.rename(pg)
             self.assertEqual((self.read(), self.owner.snapshot_files()), before)
         with self.ordinary() as enrolled_host:
             self.assertTrue(enrolled_host)
+
+    def test_layout_configured_alias_is_protected_and_refuses_before_endpoint_effect(self):
+        self.enroll()
+        with ExitStack() as held:
+            self.assertIsNotNone(upgrade._gate_b_upgrade(self.cfg, held))
+        alias = self.root / "alias-live"
+        alias.symlink_to(self.live, target_is_directory=True)
+        cfg = replace(self.cfg, data_dir=str(alias))
+        self.assertTrue(os.path.samefile(cfg.pg_data, self.cfg.pg_data))
+        with entry.route(cfg) as (protected, enrolled):
+            self.assertTrue(enrolled)
+            self.assertIsNotNone(protected)
+        before = self.preparation_stores(), self.owner.snapshot_files()
+        with patch.object(daemon, "endpoint_acquisitions") as effect:
+            with ExitStack() as held:
+                self.hold("target_allocation_unproved", lambda: upgrade._gate_b_upgrade(cfg, held))
+            effect.assert_not_called()
+        self.assertEqual((self.preparation_stores(), self.owner.snapshot_files()), before)
+
+    def test_layout_owner_backup_alias_refuses_before_endpoint_effect(self):
+        self.enroll()
+        cfg = replace(self.cfg, owner_dir=str(self.root / "owner-l1"))
+        private = Path(cfg.owner_dir) / "backup"
+        private.mkdir(parents=True)
+        with ExitStack() as held:
+            self.assertIsNotNone(upgrade._gate_b_upgrade(cfg, held))
+        private.rmdir()
+        private.symlink_to(self.stage, target_is_directory=True)
+        self.addCleanup(private.unlink)
+        before = self.preparation_stores(), self.owner.snapshot_files()
+        with patch.object(daemon, "endpoint_acquisitions") as effect:
+            with ExitStack() as held:
+                self.hold("target_allocation_unproved", lambda: upgrade._gate_b_upgrade(cfg, held))
+            effect.assert_not_called()
+        self.assertEqual((self.preparation_stores(), self.owner.snapshot_files()), before)
+
+    def test_layout_running_marker_preserves_plain_identity_and_refuses_stopped_prepare(self):
+        self.enroll()
+        with self.supervised() as (_, stopped, __):
+            self.assertEqual(stopped.live.system_identifier, self.system_identifier)
+        pid = self.live / "pg/postmaster.pid"
+        pid.touch(mode=0o600)
+        try:
+            before = self.preparation_stores(), self.owner.snapshot_files()
+            with self.supervised() as (_, running, __):
+                self.assertEqual(running.live, stopped.live)
+            self.command(status=3, reason="stopped_source_unproved")
+            self.assertEqual((self.preparation_stores(), self.owner.snapshot_files()), before)
+            self.assertTrue(pid.exists())
+        finally:
+            pid.unlink()
+
+    def test_layout_staged_credential_refuses_without_writing_protocol_records(self):
+        self.enroll()
+        with self.supervised() as (_, target, __):
+            self.assertEqual(target.live.system_identifier, self.system_identifier)
+        for name in ("cli.credential.pending-fixture", "PG_VERSION"):
+            with self.subTest(name=name):
+                staged = self.stage / name
+                staged.write_text("fixture residue\n")
+                before = self.preparation_stores(), self.owner.snapshot_files(), staged.read_bytes()
+                try:
+                    self.command(status=3, reason="recovery_copy_name_unclassifiable")
+                    self.assertEqual((self.preparation_stores(), self.owner.snapshot_files(), staged.read_bytes()),
+                                     before)
+                finally:
+                    staged.unlink()
+
+    def test_layout_pg_child_requires_recorded_mount_and_project(self):
+        self.enroll()
+        with self.supervised() as (_, target, __):
+            self.assertEqual(target.live.system_identifier, self.system_identifier)
+        before = self.preparation_stores(), self.owner.snapshot_files()
+        mount_id = host._mount_id
+        ioctl = fcntl.ioctl
+        pg = self.live / "pg"
+
+        def on_pg(fd):
+            return Path(os.readlink(f"/proc/self/fd/{fd}")) == pg
+
+        def wrong_mount(fd, paths):
+            return mount_id(fd, paths) + on_pg(fd)
+
+        def wrong_project(fd, request, *args):
+            value = ioctl(fd, request, *args)
+            if request == FSGETXATTR and on_pg(fd):
+                struct.pack_into("=I", args[0], 12, 2)
+            return value
+
+        for namespace, field, changed in ((host, "_mount_id", wrong_mount),
+                                          (fcntl, "ioctl", wrong_project)):
+            with self.subTest(field=field), patch.object(namespace, field, changed):
+                self.command(status=3, reason="target_allocation_unproved")
+                self.assertEqual((self.preparation_stores(), self.owner.snapshot_files()), before)
 
     def test_E23_nonces_are_fresh_and_stable_through_apply(self):
         self.enroll()
@@ -1007,10 +1084,7 @@ binding = "conservative"
             self.fail("reached a refused entry's effect")
 
         cfg = self.cfg
-        transfer_cfg = replace(cfg, data_dir=str(self.live))
-        transfer_pg = Path(transfer_cfg.pg_data)
-        transfer_pg.mkdir()
-        self.addCleanup(transfer_pg.rmdir)
+        transfer_cfg = cfg
         private = Path(transfer_cfg.owner_dir) / "backup"
         private.mkdir(parents=True, exist_ok=True)
         self.assertFalse(private.resolve().is_relative_to(self.paths.mounts))
@@ -1380,7 +1454,7 @@ binding = "conservative"
                 effect(operation)
 
             registration = RegisteredAllocation(register, fresh(), prepared.data[1][0])
-            live_fd = os.open(self.cfg.pg_data, os.O_DIRECTORY)
+            live_fd = os.open(self.cfg.data_dir, os.O_DIRECTORY)
             try:
                 current = registration.require_current(live_fd, "live", endpoint=self.cfg.socket,
                                                        system_identifier=self.system_identifier)

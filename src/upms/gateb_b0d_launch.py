@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack
 from dataclasses import dataclass
+import fcntl
 import os
 from pathlib import Path
 import stat
@@ -11,8 +12,15 @@ from typing import Mapping
 
 from .gateb_b0d_lock import Held, acquire, allocation, component, identity, require, require_no_pending_close
 from .gateb_lock import trusted_directory
+from .gateb_project_quota import ProjectQuota
+from .gateb_storage import INSTANCE_PROJECTS
 
 CLONE_INTO_CGROUP = 1 << 33
+LIVE_PG = ("live", "pg")
+SOURCE_TMP = ("scratch:verify", "scope-tmp")
+SOURCE_SOCKETS = ("scratch:verify", "scope-sockets")
+SOURCE_SOCKET = (*SOURCE_SOCKETS, "source-socket")
+_DESCENDANTS = frozenset((LIVE_PG, SOURCE_TMP, SOURCE_SOCKETS, SOURCE_SOCKET))
 _SUPERVISORS = {}
 
 
@@ -47,6 +55,41 @@ class Pin:
         if self.fd is not None:
             os.close(self.fd)
             self.fd = None
+
+
+class LivePgPin(Pin):
+    """Hold PGDATA directly from the live role for the source launch lifetime."""
+
+    def __init__(self, live):
+        self.fixture = live.fixture
+        self.path = live.path / "pg"
+        self.live = live
+        self.fd = None
+        if live.path != role_path(self.fixture.root, "live"):
+            raise Held("b0d_pin_unproved")
+        try:
+            live.check()
+            self.fd = os.open("pg", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                              dir_fd=live.fd)
+            self._identity = identity(os.fstat(self.fd)), self.fixture.mount_id(self.fd)
+            self.check()
+        except (OSError, ValueError):
+            self.close()
+            raise Held("b0d_pin_unproved") from None
+
+    def check(self):
+        self.live.check()
+        super().check()
+        try:
+            info = os.fstat(self.fd)
+            parent = os.fstat(self.live.fd)
+            if (info.st_uid != self.fixture.uid or self.fixture.mount_id(self.fd) != self.fixture.mount_id(self.live.fd)
+                    or not os.path.samestat(info, os.stat("pg", dir_fd=self.live.fd, follow_symlinks=False))
+                    or not os.path.samestat(parent, os.stat("..", dir_fd=self.fd, follow_symlinks=False))):
+                raise Held("b0d_pin_unproved")
+            ProjectQuota(self.live.fd, ioctl=fcntl.ioctl).check_tag(self.fd, INSTANCE_PROJECTS["live"][0])
+        except (OSError, ValueError):
+            raise Held("b0d_pin_unproved") from None
 
 
 class Parent:
@@ -107,11 +150,13 @@ class Birth:
     cgroup_fd: int
     cwd_fd: int
     pipes: tuple[int, int, int]
-    paths: Mapping[str, str]
+    paths: Mapping[str | tuple[str, ...], str]
 
 
 def role_path(root, role):
     """The allocation paths provisioned by O and pinned by the installed entry."""
+    if role in _DESCENDANTS:
+        return role_path(root, role[0]).joinpath(*role[1:])
     name = allocation(role)
     mount = root / "mnt/upms" / name.removeprefix("scratch:")
     return mount / role if name == "instance" else mount
@@ -164,10 +209,13 @@ class Supervisor:
                 group = self.parent.attempt(boot, attempt)
                 stack.callback(group.close)
                 reachable = MappingProxyType(dict(reachable))
-                for target in sorted({allocation(role) for role in reachable}):
+                for target in sorted({allocation(role[0] if role in _DESCENDANTS else role)
+                                      for role in reachable}):
                     stack.enter_context(acquire(self.fixture, scope="use", target=target, actor="S", mode="shared"))
                 for role, pin in reachable.items():
                     if pin.fixture is not self.fixture or pin.path != role_path(self.fixture.root, role):
+                        raise Held("b0d_pin_unproved")
+                    if role == LIVE_PG and (not isinstance(pin, LivePgPin) or pin.live is not reachable.get("live")):
                         raise Held("b0d_pin_unproved")
                     pin.check()
                 if cwd_role not in reachable:

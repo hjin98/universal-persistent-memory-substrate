@@ -266,12 +266,12 @@ class RecoveryFixture(unittest.TestCase):
         stage_dirs = ("base", "global", "pg_commit_ts", "pg_dynshmem", "pg_logical", "pg_multixact",
                       "pg_notify", "pg_replslot", "pg_serial", "pg_snapshots", "pg_stat", "pg_stat_tmp",
                       "pg_subtrans", "pg_tblspc", "pg_twophase", "pg_wal", "pg_xact")
-        stage_files = ("marker", "PG_VERSION", "pg_hba.conf", "pg_ident.conf", "postgresql.auto.conf",
-                       "postgresql.conf", "postmaster.opts")
+        pg_files = ("PG_VERSION", "pg_hba.conf", "pg_ident.conf", "postgresql.auto.conf",
+                    "postgresql.conf", "postmaster.opts")
         self.assertEqual(r.NONCE_NAMES, (".upms-nonce", ".upms-nonce.tmp"))
         self.assertEqual(r._NON_COPY, {
             "custody": {"authority": False, "journal": False},
-            "stage": {**dict.fromkeys(stage_dirs, True), **dict.fromkeys(stage_files, False)},
+            "stage": {"marker": False},
             "scratch:verify": {"lost+found": True},
             "scratch:decompress": {"lost+found": True},
             "scratch:diag": {"lost+found": True},
@@ -282,13 +282,25 @@ class RecoveryFixture(unittest.TestCase):
                 (directory / ".upms-nonce.tmp").touch()
             if role in p.PROFILE_SCRATCH:
                 (directory / "lost+found").mkdir()
-        for name in stage_dirs:
-            (self.pins["stage"][0] / name).mkdir()
-        for name in stage_files:
-            (self.pins["stage"][0] / name).touch()
+        stage = self.pins["stage"][0]
+        (stage / "marker").touch()
         for name in ("authority", "journal"):
             (self.pins["custody"][0] / name).touch()
         self.assertEqual(self.inspect().present, ())
+        for name in (*stage_dirs, *pg_files, "pg", "keys"):
+            with self.subTest(stage_name=name):
+                path = stage / name
+                if name in (*stage_dirs, "pg", "keys"):
+                    path.mkdir()
+                else:
+                    path.touch()
+                with self.assertRaisesRegex(p.Refused, "^recovery_copy_name_unclassifiable$"):
+                    self.inspect()
+                self.assertTrue(path.exists())
+                if path.is_dir():
+                    path.rmdir()
+                else:
+                    path.unlink()
         for role, name in (("custody", "unknown"), ("custody", "base"), ("stage", "authority"),
                            ("scratch:diag", "marker"), ("scratch:verify", ".upms-nonce.tmp.extra")):
             wrong = self.pins[role][0] / name
@@ -298,7 +310,7 @@ class RecoveryFixture(unittest.TestCase):
             wrong.unlink()
 
     def test_W44a_excluded_directories_really_are_empty(self):
-        for role, name in (("stage", "pg_tblspc"), ("scratch:verify", "lost+found"),
+        for role, name in (("scratch:verify", "lost+found"),
                            ("scratch:decompress", "lost+found"), ("scratch:diag", "lost+found")):
             with self.subTest(role=role, name=name):
                 directory = self.pins[role][0] / name
@@ -313,7 +325,7 @@ class RecoveryFixture(unittest.TestCase):
 
     def test_W44a_wrong_type_and_near_miss_non_copy_names_hold(self):
         stage = self.pins["stage"][0]
-        wrong_type = stage / "postmaster.opts"
+        wrong_type = stage / "marker"
         wrong_type.mkdir()
         with self.assertRaisesRegex(p.Refused, "recovery_copy_unreadable"):
             self.inspect()

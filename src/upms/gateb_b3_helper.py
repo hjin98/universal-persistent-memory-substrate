@@ -20,9 +20,10 @@ from psycopg.generators import execute as receive_results
 from psycopg.pq import ExecStatus
 
 from .gateb_b0d_cutover import Cutover
-from .gateb_b0d_launch import Pin, empty_parent
+from .gateb_b0d_launch import SOURCE_SOCKET, SOURCE_SOCKETS, SOURCE_TMP, Pin, empty_parent
 from .gateb_b0d_lock import Held, acquire, allocation, endpoint_key
 from .gateb_b3_capacity import ANCHOR_SLICE, CHECKPOINT_SECONDS, MIB, ORDINARY_DUMP_CEILING, stopped_control
+from .gateb_first_write import stopped_system_identifier
 from .gateb_b3_glue import DraftSupervisor, _fixture, key_absent
 from .gateb_b3_workload import (ANCHOR_DATA, ARCHIVE_SELECTION, check_capacity_settings, check_source_settings,
                                 verifier_inventory_empty)
@@ -81,6 +82,7 @@ def stream_timeout(operation):
 _REFUSALS = frozenset({
     "b3_helper_operation_held", "b3_helper_request_unproved", "b3_helper_child_unproved",
     "b3_postgres_endpoint_unproved", "b3_postgres_peer_unproved", "b3_postgres_recovery_file_present",
+    "b3_postgres_stopped_state_unproved",
     "b3_workload_inventory_unproved", "b3_scratch_in_use", "b0d_placement_unproved",
     "b0d_postlaunch_identity_unproved", "b0d_postlaunch_hold", "b0d_pin_unproved",
     "b3_initializer_shell_unproved", "b3_initializer_path_unproved",
@@ -231,6 +233,21 @@ class _Producer:
                 raise Held("b3_postgres_endpoint_unproved")
             if role != "source" and (f"{role}-init" not in self.children or self.status(f"{role}-init") != 0):
                 raise Held("b3_postgres_endpoint_unproved")
+            if operation == "source-clean-after" and (role not in self.children or self.status(role) != 0):
+                raise Held("b3_postgres_stopped_state_unproved")
+        if operation == "source":
+            control = "source-clean-before"
+            if control not in self.children or self.status(control) != 0:
+                raise Held("b3_postgres_stopped_state_unproved")
+            try:
+                endpoint.data.check()
+                stopped_system_identifier(endpoint.data.fd)
+                from .gateb_recovery import check_live_inventory, check_live_project
+
+                check_live_inventory(endpoint.data.live.fd, endpoint.data.fd)
+                check_live_project(endpoint.data.live.fd)
+            except (OSError, ValueError):
+                raise Held("b3_postgres_stopped_state_unproved") from None
         self.used.add(operation)
         if operation in _POSTMASTERS:
             endpoint._require_no_recovery(stopped=True)
@@ -251,7 +268,15 @@ class _Producer:
             stdin, supply = pipe()
             output, stdout = pipe()
             notices, stderr = pipe()
-            reachable = {endpoint.role: endpoint.data, "scratch:verify": endpoint.scratch}
+            reachable = {endpoint.data_role: endpoint.data, "scratch:verify": endpoint.scratch}
+            source_probe = endpoint.role == "live" and program in {"postgres", "pg_controldata"}
+            if endpoint.role == "live":
+                reachable["live"] = endpoint.data.live
+                reachable[SOURCE_TMP] = endpoint.source_tmp
+                if operation == "source" or not source_probe:
+                    reachable[SOURCE_SOCKETS] = endpoint.socket_parent
+                    reachable[SOURCE_SOCKET] = endpoint.source_socket
+            client_cwd = SOURCE_TMP if endpoint.role == "live" else "scratch:verify"
 
             def born(pid):
                 if type(pid) is int and pid > 0:
@@ -260,7 +285,7 @@ class _Producer:
             try:
                 child = self.supervisor.start_postgres(
                     program=program, endpoint=endpoint, reachable=reachable, pipes=(stdin, stdout, stderr),
-                    cwd_role=endpoint.role if operation in _POSTMASTERS else "scratch:verify",
+                    cwd_role=endpoint.data_role if operation in _POSTMASTERS or source_probe else client_cwd,
                     peer_pid=peer, snapshot=snapshot or None, setting=setting,
                     schema_only=operation.endswith("-catalog"), restore=restore, observe_child=born, **self.inputs)
             except Exception:
@@ -562,7 +587,7 @@ class LaunchHelper:
 
     def start_postmaster(self, endpoint):
         role = self._role(endpoint)
-        if role in self._initializers and role not in self.stopped_ids:
+        if (role in self._initializers or role == "source") and role not in self.stopped_ids:
             self.read_stopped(endpoint)
         child = self._call(role)
         self._postmasters[endpoint] = child.pid
@@ -761,7 +786,8 @@ def start_public_helper(*, fixture, expected, parent, endpoint, instance, source
         raise Held("b3_postgres_endpoint_unproved")
     if verification.purpose != "verify":
         raise Held("b3_postgres_endpoint_unproved")
-    pins = (parent.pin, source.data, source.scratch, verification.verification_data)
+    pins = (parent.pin, source.data.live, source.data, source.scratch, source.source_tmp,
+            source.socket_parent, verification.verification_data)
     for pin in pins:
         pin.check()
     for target in (source, verification):

@@ -11,6 +11,7 @@ from . import gateb_protocol as model
 from .gateb_adapter import Target, _projection
 from .gateb_ledger import Chains, LedgerStore, READ_FILE, require
 from .gateb_owner_records import read_owner_records
+from .gateb_b0d_launch import LIVE_PG
 from .gateb_recovery import NONCE_NAMES, _checked_namespace, _reserved_copy_name
 
 
@@ -63,13 +64,14 @@ class RegisteredAllocation:
     target: Target
     binding: model.Binding
 
-    def require_current(self, fd, role, *, endpoint, system_identifier=""):
+    def require_current(self, fd, role, *, endpoint, system_identifier="", pg_data=False):
         require(Path(endpoint) == self.publisher.endpoint, "registration_nonce_endpoint_changed")
         acquisition = self.publisher.acquisition
         observed = self.publisher.observed_inputs(self.target, acquisition)
         pins = self.publisher._pins(observed)
-        require(role == self.binding.role and role in pins
-                and os.path.samestat(os.fstat(fd), os.fstat(pins[role][1])),
+        locator = LIVE_PG if pg_data and role == "live" else role
+        require(role == self.binding.role and locator in pins
+                and os.path.samestat(os.fstat(fd), os.fstat(pins[locator][1])),
                 "directory_continuity_unproved")
         directory = next((item for item in observed.directories if item.role == role), None)
         require(model._aid_location(directory, self.binding)
@@ -83,8 +85,9 @@ class RegisteredAllocation:
         self.publisher._pins(observed)
         return replace(self.target, live=observed.directories[0])
 
-    def reconcile(self, fd, *, endpoint, system_identifier):
-        target = self.require_current(fd, "live", endpoint=endpoint, system_identifier=system_identifier)
+    def reconcile(self, fd, *, endpoint, system_identifier, pg_data=False):
+        target = self.require_current(fd, "live", endpoint=endpoint, system_identifier=system_identifier,
+                                      pg_data=pg_data)
         return self.publisher.adapter.reconcile_one(target, self.publisher.acquisition,
                                                    self.publisher.observed_inputs)
 

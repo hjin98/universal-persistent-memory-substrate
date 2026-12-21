@@ -15,6 +15,7 @@ from upms import gateb_adapter as adapter
 from upms import gateb_lock as locks, gateb_nonce as n, gateb_protocol as p
 from upms import gateb_recovery as recovery, upgrade, upgrade_custody
 from upms.errors import UpmsError
+from upms.gateb_b0d_launch import LIVE_PG
 from upms.gateb_ledger import Chains, LedgerStore
 from upms.gateb_owner_records import read_owner_records
 
@@ -99,6 +100,15 @@ class NonceFixture(unittest.TestCase):
     def reacquire_pins(self):
         self.fx.session = self.fx.enterContext(self.fx.session_for(self.fx.acquisition))
         self.publisher = self.new_publisher()
+
+    def pg_pin(self):
+        pg = self.fx.pins["live"][0] / "pg"
+        pg.mkdir(mode=0o700)
+        fd = os.open(pg, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        self.addCleanup(os.close, fd)
+        self.fx.pins[LIVE_PG] = pg, fd
+        self.reacquire_pins()
+        return pg, fd
 
     def test_W04e_W16_absent_complete_temporary_and_visible_final_resume(self):
         value = self.begin()
@@ -466,26 +476,26 @@ class NonceFixture(unittest.TestCase):
             self.finish_live()
         state, _, _ = self.snapshot(self.fx.target, self.fx.acquisition, self.publisher.observed_inputs)
         bindings = {item.role: item for item in p._history(state.ledger).registrations}
+        pg, fd = self.pg_pin()
         live = n.RegisteredAllocation(self.publisher, self.fx.target, bindings["live"])
         custody = n.RegisteredAllocation(self.publisher, self.fx.target, bindings["custody"])
-        live_root, fd = self.fx.pins["live"]
         custody_root, _ = self.fx.pins["custody"]
-        cfg = SimpleNamespace(pg_data=str(live_root), data_dir=str(custody_root / "data"), socket=str(self.endpoint))
+        cfg = SimpleNamespace(pg_data=str(pg), data_dir=str(custody_root / "data"), socket=str(self.endpoint))
         server = upgrade.Server(cfg, -1)
         server._data = fd
         server.system_identifier = live.binding.system_identifier
         historical = server.cluster_identity()
         historical_parent = upgrade_custody.parent_identity(cfg)
-        inode = os.fstat(fd).st_ino
+        inode = os.fstat(self.fx.pins["live"][1]).st_ino
         stamped_device = historical["device"] + 1
         report_os = Mock(wraps=os)
         report_os.fstat.side_effect = [os.fstat(fd), SimpleNamespace(st_dev=stamped_device, st_ino=inode),
                                       os.fstat(fd)]
-        with patch.object(upgrade, "os", report_os), patch.object(server, "_control_field",
+        with patch.object(upgrade, "os", report_os), patch.object(upgrade.gateb_first_write, "system_identifier",
                                                                return_value=server.system_identifier):
             current = server.cluster_identity(registration=live)
             self.assertEqual(current["device"], stamped_device)
-            self.assertEqual(current["inode"], historical["inode"])
+            self.assertEqual(current["inode"], inode)
             self.assertNotEqual(historical["device"], current["device"])
             self.assertEqual(upgrade.checked_intent(cfg, historical, registration=live, source=server).reason,
                              "settled_protocol_state")
@@ -542,16 +552,16 @@ class NonceFixture(unittest.TestCase):
         self.finish_live()
         state, _, _ = self.snapshot(self.fx.target, self.fx.acquisition, self.publisher.observed_inputs)
         binding, = p._history(state.ledger).registrations
+        path, fd = self.pg_pin()
         registered = n.RegisteredAllocation(self.publisher, self.fx.target, binding)
-        path, fd = self.fx.pins["live"]
         cfg = SimpleNamespace(pg_data=str(path), socket=str(self.endpoint))
         server = upgrade.Server(cfg, -1)
         server._data = fd
         server.system_identifier = binding.system_identifier
-        with patch.object(server, "_control_field", return_value="replacement"):
+        with patch.object(upgrade.gateb_first_write, "system_identifier", return_value="replacement"):
             with self.assertRaisesRegex(p.Refused, "directory_continuity_unproved"):
                 server.cluster_identity(registration=registered)
         self.path().unlink()
-        with patch.object(server, "_control_field", return_value=binding.system_identifier):
+        with patch.object(upgrade.gateb_first_write, "system_identifier", return_value=binding.system_identifier):
             with self.assertRaisesRegex(p.Refused, "registered_nonce_missing_or_unverified"):
                 server.cluster_identity(registration=registered)

@@ -3,10 +3,12 @@
 from contextlib import ExitStack, nullcontext, redirect_stderr
 from dataclasses import replace
 from datetime import datetime, timezone
+import fcntl
 from io import StringIO
 import os
 from pathlib import Path
 import stat
+import struct
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -17,6 +19,7 @@ from upms import gateb_adapter as adapter, gateb_host as host, gateb_lock as loc
 from upms.errors import UpmsError
 from upms.gateb_ledger import Chains, Document, LedgerStore, Projections
 from upms.gateb_owner_records import ScratchObservation
+from upms.gateb_project_quota import FSGETXATTR, PROJINHERIT
 
 
 class OrdinaryHostBoundary(unittest.TestCase):
@@ -209,11 +212,13 @@ class OwnerBoundary(unittest.TestCase):
 
     def test_incomplete_cluster_prevents_first_owner_authorization(self):
         owner = self.owner
-        ledger = owner.ledger()
-        owner.invoke("setup")
-        put(owner.public / "gate-b-enable", "enabled\n")
+        live = owner.stopped_live_fixture()
+        ledger = owner.root / "external/ledger.json"
         initial_ready = owner.ready.read_bytes()
-        put(owner.root / "mnt/upms/instance/live/PG_VERSION", "16\n")
+        removed = live / "pg/global"
+        held = owner.root / "held-global"
+        removed.rename(held)
+        self.addCleanup(lambda: held.rename(removed))
         before = ledger.read_bytes(), owner.manifest.read_bytes()
         owner.invoke("authorize", "enrollment-a", status=1, reason="unreadable stopped-source global directory")
         self.assertEqual((ledger.read_bytes(), owner.manifest.read_bytes()), before)
@@ -257,11 +262,14 @@ class ProductionRouting(unittest.TestCase):
         tree.set_revision8()
         root = self.root = tree.paths.run.parent
         self.live = tree.live
+        (self.live / "nonce").unlink()
+        pg = self.live / "pg"
+        pg.mkdir(mode=0o700)
         for role in ("stage", "custody"):
             self.live.with_name(role).mkdir()
         endpoint = root / "endpoint"
         endpoint.mkdir(mode=0o700)
-        self.cfg = SimpleNamespace(data_dir=str(self.live), pg_data=str(self.live),
+        self.cfg = SimpleNamespace(data_dir=str(self.live), pg_data=str(pg),
                                    socket=str(endpoint / "upms.sock"), pg_socket_dir=str(endpoint / "pg"),
                                    owner_dir=str(root / "owner"), service_dir=str(root / "service"),
                                    embedding_model_dir=None, tenant="tenant-a")
@@ -302,6 +310,15 @@ class ProductionRouting(unittest.TestCase):
                                      return_value=dict.fromkeys(range(7), host.Status.OK)))
         self.enterContext(patch.object(adapter, "_different_filesystems", return_value=True))
         self.enterContext(patch.object(gateb_entry.pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(root))))
+        ioctl = fcntl.ioctl
+
+        def project(fd, request, *args):
+            if request == FSGETXATTR and Path(os.readlink(f"/proc/self/fd/{fd}")).is_relative_to(self.live):
+                struct.pack_into("=IIIII", args[0], 0, PROJINHERIT, 0, 0, 1, 0)
+                return 0
+            return ioctl(fd, request, *args)
+
+        self.enterContext(patch.object(fcntl, "ioctl", side_effect=project))
         self._line("active")
 
     def _line(self, status):
@@ -895,15 +912,16 @@ class ProductionRouting(unittest.TestCase):
         import sys
         from upms import daemon
 
-        path = self.live / "postmaster.pid"
+        pg = self.live / "pg"
+        path = pg / "postmaster.pid"
         self.assertFalse(daemon._enrolled_postmaster(self.cfg))
         child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
-                                 cwd=self.live, stdin=subprocess.PIPE)
+                                 cwd=pg, stdin=subprocess.PIPE)
         try:
             socket_dir = self.cfg.pg_socket_dir
 
             def contents(pid, socket=socket_dir):
-                return f"{pid}\n{self.live}\n0\n5432\n{socket}\n"
+                return f"{pid}\n{pg}\n0\n5432\n{socket}\n"
 
             for reason, pid, socket in (("stale PID", 2**31 - 1, socket_dir),
                                         ("wrong socket", child.pid, socket_dir + "-other"),
@@ -1067,7 +1085,6 @@ class ProductionRouting(unittest.TestCase):
         private.mkdir(parents=True)
         self.assertFalse(private.resolve().is_relative_to(self.tree.paths.mounts))
         transfer_cfg = SimpleNamespace(**(vars(cfg) | {"data_dir": str(self.live), "pg_data": str(self.live / "pg")}))
-        Path(transfer_cfg.pg_data).mkdir()
         transfer_archive = archive_ops.ArchiveOperations.__new__(archive_ops.ArchiveOperations)
         transfer_archive.instance = SimpleNamespace(cfg=transfer_cfg)
         added = (

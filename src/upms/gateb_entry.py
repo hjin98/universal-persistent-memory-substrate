@@ -3,6 +3,7 @@
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
+import fcntl
 from functools import wraps
 from hashlib import sha256
 import json
@@ -19,10 +20,14 @@ from . import gateb_b0d_lock, gateb_host as host, gateb_lock as locks, gateb_pro
 from .config import pg_data_path
 from .errors import UpmsError
 from .gateb_adapter import HostObservation, SupervisorAdapter, Target, Transaction
+from .gateb_first_write import LIVE_PG, stopped_system_identifier
 from .gateb_ledger import Chains, Document, LedgerStore, Projections, check_supervisor_lifecycle
 from .gateb_nonce import NoncePublisher
 from .gateb_owner_records import ScratchObservation, read_owner_records
-from .gateb_recovery import observe_disposition_inventory, observe_inventory, prospective_copies
+from .gateb_project_quota import ProjectQuota
+from .gateb_recovery import (check_live_inventory, check_live_project, observe_disposition_inventory, observe_inventory,
+                             prospective_copies)
+from .gateb_storage import INSTANCE_PROJECTS
 
 
 _PROJECTIONS = frozenset({
@@ -462,6 +467,7 @@ class _Entry:
                                    generations=dict(inventory.data[1]))
         if any(copy.role not in self.session.pins for copy in sinks):
             raise model.Refused("recovery_copy_allocation_unavailable")
+        self._require_stopped_live(state.container.directories[0].system_identifier)
         # The B-5a preflight covers only through INVENTORY. B-5b must supply
         # the full measured profile demand and the independently checked
         # installed launcher before this handoff can issue a READER proof.
@@ -475,8 +481,10 @@ class _Entry:
         current = replace(current, protection=replace(current.protection, backing_path=str(backing)))
         return host._observe_chain(fd, current, self.paths)[0]
 
-    def _bind(self, *, disposition_only=False, owner_policy=False):
+    def _bind(self, *, disposition_only=False, owner_policy=False, full_identity=False):
         if self.bound:
+            if full_identity and LIVE_PG not in self.session.pins:
+                raise model.Refused("target_allocation_unproved")
             return
         without_marker = disposition_only or owner_policy
         chains = {} if without_marker else _readiness(self.lock)
@@ -509,7 +517,16 @@ class _Entry:
                 if chains.setdefault(name, chain) != chain:
                     raise model.Refused("target_allocation_unproved")
 
+        if full_identity:
+            live_path, live_fd = pins["live"]
+            pg = os.open("pg", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         dir_fd=live_fd)
+            self.stack.callback(os.close, pg)
+            pins[LIVE_PG] = live_path / "pg", pg
+
         def verify(acquisition, role, fd):
+            if role == LIVE_PG:
+                return self._verify_live_pg(pins["live"][1], fd, chains["instance"].mount_id)
             name = role.removeprefix("scratch:") if role in model.PROFILE_SCRATCH else "instance"
             current = (observe_chain(acquisition, name, fd) if without_marker else _readiness(acquisition)[name])
             info = host._descriptor_stat(fd)
@@ -527,6 +544,34 @@ class _Entry:
                                   document("stage", "marker"))
         self.adapter = SupervisorAdapter(projections, self._custody)
         self.bound = True
+
+    def _verify_live_pg(self, live, pg, mount):
+        directory = os.fstat(pg)
+        parent = os.fstat(live)
+        if (directory.st_dev != parent.st_dev or directory.st_uid != os.geteuid()
+                or host._mount_id(pg, self.paths) != mount
+                or not os.path.samestat(directory, os.stat("pg", dir_fd=live, follow_symlinks=False))
+                or not os.path.samestat(parent, os.stat("..", dir_fd=pg, follow_symlinks=False))):
+            return False
+        try:
+            project = INSTANCE_PROJECTS["live"][0]
+            ProjectQuota(live, ioctl=fcntl.ioctl).check_tag(pg, project)
+        except (OSError, ValueError):
+            return False
+        return True
+
+    def _require_stopped_live(self, identifier):
+        self.session.revalidate(self.lock)
+        if (not identifier or LIVE_PG not in self.session.pins
+                or stopped_system_identifier(self.session.pins[LIVE_PG][1]) != identifier):
+            raise model.Refused("stopped_source_unproved")
+        live, pg = self.session.pins["live"][1], self.session.pins[LIVE_PG][1]
+        try:
+            check_live_inventory(live, pg)
+            check_live_project(live)
+        except (OSError, ValueError):
+            raise model.Refused("live_instance_inventory_unproved") from None
+        self.session.revalidate(self.lock)
 
     def _directory(self, role):
         name = role.removeprefix("scratch:") if role in model.PROFILE_SCRATCH else "instance"
@@ -582,7 +627,7 @@ class _Entry:
 
     def _disposition_observed(self, target, acquisition):
         self.session.revalidate(acquisition)
-        self._require_configured_live()
+        self._require_configured_live(require_pg=False)
         if not _scratch_unmapped(self.paths):
             raise model.Refused("scratch_mapping_absence_unproved")
         measured = self._measure_directories(
@@ -652,6 +697,7 @@ class _Entry:
                                    if row.kind == model.Phase.PREPARED), default=0)
             else:
                 return evidence
+            self._require_stopped_live(live.system_identifier)
             directories = (*measured.directories, *(slot.directory for slot in measured.scratches))
             capacity = self._prepare_capacity(state, history, prepared, attempt, directories, session, acquisition)
             allocations = tuple((item.role, item.filesystem, item.protection, item.protection_identity,
@@ -681,12 +727,12 @@ class _Entry:
         self.chains = {"instance": chain}
         live = self._directory("live")
         target = Target(self.owner.instance, live, Transaction.IN_PROCESS)
-        self._require_configured_live()
+        self._require_configured_live(require_pg=False)
         self.adapter = SupervisorAdapter(None, None)
         incident = secrets.token_bytes(32).hex()
 
         def observe(current, acquisition):
-            self._require_configured_live()
+            self._require_configured_live(require_pg=False)
             policy = host.sample_memory_policy(self.paths)
             return self._policy_observation(
                 HostObservation(self.session, (self._directory("live"),), (), (), None, None,
@@ -712,11 +758,12 @@ class _Entry:
 
     def _owner_policy_observer(self):
         self._bind(owner_policy=True)
-        target = self._target(Transaction.IN_PROCESS)
+        target = Target(self.owner.instance, self._directory("live"), Transaction.IN_PROCESS)
         incident = self.owner.manifest.incident.identity
 
         def observe(current, acquisition):
-            measured = self._observed(current, acquisition)
+            self._require_configured_live(require_pg=False)
+            measured = self._measure(current, acquisition)
             return self._policy_observation(measured, host.sample_memory_policy(self.paths),
                                             incident, supervisor_first=False)
 
@@ -728,13 +775,52 @@ class _Entry:
         return observe_inventory(acquisition, measured, self.cfg.socket, *self.endpoint_locks,
                                  self.owner.manifest.enrollment[1])
 
-    def _require_configured_live(self):
+    def require_configured_locator(self, *, require_pg):
+        if self.cfg is None:
+            raise model.Refused("target_allocation_unproved")
+        live = self.paths.mounts / "instance/live"
+        if (os.fspath(self.cfg.data_dir) != os.fspath(live)
+                or (require_pg and os.fspath(self.cfg.pg_data) != os.fspath(live / "pg"))):
+            raise model.Refused("target_allocation_unproved")
+        target = live / "pg" if require_pg else live
+        if target.resolve(strict=True) != target or not target.is_dir():
+            raise model.Refused("target_allocation_unproved")
+
+    def require_external_endpoints(self, *, measure_devices=True):
+        cfg = self.cfg
+        paths = tuple(Path(value) for field in ("socket", "pg_socket_dir", "owner_dir")
+                      if (value := getattr(cfg, field, None)) is not None)
+        if (owner := getattr(cfg, "owner_dir", None)) is not None:
+            paths += (Path(owner) / "backup",)
+        slots = {name: {str(self.paths.mounts / name)} for name in host.ALLOCATIONS}
+        targets = set(paths) | {path.parent for path in paths}
+        if (not all(path.is_absolute() for path in targets)
+                or any(path.is_relative_to(slot) or path.resolve().is_relative_to(slot)
+                       for path in targets for names in slots.values() for slot in names)):
+            raise model.Refused("target_allocation_unproved")
+        if measure_devices:
+            chains = getattr(self, "chains", None)
+            devices = ({os.makedev(*chain.device) for chain in chains.values()} if chains
+                       else _scratch_devices(self.paths, slots))
+            with ExitStack() as held:
+                if any(_path_device(path, held)[1] in devices for path in targets):
+                    raise model.Refused("target_allocation_unproved")
+
+    def _require_configured_live(self, *, require_pg=True):
         if self.cfg is None or self.endpoint_locks is None:
             raise model.Refused("recovery_copy_namespace_exclusion_unproved")
-        # This consumer owns the configured live endpoint. Merely overlapping
-        # an allocation is enough for a launch refusal but grants no admission.
-        if not os.path.samestat(os.stat(self.cfg.pg_data), os.fstat(self.session.pins["live"][1])):
-            raise model.Refused("target_allocation_unproved")
+        self.require_configured_locator(require_pg=require_pg)
+        self.require_external_endpoints(measure_devices=require_pg)
+        if require_pg and LIVE_PG not in self.session.pins:
+            # This observation remains role-only. Check PGDATA's configured
+            # path and current directory without borrowing a system ID.
+            parent = self.session.pins["live"][1]
+            fd = os.open("pg", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+            try:
+                if not self._verify_live_pg(parent, fd, self.chains["instance"].mount_id):
+                    raise model.Refused("target_allocation_unproved")
+            finally:
+                os.close(fd)
 
     def _observed(self, target, acquisition):
         self._require_configured_live()
@@ -878,7 +964,8 @@ def route(cfg=None, *, extra=(), data_dir=None, endpoint_locks=None, distinct=Fa
                                 cfg, extra if data_dir is None else (data_dir,))
                             if cfg is None and endpoint_locks is not None:
                                 cfg = _endpoint_scope.get()[0]
-                                if pg_data is not None and not os.path.samefile(pg_data, cfg.pg_data):
+                                if pg_data is not None and (os.fspath(data_dir) != os.fspath(cfg.data_dir)
+                                                            or not os.path.samefile(pg_data, cfg.pg_data)):
                                     raise refusal("target_allocation_unproved")
                         entry = _Entry(cfg, paths, lock, owner, stack, endpoint_locks)
                     if distinct:
@@ -908,6 +995,11 @@ def admit_direct(cfg, transaction, *, extra=(), distinct=False, new_runtime=Fals
     with ExitStack() as held:
         entry, enrolled_host = held.enter_context(route(cfg, extra=extra))
         if entry is not None or distinct and enrolled_host:
+            if entry is not None:
+                try:
+                    entry.require_external_endpoints()
+                except (OSError, ValueError, RuntimeError):
+                    raise refusal("target_allocation_unproved") from None
             # Init's fresh runtime directory cannot have a serving endpoint.
             # Leave its creation to the admitted init path.
             if not new_runtime or Path(cfg.socket).parent.exists():

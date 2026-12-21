@@ -9,9 +9,10 @@ import struct
 import sys
 
 from . import gateb_adapter as adapter, gateb_lock as locks, gateb_protocol as model
+from .gateb_b0d_launch import LIVE_PG
 from .gateb_ledger import LedgerStore, READ_FILE, require
 from .gateb_owner_records import read_owner_records
-from .gateb_recovery import _checked_namespace
+from .gateb_recovery import _checked_namespace, check_live_inventory
 
 
 # PostgreSQL 16, Linux x86-64 ControlFileData from catalog/pg_control.h.
@@ -40,6 +41,7 @@ def _read(directory, name, size, device):
     with os.fdopen(fd, "rb") as stream:
         before = os.fstat(fd)
         require(stat.S_ISREG(before.st_mode) and before.st_dev == device
+                and before.st_uid == os.fstat(directory).st_uid
                 and before.st_nlink == 1 and before.st_size == size, "stopped_source_unproved")
         raw = stream.read(size + 1)
         visible = os.stat(name, dir_fd=directory, follow_symlinks=False)
@@ -56,29 +58,41 @@ def _no_pid(live):
     raise model.Refused("stopped_source_unproved")
 
 
-def stopped_system_identifier(live):
-    """Read a cleanly stopped native PG16 cluster on the given live directory FD."""
+def _control_identity(pg):
+    """Read a stable native PG16 control file beneath the held PGDATA directory."""
     require(sys.platform == "linux" and sys.byteorder == "little" and platform.machine() == "x86_64",
             "stopped_source_unproved")
-    _no_pid(live)
-    device = os.fstat(live).st_dev
-    require(_read(live, "PG_VERSION", 3, device) == b"16\n", "stopped_source_unproved")
+    owner = os.fstat(pg)
+    require(_read(pg, "PG_VERSION", 3, owner.st_dev) == b"16\n", "stopped_source_unproved")
     with ExitStack() as held:
         global_dir = os.open("global", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                             dir_fd=live)
+                             dir_fd=pg)
         held.callback(os.close, global_dir)
         pinned = os.fstat(global_dir)
-        require(pinned.st_dev == device, "stopped_source_unproved")
-        raw = _read(global_dir, "pg_control", _CONTROL_SIZE, device)
-        require(os.path.samestat(pinned, os.stat("global", dir_fd=live, follow_symlinks=False)),
+        require((pinned.st_dev, pinned.st_uid) == (owner.st_dev, owner.st_uid), "stopped_source_unproved")
+        raw = _read(global_dir, "pg_control", _CONTROL_SIZE, owner.st_dev)
+        require(os.path.samestat(pinned, os.stat("global", dir_fd=pg, follow_symlinks=False)),
                 "stopped_source_unproved")
     identifier, version, catalog, state = struct.unpack_from("<QIII", raw)
-    require(bool(identifier) and (version, catalog, state) == (_CONTROL_VERSION, _CATALOG_VERSION, _SHUTDOWNED),
+    require(bool(identifier) and (version, catalog) == (_CONTROL_VERSION, _CATALOG_VERSION),
             "stopped_source_unproved")
     checksum, = struct.unpack_from("<I", raw, _CRC_OFFSET)
     require(checksum == _crc32c(raw[:_CRC_OFFSET]), "stopped_source_unproved")
-    _no_pid(live)
-    return str(identifier)
+    return str(identifier), state
+
+
+def system_identifier(pg):
+    """Read identity independently of the cluster's stop state."""
+    return _control_identity(pg)[0]
+
+
+def stopped_system_identifier(pg):
+    """Read identity with a positive, clean stopped-state observation."""
+    _no_pid(pg)
+    identifier, state = _control_identity(pg)
+    require(state == _SHUTDOWNED, "stopped_source_unproved")
+    _no_pid(pg)
+    return identifier
 
 
 def observe(target, acquisition, observed, endpoint, endpoint_locks, projections):
@@ -90,12 +104,14 @@ def observe(target, acquisition, observed, endpoint, endpoint_locks, projections
     try:
         session = observed.descriptor_session
         pins = _checked_namespace(acquisition, session, endpoint, *endpoint_locks)
-        fd = pins["live"][1]
+        role_fd = pins["live"][1]
+        fd = pins[LIVE_PG][1]
         live = observed.directories[0]
-        require(live.role == "live" and os.fstat(fd).st_ino == target.live.inode == live.inode,
+        require(live.role == "live" and os.fstat(role_fd).st_ino == target.live.inode == live.inode,
                 "target_allocation_unproved")
-        identifier = stopped_system_identifier(fd)
-    except (OSError, ValueError, locks.LockUnavailable):
+        identifier = system_identifier(fd)
+        session.revalidate(acquisition)
+    except (OSError, ValueError, KeyError, locks.LockUnavailable):
         return replace(observed, migration_writes=None)
     object_id = locks.directory_object_id(live.filesystem, live.protection, live.protection_identity,
                                           live.inode, live.inode_generation, identifier)
@@ -103,6 +119,8 @@ def observe(target, acquisition, observed, endpoint, endpoint_locks, projections
     observed = replace(observed, directories=(live, *observed.directories[1:]), migration_writes=None)
 
     try:
+        require(stopped_system_identifier(fd) == identifier, "stopped_source_unproved")
+        check_live_inventory(role_fd, fd)
         owner = read_owner_records(acquisition)
         line = owner.manifest.enrollment
         require(line is not None and line[-1] == "active" and target.instance == owner.instance,

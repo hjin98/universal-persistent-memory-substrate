@@ -1,6 +1,8 @@
 """The reviewed PostgreSQL executable and runtime tree used by E24."""
 
+from contextlib import ExitStack
 from hashlib import file_digest
+import fcntl
 import os
 from pathlib import Path
 import pwd
@@ -14,9 +16,10 @@ import psycopg
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
-from .gateb_b0d_launch import role_path
+from .gateb_b0d_launch import LIVE_PG, SOURCE_SOCKET, SOURCE_SOCKETS, SOURCE_TMP, LivePgPin, Pin, role_path
 from .gateb_b0d_lock import Held, identity
 from .gateb_lock import trusted_directory
+from .gateb_project_quota import ProjectQuota
 
 PROGRAMS = frozenset(("postgres", "pg_controldata", "pg_dump", "pg_restore", "pg_config", "initdb"))
 _READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
@@ -221,9 +224,11 @@ def _interpreter(stream):
 class PostgresEndpoint:
     """Private pathname socket and fixed E24 launch options from held pins."""
 
-    def __init__(self, *, role, data, scratch, port, database, verification_data=None, anchor=False):
+    def __init__(self, *, role, data, scratch, port, database, verification_data=None, anchor=False,
+                 source_tmp=None, source_sockets=None):
         if (role not in {"live", _VERIFY} or data.fixture is not scratch.fixture
-                or data.path != role_path(data.fixture.root, role)
+                or data.path != role_path(data.fixture.root, LIVE_PG if role == "live" else role)
+                or role == "live" and not isinstance(data, LivePgPin)
                 or scratch.path != role_path(data.fixture.root, _VERIFY)
                 or type(port) is not int or not 1 <= port <= 65535
                 or not database or "\0" in database):
@@ -239,7 +244,11 @@ class PostgresEndpoint:
         self.role = role
         self.purpose = "anchor" if anchor else "source" if role == "live" else "verify"
         self.data = data
+        self.data_role = LIVE_PG if role == "live" else role
         self.scratch = scratch
+        self.source_tmp = source_tmp
+        self.socket_parent = source_sockets if role == "live" else scratch
+        self.source_socket = None
         self.verification_data = verification_data
         self.port = port
         self.database = database
@@ -248,15 +257,74 @@ class PostgresEndpoint:
         self.account = pwd.getpwuid(data.fixture.uid).pw_name
         if not re.fullmatch(r"[a-zA-Z0-9_.-]+", self.account):
             raise Held("b3_postgres_account_unproved")
+        if self.purpose == "source":
+            self._source_scopes(require_socket=False)
+
+    def _source_scopes(self, *, require_socket=True):
+        fixture = self.scratch.fixture
+        targets = [(self.source_tmp, SOURCE_TMP, 15)]
+        if require_socket:
+            targets.append((self.socket_parent, SOURCE_SOCKETS, 14))
+        for child, scope, project in targets:
+            if (not isinstance(child, Pin) or child.fixture is not fixture
+                    or child.path != role_path(fixture.root, scope)):
+                raise Held("b3_postgres_endpoint_unproved")
+            child.check()
+            info = os.fstat(child.fd)
+            if (info.st_uid != fixture.uid or stat.S_IMODE(info.st_mode) != 0o700
+                    or fixture.mount_id(child.fd) != fixture.mount_id(self.scratch.fd)
+                    or not os.path.samestat(info, os.stat(child.path.name, dir_fd=self.scratch.fd,
+                                                         follow_symlinks=False))):
+                raise Held("b3_postgres_endpoint_unproved")
+            try:
+                ProjectQuota(self.scratch.fd, ioctl=fcntl.ioctl).check_tag(child.fd, project)
+            except (OSError, ValueError):
+                raise Held("b3_postgres_endpoint_unproved") from None
+        if os.listdir(self.source_tmp.fd):
+            raise Held("b3_scratch_in_use")
+
+    def _source_operand(self, birth, pins, cwd_role, target, leaf=None):
+        """Walk from the birth descriptor and check every reachable held directory."""
+        fixture = self.scratch.fixture
+        cwd = pins[cwd_role]
+        anchors = {pin.path: pin for pin in pins.values()}
+        current = cwd.path
+        directory = birth.cwd_fd
+        with ExitStack() as held:
+            for step in Path(birth.paths[target]).parts:
+                directory = os.open(step, _READ | os.O_DIRECTORY, dir_fd=directory)
+                held.callback(os.close, directory)
+                current = current.parent if step == ".." else current / step
+                if current in anchors:
+                    pinned = anchors[current].fd
+                    if (not os.path.samestat(os.fstat(directory), os.fstat(pinned))
+                            or fixture.mount_id(directory) != fixture.mount_id(pinned)):
+                        raise Held("b3_postgres_endpoint_unproved")
+            pinned = pins[target].fd
+            parent = os.fstat(directory)
+            if not os.path.samestat(parent, os.fstat(pinned)):
+                raise Held("b3_postgres_endpoint_unproved")
+            if leaf is not None:
+                info = os.stat(leaf, dir_fd=directory, follow_symlinks=False)
+                if (info.st_mode != stat.S_IFREG | 0o600 or info.st_nlink != 1
+                        or (info.st_uid, info.st_dev) != (fixture.uid, parent.st_dev)):
+                    raise Held("b3_postgres_endpoint_unproved")
+                opened = os.open(leaf, _READ, dir_fd=directory)
+                held.callback(os.close, opened)
+                if (not os.path.samestat(info, os.fstat(opened))
+                        or fixture.mount_id(opened) != fixture.mount_id(pinned)):
+                    raise Held("b3_postgres_endpoint_unproved")
 
     @property
     def socket_name(self):
         return SOCKET_DIRECTORIES[self.purpose]
 
     def _create_socket(self):
-        self.scratch.check()
-        os.mkdir(self.socket_name, mode=0o700, dir_fd=self.scratch.fd)
-        directory = os.open(self.socket_name, _READ | os.O_DIRECTORY, dir_fd=self.scratch.fd)
+        if self.purpose == "source":
+            self._source_scopes()
+        self.socket_parent.check()
+        os.mkdir(self.socket_name, mode=0o700, dir_fd=self.socket_parent.fd)
+        directory = os.open(self.socket_name, _READ | os.O_DIRECTORY, dir_fd=self.socket_parent.fd)
         try:
             config = os.open("pg_hba.conf", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                              0o600, dir_fd=directory)
@@ -266,6 +334,8 @@ class PostgresEndpoint:
                 self._hba_identity = identity(os.fstat(stream.fileno()))
         finally:
             os.close(directory)
+        if self.purpose == "source":
+            self.source_socket = Pin(self.scratch.fixture, self.socket_parent.path / self.socket_name)
         self._socket()
 
     def _hba_content(self):
@@ -283,16 +353,27 @@ class PostgresEndpoint:
 
     def _socket(self):
         self.scratch.check()
-        path = self.scratch.path / self.socket_name
+        if self.purpose == "source":
+            self._source_scopes()
+        path = self.socket_parent.path / self.socket_name
         fixture = self.scratch.fixture
         with trusted_directory(fixture.root, path, (fixture.owner_uid, fixture.uid)) as fd:
-            pinned = os.stat(self.socket_name, dir_fd=self.scratch.fd, follow_symlinks=False)
+            pinned = os.stat(self.socket_name, dir_fd=self.socket_parent.fd, follow_symlinks=False)
             observed = identity(pinned), fixture.mount_id(fd)
             if (identity(os.fstat(fd)) != identity(pinned)
                     or pinned.st_uid != fixture.uid or stat.S_IMODE(pinned.st_mode) != 0o700
-                    or observed[1] != fixture.mount_id(self.scratch.fd)
+                    or observed[1] != fixture.mount_id(self.socket_parent.fd)
                     or self._socket_identity not in (None, observed)):
                 raise Held("b3_postgres_endpoint_unproved")
+            if self.purpose == "source":
+                try:
+                    ProjectQuota(self.scratch.fd, ioctl=fcntl.ioctl).check_tag(fd, 14)
+                except (OSError, ValueError):
+                    raise Held("b3_postgres_endpoint_unproved") from None
+                if self.source_socket is not None:
+                    self.source_socket.check()
+                    if not os.path.samestat(os.fstat(fd), os.fstat(self.source_socket.fd)):
+                        raise Held("b3_postgres_endpoint_unproved")
             self._socket_identity = observed
             if self._hba_identity is not None:
                 self._check_hba(fd, pinned.st_dev)
@@ -347,10 +428,12 @@ class PostgresEndpoint:
 
     def launch_inputs(self, program, executable, birth, pins, cwd_role, *, snapshot=None,
                       setting=None, schema_only=False, restore=None):
-        if pins.get(self.role) is not self.data or pins.get(_VERIFY) is not self.scratch:
+        if pins.get(self.data_role) is not self.data or pins.get(_VERIFY) is not self.scratch:
             raise Held("b3_postgres_endpoint_unproved")
         postmaster = program == "postgres" and setting is None
-        if cwd_role != (self.role if postmaster else _VERIFY):
+        source_probe = self.role == "live" and program in {"postgres", "pg_controldata"}
+        client_cwd = SOURCE_TMP if self.role == "live" else _VERIFY
+        if cwd_role != (self.data_role if postmaster or source_probe else client_cwd):
             raise Held("b3_postgres_endpoint_unproved")
         if ((snapshot is not None or schema_only) and program != "pg_dump"
                 or setting is not None and program != "postgres"
@@ -358,14 +441,23 @@ class PostgresEndpoint:
             raise Held("b3_workload_inputs_unproved")
         args = [str(executable)]
         if self.verification_data is None:
-            data_path = birth.paths[self.role]
+            data_path = birth.paths[self.data_role]
         else:
             self._check_verification_data()
             data_path = self.verification_data.path.name
+        config_file = "postgresql.conf" if source_probe else f"{data_path}/postgresql.conf"
+        if source_probe and (data_path != "." or birth.paths.get("live") != ".."):
+            raise Held("b3_postgres_endpoint_unproved")
+        if self.role == "live":
+            self._source_operand(birth, pins, cwd_role, SOURCE_TMP)
+            if program == "postgres":
+                self._source_operand(birth, pins, cwd_role, LIVE_PG, "postgresql.conf")
+            if postmaster:
+                self._source_operand(birth, pins, cwd_role, SOURCE_SOCKET, "pg_hba.conf")
         if program == "postgres" and setting is not None:
             if setting != "data_directory":
                 raise Held("b3_postgres_setting_unproved")
-            args.extend(("-D", data_path, "-C", setting, "-c", f"config_file={data_path}/postgresql.conf",
+            args.extend(("-D", data_path, "-C", setting, "-c", f"config_file={config_file}",
                          "-c", f"data_directory={data_path}", "-c", "shared_preload_libraries="))
         elif program == "postgres":
             socket = self._socket()
@@ -376,8 +468,9 @@ class PostgresEndpoint:
                 "temp_tablespaces": "", "logging_collector": "off", "log_destination": "stderr",
                 "external_pid_file": "", "ssl": "off", **capacity_settings(self.purpose),
                 "data_directory": data_path,
-                "config_file": f"{data_path}/postgresql.conf",
-                "hba_file": f"{birth.paths[_VERIFY]}/{self.socket_name}/pg_hba.conf",
+                "config_file": config_file,
+                "hba_file": (f"{birth.paths[SOURCE_SOCKET]}/pg_hba.conf" if self.role == "live"
+                             else f"{birth.paths[_VERIFY]}/{self.socket_name}/pg_hba.conf"),
             }
             args.extend(("-D", data_path))
             for name, value in settings.items():
@@ -404,19 +497,21 @@ class PostgresEndpoint:
             args.append("--sharedir")
         else:
             raise Held("b3_workload_inputs_unproved")
-        return tuple(args), ("LC_ALL=C", "TZ=UTC", f"TMPDIR={birth.paths[_VERIFY]}")
+        return tuple(args), ("LC_ALL=C", "TZ=UTC", f"TMPDIR={birth.paths[client_cwd]}")
 
     def _require_empty_verification_data(self):
         self._check_verification_data()
         if os.listdir(self.verification_data.fd):
             raise Held("b3_scratch_in_use")
 
-    def recheck(self, program):
+    def recheck(self, program, *, setting=None):
         self.data.check()
         self.scratch.check()
+        if self.purpose == "source":
+            self._source_scopes(require_socket=setting is None and program != "pg_controldata")
         if self.verification_data is not None:
             self._check_verification_data()
-        if program in {"postgres", "pg_dump", "pg_restore"}:
+        if setting is None and program in {"postgres", "pg_dump", "pg_restore"}:
             self._socket()
 
     def _require_no_recovery(self, *, stopped=False):
