@@ -2070,6 +2070,7 @@ class Daemon:
         Requests and commits find the loss themselves; this notices it without one, at its next
         poll (``WATCH_SECONDS``). That bound is liveness only: no upgrade can start while this
         process holds the runtime lock, and none migrates the server it was admitted on (M1, M4)."""
+        refused = {}
         while not self._stop.wait(self.WATCH_SECONDS):
             if self.instance.fenced.is_set():
                 break
@@ -2078,13 +2079,14 @@ class Daemon:
                     self.instance.require_serving(registry=False)
             except UpmsError as error:
                 if error.code == "schema_unsupported":
+                    refused = {"reason": error.fields.get("reason")}   # a name without content (``refusal``)
                     break
                 if self._stop.is_set() or not self.instance.fenced.is_set():
                     return                       # stopping: the session was released, not lost
                 break
         else:
             return
-        _log("fenced")
+        _log("fenced", **refused)
         self.exit_status = FENCED_EXIT
         self.shutdown()
 

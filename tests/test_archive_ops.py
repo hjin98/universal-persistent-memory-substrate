@@ -160,10 +160,11 @@ class ArchiveOpsLogic(unittest.TestCase):
             ops = archive_ops.ArchiveOperations(instance, new_id(), log=log)
             # The first two names resolve to this machine's disk.
             dump = {"direct": {"type": "local"}, "alias": {"type": "alias", "remote": str(slot)},
-                    "good": {"type": "local"}, "away": {"type": "webdav"}}
+                    "good": {"type": "local"}, "away": {"type": "webdav"}, "wrapped": {"type": "crypt"}}
             transfer = mock.Mock(config_dump=lambda: dump, target=lambda settings: settings["target_id"])
             local = {"target_id": "local", "class": "local", "policy": "single", "locator": {"path": str(slot)}}
-            pending = [remote("direct", str(slot / "copies")), remote("alias", ""), local, remote("good", root),
+            pending = [remote("direct", str(slot / "copies")), remote("alias", ""), local,
+                       remote("wrapped", "copies"), remote("good", root),
                        remote("away", "copies")]
             writer = mock.Mock(locked=lambda: nullcontext(0))
             with (mock.patch.object(ops, "_transfer", side_effect=lambda _: nullcontext(transfer)),
@@ -171,7 +172,7 @@ class ArchiveOpsLogic(unittest.TestCase):
                   mock.patch.object(archive_ops.disable_marker, "encode", return_value=("marker", b"fixture"))):
                 ops._publish_marker(writer, SimpleNamespace(position=7, body={"time": None}), pending)
             self.assertEqual([call.args[0] for call in put.call_args_list], ["good", "away"])
-            self.assertEqual(log.call_args_list, [mock.call("disable_marker_retry")] * 3)
+            self.assertEqual(log.call_args_list, [mock.call("disable_marker_retry")] * 4)
             self.assertEqual(ops._published_markers, {(7, "good"), (7, "away")})
 
     def test_BK7_shutdown_budget_does_not_shorten_archive_pin(self):

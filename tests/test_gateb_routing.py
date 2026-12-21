@@ -1772,8 +1772,70 @@ class ProductionRouting(unittest.TestCase):
             kit.assert_not_called()
         self.assertEqual(output.getvalue().count("schema_unsupported"), 2)
 
+    def test_U0_given_path_with_two_leading_slashes_is_the_same_path(self):
+        self._unenrolled()
+        outside = self.root / "outside"
+        outside.mkdir()
+        (self.tree.paths.mounts / "verify/outward").symlink_to(outside, target_is_directory=True)
+        for slashes in ("/", "//", "///"):
+            with self.subTest(slashes=slashes):
+                with self.entry.admit(self._with(owner_dir=slashes + str(outside / "owner").lstrip("/"))):
+                    pass
+                cfg = self._with(owner_dir=slashes + str(
+                    self.tree.paths.mounts / "verify/outward/owner").lstrip("/"))
+                self._hold("scratch_target_unadmitted", lambda: self._ordinary(cfg))
+
+    def test_U0_entry_that_vanishes_during_the_scan_does_not_hide_the_next(self):
+        self._unenrolled()
+        owner = self.root / "scanned"
+        owner.mkdir()
+        cfg = self._with(owner_dir=str(owner))
+        vanished = SimpleNamespace(is_symlink=lambda: False, stat=lambda **_: os.stat(owner / "vanished"))
+        link = SimpleNamespace(is_symlink=lambda: True, path=str(self.tree.paths.mounts / "verify/prospective"))
+        entries = os.scandir
+        for found in ([vanished], [vanished, link]):
+            with (self.subTest(entries=len(found)), patch.object(os, "scandir", side_effect=lambda place: nullcontext(
+                    found) if str(place) == str(owner) else entries(place))):
+                if link in found:
+                    self._hold("scratch_target_unadmitted", lambda: self._ordinary(cfg))
+                else:
+                    with self.entry.admit(cfg):
+                        pass
+
+    def test_U0_unreadable_scratch_mapping_is_not_an_absent_one(self):
+        self._unenrolled()
+        mapper = self.tree.paths.dev / "mapper/upms-verify"
+        mapper.unlink()
+        with self.entry.admit(self.cfg):
+            pass
+        mapper.symlink_to(mapper)
+        self._hold("target_allocation_unproved", self._ordinary)
+
+    def test_U0_serving_stop_logs_the_refusal_reason_and_no_path(self):
+        from upms import daemon
+
+        self._unenrolled()
+        owner = self.root / "owner-with-loop"
+        owner.mkdir()
+        inst = SimpleNamespace(cfg=self._with(owner_dir=str(owner)), require_serving=lambda **_: None)
+
+        def stopped(fenced):
+            polls = iter((False, False, True))
+            shutdown = []
+            holder = SimpleNamespace(instance=inst, WATCH_SECONDS=0, exit_status=0, shutdown=lambda: shutdown.append(1),
+                                     _stop=SimpleNamespace(wait=lambda _: next(polls), is_set=lambda: False))
+            inst.fenced = SimpleNamespace(is_set=lambda: fenced)
+            with redirect_stderr(StringIO()) as output:
+                daemon.Daemon._watch_serving(holder)
+            return output.getvalue(), holder.exit_status, len(shutdown)
+
+        self.assertEqual(stopped(False), ("", 0, 0))
+        self.assertEqual(stopped(True), ("upmsd: fenced\n", daemon.FENCED_EXIT, 1))
+        (owner / "loop").symlink_to(owner / "loop")
+        self.assertEqual(stopped(False), ("upmsd: fenced reason=target_allocation_unproved\n", daemon.FENCED_EXIT, 1))
+
     def test_U0_remote_that_resolves_to_scratch_is_unavailable_to_restore(self):
-        from upms import restore_command
+        from upms import backup, restore_command
 
         self._unenrolled()
         slot = self.tree.paths.mounts / "verify"
@@ -1786,25 +1848,45 @@ class ProductionRouting(unittest.TestCase):
         transfer = SimpleNamespace(config_dump=lambda: dump, target=lambda _: (_ for _ in ()).throw(Reached()))
         name = "upms-inst-20261221T000000Z-0123abcd.upmsarc"
 
+        def settings(remote, folder):
+            return {"target_id": "t", "class": "remote", "policy": "single",
+                    "locator": {"remote": remote, "path": str(folder), "backend": "local"}}
+
         def marker(remote, folder):
-            restore_command._MarkerTarget({"target_id": "t", "class": "remote", "policy": "single", "locator": {
-                "remote": remote, "path": str(folder), "backend": "local"}}, transfer).names()
+            restore_command._MarkerTarget(settings(remote, folder), transfer).names()
 
         def fetch(remote, folder):
             restore_command._archive_source(self.cfg, f"{remote}:{folder}/{name}", None, str(self.root))
 
         with patch.object(restore_command, "_transfer", side_effect=lambda *_: nullcontext(transfer)):
+            # A remote that is only read is refused where it resolves to scratch. Its place may be
+            # unproved: behind a wrapper, by a relative local path, or through a loop.
+            loop = self.root / "loop"
+            loop.symlink_to(loop)
+            unproved = (("wrapped", "copies"), ("disk", "copies"), ("disk", loop / "copies"))
+            self.addCleanup(os.chdir, os.getcwd())
             for operation in (marker, fetch):
-                for place in (("disk", ordinary), ("away", "copies")):
-                    with self.subTest(operation=operation.__name__, place=place), self.assertRaises(Reached):
-                        operation(*place)
-                for place, reason in ((("disk", slot / "copies"), "scratch_target_unadmitted"),
-                                      (("wrapped", "copies"), "target_allocation_unproved")):
-                    with (self.subTest(operation=operation.__name__, place=place),
-                          self.assertRaises(UpmsError) as caught):
-                        operation(*place)
+                for directory in (self.root, slot):
+                    os.chdir(directory)
+                    for place in (("disk", ordinary), ("away", "copies"), *unproved):
+                        with (self.subTest(operation=operation.__name__, place=place, directory=directory),
+                              self.assertRaises(Reached)):
+                            operation(*place)
+                    with self.subTest(operation=operation.__name__), self.assertRaises(UpmsError) as caught:
+                        operation("disk", slot / "copies")
                     self.assertEqual((caught.exception.code, caught.exception.fields["detail"]),
-                                     ("archive_failed", reason))
+                                     ("archive_failed", "scratch_target_unadmitted"))
+            os.chdir(self.root)
+            # The same places are refused where the remote is written.
+            for place in unproved:
+                with self.subTest(written=place):
+                    self.assertEqual(backup.scratch_refusal(settings(*place), dump), "target_allocation_unproved")
+            # A local target keeps both refusals when it is read.
+            for path, reason in ((slot / "copies", "scratch_target_unadmitted"), (loop, "target_allocation_unproved")):
+                local = {"target_id": "t", "class": "local", "policy": "single", "locator": {"path": str(path)}}
+                with self.subTest(local=reason), self.assertRaises(UpmsError) as caught:
+                    restore_command._MarkerTarget(local, None).names()
+                self.assertEqual(caught.exception.fields["detail"], reason)
 
     def test_A5_unenrolled_init_refuses_scratch_before_its_first_directory(self):
         from upms import cli

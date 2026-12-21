@@ -294,7 +294,7 @@ class _MarkerTarget:
 
     def _open(self):
         dump = self.transfer.config_dump() if self.settings["class"] == "remote" and self.transfer else None
-        backup.require_off_scratch(backup.scratch_refusal(self.settings, dump))
+        backup.require_off_scratch(backup.scratch_refusal(self.settings, dump, read=True))
         if self.settings["class"] == "remote" and self.transfer is not None:
             return self.transfer.target(self.settings)
         return backup.open_target(self.settings)
@@ -345,7 +345,7 @@ def _archive_source(cfg, name, kit, work):
     with _transfer(cfg, work, True) as transfer:
         settings = backup._check_target({"target_id": new_id(), "class": "remote", "policy": "single",
                                          "locator": {"remote": backend, "path": folder, "backend": "local"}})
-        backup.require_off_scratch(backup.scratch_refusal(settings, transfer.config_dump()))
+        backup.require_off_scratch(backup.scratch_refusal(settings, transfer.config_dump(), read=True))
         target = transfer.target(settings)
         target.fetch(basename, local)
     return archive.validate(local, kit, os.path.join(work, "verified"), pg_bin=cfg.pg_bin)

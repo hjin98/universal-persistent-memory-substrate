@@ -333,7 +333,8 @@ def _scratch_reading(targets, followed):
         # A target's directory also receives its locks, temporaries and staging.
         named = {place for path in targets for place in (path, path.parent)}
         if any((place + "/").startswith(below) for path in named
-               for place in (os.path.abspath(path), os.path.realpath(path))):
+               # abspath keeps two leading slashes, which name the same root.
+               for place in (os.path.abspath(path).replace("//", "/"), os.path.realpath(path))):
             return "scratch_target_unadmitted"
         devices = _scratch_devices(paths, slots)
         if not devices:

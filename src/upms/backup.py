@@ -251,13 +251,19 @@ def _resolve(remote: str, path: str, dump: dict | None, depth: int = 0) -> tuple
     return (kind, remote, path)
 
 
-def storage_dir(t: dict, rclone_dump: dict | None) -> str | None:
-    """The local directory a target's bytes are written to, or ``None`` for remote storage."""
+def _local_path(t: dict, rclone_dump: dict | None) -> str | None:
+    """The local path a target names, its symbolic links kept, or ``None`` for remote storage."""
     loc = t["locator"]
     if t["class"] != "remote":
-        return os.path.realpath(loc["path"])
+        return loc["path"]
     r = _resolve(loc["remote"], loc["path"], rclone_dump)
-    return os.path.realpath(r[2]) if r is not None and r[0] == "local" else None
+    return r[2] if r is not None and r[0] == "local" else None
+
+
+def storage_dir(t: dict, rclone_dump: dict | None) -> str | None:
+    """The local directory a target's bytes are written to, or ``None`` for remote storage."""
+    path = _local_path(t, rclone_dump)
+    return None if path is None else os.path.realpath(path)
 
 
 def physical_place(t: dict, rclone_dump: dict | None) -> tuple:
@@ -825,11 +831,15 @@ def _fsync_dir(path: str) -> None:
         os.close(fd)
 
 
-def scratch_refusal(t: dict, rclone_dump: dict | None) -> str | None:
+def scratch_refusal(t: dict, rclone_dump: dict | None, *, read: bool = False) -> str | None:
     """Why a target's local place is refused as scratch, or ``None``. The name of an unresolved
-    remote is a relative path, so it is unproved where a scratch allocation is mounted."""
-    place = physical_place(t, rclone_dump)
-    return None if place[0] == "remote" else gateb_entry.scratch_refusal(storage_dir(t, rclone_dump) or place[1])
+    remote is a relative path, so it is unproved where a scratch allocation is mounted. A remote
+    that is only ``read`` is refused only where it resolves to scratch."""
+    path, place = _local_path(t, rclone_dump), physical_place(t, rclone_dump)
+    if path is None and (read or place[0] == "remote"):
+        return None
+    reason = gateb_entry.scratch_refusal(path or place[1])
+    return None if read and t["class"] == "remote" and reason == "target_allocation_unproved" else reason
 
 
 def require_off_scratch(reason: str | None) -> None:
@@ -1521,6 +1531,7 @@ class Writer:
                 if isinstance(tgt, LocalTarget):
                     tgt.upload_hook = self.hook
                 tgt.storage_dir = storage_dir(t, dump)
+                tgt.local_path = _local_path(t, dump)
                 tgt.off_machine = away
                 foreign = [n for n in tgt.names()
                            if not (own.fullmatch(n) or disable_marker.name_matches(n, self.instance))]
@@ -1680,9 +1691,9 @@ class Writer:
         try:
             out = []
             for t, tgt, why in checked:
-                if tgt is not None and tgt.storage_dir is not None:
-                    # Its place may have been re-pointed during the build.
-                    why = gateb_entry.scratch_refusal(tgt.storage_dir)
+                if tgt is not None and tgt.local_path is not None:
+                    # A link on its path may have been re-pointed during the build.
+                    why = gateb_entry.scratch_refusal(tgt.local_path)
                     tgt = None if why is not None else tgt
                 if tgt is not None:
                     try:

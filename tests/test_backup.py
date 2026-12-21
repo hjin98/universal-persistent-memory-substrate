@@ -1419,6 +1419,38 @@ class ScratchTargets(BackupCase):
             self.assertEqual([s for _, s in self.state_of(t["target_id"])], ["failed"])
             self.assertEqual(os.listdir(t["locator"]["path"]), [])
 
+    def test_U0_unproved_targets_alone_are_recorded_without_a_build(self):
+        unproved = [self.local_target(), self.local_target()]
+        self.enable(unproved)
+        with tempfile.TemporaryDirectory(prefix="upmsloop") as outside:
+            loop = os.path.join(outside, "loop")
+            os.symlink(loop, loop)
+            for n, t in enumerate(unproved):
+                t["locator"] = {"path": os.path.join(loop, str(n))}
+            self.sql("UPDATE canonical.backup_config SET targets = %s WHERE tenant_id = %s",
+                     (json.dumps(unproved), self.tenant))
+            self.assertEqual(self.outcomes(), [(t["target_id"], "failed", "target_allocation_unproved")
+                                               for t in unproved])
+        self.build.assert_not_called()
+
+    @unittest.skipUnless(shutil.which("rclone"), "needs rclone")
+    def test_U0_a_remote_over_scratch_is_refused_before_the_build(self):
+        outside = self.enterContext(tempfile.TemporaryDirectory(prefix="upmsremote"))
+        conf = os.path.join(outside, "rclone.conf")
+        with open(os.open(conf, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
+            f.write("[disk]\ntype = local\n")
+        # The second name lies below the slot and resolves outside it. A mount would cover the name.
+        os.mkdir(os.path.join(outside, "copies"), 0o700)
+        os.symlink(os.path.join(outside, "copies"), os.path.join(self.slot, "outward"))
+        for path in (os.path.join(self.slot, "copies"), os.path.join(self.slot, "outward")):
+            t = {"target_id": new_id(), "class": "remote", "policy": "single",
+                 "locator": {"remote": "disk", "path": path, "backend": "local", "can_move": True}}
+            self.enable([t])
+            with self.subTest(path=os.path.basename(path)):
+                self.assertEqual([(o.state, o.failure) for o in self.writer(rclone_config=conf).run()],
+                                 [("failed", "scratch_target_unadmitted")])
+        self.build.assert_not_called()
+
     def test_U0_a_target_repointed_during_the_build_fails_alone(self):
         good, moved = self.local_target(), self.local_target()
         # Outside the data directory, whose own links are operands of every admission.
@@ -1428,13 +1460,21 @@ class ScratchTargets(BackupCase):
         self.enable([moved, good])
 
         def hook(point):
-            if point == "archive.before_payloads" and not os.path.islink(folder):
-                os.rmdir(folder)
+            if point == "archive.before_payloads":
+                os.unlink(folder) if os.path.islink(folder) else os.rmdir(folder)
                 os.symlink(self.slot, folder)
-        self.assertEqual([(o.state, o.failure) for o in self.writer(hook=hook).run()],
-                         [("failed", "scratch_target_unadmitted"), ("current", None)])
-        self.assertTrue(os.path.islink(folder))
-        self.assertEqual(os.listdir(self.slot), [])
+        for before in ("directory", "link"):
+            if before == "link":
+                os.unlink(folder)
+                os.mkdir(folder + "-first", 0o700)
+                os.symlink(folder + "-first", folder)
+            with (self.subTest(before=before),
+                  mock.patch.object(backup.Writer, "recover", autospec=True, side_effect=backup.Writer.recover) as recover):
+                self.assertEqual([(o.state, o.failure) for o in self.writer(hook=hook).run()],
+                                 [("failed", "scratch_target_unadmitted"), ("current", None)])
+                # Refused by the check after the build, before the target is used.
+                self.assertEqual([call.args[1]["target_id"] for call in recover.call_args_list], [good["target_id"]])
+                self.assertEqual(os.listdir(self.slot), [])
 
 
 class _RepairHelpers:
