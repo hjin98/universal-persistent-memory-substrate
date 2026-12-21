@@ -12,6 +12,7 @@ from pathlib import Path
 import shutil
 import stat
 import struct
+import tempfile
 from threading import Lock
 from types import SimpleNamespace
 import unittest
@@ -790,6 +791,104 @@ binding = "conservative"
         self.assertEqual(len(after.policy.records), 1)
         self.assertEqual(self.owner.ready.read_text(), "unproved fixture marker\n")
 
+    @contextmanager
+    def backup_endpoint(self):
+        backup = Path(self.cfg.owner_dir) / "backup"
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="backup-", dir=self.root) as directory:
+            previous = Path(directory) / "previous"
+            if os.path.lexists(backup):
+                backup.rename(previous)
+            try:
+                backup.mkdir()
+                yield backup
+            finally:
+                if backup.is_symlink():
+                    backup.unlink()
+                elif backup.exists():
+                    backup.rmdir()
+                if os.path.lexists(previous):
+                    previous.rename(backup)
+
+    def test_layout_supervisor_policy_keeps_its_anchor_with_aliased_backup(self):
+        self.check_layout_policy_anchor(supervisor_first=True)
+
+    def test_layout_owner_policy_keeps_its_anchor_with_aliased_backup_and_unknown_stage(self):
+        self.check_layout_policy_anchor(supervisor_first=False)
+
+    def check_layout_policy_anchor(self, *, supervisor_first):
+        self.enroll()
+        self.owner.pattern.write_text("|fixture-pipe\n")
+        if not supervisor_first:
+            self.owner.invoke("policy-check", status=1, reason="core pattern")
+        prefix = self.preparation_stores()
+        before = self.read()
+        owner = self.owner.snapshot_files()
+
+        def witness():
+            self.assertEqual(self.command("--reconcile-gate-b"), {"state": "projected"})
+            after = self.read()
+            self.assertEqual(after.ledger, before.ledger)
+            row, = after.policy.records
+            self.assertEqual(len(row.data), 4 if supervisor_first else 3)
+            self.assertEqual(self.owner.snapshot_files(), owner)
+            return row
+
+        with self.backup_endpoint() as backup:
+            control = witness()
+            self.restore_preparation_stores(prefix)
+            backup.rmdir()
+            backup.symlink_to(self.stage, target_is_directory=True)
+            self.assertTrue(os.path.samefile(backup, self.stage))
+            aliased = witness()
+            self.assertEqual(aliased.data[1], control.data[1])
+            if not supervisor_first:
+                self.assertEqual(aliased, control)
+                self.restore_preparation_stores(prefix)
+                backup.unlink()
+                backup.mkdir()
+                unknown = put(self.stage / "unknown", "independent of the incident\n")
+                try:
+                    self.assertEqual(witness(), control)
+                    self.assertEqual(unknown.read_text(), "independent of the incident\n")
+                finally:
+                    unknown.unlink()
+
+    def test_layout_direct_admission_checks_backup_before_acquiring_endpoints(self):
+        self.enroll()
+        with self.backup_endpoint() as backup:
+            with self.ordinary() as enrolled:
+                self.assertTrue(enrolled)
+            backup.rmdir()
+            backup.symlink_to(self.stage, target_is_directory=True)
+            before = self.preparation_stores(), self.owner.snapshot_files()
+            with patch.object(daemon, "endpoint_acquisitions", wraps=daemon.endpoint_acquisitions) as acquire:
+                self.hold("target_allocation_unproved", self._enter_ordinary)
+                acquire.assert_not_called()
+            self.assertEqual((self.preparation_stores(), self.owner.snapshot_files()), before)
+
+    def test_layout_path_only_requires_exact_configured_role_path(self):
+        self.enroll()
+        alias = self.root / "alias-live-path-only"
+        alias.symlink_to(self.live, target_is_directory=True)
+        self.addCleanup(alias.unlink)
+        self.assertTrue(os.path.samefile(alias / "pg", self.cfg.pg_data))
+        before = self.preparation_stores(), self.owner.snapshot_files()
+        with ExitStack() as held:
+            acquisitions = daemon.endpoint_acquisitions(self.cfg, held)
+            with entry.endpoint_scope(self.cfg, acquisitions):
+                with entry.route(data_dir=self.live) as (routed, enrolled):
+                    self.assertTrue(enrolled)
+                    self.assertIsNotNone(routed)
+                    self.assertIs(routed.endpoint_locks, acquisitions)
+
+                def cross_alias():
+                    with entry.route(data_dir=alias):
+                        self.fail("path-only alias reached the routed entry")
+
+                self.hold("target_allocation_unproved", cross_alias)
+        self.assertEqual((self.preparation_stores(), self.owner.snapshot_files()), before)
+
     def test_RB02_surviving_generation_serial_with_missing_body(self):
         owner = self.owner
         self.enroll()
@@ -869,6 +968,7 @@ binding = "conservative"
         private.mkdir(parents=True)
         with ExitStack() as held:
             self.assertIsNotNone(upgrade._gate_b_upgrade(cfg, held))
+        self.assertEqual(upgrade.reconcile_gate_b(cfg), "settled")
         private.rmdir()
         private.symlink_to(self.stage, target_is_directory=True)
         self.addCleanup(private.unlink)
@@ -876,6 +976,7 @@ binding = "conservative"
         with patch.object(daemon, "endpoint_acquisitions") as effect:
             with ExitStack() as held:
                 self.hold("target_allocation_unproved", lambda: upgrade._gate_b_upgrade(cfg, held))
+            self.hold("target_allocation_unproved", lambda: upgrade.reconcile_gate_b(cfg))
             effect.assert_not_called()
         self.assertEqual((self.preparation_stores(), self.owner.snapshot_files()), before)
 
@@ -918,6 +1019,7 @@ binding = "conservative"
         before = self.preparation_stores(), self.owner.snapshot_files()
         mount_id = host._mount_id
         ioctl = fcntl.ioctl
+        fstat = os.fstat
         pg = self.live / "pg"
 
         def on_pg(fd):
@@ -932,11 +1034,54 @@ binding = "conservative"
                 struct.pack_into("=I", args[0], 12, 2)
             return value
 
+        def wrong_owner(fd):
+            info = fstat(fd)
+            if not on_pg(fd):
+                return info
+            fields = {key: getattr(info, key) for key in dir(info) if key.startswith("st_")}
+            fields["st_uid"] += 1
+            return SimpleNamespace(**fields)
+
         for namespace, field, changed in ((host, "_mount_id", wrong_mount),
-                                          (fcntl, "ioctl", wrong_project)):
+                                          (fcntl, "ioctl", wrong_project), (os, "fstat", wrong_owner)):
             with self.subTest(field=field), patch.object(namespace, field, changed):
                 self.command(status=3, reason="target_allocation_unproved")
                 self.assertEqual((self.preparation_stores(), self.owner.snapshot_files()), before)
+
+    def test_layout_prepare_refuses_bad_inventory_and_foreign_project(self):
+        self.enroll()
+        (self.live / "archive-staging").mkdir(mode=0o700)
+        self.addCleanup((self.live / "archive-staging").rmdir)
+        before = self.preparation_stores(), self.owner.snapshot_files()
+        for name in ("unknown", "objects/junk", "archive-staging/anything.partial"):
+            item = put(self.live / name, "fixture\n")
+            try:
+                with self.subTest(name=name):
+                    self.command(status=3, reason="live_instance_inventory_unproved")
+                    self.assertEqual((self.preparation_stores(), self.owner.snapshot_files()), before)
+                    self.assertEqual(item.read_text(), "fixture\n")
+            finally:
+                item.unlink()
+        foreign = self.live / "log/local.log"
+        with self.foreign_live_project(foreign):
+            self.command(status=3, reason="live_instance_inventory_unproved")
+        self.assertEqual((self.preparation_stores(), self.owner.snapshot_files()), before)
+        self.assertTrue(foreign.is_file())
+        self.command()
+        self.assertEqual(self.read().ledger.records[-1].kind, "prepared")
+
+    @contextmanager
+    def foreign_live_project(self, path):
+        ioctl = fcntl.ioctl
+
+        def foreign_project(fd, request, *args):
+            result = ioctl(fd, request, *args)
+            if request == FSGETXATTR and Path(os.readlink(f"/proc/self/fd/{fd}")) == path:
+                struct.pack_into("=I", args[0], 12, 2)
+            return result
+
+        with patch.object(fcntl, "ioctl", side_effect=foreign_project):
+            yield
 
     def test_E23_nonces_are_fresh_and_stable_through_apply(self):
         self.enroll()
@@ -1527,6 +1672,22 @@ binding = "conservative"
         self.command(status=3, reason="protected_transaction_held_by_b0d")
         self.require_ordinary_hold()
         self.assertEqual(self.read().ledger.records[-1], inventory)
+        baseline = self.preparation_stores(), self.owner.snapshot_files()
+        handoff = upgrade_capture.installed_reader
+
+        def with_fixture_selection(supervisor, state):
+            with (patch.object(entry, "_successor_selection", return_value={"F-launch", "F-capture"}),
+                  patch.object(entry, "_uses_successor_locks", return_value=True)):
+                handoff(supervisor, state)
+
+        with patch.object(upgrade_capture, "installed_reader", side_effect=with_fixture_selection):
+            self.command(status=3, reason="reader_full_demand_unproved")
+            log = self.live / "log/local.log"
+            original = log.read_bytes()
+            with self.foreign_live_project(log):
+                self.command(status=3, reason="live_instance_inventory_unproved")
+            self.assertEqual(log.read_bytes(), original)
+            self.assertEqual((self.preparation_stores(), self.owner.snapshot_files()), baseline)
         self.check_recreated_live(prepared.data[1][0])
         completed = self.preparation_stores()
         try:
@@ -1754,6 +1915,14 @@ class DispositionHost(unittest.TestCase):
         row = after.ledger.records[-1]
         self.assertEqual((row.kind, row.attempt, *row.data), ("owner_disposition", *step.after.owner_dispositions[-1]))
         self.assertEqual(after.policy, before.policy)
+        fixture.ledger.write_bytes(before.encode())
+        owner_prefix = owner.snapshot_files()
+        with fixture.backup_endpoint() as backup:
+            backup.rmdir()
+            backup.symlink_to(fixture.stage, target_is_directory=True)
+            self.assertEqual(fixture.command("--reconcile-gate-b"), {"state": "projected"})
+        self.assertEqual(fixture.read(), after)
+        self.assertEqual(owner.snapshot_files(), owner_prefix)
         self.assertFalse(owner.ready.exists())
         fixture.command("--reconcile-gate-b", status=3, reason="boot_owner_proof_required")
         self.assertEqual(fixture.read(), after)

@@ -65,11 +65,6 @@ GATED = frozenset(("rekey", "retire", "close", "destroy", "withdraw-retirement-r
 DEFERRED = frozenset(("authorize-reregister", "terminal", "reregister"))
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-PG_DIRS = frozenset(("base", "global", "pg_commit_ts", "pg_dynshmem", "pg_logical", "pg_multixact",
-                     "pg_notify", "pg_replslot", "pg_serial", "pg_snapshots", "pg_stat", "pg_stat_tmp",
-                     "pg_subtrans", "pg_tblspc", "pg_twophase", "pg_wal", "pg_xact"))
-PG_FILES = frozenset(("PG_VERSION", "pg_hba.conf", "pg_ident.conf", "postgresql.auto.conf",
-                      "postgresql.conf", "postmaster.opts"))
 FS_IOC_GETVERSION = 0x80087601  # ext4 on Linux x86-64 returns a native u32
 MODEL_SHA256 = "7b1cad4112846cdb1ab9a2c8835dec96245d00318e35df383efb344f1f2ef2f2"
 LOCK_SHA256 = "94b25b6bce81285be7138477097b8aa8e4a41b8a446c4c1ef6dfce29fcdba8f9"
@@ -78,6 +73,7 @@ POLICY_SHA256 = "421375281302b221d0980125a5d3af46b9255259f3a55589d61cdd75e132770
 STORAGE_SHA256 = "37a041c211b03afe8ba225532a2682f4a4f11a1bff53dcf459f7ac288ec1b24d"
 QUOTA_SHA256 = "2b0080ddf42f227b82582ef0bcfccbd2960d9829ceb55b2e644becbffbc7158f"
 QUOTA_STUB_SHA256 = "cdf4d7ecee452f35089ead5e7b1b3e9f1ded30cae7264838b836063b7b2db56c"
+LAYOUT_SHA256 = "c186d5437024d8788ec85c4899704cf8e26966e6368553b39d51a9cb2d4997c8"
 UNIT_NAME = "upms-luks.service"
 UNIT_TEMPLATE = """[Unit]
 Description=UPMS Gate B test allocations (host-managed unlock)
@@ -1987,8 +1983,6 @@ class Tool:
 
     def fixture_first_live(self, mount, live, names):
         require(names, "held: empty live root outside FIRST")
-        required = {"pg", "keys", "objects", "log"}
-        require(required <= set(names) <= required | {"pg.log"}, "held: A5 live instance inventory unproved")
         path = self.mounts / "instance/live"
         kernel = quota_stub.Kernel(mount)
         quota = project_quota.ProjectQuota(mount, ioctl=kernel.ioctl, control=kernel.control)
@@ -1996,42 +1990,18 @@ class Tool:
         quota.check_mount()
         quota.check_tag(live, project)
         quota.check_limits(project, (mib * 1024, 0, inodes, 0))
-        for name, expected in (("keys", "kms.json"), ("log", "local.log"), ("objects", None), ("pg", None)):
-            fd = os.open(name, DIR_FLAGS, dir_fd=live)
+        try:
+            pg = os.open("pg", DIR_FLAGS, dir_fd=live)
+        except OSError:
+            raise ValueError("held: A5 live instance inventory unproved") from None
+        try:
+            identifier = stopped_source(pg, self.owner, os.listdir(pg))
             try:
-                info = os.fstat(fd)
-                require(info.st_uid == self.owner and stat.S_IMODE(info.st_mode) == 0o700,
-                        "held: A5 live directory type unproved")
-                if expected is not None:
-                    require(os.listdir(fd) == [expected], "held: A5 live instance inventory unproved")
-                    leaf = os.stat(expected, dir_fd=fd, follow_symlinks=False)
-                    require(stat.S_ISREG(leaf.st_mode) and leaf.st_uid == self.owner
-                            and (name != "keys" or stat.S_IMODE(leaf.st_mode) == 0o600),
-                            "held: A5 live file type unproved")
-                if name == "pg":
-                    pg_names = os.listdir(fd)
-                    identifier = stopped_source(fd, self.owner, pg_names)
-                    require(PG_DIRS <= set(pg_names) <= PG_DIRS | PG_FILES,
-                            "held: A5 PostgreSQL inventory unproved")
-                    for child in pg_names:
-                        leaf = os.stat(child, dir_fd=fd, follow_symlinks=False)
-                        expected_type = stat.S_IFDIR if child in PG_DIRS else stat.S_IFREG
-                        require(stat.S_IFMT(leaf.st_mode) == expected_type, "held: A5 PostgreSQL type unproved")
-                    for child in ("pg_wal", "pg_tblspc"):
-                        child_fd = os.open(child, DIR_FLAGS, dir_fd=fd)
-                        try:
-                            if child == "pg_tblspc":
-                                require(not os.listdir(child_fd), "held: A5 PostgreSQL tablespace present")
-                        finally:
-                            os.close(child_fd)
-                require(identity(info) == identity(os.stat(name, dir_fd=live, follow_symlinks=False)),
-                        "held: A5 live directory changed")
-            finally:
-                os.close(fd)
-        if "pg.log" in names:
-            info = os.stat("pg.log", dir_fd=live, follow_symlinks=False)
-            require(stat.S_ISREG(info.st_mode) and info.st_uid == self.owner and info.st_nlink == 1,
-                    "held: A5 diagnostic file type unproved")
+                instance_layout.check_live_inventory(live, pg)
+            except (OSError, ValueError):
+                raise ValueError("held: A5 live instance inventory unproved") from None
+        finally:
+            os.close(pg)
         quota.check_descendants(live, os.fstat(live).st_dev, project)
         residents = {}
         for _, subdirectories, files, directory in os.fwalk(".", dir_fd=live, follow_symlinks=False):
@@ -2238,13 +2208,14 @@ def load_b0d_lock(root):
 
 
 def load_core_modules(root):
-    global model, locks, OWNER, memory_policy, storage, project_quota, quota_stub
+    global model, locks, OWNER, memory_policy, storage, project_quota, quota_stub, instance_layout
     model = pinned_module(root, "gateb_protocol", MODEL_SHA256)
     locks = pinned_module(root, "gateb_lock", LOCK_SHA256)
     memory_policy = pinned_module(root, "gateb_policy", POLICY_SHA256)
     storage = pinned_module(root, "gateb_storage", STORAGE_SHA256)
     project_quota = pinned_module(root, "gateb_project_quota", QUOTA_SHA256)
     if STUB:
+        instance_layout = pinned_module(root, "instance_layout", LAYOUT_SHA256)
         quota_stub = pinned_module(root, "gateb_quota_stub", QUOTA_STUB_SHA256)
     OWNER = model.Actor.OWNER_TOOL
 

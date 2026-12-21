@@ -26,8 +26,9 @@ from upms.errors import UpmsError
 from upms.gateb_b0d_launch import LIVE_PG
 from upms.gateb_ledger import Chains, LedgerStore, _authority
 from upms.gateb_owner_records import ScratchObservation
-from upms.gateb_recovery import NONCE_NAMES, _PG_DIRECTORIES, observe_disposition_inventory, prospective_copies
+from upms.gateb_recovery import NONCE_NAMES, observe_disposition_inventory, prospective_copies
 from upms.ids import new_id
+from upms.instance_layout import _PG_DIRECTORIES
 
 from . import FIXTURE_ROOT
 from . import test_gateb_adapter as fixture, test_gateb_protocol as cases
@@ -183,6 +184,22 @@ class FirstWrite(unittest.TestCase):
     def classify(self):
         box = self.box
         return box.adapter.reconcile_one(box.target, box.acquisition, self.produce)
+
+    def test_layout_first_write_distinguishes_invalid_live_inventory(self):
+        self.assertEqual(self.produce().migration_writes, ())
+        stores = self.box.store_snapshot()
+        for name in ("unknown", "pg/unexpected", "keys/extra", "log/extra"):
+            with self.subTest(name=name):
+                item = self.live / name
+                item.touch(mode=0o600)
+                try:
+                    measured = self.produce()
+                    self.assertIsNone(measured.migration_writes)
+                    self.assertEqual(measured.directories[0], self.box.target.live)
+                    self.assertTrue(item.exists())
+                    self.assertEqual(self.box.store_snapshot(), stores)
+                finally:
+                    item.unlink()
 
     def test_FW01_real_absence_and_supplied_presence(self):
         self.assertEqual(producer._crc32c(b"123456789"), 0xe3069283)

@@ -16,8 +16,8 @@ from psycopg.types.json import Jsonb
 from . import embedding
 from .committer import Committer
 from .ids import new_id
+from .instance_layout import SERVICES
 
-SERVICES = ("capture", "indexer", "purge", "projection", "recovery", "cli", "mcp")
 
 DEFAULT_SESSION_GRANT = {
     "read": True,

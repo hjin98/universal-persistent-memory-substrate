@@ -44,7 +44,7 @@ from upms import gateb_b3_glue as glue
 from upms import gateb_b3_helper as helper
 from upms.gateb_b3_capacity import AnchorPace, stopped_control
 from upms.db import migrate
-from upms import archive, backup, gateb_entry, gateb_protocol, gateb_recovery, restore, upgrade
+from upms import archive, backup, daemon, gateb_entry, gateb_protocol, gateb_recovery, restore, upgrade
 from upms import upgrade_capture, upgrade_custody, upgrade_image, upgrade_log, upgrade_roles, upgrade_source
 from upms.committer import Committer
 from upms.ids import new_id
@@ -54,7 +54,7 @@ from upms.gateb_b3_workload import (PROGRAMS, SOURCE_SETTINGS, PostgresEndpoint,
 from upms.gateb_b0d_launch import (Birth, CLONE_INTO_CGROUP, LIVE_PG, SOURCE_SOCKET, SOURCE_SOCKETS,
                                   SOURCE_TMP, LivePgPin, Pin)
 from upms.gateb_lock import trusted_directory
-from upms.gateb_first_write import system_identifier
+from upms.gateb_first_write import _crc32c, stopped_system_identifier, system_identifier
 from upms.gateb_project_quota import FSGETXATTR, PROJINHERIT
 
 from .test_gateb_b0d import FixtureCase, ROLE, fork
@@ -701,6 +701,91 @@ class EndpointFixtureSupport(FixtureCase):
 
 
 class EndpointFixture(EndpointFixtureSupport):
+    def test_layout_source_pg_pin_rechecks_project(self):
+        endpoint = self.endpoint()
+        endpoint.recheck("pg_controldata")
+        ioctl = fcntl.ioctl
+
+        def foreign(fd, request, *args):
+            result = ioctl(fd, request, *args)
+            if request == FSGETXATTR and os.path.samestat(os.fstat(fd), os.fstat(endpoint.data.fd)):
+                struct.pack_into("=I", args[0], 12, 2)
+            return result
+
+        with patch.object(fcntl, "ioctl", side_effect=foreign):
+            with self.assertRaisesRegex(locks.Held, "^b0d_pin_unproved$"):
+                endpoint.recheck("pg_controldata")
+        self.assertTrue(os.path.samefile(endpoint.data.path, f"/proc/self/fd/{endpoint.data.fd}"))
+
+    def test_layout_source_launch_requires_the_same_live_parent_pin(self):
+        endpoint = self.endpoint()
+        duplicate = Pin(self.fixture, endpoint.data.live.path)
+        self.addCleanup(duplicate.close)
+        self.assertTrue(os.path.samestat(os.fstat(duplicate.fd), os.fstat(endpoint.data.live.fd)))
+        supervisor = self.supervisor(self.activate())
+        self.addCleanup(supervisor.drain)
+        with ExitStack() as held:
+            pairs = [os.pipe() for _ in range(3)]
+            for pair in pairs:
+                for fd in pair:
+                    held.callback(os.close, fd)
+            first_effect = Mock(side_effect=locks.Held("fixture_before_birth"))
+            inputs = dict(boot="boot", attempt="a1", cwd_role=LIVE_PG,
+                          pipes=(pairs[0][0], pairs[1][1], pairs[2][1]), key_absent=lambda: True,
+                          create=first_effect, check_child=lambda *_: True)
+            pins = {LIVE_PG: endpoint.data, "live": endpoint.data.live}
+            with self.assertRaisesRegex(locks.Held, "^fixture_before_birth$"):
+                supervisor.launch(reachable=pins, **inputs)
+            first_effect.assert_called_once()
+            first_effect.reset_mock()
+            with self.assertRaisesRegex(locks.Held, "^b0d_pin_unproved$"):
+                supervisor.launch(reachable={**pins, "live": duplicate}, **inputs)
+            first_effect.assert_not_called()
+            self.assertTrue(self.parent.empty())
+
+    def test_layout_source_walk_checks_the_config_leaf_before_exec(self):
+        endpoint = self.endpoint()
+        pins = self.endpoint_pins(endpoint)
+        birth = self.birth(endpoint, endpoint.data)
+        inputs = ("postgres", "postgres", birth, pins, LIVE_PG)
+        configured, _ = endpoint.launch_inputs(*inputs, setting="data_directory")
+        self.assertIn("config_file=postgresql.conf", configured)
+        config_file = endpoint.data.path / "postgresql.conf"
+        config_file.chmod(0o644)
+        with self.assertRaisesRegex(locks.Held, "^b3_postgres_endpoint_unproved$"):
+            endpoint.launch_inputs(*inputs, setting="data_directory")
+        self.assertEqual(config_file.stat().st_mode & 0o777, 0o644)
+
+    def test_layout_source_tmp_must_be_empty_before_socket_provision(self):
+        endpoint = self.endpoint(socket_directory=False)
+        saved = endpoint.source_tmp.path / "resident"
+        saved.write_bytes(b"fixture")
+        socket_dir = endpoint.socket_parent.path / endpoint.socket_name
+        with self.assertRaisesRegex(locks.Held, "^b3_scratch_in_use$"):
+            endpoint._create_socket()
+        self.assertFalse(socket_dir.exists())
+        self.assertEqual(saved.read_bytes(), b"fixture")
+        saved.unlink()
+        endpoint._create_socket()
+        self.addCleanup(endpoint.source_socket.close)
+        self.assertTrue(socket_dir.is_dir())
+
+    def test_layout_helper_remembers_an_unproved_stop(self):
+        endpoint = self.endpoint()
+        source = upgrade_capture._HelperSource(None, SimpleNamespace(source=endpoint), "1")
+        for status in (0, 1):
+            with self.subTest(status=status):
+                child = Mock()
+                child.__enter__ = Mock(return_value=child)
+                child.__exit__ = Mock(return_value=None)
+                child.poll.return_value = None
+                child.wait.return_value = status
+                source.child = child
+                self.assertEqual(source.stop(), status == 0)
+                self.assertEqual(source.stop(), status == 0)
+                child.stop.assert_called_once()
+                child.wait.assert_called_once()
+
     def test_stopped_control_refuses_dirty_geometry_and_checksums(self):
         clean = (b"Database cluster state: shut down\nDatabase block size: 8192\n"
                  b"Bytes per WAL segment: 16777216\nData page checksum version: 1\n"
@@ -948,7 +1033,7 @@ class EndpointFixture(EndpointFixtureSupport):
         record = dict(attempt=attempt, image=f"upgrade-{attempt}.upmsimg", phase="prepared", cluster=cluster,
                       tenant=cfg.tenant, enrollment="fixture", profile="fixture", custody_parent="fixture")
         server = Mock(cfg=cfg)
-        server.cluster_identity.return_value = cluster
+        server.capture_cluster_identity.return_value = cluster
         server.connect.return_value = nullcontext(source)
         selected = SimpleNamespace(_selection_launcher=launcher, file_binding=Mock(digest="fixture"),
                                    kit_signing_public_key="signer")
@@ -1751,6 +1836,101 @@ class EndpointFixture(EndpointFixtureSupport):
 
 
 class HelperDeath(FreshFixture, EndpointFixtureSupport):
+    def test_layout_source_rechecks_inventory_and_stop_after_the_probe(self):
+        inputs = self.launch_inputs()
+        source = inputs["source"]
+        pg = source.data.path
+        control = pg / "global/pg_control"
+        original = control.read_bytes()
+        dirty = bytearray(original)
+        struct.pack_into("<I", dirty, 16, 6)
+        struct.pack_into("<I", dirty, 288, _crc32c(dirty[:288]))
+        unknown = source.data.live.path / "unknown"
+        log = source.data.live.path / "log/local.log"
+        ioctl = fcntl.ioctl
+
+        def read_project(fd, request, *args):
+            result = ioctl(fd, request, *args)
+            if request == FSGETXATTR and Path(os.readlink(f"/proc/self/fd/{fd}")) == log and os.listxattr(fd):
+                struct.pack_into("=I", args[0], 12, 2)
+            return result
+
+        def exercise(launch, _):
+            self.assertEqual(launch.read_stopped(source), system_identifier(source.data.fd))
+            socket_dir = source.socket_parent.path / source.socket_name
+
+            def refuses_before_socket():
+                with self.assertRaisesRegex(locks.Held, "^b3_postgres_stopped_state_unproved$"):
+                    with launch.start_postmaster(source) as child:
+                        child.stop()
+                        child.wait(10)
+                        self.population(False)
+                self.assertFalse(socket_dir.exists())
+                self.assertFalse((pg / "postmaster.pid").exists())
+                self.assertTrue(self.parent.empty())
+
+            unknown.write_bytes(b"fixture")
+            refuses_before_socket()
+            self.assertEqual(unknown.read_bytes(), b"fixture")
+            unknown.unlink()
+            os.setxattr(log, "user.fixture_project_foreign", b"yes")
+            refuses_before_socket()
+            self.assertEqual(os.getxattr(log, "user.fixture_project_foreign"), b"yes")
+            os.removexattr(log, "user.fixture_project_foreign")
+            control.write_bytes(dirty)
+            refuses_before_socket()
+            self.assertEqual(control.read_bytes(), dirty)
+            control.write_bytes(original)
+            with launch.start_postmaster(source) as child:
+                self.assertTrue(socket_dir.is_dir())
+                child.stop()
+                child.wait(10)
+            self.population(False)
+            launch.drain()
+
+        with patch.object(fcntl, "ioctl", side_effect=read_project):
+            self.wait_ok(fork(lambda: upgrade.run_e24_fixture(launch_inputs=inputs, accept_private=lambda: None,
+                                                             capture=exercise)))
+
+    def test_layout_prepared_capture_reads_the_same_role_identity(self):
+        source = self.launch_inputs()["source"]
+        live, pg = source.data.live.path, source.data.path
+        cfg = SimpleNamespace(data_dir=str(live), pg_data=str(pg), tenant="fixture",
+                              objects=live / "objects", socket=str(self.root / "runtime.sock"))
+        with ExitStack() as held:
+            lease = upgrade.take_upgrade_lease(cfg, held)
+            server = upgrade.Server(cfg, lease)
+            held.callback(server.close)
+            server._data = os.dup(source.data.fd)
+            server.system_identifier = stopped_system_identifier(server._data)
+            server.directory = str(self.root / "upgrade-00000001")
+            record = upgrade._prepare_image_attempt(cfg, server, profile_digest="1" * 64, hit=lambda _: None)
+            self.assertEqual(record["cluster"]["inode"], live.stat().st_ino)
+            self.assertNotEqual(record["cluster"]["inode"], pg.stat().st_ino)
+            files = live / daemon.LAUNCH_RECORD, Path(upgrade_custody.path(cfg))
+            before = tuple(path.read_bytes() for path in files)
+            launcher = SimpleNamespace(source=source, anchor=object(), require_session=Mock(),
+                                       read_stopped=lambda endpoint, **_: stopped_system_identifier(endpoint.data.fd))
+            anchor = Mock()
+            anchor.execute.return_value.fetchone.return_value = (int(server.system_identifier),)
+            selected = SimpleNamespace(_selection_launcher=launcher, file_binding=object())
+            capture = inspect.unwrap(upgrade_capture.capture_prepared)
+            inputs = dict(anchor=anchor, selected=selected, archive_name="", store=SimpleNamespace(root=cfg.objects),
+                          reader=SimpleNamespace(tenant_id=cfg.tenant, kms=object()), kit=None,
+                          attested_source_build="2" * 64, maximum_bytes=1, hit=Mock(), launcher=launcher)
+            with self.assertRaises(upgrade.UpmsError) as refused:
+                capture(server, record, **inputs)
+            self.assertEqual(refused.exception.fields["check"], "image_anchor_cluster")
+            anchor.execute.assert_called_once()
+            anchor.reset_mock()
+            modified = {**record, "cluster": {**record["cluster"], "inode": pg.stat().st_ino}}
+            with self.assertRaises(upgrade.UpmsError) as refused:
+                capture(server, modified, **inputs)
+            self.assertEqual(refused.exception.fields["check"], "image_binding")
+            anchor.execute.assert_not_called()
+            inputs["hit"].assert_not_called()
+            self.assertEqual(tuple(path.read_bytes() for path in files), before)
+
     def test_start_refuses_unset_original_exec_name(self):
         self.assertEqual(os.environ.pop("B3_ORIGINAL_CANARY"), "fixture-value")
         with ExitStack() as stack:

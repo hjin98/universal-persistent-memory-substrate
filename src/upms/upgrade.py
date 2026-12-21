@@ -66,6 +66,20 @@ def _interrupted(stage: str, **fields) -> UpmsError:
     return UpmsError("schema_unsupported", reason="upgrade_interrupted", stage=stage, **fields)
 
 
+def capture_role_identity(live, pg, identifier):
+    """Bind capture to the role containing the held PostgreSQL child."""
+    try:
+        role = os.fstat(live)
+        child = os.fstat(pg)
+        if (role.st_dev == child.st_dev
+                and os.path.samestat(child, os.stat("pg", dir_fd=live, follow_symlinks=False))
+                and os.path.samestat(role, os.stat("..", dir_fd=pg, follow_symlinks=False))):
+            return {"device": role.st_dev, "inode": role.st_ino, "system_identifier": identifier}
+    except OSError:
+        pass
+    raise _refuse("cluster_target_unverified")
+
+
 def require_legacy_programs() -> None:
     """Refuse legacy status, parser and launch packets on the B-0d side."""
     if gateb_entry._uses_successor_locks(gateb_entry._paths().run.parent):
@@ -240,6 +254,16 @@ class Server:
             return {"device": os.fstat(self._data).st_dev, "inode": proof.live.inode, "system_identifier": current}
         directory = os.fstat(self._data)
         return {"device": directory.st_dev, "inode": directory.st_ino, "system_identifier": self.system_identifier}
+
+    def capture_cluster_identity(self) -> dict:
+        try:
+            live = os.open(self.cfg.data_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            raise _refuse("cluster_target_unverified") from None
+        try:
+            return capture_role_identity(live, self._data, self.system_identifier)
+        finally:
+            os.close(live)
 
     def admit(self) -> None:
         """M2, with the runtime lock held: decide, or refuse and change nothing."""
@@ -477,19 +501,25 @@ def take_upgrade_lease(cfg: config.Config, stack: ExitStack) -> int:
     return lease
 
 
-def _gate_b_upgrade(cfg, stack, *, require_pg=True):
+def _gate_b_endpoints(entry, stack):
+    try:
+        entry.endpoint_locks = daemon.endpoint_acquisitions(entry.cfg, stack)
+    except UpmsError as error:
+        if error.fields.get("reason") != "instance_running":
+            raise
+        raise _refuse("instance_busy") from None
+
+
+def _gate_b_upgrade(cfg, stack, *, require_pg=True, acquire_endpoints=True):
     entry, _ = stack.enter_context(gateb_entry.route(cfg))
     if entry is not None:
         try:
             entry.require_configured_locator(require_pg=require_pg)
-            entry.require_external_endpoints(measure_devices=require_pg)
             if require_pg:
+                entry.require_external_endpoints()
                 entry._bind(full_identity=True)
-            entry.endpoint_locks = daemon.endpoint_acquisitions(cfg, stack)
-        except UpmsError as error:
-            if error.fields.get("reason") != "instance_running":
-                raise
-            raise _refuse("instance_busy") from None
+            if acquire_endpoints:
+                _gate_b_endpoints(entry, stack)
         except (OSError, ValueError, RuntimeError):
             raise gateb_entry.refusal("target_allocation_unproved") from None
     return entry
@@ -519,15 +549,21 @@ def _upgrade_observer(entry):
 def reconcile_gate_b(cfg, *, hook=None):
     hit = hook or (lambda _: None)
     with ExitStack() as stack:
-        entry = _gate_b_upgrade(cfg, stack, require_pg=False)
+        entry = _gate_b_upgrade(cfg, stack, require_pg=False, acquire_endpoints=False)
         if entry is None:
             raise gateb_entry.refusal("no_owner_authorization")
+
+        def take_endpoints():
+            _gate_b_endpoints(entry, stack)
+
         try:
-            result = entry.reconcile_policy(point=hit)
+            result = entry.reconcile_policy(point=hit, before_observe=take_endpoints)
             if result is None:
                 if gateb_entry.host.observe_readiness(entry.lock).status == "absent":
-                    result = entry.reconcile(project=True, point=hit)
+                    result = entry.reconcile(project=True, point=hit, acquire_endpoints=take_endpoints)
                 else:
+                    entry.require_external_endpoints()
+                    take_endpoints()
                     target, observe = _upgrade_observer(entry)
                     result = entry.adapter.reconcile_one(target, entry.lock, observe)
                     if result.plan is not None and result.plan.step.operation in (
@@ -536,7 +572,7 @@ def reconcile_gate_b(cfg, *, hook=None):
                         result = entry.adapter.execute(result.plan, observe, entry.lock, point=hit)
         except gateb_protocol.Refused as error:
             raise gateb_entry.refusal(str(error)) from None
-        except (OSError, gateb_entry.host.HostUnknown, gateb_lock.LockUnavailable):
+        except (OSError, ValueError, RuntimeError):
             raise gateb_entry.refusal("target_allocation_unproved") from None
         if isinstance(result, Reconciliation):
             if result.outcome != Outcome.PROCEED:
@@ -629,7 +665,7 @@ def _prepare_image_attempt(cfg: config.Config, server: Server, *, profile_digest
     upgrade_custody.require_absent(cfg)
     daemon.require_no_launch_record(cfg)
     server.require_target(cfg.pg_data)
-    cluster = server.cluster_identity()
+    cluster = server.capture_cluster_identity()
     parent = upgrade_custody.parent_identity(cfg)
     if parent["device"] != cluster["device"]:
         raise _refuse("maintenance_profile")

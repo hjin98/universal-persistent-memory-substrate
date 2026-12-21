@@ -232,10 +232,9 @@ class _HelperSource:
         self.child = None
         self.stop_confirmed = None
 
-    def cluster_identity(self):
+    def capture_cluster_identity(self):
         self.pin.check()
-        info = os.fstat(self.pin.live.fd)
-        return {"device": info.st_dev, "inode": info.st_ino, "system_identifier": self.system_identifier}
+        return upgrade.capture_role_identity(self.pin.live.fd, self.pin.fd, self.system_identifier)
 
     def require_target(self, path):
         self.pin.check()
@@ -337,7 +336,7 @@ def capture_prepared(server: upgrade.Server, record: dict, *, anchor, selected: 
     attempt = record["attempt"]
     selected_file = selected.file_binding
     if (not is_id(attempt) or record["image"] != f"upgrade-{attempt}.upmsimg"
-            or record["phase"] != "prepared" or record["cluster"] != server.cluster_identity()
+            or record["phase"] != "prepared" or record["cluster"] != server.capture_cluster_identity()
             or record["tenant"] != cfg.tenant or reader.tenant_id != cfg.tenant
             or selected_file is None
             or re.fullmatch(r"[0-9a-f]{64}", attested_source_build) is None

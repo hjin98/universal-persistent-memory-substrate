@@ -332,7 +332,7 @@ class Owner(unittest.TestCase):
         self.code.mkdir(parents=True)
         for name in ("gateb_protocol.py", "gateb_lock.py"):
             shutil.copyfile(R / "src/upms" / name, self.code / name)
-        for name in ("gateb_policy.py", "gateb_storage.py", "gateb_project_quota.py"):
+        for name in ("gateb_policy.py", "gateb_storage.py", "gateb_project_quota.py", "instance_layout.py"):
             shutil.copyfile(R / "src/upms" / name, self.code / name)
         shutil.copyfile(R / "tests/gateb_quota_stub.py", self.code / "gateb_quota_stub.py")
         shim = put(self.root / "shims/driver", OWNER_SHIM)
@@ -925,9 +925,112 @@ class Owner(unittest.TestCase):
         record.write_bytes(original)
         self.invoke("activate")
 
-    def assert_first_refuses(self, args, reason):
+    def test_layout_a5_shared_inventory_at_first(self):
+        live = self.stopped_live_fixture()
+        args = ("authorize", "enrollment-a")
+        inventory = "held: A5 live instance inventory unproved"
+        (live / "archive-staging").mkdir(mode=0o700)
+        (live / "credentials").mkdir(mode=0o700)
+        (live / "pg.log").touch(mode=0o600)
+        shard = live / "objects/objects/aa"
+        shard.mkdir(mode=0o700)
+        (shard / ("a" * 26)).touch(mode=0o600)
+        (live / "objects/staging" / ("b" * 26 + "." + "a" * 26 + ".1")).touch(mode=0o600)
+        for name in ("unknown", "pg/unexpected", "keys/extra", "log/extra", "objects/junk",
+                     "objects/objects/aa/invalid", "archive-staging/anything.partial"):
+            with self.subTest(name=name):
+                item = put(live / name, "fixture\n")
+                try:
+                    self.assert_first_refuses(args, inventory, exact=True)
+                    self.assertEqual(item.read_text(), "fixture\n")
+                finally:
+                    item.unlink()
+        hba = live / "pg/pg_hba.conf"
+        saved = self.root / "saved-hba"
+        hba.rename(saved)
+        try:
+            self.assert_first_refuses(args, inventory, exact=True)
+        finally:
+            saved.rename(hba)
+        self.invoke(*args)
+        self.assertEqual(self.read().enrollment[-1], "pending")
+
+    def test_layout_a5_foreign_descendant_and_receipt_refuse(self):
+        live = self.stopped_live_fixture()
+        args = ("authorize", "enrollment-a")
+        log = live / "log/local.log"
+        os.setxattr(log, "user.stub_project", struct.pack("=IIIII8s", 0, 0, 0, 2, 0, bytes(8)))
+        try:
+            self.assert_first_refuses(args, "held: part-tagged project descendant", exact=True)
+            self.assertTrue(os.getxattr(log, "user.stub_project"))
+        finally:
+            os.removexattr(log, "user.stub_project")
+        record = self.public / "fixture-a5.json"
+        original = record.read_bytes()
+        changed = json.loads(original)
+        changed["system_identifier"] = str(int(changed["system_identifier"]) + 1)
+        record.write_text(json.dumps(changed))
+        try:
+            self.assert_first_refuses(args, "held: A5 committed configuration unproved", exact=True)
+        finally:
+            record.write_bytes(original)
+        self.invoke(*args)
+        self.assertEqual(self.read().enrollment[-1], "pending")
+
+    def test_layout_a5_over_budget_refuses_before_enrollment(self):
+        self.stopped_live_fixture()
+        tool, _, _ = self.fixture_tool()
         before = self.snapshot_files()
-        self.invoke(*args, status=1, reason=reason)
+        original_stat = os.stat
+        _, mib, _ = storage.INSTANCE_PROJECTS["live"]
+
+        def charged(name, *args, **kwargs):
+            info = original_stat(name, *args, **kwargs)
+            if name == "local.log" and kwargs.get("dir_fd") is not None:
+                fields = {key: getattr(info, key) for key in dir(info) if key.startswith("st_")}
+                fields["st_blocks"] = mib * 1024**2 // 512 + 1
+                return SimpleNamespace(**fields)
+            return info
+
+        with patch.object(os, "stat", side_effect=charged):
+            with self.assertRaisesRegex(ValueError, "^held: A5 live block or inode fit unproved$"):
+                tool.locked("authorize", ["enrollment-a"])
+        self.assertEqual(self.snapshot_files(), before)
+        self.invoke("authorize", "enrollment-a")
+        self.assertEqual(self.read().enrollment[-1], "pending")
+
+    def test_layout_a5_proof_changes_after_authorization_plan(self):
+        self.stopped_live_fixture()
+        record = self.public / "fixture-a5.json"
+        original = record.read_bytes()
+        revision = json.loads(original)
+        revision["revision"] += 1
+        tool, _, _ = self.fixture_tool()
+        point = tool.point
+
+        def change_after_plan(label):
+            point(label)
+            if label == "plan-authorize_first_enrollment":
+                record.write_text(json.dumps(revision))
+
+        before = self.snapshot_files()
+        with patch.object(tool, "point", side_effect=change_after_plan):
+            with self.assertRaisesRegex(ValueError, "^held: A5 stopped instance proof changed$"):
+                tool.locked("authorize", ["enrollment-a"])
+        after = self.snapshot_files()
+        self.assertEqual({p: b for p, b in before.items() if p != self.trace},
+                         {p: b for p, b in after.items() if p != self.trace})
+        self.assertEqual(self.trace_rows()[-1], "plan-authorize_first_enrollment")
+        self.assertEqual(json.loads(record.read_bytes()), revision)
+        record.write_bytes(original)
+        self.invoke("authorize", "enrollment-a")
+        self.assertEqual(self.read().enrollment[-1], "pending")
+
+    def assert_first_refuses(self, args, reason, *, exact=False):
+        before = self.snapshot_files()
+        result = self.invoke(*args, status=1, reason=reason)
+        if exact:
+            self.assertEqual(result.stderr.strip(), f"upms-luks: {reason}")
         self.assertEqual(self.snapshot_files(), before)
 
     def check_stopped_source_refusals(self, args, live):

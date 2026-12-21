@@ -12,7 +12,8 @@ from . import gateb_adapter as adapter, gateb_lock as locks, gateb_protocol as m
 from .gateb_b0d_launch import LIVE_PG
 from .gateb_ledger import LedgerStore, READ_FILE, require
 from .gateb_owner_records import read_owner_records
-from .gateb_recovery import _checked_namespace, check_live_inventory
+from .gateb_recovery import _checked_namespace
+from .instance_layout import check_live_inventory
 
 
 # PostgreSQL 16, Linux x86-64 ControlFileData from catalog/pg_control.h.

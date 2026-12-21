@@ -1070,7 +1070,7 @@ class ProductionRouting(unittest.TestCase):
             ("E22 wrapper cleanup", lambda: keys.reclaim_scope_wrappers(committer)),
             ("E22 due rotation", archives.rotate_due),
             ("E24 capture", lambda: upgrade_capture.capture_prepared(
-                SimpleNamespace(cfg=cfg, cluster_identity=first_effect), capture_record, anchor=None,
+                SimpleNamespace(cfg=cfg, capture_cluster_identity=first_effect), capture_record, anchor=None,
                 selected=SimpleNamespace(file_binding=None), archive_name="", store=None,
                 reader=None, kit=None, attested_source_build="", maximum_bytes=0, hit=None)),
             ("E24 verification", lambda: upgrade_capture.verify_prepared(

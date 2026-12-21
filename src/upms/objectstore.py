@@ -37,9 +37,9 @@ import time
 from dataclasses import dataclass
 from typing import Callable
 
+from .instance_layout import OBJECT_ID as _ID, STAGED_OBJECT as _STAGED
+
 STAGING_EXPIRY_SECONDS = 3600
-_ID = re.compile(r"^[a-z2-7]{26}$")
-_STAGED = re.compile(r"^(?P<run>[a-z2-7]{26})\.(?P<unit>[a-z2-7]{26})\.(?P<expiry>\d+)$")
 _NOFOLLOW = os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
 
 

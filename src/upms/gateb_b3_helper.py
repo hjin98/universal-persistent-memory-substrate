@@ -242,7 +242,8 @@ class _Producer:
             try:
                 endpoint.data.check()
                 stopped_system_identifier(endpoint.data.fd)
-                from .gateb_recovery import check_live_inventory, check_live_project
+                from .gateb_recovery import check_live_project
+                from .instance_layout import check_live_inventory
 
                 check_live_inventory(endpoint.data.live.fd, endpoint.data.fd)
                 check_live_project(endpoint.data.live.fd)

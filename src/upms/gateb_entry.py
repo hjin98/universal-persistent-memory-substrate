@@ -25,9 +25,9 @@ from .gateb_ledger import Chains, Document, LedgerStore, Projections, check_supe
 from .gateb_nonce import NoncePublisher
 from .gateb_owner_records import ScratchObservation, read_owner_records
 from .gateb_project_quota import ProjectQuota
-from .gateb_recovery import (check_live_inventory, check_live_project, observe_disposition_inventory, observe_inventory,
-                             prospective_copies)
+from .gateb_recovery import check_live_project, observe_disposition_inventory, observe_inventory, prospective_copies
 from .gateb_storage import INSTANCE_PROJECTS
+from .instance_layout import check_live_inventory
 
 
 _PROJECTIONS = frozenset({
@@ -786,7 +786,7 @@ class _Entry:
         if target.resolve(strict=True) != target or not target.is_dir():
             raise model.Refused("target_allocation_unproved")
 
-    def require_external_endpoints(self, *, measure_devices=True):
+    def require_external_endpoints(self):
         cfg = self.cfg
         paths = tuple(Path(value) for field in ("socket", "pg_socket_dir", "owner_dir")
                       if (value := getattr(cfg, field, None)) is not None)
@@ -798,20 +798,21 @@ class _Entry:
                 or any(path.is_relative_to(slot) or path.resolve().is_relative_to(slot)
                        for path in targets for names in slots.values() for slot in names)):
             raise model.Refused("target_allocation_unproved")
-        if measure_devices:
-            chains = getattr(self, "chains", None)
-            devices = ({os.makedev(*chain.device) for chain in chains.values()} if chains
-                       else _scratch_devices(self.paths, slots))
-            with ExitStack() as held:
-                if any(_path_device(path, held)[1] in devices for path in targets):
-                    raise model.Refused("target_allocation_unproved")
+        chains = getattr(self, "chains", None)
+        devices = ({os.makedev(*chain.device) for chain in chains.values()} if chains
+                   else _scratch_devices(self.paths, slots))
+        with ExitStack() as held:
+            if any(_path_device(path, held)[1] in devices for path in targets):
+                raise model.Refused("target_allocation_unproved")
 
     def _require_configured_live(self, *, require_pg=True):
         if self.cfg is None or self.endpoint_locks is None:
             raise model.Refused("recovery_copy_namespace_exclusion_unproved")
         self.require_configured_locator(require_pg=require_pg)
-        self.require_external_endpoints(measure_devices=require_pg)
-        if require_pg and LIVE_PG not in self.session.pins:
+        if not require_pg:
+            return
+        self.require_external_endpoints()
+        if LIVE_PG not in self.session.pins:
             # This observation remains role-only. Check PGDATA's configured
             # path and current directory without borrowing a system ID.
             parent = self.session.pins["live"][1]
@@ -854,12 +855,13 @@ class _Entry:
         except (OSError, host.HostUnknown, locks.LockUnavailable):
             raise refusal("target_allocation_unproved") from None
 
-    def reconcile_policy(self, *, point=lambda _: None):
+    def reconcile_policy(self, *, point=lambda _: None, before_observe=lambda: None):
         """Use the same policy producer for explicit and automatic reconciliation."""
         incident = self.owner.manifest.incident
         sample = host.sample_memory_policy(self.paths)
         if incident is None and host.Status.VIOLATION not in sample.values():
             return None
+        before_observe()
         target, observe = (self._supervisor_policy_observer() if incident is None
                            else self._owner_policy_observer())
         result = self.adapter.reconcile_one(target, self.lock, observe)
@@ -891,12 +893,16 @@ class _Entry:
         except (OSError, host.HostUnknown, locks.LockUnavailable):
             raise refusal("target_allocation_unproved") from None
 
-    def reconcile(self, *, project=False, point=lambda _: None):
+    def reconcile(self, *, project=False, point=lambda _: None, acquire_endpoints=None):
         try:
             if project and host.observe_readiness(self.lock).status == "absent":
                 # The marker is absent. Reobserve the actual pins rather
                 # than fabricating a ready set or relying on mount names.
                 self._bind(disposition_only=True)
+                if acquire_endpoints is not None:
+                    if not self.restricted_disposition:
+                        self.require_external_endpoints()
+                    acquire_endpoints()
                 if self.restricted_disposition:
                     observed = self._disposition_observed
                     target = Target(self.owner.instance, self._directory("live"), Transaction.IN_PROCESS)
@@ -914,7 +920,7 @@ class _Entry:
             return result
         except model.Refused as error:
             raise refusal(str(error)) from None
-        except (OSError, host.HostUnknown, locks.LockUnavailable):
+        except (OSError, ValueError, RuntimeError):
             raise refusal("target_allocation_unproved") from None
 
 
