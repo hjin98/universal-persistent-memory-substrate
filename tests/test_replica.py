@@ -1390,7 +1390,7 @@ class ReplicaContinuityLogic(unittest.TestCase):
                     Mock(fetchone=lambda: None),
                     Mock(),
                 ]
-                txn = SimpleNamespace(conn=conn, tenant_id="fixture", position=41, _committer=Mock())
+                txn = SimpleNamespace(conn=conn, tenant_id="fixture", position=41, _committer=Mock(data_dir="/fixture"))
                 with (patch.object(replica, "custody_window", return_value=(20, verified, 1)),
                       patch.object(deletion, "unit_secondary_copies", return_value=[]),
                       patch.object(keys.archive, "pinned", return_value=False),

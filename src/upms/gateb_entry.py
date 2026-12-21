@@ -13,6 +13,7 @@ import re
 import secrets
 import stat
 import sys
+import tempfile
 
 from . import gateb_b0d_lock, gateb_host as host, gateb_lock as locks, gateb_protocol as model
 from .config import pg_data_path
@@ -31,6 +32,7 @@ _PROJECTIONS = frozenset({
 
 _endpoint_scope = ContextVar("gate_b_endpoint_scope", default=None)
 _POLICY_PROBES = ("swap", "resume", "hibernation", "crash_kernel", "core_pattern", "dumpable", "core_limit")
+_SCRATCH = tuple(role.removeprefix("scratch:") for role in model.PROFILE_SCRATCH)
 _NONCE_BYTES = 32
 # gateb_lock issues randbits(256) + 1. Size future rows at its maximum width.
 _MAX_DESCRIPTOR_SESSION = 2**256
@@ -253,7 +255,6 @@ def _scratch_unmapped(paths):
             held.callback(os.close, mapper)
             block = os.open(paths.sys / "block", host._DIRECTORY_FLAGS)
             held.callback(os.close, block)
-            names = tuple(role.removeprefix("scratch:") for role in model.PROFILE_SCRATCH)
             mapped_names = {host._single_line(host._below(paths.sys / "block" / node, paths.sys) / "dm/name")
                             for node in os.listdir(block) if node.startswith("dm-")}
             if any(not re.fullmatch(r"[A-Za-z0-9+_.-]+", name) for name in mapped_names):
@@ -261,9 +262,60 @@ def _scratch_unmapped(paths):
             devices = set(os.listdir(mapper))
             return all("upms-" + name not in devices and "upms-" + name not in mapped_names
                        and not host._mounts(paths.proc / "self/mountinfo", 0, str(paths.mounts / name), (-1, -1))
-                       for name in names)
+                       for name in _SCRATCH)
     except (OSError, RuntimeError):
         return False
+
+
+def scratch_refusal(*targets):
+    """Return why any target must be refused before its first effect, or None off scratch.
+
+    This needs no readiness. Without a default bind nothing admits a scratch
+    target. A slot is reserved before it is mounted.
+    """
+    paths = _paths()
+    try:
+        slots = {place for name in _SCRATCH
+                 for place in (paths.mounts / name, Path(os.path.realpath(paths.mounts / name)))}
+        # A target's directory also receives its locks, temporaries and staging.
+        named = {place for path in map(Path, targets) for place in (path, path.parent)}
+        if any(place.is_relative_to(slot) for path in named
+               for place in (Path(os.path.abspath(path)), Path(os.path.realpath(path))) for slot in slots):
+            return "scratch_target_unadmitted"
+        # An absent slot carries no mount.
+        devices = {os.makedev(*row.device) for slot in slots if _present(slot)
+                   for row in host._mounts(paths.proc / "self/mountinfo", 0, str(slot), (-1, -1)).values()
+                   if row.target == str(slot)}
+        if not devices:
+            return None
+        if not all(path.is_absolute() for path in named):
+            return "target_allocation_unproved"
+        with ExitStack() as held:
+            if any(_path_device(path, held)[1] in devices for path in named):
+                return "scratch_target_unadmitted"
+    except (OSError, UpmsError, RuntimeError, ValueError):
+        return "target_allocation_unproved"
+    return None
+
+
+def require_off_scratch(*targets):
+    reason = scratch_refusal(*targets)
+    if reason is not None:
+        raise refusal(reason)
+
+
+def temporary_parent():
+    """Choose tempfile's directory. Its own choice writes a probe before a caller can classify it."""
+    for candidate in ((tempfile.tempdir,) if tempfile.tempdir is not None
+                      else tempfile._candidate_tempdir_list()):
+        require_off_scratch(candidate)
+        try:
+            with tempfile.TemporaryFile(dir=candidate, buffering=0) as probe:
+                probe.write(b"upms")
+        except OSError:
+            continue
+        return candidate
+    raise FileNotFoundError("no usable temporary directory")
 
 
 def _idle_paths(cfg):
@@ -314,6 +366,12 @@ def _targets(cfg, extra):
                                     getattr(cfg, "owner_dir", None), getattr(cfg, "service_dir", None),
                                     getattr(cfg, "socket", None), getattr(cfg, "pg_socket_dir", None),
                                     *extra) if path is not None)
+
+
+def _unenrolled_targets(cfg, extra, data_dir):
+    stores = () if cfg is None else (getattr(cfg, name, None) for name in ("key_store", "objects", "local_log"))
+    named = () if data_dir is None else (data_dir, pg_data_path(data_dir))
+    return (*_targets(cfg, extra), *(path for path in stores if path is not None), *named)
 
 
 class _Entry:
@@ -764,6 +822,8 @@ def route(cfg=None, *, extra=(), data_dir=None, endpoint_locks=None, distinct=Fa
                         entry = _Entry(cfg, paths, lock, owner, stack, endpoint_locks)
                     if distinct:
                         _require_distinct(cfg, entry)
+            if not enrolled_host:
+                require_off_scratch(*_unenrolled_targets(cfg, extra, data_dir))
         except model.Refused as error:
             raise refusal(str(error)) from None
         except (OSError, host.HostUnknown, locks.LockUnavailable, RuntimeError, ValueError):

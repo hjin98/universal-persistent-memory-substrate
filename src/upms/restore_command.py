@@ -277,7 +277,7 @@ def refresh_continuity(cfg, conn, basis):
     revisions = [{"targets": row[0]} for row in conn.execute(
         "SELECT targets FROM canonical.backup_config WHERE tenant_id = %s ORDER BY revision_no", (cfg.tenant,))]
     settings = _settings(kms.get_secret(restore.LOG_KEY_SECRET), revisions, _local_log(cfg.local_log))
-    with tempfile.TemporaryDirectory(prefix="upms-markers-") as work:
+    with tempfile.TemporaryDirectory(prefix="upms-markers-", dir=gateb_entry.temporary_parent()) as work:
         with _transfer(cfg, work, any(t["class"] == "remote" for t in settings)) as transfer:
             targets = [_MarkerTarget(t, transfer) for t in settings]
             observed, unreachable = restore.observed_markers(cfg.tenant, signing_public, targets)
@@ -740,7 +740,8 @@ def _run_archive(cfg, args, work, hook):
         print(json.dumps(offer, sort_keys=True), flush=True)
         if not _approved("Restore the displayed cut?"):
             return {"state": "not_confirmed"}
-    with tempfile.TemporaryDirectory(prefix="ur-", dir=work if args.test else None) as socket:
+    with tempfile.TemporaryDirectory(
+            prefix="ur-", dir=work if args.test else gateb_entry.temporary_parent()) as socket:
         if args.test:
             stage = _scratch(str(Path(work) / "data"), socket, cfg)
             return _stage_archive(cfg, stage, source, work, args, hook, in_place=False, gap_end=None)
@@ -827,6 +828,7 @@ def _sweep_test_jobs(cfg, root):
 @gateb_entry.guarded(lambda cfg: cfg, gateb_entry.Transaction.LAUNCH)
 def sweep_test_jobs(cfg):
     root = _test_root(Path(cfg.data_dir))
+    gateb_entry.require_off_scratch(root)
     with checked("prepare", "test_restore_directory"):
         if _test_root_exists(root):
             with _test_lock(root, blocking=False) as acquired:

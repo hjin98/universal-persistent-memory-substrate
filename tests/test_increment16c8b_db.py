@@ -2169,7 +2169,7 @@ class CadenceCases(test_deletion.DeletionFixture):
             finally:
                 client.connection.closed()
 
-        cfg = SimpleNamespace(owner_dir=self.cfg.owner_dir, service_dir=self.cfg.service_dir,
+        cfg = SimpleNamespace(data_dir=self.cfg.data_dir, owner_dir=self.cfg.owner_dir, service_dir=self.cfg.service_dir,
                               objects=self.cfg.objects, socket=self.cfg.socket, tenant=self.tenant,
                               worker_conninfo=lambda: self.worker_dsn)
 

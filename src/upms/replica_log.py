@@ -186,6 +186,9 @@ def main():
     parser.add_argument("--log", required=True)
     args = parser.parse_args()
     disable_dumps()
+    from .gateb_entry import require_off_scratch
+
+    require_off_scratch(os.path.abspath(args.socket), os.path.abspath(args.log))
     with LogServer(args.socket, args.log) as service:
         service.serve_forever()
 

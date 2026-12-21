@@ -675,6 +675,7 @@ def main():
     parser.add_argument("directory")
     args = parser.parse_args()
     try:
+        gateb_entry.require_off_scratch(Path(args.directory).absolute())
         spool(args.segment, args.filename, args.directory)
     except (OSError, ValueError, UpmsError):
         return 1

@@ -283,7 +283,8 @@ def run(cfg, args, work, hook):
         raise UpmsError("plan_invalid", reason="replica_recovery_inputs")
     identity = new_id()
     staging = command._published_name(cfg, identity)
-    with command.restore_lease(cfg), tempfile.TemporaryDirectory(prefix="ur-") as socket:
+    with (command.restore_lease(cfg),
+          tempfile.TemporaryDirectory(prefix="ur-", dir=gateb_entry.temporary_parent()) as socket):
         if command._retired(Path(cfg.data_dir)) is not None:
             raise UpmsError("restore_incomplete", reason="retained_replacement")
         replacing = Path(cfg.data_dir).exists()

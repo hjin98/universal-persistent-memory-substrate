@@ -859,6 +859,7 @@ class LocalTarget:
 
     def put(self, src: str, name: str) -> None:
         dst = os.path.join(self.path, name)
+        gateb_entry.require_off_scratch(dst)
         fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)  # never over a name
         try:
             with os.fdopen(fd, "wb") as out, open(src, "rb") as inp:
@@ -892,6 +893,7 @@ class LocalTarget:
 
     def move(self, src_name: str, dst_name: str) -> None:
         # A hard link fails if the new name exists, so nothing is renamed onto a name (F-D442-04).
+        gateb_entry.require_off_scratch(os.path.join(self.path, dst_name))
         os.link(os.path.join(self.path, src_name), os.path.join(self.path, dst_name))
         try:
             os.unlink(os.path.join(self.path, src_name))
@@ -900,6 +902,7 @@ class LocalTarget:
             raise _unavailable(e) from None
 
     def delete(self, name: str) -> None:
+        gateb_entry.require_off_scratch(os.path.join(self.path, name))
         try:
             os.unlink(os.path.join(self.path, name))
         except FileNotFoundError:
@@ -1232,6 +1235,7 @@ class Writer:
         signing = self.kms.get_secret(archive.SIGNING_SECRET)
         if signing is None:
             return
+        gateb_entry.require_off_scratch(self.staging_root)
         os.makedirs(self.staging_root, mode=0o700, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="return-", dir=self.staging_root) as work:
             for c in candidates:

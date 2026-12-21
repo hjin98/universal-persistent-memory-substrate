@@ -6839,8 +6839,8 @@ MUTANTS += [
      "upms/objectstore.py", [("info = os.stat(d, follow_symlinks=False)", "info = os.stat(d)")],
      ["test_V68_r2_symlink_store_and_staging_refused_before_target_chmod"]),
     ("c16c8a_r2_backup_passes_kms_path", "S-7 backup worker never opens the configured KMS directory",
-     "upms/archive_ops.py", [("with backup_worker.start(location, cfg.tenant, lock_fd) as session:",
-                             "with backup_worker.start(cfg.key_store, cfg.tenant, lock_fd) as session:")],
+     "upms/archive_ops.py", [("with backup_worker.start(location, cfg.tenant, nullcontext(lock_fd), data_dir=cfg.data_dir) as session:",
+                             "with backup_worker.start(cfg.key_store, cfg.tenant, nullcontext(lock_fd), data_dir=cfg.data_dir) as session:")],
      ["test_S7_backup_process_never_opens_kms_file"]),
     ("c16c8a_r2_backup_inherits_kms_environment", "S-7 backup worker inherits no KMS environment variables",
      "upms/backup_worker.py", [('env[egress.TELEMETRY] = "1"',
@@ -7080,10 +7080,10 @@ MUTANTS += [
 
     ("c16c8b_archive_config_persisted_in_data", "BK-7 transfer configuration stays out of retained data",
      "upms/archive_ops.py",
-     [('        with backup_worker.start(location, cfg.tenant, lock_fd) as session:',
+     [('        with backup_worker.start(location, cfg.tenant, nullcontext(lock_fd), data_dir=cfg.data_dir) as session:',
        '        with open(location, "rb") as src, open(os.path.join(cfg.data_dir, "transfer.log"), "wb") as dest:\n'
        '            dest.write(src.read())\n'
-       '        with backup_worker.start(location, cfg.tenant, lock_fd) as session:')],
+       '        with backup_worker.start(location, cfg.tenant, nullcontext(lock_fd), data_dir=cfg.data_dir) as session:')],
      ["test_BK7_remote_config_marker_stays_out_of_instance_and_archive_files"]),
     ("c16c8b_remote_crash_drops_old_archive", "BK-2 existing current copies survive interruption",
      "upms/backup.py",
@@ -8004,9 +8004,9 @@ MUTANTS += [
      ["test_X31_d_second_kernel_uid_is_refused_before_authentication"]),
     ("c16c8f_r2_bk7_private_config_in_data", "F-10 neither the data directory nor target copies hold transfer secrets",
      "upms/archive_ops.py",
-     [('        with backup_worker.start(location, cfg.tenant, lock_fd) as session:',
+     [('        with backup_worker.start(location, cfg.tenant, nullcontext(lock_fd), data_dir=cfg.data_dir) as session:',
        '        import shutil\n        shutil.copyfile(location, os.path.join(cfg.data_dir, "fixture-config-copy"))\n'
-       '        with backup_worker.start(location, cfg.tenant, lock_fd) as session:')],
+       '        with backup_worker.start(location, cfg.tenant, nullcontext(lock_fd), data_dir=cfg.data_dir) as session:')],
      ["test_BK7_sigterm_bounds_remote_transfer_and_keeps_capture_open"]),
     ("c16c8f_r2_enc1_worker_publishes_across_barrier", "ENC-1 a staged worker must recheck the barrier at publication",
      "upms/index_jobs.py",

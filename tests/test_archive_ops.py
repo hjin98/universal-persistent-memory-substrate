@@ -11,6 +11,7 @@ import shutil
 import socket
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -105,7 +106,8 @@ class ArchiveOpsLogic(unittest.TestCase):
             self.assertTrue(stopped.wait(5))
 
     def test_BK7_elapsed_shutdown_records_timeout_without_waiting_for_a_transfer(self):
-        ops = archive_ops.ArchiveOperations(mock.Mock(), new_id(), log=mock.Mock())
+        ops = archive_ops.ArchiveOperations(mock.Mock(cfg=SimpleNamespace(data_dir="/fixture")),
+                                            new_id(), log=mock.Mock())
         with mock.patch.object(ops, "_record_timeout") as record:
             ops.orderly_shutdown(timeout=0)
         self.assertTrue(ops.closing.is_set())
@@ -116,7 +118,8 @@ class ArchiveOpsLogic(unittest.TestCase):
         start = dt.datetime(2026, 11, 23, tzinfo=UTC)
         for code, fields in (("archive_failed", {"reason": "disk_reserve"}), ("restore_unresolved", {})):
             with self.subTest(code=code):
-                ops = archive_ops.ArchiveOperations(mock.Mock(), new_id(), log=mock.Mock())
+                ops = archive_ops.ArchiveOperations(mock.Mock(cfg=SimpleNamespace(data_dir="/fixture")),
+                                                    new_id(), log=mock.Mock())
                 writer = mock.Mock()
                 writer._conn.side_effect = lambda: nullcontext()
                 writer.run.side_effect = [UpmsError(code, **fields), []]

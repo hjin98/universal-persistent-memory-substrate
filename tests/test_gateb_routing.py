@@ -15,7 +15,7 @@ from tests import test_gateb_host as host_fixture, test_gateb_owner as owner_fix
 from tests.test_gateb_host import put
 from upms import gateb_adapter as adapter, gateb_host as host, gateb_lock as locks, gateb_protocol as model
 from upms.errors import UpmsError
-from upms.gateb_ledger import Chains, Document, Projections
+from upms.gateb_ledger import Chains, Document, LedgerStore, Projections
 from upms.gateb_owner_records import ScratchObservation
 
 
@@ -1370,3 +1370,494 @@ class ProductionRouting(unittest.TestCase):
         self._line(None)
         self._enrolled_ledger()
         self._hold("owner_enrollment_line_missing", self._ordinary)
+
+    def _unenrolled(self, *, lifecycle=True):
+        """C1 before enrollment, with every scratch allocation still mounted."""
+        self._line(None)
+        if not lifecycle:
+            for path in (self.tree.lock_path, self.tree.manifest_path):
+                path.unlink(missing_ok=True)
+
+    def _with(self, **fields):
+        return SimpleNamespace(**(vars(self.cfg) | fields))
+
+    def _on_device(self, directory, name):
+        """Give an alternate view of an allocation that allocation's device."""
+        native = host._descriptor_stat.side_effect
+
+        def observe(fd):
+            if Path(os.readlink(f"/proc/self/fd/{fd}")).is_relative_to(directory):
+                return SimpleNamespace(st_dev=os.makedev(253, host.ALLOCATIONS.index(name)))
+            return native(fd)
+
+        return patch.object(host, "_descriptor_stat", side_effect=observe)
+
+    def _placements(self):
+        """Yield each way for a fresh directory to be on scratch, from a passing control."""
+        slot = self.tree.paths.mounts / "verify"
+        outside = self.root / "placed"
+        outside.mkdir()
+        yield "below a slot", slot, nullcontext()
+        link = self.root / "to-scratch"
+        link.symlink_to(slot, target_is_directory=True)
+        yield "link to a slot", link, nullcontext()
+        dangling = self.root / "to-prospective"
+        dangling.symlink_to(slot / "prospective", target_is_directory=True)
+        yield "link to a name to create", dangling, nullcontext()
+        (slot / "outward").symlink_to(outside, target_is_directory=True)
+        yield "link below a slot", slot / "outward", nullcontext()
+        yield "alternate view", outside, self._on_device(outside, "decompress")
+        rows = self.tree.mountinfo.read_text()
+        slot = self.tree.paths.mounts / "diag"
+        slot.rmdir()
+        put(self.tree.mountinfo, "")
+        try:
+            yield "unmounted slot", slot, nullcontext()
+            link.unlink()
+            link.symlink_to(slot, target_is_directory=True)
+            yield "link to an unmounted slot", link, nullcontext()
+        finally:
+            slot.mkdir()
+            put(self.tree.mountinfo, rows)
+
+    def _start_daemon(self, cfg, *args):
+        from upms import daemon, restore_command
+
+        with (patch.object(daemon.config, "load", return_value=cfg), patch.object(daemon, "disable_dumps"),
+              patch.object(daemon, "_service_cluster_running", return_value=True),
+              patch.object(daemon, "_run_instance", return_value=0) as run,
+              patch.object(restore_command, "sweep_staging"), patch.object(restore_command, "sweep_test_jobs"),
+              patch.object(daemon, "runtime_acquisition", wraps=daemon.runtime_acquisition) as acquire,
+              patch.object(self.entry, "refusal", wraps=self.entry.refusal) as refused,
+              redirect_stderr(StringIO())):
+            status = daemon.main(["--config", "fixture", *args])
+        return status, [call.args[0] for call in refused.call_args_list], acquire.call_count, run.call_count
+
+    def test_U0_unenrolled_daemon_endpoint_on_scratch_precedes_its_first_creation(self):
+        for lifecycle in (True, False):
+            self._unenrolled(lifecycle=lifecycle)
+            for present in (False, True):
+                parent = self.root / f"runtime-{lifecycle}-{present}"
+                if present:
+                    parent.mkdir(mode=0o700)
+                self.assertEqual(self._start_daemon(self._with(socket=str(parent / "upms.sock"))), (0, [], 2, 1))
+                self.assertEqual({path.name for path in parent.iterdir()}, {"upms.sock.cutover", "upms.sock.lease"})
+
+                slot = self.tree.paths.mounts / "verify"
+                parent = slot / parent.name
+                if present:
+                    parent.mkdir(mode=0o700)
+                    put(parent / "kept", "")
+                before = [path.stat().st_mtime_ns for path in (slot, parent) if path.exists()]
+                with self.subTest(lifecycle=lifecycle, present=present):
+                    self.assertEqual(self._start_daemon(self._with(socket=str(parent / "upms.sock"))),
+                                     (3, ["scratch_target_unadmitted"], 0, 0))
+                    self.assertEqual([path.stat().st_mtime_ns for path in (slot, parent) if path.exists()], before)
+                    if present:
+                        self.assertEqual([path.name for path in parent.iterdir()], ["kept"])
+                    else:
+                        self.assertFalse(parent.exists())
+
+    def test_U0_every_unenrolled_operand_and_placement_refuses(self):
+        fields = {"data_dir": "data", "pg_data": "data/pg", "owner_dir": "owner", "service_dir": "service",
+                  "socket": "runtime/upms.sock", "pg_socket_dir": "pg", "key_store": "keys/kms.json",
+                  "objects": "objects", "local_log": "log/local.log"}
+        for lifecycle in (True, False):
+            self._unenrolled(lifecycle=lifecycle)
+            ordinary = self.root / f"ordinary-{lifecycle}"
+            control = self._with(**{field: str(ordinary / name) for field, name in fields.items()})
+            for placement, directory, view in self._placements():
+                with view:
+                    with self.entry.admit(control) as enrolled:
+                        self.assertFalse(enrolled)
+                    for field, name in fields.items():
+                        cfg = SimpleNamespace(**(vars(control) | {field: str(directory / name)}))
+                        with self.subTest(lifecycle=lifecycle, placement=placement, operand=field):
+                            self._hold("scratch_target_unadmitted", lambda: self._ordinary(cfg),
+                                       code="schema_unsupported")
+                    for scope in ({"extra": (directory / "input",)}, {"data_dir": str(directory / "data")}):
+                        with self.subTest(lifecycle=lifecycle, placement=placement, scope=scope):
+                            with self.entry.admit(**{key: (ordinary / "input",) if key == "extra"
+                                                     else str(ordinary / "data") for key in scope}):
+                                pass
+                            self._hold("scratch_target_unadmitted", lambda: self._path_only(**scope),
+                                       code="schema_unsupported")
+            self.assertFalse(ordinary.exists())
+            (self.root / "to-scratch").unlink()
+            (self.root / "to-prospective").unlink()
+            (self.tree.paths.mounts / "verify/outward").unlink()
+            (self.root / "placed").rmdir()
+
+    def _path_only(self, **scope):
+        with self.entry.admit(**scope):
+            self.fail("path-only entry crossed the first effect")
+
+    def test_U0_enrolled_host_keeps_its_verdicts_for_scratch_operands(self):
+        target = self.tree.paths.mounts / "verify/target"
+        cfg = self._with(data_dir=str(self.root / "data"), pg_data=str(self.root / "data/pg"))
+        for scope in ({"extra": (target,)}, {"cfg": SimpleNamespace(**(vars(cfg) | {"owner_dir": str(target)}))}):
+            scope = {"cfg": cfg} | scope
+            with self.subTest(scope=tuple(scope)):
+                put(self.switch, "enabled\n")
+                with self.entry.route(**scope) as (entry, enrolled):
+                    self.assertTrue(entry is not None and enrolled)
+                put(self.switch, "disabled\n")
+                self._hold("gate_b_enablement_closed", lambda: self.entry.route(**scope).__enter__())
+
+    def test_U0_names_held_on_scratch_refuse_when_they_resolve_outside(self):
+        # The lock files are siblings of the configured name, not of its target.
+        self._unenrolled()
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        put(elsewhere / "upms.sock", "")
+        for place in (self.root / "runtime", self.tree.paths.mounts / "verify/runtime"):
+            place.mkdir(mode=0o700)
+            (place / "upms.sock").symlink_to(elsewhere / "upms.sock")
+        slot = self.tree.paths.mounts / "verify"
+        (slot / "outward").symlink_to(elsewhere, target_is_directory=True)
+        alias = self.root / "alias"
+        alias.symlink_to(self.root / "runtime", target_is_directory=True)
+        cfg = self._with(socket=str(alias / "upms.sock"))
+        with self.entry.admit(cfg):
+            pass
+        alias.unlink()
+        alias.symlink_to(self.tree.paths.mounts / "verify/runtime", target_is_directory=True)
+        self._hold("scratch_target_unadmitted", lambda: self._ordinary(cfg))
+        with self.entry.admit(extra=(self.root / "runtime/../runtime/upms.sock",)):
+            pass
+        self._hold("scratch_target_unadmitted", lambda: self._path_only(
+            extra=(self.root / "runtime/.." / slot.relative_to(self.root) / "outward/name",)))
+
+    def test_U0_path_only_entry_classifies_the_pgdata_of_its_data_directory(self):
+        self._unenrolled()
+        data = self.root / "data"
+        for place in (data, self.root / "elsewhere", self.tree.paths.mounts / "verify/pgdata"):
+            place.mkdir()
+        (data / "pg").symlink_to(self.root / "elsewhere", target_is_directory=True)
+        with self.entry.admit(data_dir=str(data)):
+            pass
+        (data / "pg").unlink()
+        (data / "pg").symlink_to(self.tree.paths.mounts / "verify/pgdata", target_is_directory=True)
+        self._hold("scratch_target_unadmitted", lambda: self._path_only(data_dir=str(data)))
+
+    def test_U0_slot_is_reserved_under_both_names_of_a_linked_mount_root(self):
+        self._unenrolled(lifecycle=False)
+        paths = self.tree.paths
+        linked = self.root / "linked-mounts"
+        linked.symlink_to(paths.mounts, target_is_directory=True)
+        put(self.tree.mountinfo, "")
+        with patch.object(self.entry, "_paths", return_value=replace(paths, mounts=linked)):
+            with self.entry.admit(self.cfg):
+                pass
+            for mounts in (paths.mounts, linked):
+                with self.subTest(mounts=mounts):
+                    self._hold("scratch_target_unadmitted",
+                               lambda: self._ordinary(self._with(owner_dir=str(mounts / "verify/owner"))))
+            outside = self.root / "outside"
+            outside.mkdir()
+            (paths.mounts / "verify/outward").symlink_to(outside, target_is_directory=True)
+            self._hold("scratch_target_unadmitted",
+                       lambda: self._ordinary(self._with(owner_dir=str(linked / "verify/outward/owner"))))
+
+    def test_U0_unresolved_relation_refuses_only_beside_a_mounted_allocation(self):
+        loop = self.root / "loop"
+        loop.symlink_to(loop)
+        regular = put(self.root / "regular", "")
+        for lifecycle in (True, False):
+            self._unenrolled(lifecycle=lifecycle)
+            for name, owner in (("loop", str(loop / "owner")), ("not a directory", str(regular / "owner")),
+                                ("relative", "owner")):
+                cfg = self._with(owner_dir=owner)
+                with self.subTest(lifecycle=lifecycle, relation=name):
+                    self._hold("target_allocation_unproved", lambda: self._ordinary(cfg), code="schema_unsupported")
+            rows = self.tree.mountinfo.read_text()
+            for name, change in (("unreadable table", self.tree.mountinfo.unlink),
+                                 ("malformed table", lambda: put(self.tree.mountinfo, rows.replace(" - ", " ")))):
+                with self.entry.admit(self.cfg):
+                    pass
+                change()
+                with self.subTest(lifecycle=lifecycle, relation=name):
+                    self._hold("target_allocation_unproved", self._ordinary, code="schema_unsupported")
+                put(self.tree.mountinfo, rows)
+            # A host with no scratch mount keeps its result for the same operands.
+            put(self.tree.mountinfo, self.tree.mount_rows[0])
+            for owner in (str(loop / "owner"), str(regular / "owner"), "owner"):
+                with self.subTest(lifecycle=lifecycle, unmounted=owner), self.entry.admit(self._with(owner_dir=owner)):
+                    pass
+            put(self.tree.mountinfo, rows)
+
+    def test_U0_host_without_slots_needs_no_mount_table(self):
+        self._unenrolled()
+        for name in ("verify", "decompress", "diag"):
+            (self.tree.paths.mounts / name).rmdir()
+        self.tree.mountinfo.unlink()
+        with self.entry.admit(self.cfg):
+            pass
+        (self.tree.paths.mounts / "verify").mkdir()
+        self._hold("target_allocation_unproved", self._ordinary)
+
+    def test_U0_only_the_mount_on_the_slot_names_the_allocation_device(self):
+        self._unenrolled()
+        device = os.stat(self.root).st_dev
+        put(self.tree.mountinfo, "".join(self.tree.mount_rows) + self.tree.mount_row(
+            "verify", 8, device=(os.major(device), os.minor(device)),
+            target=self.tree.paths.mounts / "verify/submount"))
+        with self.entry.admit(self.cfg):
+            pass
+        put(self.tree.mountinfo, "".join(self.tree.mount_rows) + self.tree.mount_row(
+            "verify", 8, device=(os.major(device), os.minor(device))))
+        self._hold("scratch_target_unadmitted", self._ordinary)
+
+    def test_A5_unenrolled_init_refuses_scratch_before_its_first_directory(self):
+        from upms import cli
+
+        roles = ("data_dir", "config_dir", "runtime_dir")
+        for lifecycle in (True, False):
+            self._unenrolled(lifecycle=lifecycle)
+            ordinary = self.root / f"new-{lifecycle}"
+            targets = {role: str(ordinary / role) for role in roles}
+
+            def created(**kwargs):
+                for role in roles:
+                    cli._new_dir(kwargs[role])
+                return "config"
+
+            with patch.object(cli, "_initialize", side_effect=created) as initialize:
+                self.assertEqual(cli.init(**targets, pg_bin="fixture"), "config")
+                initialize.reset_mock()
+                for placement, directory, view in self._placements():
+                    for role in roles:
+                        before = sorted(self.tree.paths.mounts.rglob("*"))
+                        fresh = {name: str(self.root / "unused" / name) for name in roles}
+                        with view, self.subTest(lifecycle=lifecycle, placement=placement, target=role):
+                            self._hold("scratch_target_unadmitted", lambda: cli.init(
+                                **(fresh | {role: str(directory / "missing" / role)}), pg_bin="fixture"),
+                                code="schema_unsupported")
+                        self.assertEqual(sorted(self.tree.paths.mounts.rglob("*")), before)
+                loop = self.root / "loop"
+                loop.symlink_to(loop)
+                for role in roles:
+                    with self.subTest(lifecycle=lifecycle, unresolved=role):
+                        self._hold("target_allocation_unproved", lambda: cli.init(
+                            **(fresh | {role: str(loop / role)}), pg_bin="fixture"), code="schema_unsupported")
+                loop.unlink()
+                initialize.assert_not_called()
+            self.assertFalse((self.root / "unused").exists())
+            for name in ("to-scratch", "to-prospective"):
+                (self.root / name).unlink()
+            (self.tree.paths.mounts / "verify/outward").unlink()
+            (self.root / "placed").rmdir()
+
+    def test_U0_unenrolled_restore_refuses_before_locks_sweeps_and_work(self):
+        from upms import restore_command
+
+        slot = self.tree.paths.mounts / "decompress"
+        for lifecycle in (True, False):
+            self._unenrolled(lifecycle=lifecycle)
+            for scratch in (False, True):
+                ordinary = self.root / f"restore-{lifecycle}-{scratch}"
+                ordinary.mkdir()
+                cfg = self._with(data_dir=str(ordinary / "data"), pg_data=str(ordinary / "data/pg"),
+                                 socket=str(ordinary / "runtime/upms.sock"))
+                with (patch.object(restore_command, "replace", side_effect=lambda cfg, **change: cfg),
+                      restore_command._restore_work(cfg, scratch, extra=(ordinary / "kit",)) as work):
+                    self.assertTrue(Path(work).is_relative_to(ordinary))
+                for change in ({"data_dir": str(slot / "data"), "pg_data": str(slot / "data/pg")},
+                               {"socket": str(slot / "runtime/upms.sock")}):
+                    with self.subTest(lifecycle=lifecycle, scratch=scratch, change=tuple(change)):
+                        self._hold("scratch_target_unadmitted", lambda: restore_command._restore_work(
+                            SimpleNamespace(**(vars(cfg) | change)), scratch).__enter__())
+                with self.subTest(lifecycle=lifecycle, scratch=scratch, change="input"):
+                    self._hold("scratch_target_unadmitted", lambda: restore_command._restore_work(
+                        cfg, scratch, extra=(slot / "mirror",)).__enter__())
+                self.assertEqual(list(slot.iterdir()), [])
+
+    def test_U0_startup_test_job_sweep_classifies_its_own_root(self):
+        from upms import restore_command
+
+        self._unenrolled()
+        data = self.root / "instance/data"
+        data.mkdir(parents=True)
+        cfg = self._with(data_dir=str(data), pg_data=str(data / "pg"))
+        root = restore_command._test_root(data)
+        root.mkdir(mode=0o700)
+        with self._on_device(root, "verify"):
+            self._hold("scratch_target_unadmitted", lambda: restore_command.sweep_test_jobs(cfg),
+                       code="schema_unsupported")
+        self.assertEqual(list(root.iterdir()), [])
+        restore_command.sweep_test_jobs(cfg)
+        self.assertEqual([path.name for path in root.iterdir()], ["lock"])
+
+    def test_U0_implicit_temporary_directories_refuse_before_the_probe(self):
+        from upms import physical_restore, restore_command
+
+        self._unenrolled()
+        cfg = self._with(tenant="tenant-a", key_store=str(self.root / "kms.json"),
+                         local_log=str(self.root / "local.log"))
+        args = SimpleNamespace(test=False, archive="fixture", kit=None, fault_class="corruption", source="fixture",
+                               kms="fixture", physical_id="fixture", mirror=None, replica_log=None,
+                               credentials_from=None)
+        validated = SimpleNamespace(manifest={"tenant_id": cfg.tenant, "archive_id": "a", "cut": 1,
+                                              "cut_at": "2026-12-21T00:00:00+00:00",
+                                              "created_at": "2026-12-21T00:00:00+00:00"})
+        basis = {"markers": [], "position": 1, "eligible": True}
+
+        class Reached(Exception):
+            pass
+
+        create = restore_command.tempfile.TemporaryDirectory
+
+        def created(*args, **kwargs):
+            with create(*args, **kwargs) as work:
+                raise Reached(Path(work).parent)
+
+        entries = (
+            ("archive restore", lambda: restore_command._run_archive(cfg, args, str(self.root), None)),
+            ("physical restore", lambda: physical_restore.run(cfg, args, str(self.root), None)),
+            ("continuity", lambda: restore_command.refresh_continuity(
+                cfg, SimpleNamespace(execute=lambda *_: ()), basis)),
+        )
+        ordinary = self.root / "temporary"
+        ordinary.mkdir()
+        slot = self.tree.paths.mounts / "verify/temporary"
+        slot.mkdir()
+        self.enterContext(patch.object(self.entry.tempfile, "tempdir", None))
+        with (patch.object(restore_command, "_read_kit"), patch.object(restore_command, "_approved", return_value=True),
+              patch.object(restore_command, "_archive_source", return_value=validated),
+              patch.object(restore_command, "_settings", return_value=[]),
+              patch.object(restore_command.crypto, "LocalKeyStore",
+                           return_value=SimpleNamespace(get_secret=lambda _: None)),
+              patch.object(restore_command.tempfile, "TemporaryDirectory", side_effect=created), patch("builtins.print")):
+            for name, operation in entries:
+                for state in ({"TMPDIR": str(ordinary)}, {"TMPDIR": str(self.root / "absent"), "TEMP": str(ordinary)}):
+                    with (self.subTest(entry=name, control=tuple(state)), patch.dict(os.environ, state),
+                          self.assertRaises(Reached) as reached):
+                        operation()
+                    self.assertEqual(reached.exception.args, (ordinary,))
+                before = slot.stat().st_mtime_ns
+                # The probe may be an unlinked file, which leaves no trace in the directory.
+                with (self.subTest(entry=name), patch.dict(os.environ, {"TMPDIR": str(slot)}),
+                      patch.object(self.entry.tempfile, "TemporaryFile") as probe):
+                    self._hold("scratch_target_unadmitted", operation, code="schema_unsupported")
+                    probe.assert_not_called()
+                self.assertEqual((slot.stat().st_mtime_ns, list(slot.iterdir())), (before, []))
+                with self.subTest(entry=name, cached=True), patch.object(self.entry.tempfile, "tempdir", str(slot)):
+                    self._hold("scratch_target_unadmitted", operation)
+
+    def test_U0_external_ledger_classifies_its_parent_before_lease_and_publication(self):
+        self._enrolled_ledger()
+        parent = self.ledger.parent
+        row = model._record("policy_taint_observed", 0, ("sample", (("scratch:verify", 1),), "a" * 64), model.ZERO)
+        with locks.acquire(self.root, actor="S") as lock:
+            store = LedgerStore(self.ledger, lock)
+            tails = store.read().tails
+            before = self.ledger.read_bytes(), parent.stat().st_mtime_ns
+            with self._on_device(parent, "diag"), self.assertRaisesRegex(model.Refused, "^scratch_target_unadmitted$"):
+                store.serialize().__enter__()
+            self.assertEqual((self.ledger.read_bytes(), parent.stat().st_mtime_ns), before)
+            self.assertEqual([path.name for path in parent.iterdir()], ["ledger.json"])
+            with store.serialize() as lease:
+                before = self.ledger.read_bytes(), parent.stat().st_mtime_ns
+                with (self._on_device(parent, "diag"),
+                      self.assertRaisesRegex(model.Refused, "^scratch_target_unadmitted$")):
+                    store.compare_and_append(tails, row, lease, policy=True)
+                self.assertEqual((self.ledger.read_bytes(), parent.stat().st_mtime_ns), before)
+                self.assertEqual(store.compare_and_append(tails, row, lease, policy=True).policy.records, (row,))
+
+    def test_U0_operands_outside_the_configuration_refuse_before_creation(self):
+        from upms import backup, replica_backup, replica_log
+
+        self._unenrolled()
+        slot = self.tree.paths.mounts / "diag"
+        source = put(self.root / "source", "fixture")
+        segment = "0" * 23 + "1"
+        for place in (self.root / "ordinary", slot / "placed"):
+            place.mkdir(mode=0o700)
+            put(place / "held", "")
+            put(place / "kept", "")
+        writer = SimpleNamespace(copies=lambda _: [{"state": "unreachable", "current_at": 1, "may_exist": True,
+                                                    "name": "copy", "archive_id": "a"}],
+                                 kms=SimpleNamespace(get_secret=lambda _: b"fixture"))
+        target = SimpleNamespace(fetch=lambda *_: (_ for _ in ()).throw(OSError()))
+
+        def put_archive(place):
+            backup.LocalTarget("fixture", str(place)).put(str(source), "copy")
+
+        def move_archive(place):
+            backup.LocalTarget("fixture", str(place)).move("held", "moved")
+
+        def delete_archive(place):
+            backup.LocalTarget("fixture", str(place)).delete("kept")
+
+        def verify_returns(place):
+            writer.staging_root = str(place / "archive-staging")
+            backup.Writer.verify_returns(writer, "fixture", target, {"copy"})
+
+        def log_copy(place, log=None):
+            log = place if log is None else log
+            with (patch("sys.argv", ["log", "--socket", str(place / "log.sock"), "--log", str(log / "log/copy")]),
+                  patch.object(replica_log, "disable_dumps"),
+                  patch.object(replica_log, "LogServer", side_effect=lambda *_: put(place / "log.sock.lock", "")
+                               and nullcontext(SimpleNamespace(serve_forever=lambda: None)))):
+                replica_log.main()
+
+        def archive_command(place):
+            with patch("sys.argv", ["spool", str(source), segment, str(place)]):
+                return replica_backup.main()
+
+        for operation in (put_archive, move_archive, delete_archive, verify_returns, log_copy):
+            with self.subTest(operation=operation.__name__):
+                before = set((self.root / "ordinary").iterdir())
+                operation(self.root / "ordinary")
+                self.assertNotEqual(set((self.root / "ordinary").iterdir()), before)
+                self._hold("scratch_target_unadmitted", lambda: operation(slot / "placed"), code="schema_unsupported")
+        for places in ((slot / "placed", self.root / "ordinary"), (self.root / "ordinary", slot / "placed")):
+            with self.subTest(operation="log_copy", places=places):
+                self._hold("scratch_target_unadmitted", lambda: log_copy(*places))
+        self.assertEqual(archive_command(self.root / "ordinary"), 0)
+        self.assertTrue((self.root / "ordinary" / segment).exists())
+        self.assertEqual(archive_command(slot / "placed"), 1)
+        self.assertEqual({path.name for path in (slot / "placed").iterdir()}, {"held", "kept"})
+
+        fixture = (str(self.root / "pg"), str(self.root / "log"), str(self.root / "kms"))
+        options = ["--test-replica", *fixture, "--test-replica-mirror", str(self.root / "mirror"),
+                   "--test-replica-backups", str(self.root / "secondary"), str(self.root / "spool")]
+        self.assertEqual(self._start_daemon(self.cfg, *options), (0, [], 2, 1))
+        for name in ("kms", "mirror", "secondary", "spool"):
+            changed = [str(slot / name) if option == str(self.root / name) else option for option in options]
+            with self.subTest(replica=name):
+                self.assertEqual(self._start_daemon(self.cfg, *changed), (3, ["scratch_target_unadmitted"], 0, 0))
+
+    def test_E19_refuses_a_fresh_off_allocation_data_directory_on_an_enrolled_host(self):
+        # F-RB1E-01: the enclosing admission accepts the prospective directory.
+        # E19 is path-only, so its PGDATA must exist.
+        from upms import backup_worker, restore_command
+
+        private = Path(self.cfg.owner_dir) / "backup"
+        private.mkdir(parents=True)
+        fresh = self.root / "fresh"
+        cfg = self._with(data_dir=str(fresh), pg_data=str(fresh / "pg"))
+        work = self.root / "work"
+        work.mkdir()
+
+        class Reached(Exception):
+            pass
+
+        with patch.object(backup_worker, "_start", side_effect=Reached) as start:
+            for state in ("disabled", "enabled"):
+                put(self.switch, state + "\n")
+                (fresh / "pg").mkdir(parents=True)
+                with self.subTest(switch=state, pgdata="existing"), self.assertRaises(Reached):
+                    restore_command._transfer(cfg, str(work), True).__enter__()
+                lock = private / (".restore-reader-" + cfg.tenant)
+                lock.unlink()
+                start.reset_mock()
+                (fresh / "pg").rmdir()
+                fresh.rmdir()
+                with self.subTest(switch=state, pgdata="fresh"):
+                    with self.entry.admit(cfg) as enrolled:
+                        self.assertTrue(enrolled)
+                    self._hold("target_allocation_unproved", lambda: restore_command._transfer(
+                        cfg, str(work), True).__enter__(), code="schema_unsupported")
+                    start.assert_not_called()
+                    self.assertFalse(lock.exists() or fresh.exists() or list(work.iterdir()))

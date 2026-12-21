@@ -243,12 +243,19 @@ class LedgerStore:
         with self._document() as document:
             document.confirm_durable(current.encode())
 
+    def _require_off_scratch(self):
+        from .gateb_entry import scratch_refusal
+
+        reason = scratch_refusal(self.path)
+        require(reason is None, reason)
+
     @contextmanager
     def serialize(self):
         # The owner-configured per-instance locator is shared by every
         # supervisor invocation and every attempt. O reads under lifecycle EX.
         with self._document() as document:
             require(document.read() is not None, "ledger_missing_or_chain_broken")
+            self._require_off_scratch()
             if self.acquisition.protocol == successor_lock.PROTOCOL:
                 context = successor_lock.acquire(self.acquisition.fixture, scope=".lease", actor="S",
                                                  mode="exclusive", target=successor_lock.endpoint_key(self.path))
@@ -279,6 +286,7 @@ class LedgerStore:
                 document.check()
                 lease.check()
 
+            self._require_off_scratch()
             replace(document, check=check).publish(old, encoded, point)
             lease.check()
             return new
