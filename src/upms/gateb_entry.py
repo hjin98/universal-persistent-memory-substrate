@@ -33,6 +33,7 @@ _PROJECTIONS = frozenset({
 _endpoint_scope = ContextVar("gate_b_endpoint_scope", default=None)
 _POLICY_PROBES = ("swap", "resume", "hibernation", "crash_kernel", "core_pattern", "dumpable", "core_limit")
 _SCRATCH = tuple(role.removeprefix("scratch:") for role in model.PROFILE_SCRATCH)
+SCRATCH_REFUSALS = ("scratch_target_unadmitted", "target_allocation_unproved")
 _NONCE_BYTES = 32
 # gateb_lock issues randbits(256) + 1. Size future rows at its maximum width.
 _MAX_DESCRIPTOR_SESSION = 2**256
@@ -267,27 +268,78 @@ def _scratch_unmapped(paths):
         return False
 
 
-def scratch_refusal(*targets):
+def scratch_refusal(*targets, followed=()):
     """Return why any target must be refused before its first effect, or None off scratch.
 
     This needs no readiness. Without a default bind nothing admits a scratch
-    target. A slot is reserved before it is mounted.
+    target. A slot is reserved before it is mounted. What each followed
+    directory routes elsewhere is a target too.
     """
+    # A rename during the reading leaves it unresolved. Only a lasting one refuses.
+    for _ in range(3):
+        reason = _scratch_reading(targets, followed)
+        if reason != "target_allocation_unproved":
+            break
+    return reason
+
+
+def _routed(directory):
+    """Entries that lead out of a directory: links, and mounts on another device."""
+    try:
+        device = os.stat(directory).st_dev
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_symlink() or entry.stat(follow_symlinks=False).st_dev != device:
+                        yield entry.path
+                except FileNotFoundError:
+                    pass
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+
+
+def _scratch_devices(paths, slots):
+    """Devices mounted at a slot, and scratch mappings mounted anywhere."""
+    devices = set()
+    for name, places in slots.items():
+        try:
+            source = (paths.dev / f"mapper/upms-{name}").resolve(strict=True)
+            mapping = host._source_stat(source).st_rdev
+        except FileNotFoundError:
+            mapping = None
+        # Without a mapping, an absent slot carries no mount.
+        for slot in places:
+            if mapping is None and not _present(Path(slot)):
+                continue
+            identity = (-1, -1) if mapping is None else (os.major(mapping), os.minor(mapping))
+            devices.update(os.makedev(*row.device) for row in host._mounts(
+                paths.proc / "self/mountinfo", 0, slot, identity).values()
+                if row.target == slot or row.device == identity)
+    return devices
+
+
+def _scratch_reading(targets, followed):
     paths = _paths()
     try:
-        slots = {place for name in _SCRATCH
-                 for place in (paths.mounts / name, Path(os.path.realpath(paths.mounts / name)))}
+        slots = {name: {str(paths.mounts / name), os.path.realpath(paths.mounts / name)} for name in _SCRATCH}
+        below = tuple(place + "/" for places in slots.values() for place in places)
+        unread = False
+        targets = set(map(Path, targets))
+        for directory in followed:
+            try:
+                targets.update(map(Path, _routed(directory)))
+            except OSError:
+                unread = True
         # A target's directory also receives its locks, temporaries and staging.
-        named = {place for path in map(Path, targets) for place in (path, path.parent)}
-        if any(place.is_relative_to(slot) for path in named
-               for place in (Path(os.path.abspath(path)), Path(os.path.realpath(path))) for slot in slots):
+        named = {place for path in targets for place in (path, path.parent)}
+        if any((place + "/").startswith(below) for path in named
+               for place in (os.path.abspath(path), os.path.realpath(path))):
             return "scratch_target_unadmitted"
-        # An absent slot carries no mount.
-        devices = {os.makedev(*row.device) for slot in slots if _present(slot)
-                   for row in host._mounts(paths.proc / "self/mountinfo", 0, str(slot), (-1, -1)).values()
-                   if row.target == str(slot)}
+        devices = _scratch_devices(paths, slots)
         if not devices:
             return None
+        if unread:
+            return "target_allocation_unproved"
         if not all(path.is_absolute() for path in named):
             return "target_allocation_unproved"
         with ExitStack() as held:
@@ -298,8 +350,8 @@ def scratch_refusal(*targets):
     return None
 
 
-def require_off_scratch(*targets):
-    reason = scratch_refusal(*targets)
+def require_off_scratch(*targets, followed=()):
+    reason = scratch_refusal(*targets, followed=followed)
     if reason is not None:
         raise refusal(reason)
 
@@ -308,6 +360,7 @@ def temporary_parent():
     """Choose tempfile's directory. Its own choice writes a probe before a caller can classify it."""
     for candidate in ((tempfile.tempdir,) if tempfile.tempdir is not None
                       else tempfile._candidate_tempdir_list()):
+        candidate = os.path.abspath(candidate)
         require_off_scratch(candidate)
         try:
             with tempfile.TemporaryFile(dir=candidate, buffering=0) as probe:
@@ -368,10 +421,17 @@ def _targets(cfg, extra):
                                     *extra) if path is not None)
 
 
-def _unenrolled_targets(cfg, extra, data_dir):
-    stores = () if cfg is None else (getattr(cfg, name, None) for name in ("key_store", "objects", "local_log"))
-    named = () if data_dir is None else (data_dir, pg_data_path(data_dir))
-    return (*_targets(cfg, extra), *(path for path in stores if path is not None), *named)
+def _require_unenrolled(cfg, extra, data_dir):
+    """Classify every operand, and what PostgreSQL and the service follow out of their directories."""
+    def fields(*names):
+        return [value for name in names if (value := getattr(cfg, name, None)) is not None]
+
+    clusters = fields("pg_data") + ([] if data_dir is None else [pg_data_path(data_dir)])
+    directories = fields("data_dir") + ([] if data_dir is None else [data_dir])
+    require_off_scratch(
+        *_targets(cfg, extra), *fields("key_store", "objects", "local_log"), *directories, *clusters,
+        followed=(*directories, *fields("owner_dir", "service_dir"), *clusters,
+                  *(os.path.join(cluster, "pg_tblspc") for cluster in clusters)))
 
 
 class _Entry:
@@ -823,7 +883,7 @@ def route(cfg=None, *, extra=(), data_dir=None, endpoint_locks=None, distinct=Fa
                     if distinct:
                         _require_distinct(cfg, entry)
             if not enrolled_host:
-                require_off_scratch(*_unenrolled_targets(cfg, extra, data_dir))
+                _require_unenrolled(cfg, extra, data_dir)
         except model.Refused as error:
             raise refusal(str(error)) from None
         except (OSError, host.HostUnknown, locks.LockUnavailable, RuntimeError, ValueError):

@@ -825,6 +825,19 @@ def _fsync_dir(path: str) -> None:
         os.close(fd)
 
 
+def scratch_refusal(t: dict, rclone_dump: dict | None) -> str | None:
+    """Why a target's local place is refused as scratch, or ``None``. The name of an unresolved
+    remote is a relative path, so it is unproved where a scratch allocation is mounted."""
+    place = physical_place(t, rclone_dump)
+    return None if place[0] == "remote" else gateb_entry.scratch_refusal(storage_dir(t, rclone_dump) or place[1])
+
+
+def require_off_scratch(reason: str | None) -> None:
+    """A target refused as scratch is unavailable, so it fails alone in every loop over targets."""
+    if reason is not None:
+        raise UpmsError("archive_failed", reason="target_unavailable", detail=reason)
+
+
 def _unavailable(e: BaseException) -> UpmsError:
     return UpmsError("archive_failed", reason="target_unavailable", detail=type(e).__name__)
 
@@ -859,7 +872,7 @@ class LocalTarget:
 
     def put(self, src: str, name: str) -> None:
         dst = os.path.join(self.path, name)
-        gateb_entry.require_off_scratch(dst)
+        require_off_scratch(gateb_entry.scratch_refusal(dst))
         fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)  # never over a name
         try:
             with os.fdopen(fd, "wb") as out, open(src, "rb") as inp:
@@ -893,7 +906,7 @@ class LocalTarget:
 
     def move(self, src_name: str, dst_name: str) -> None:
         # A hard link fails if the new name exists, so nothing is renamed onto a name (F-D442-04).
-        gateb_entry.require_off_scratch(os.path.join(self.path, dst_name))
+        require_off_scratch(gateb_entry.scratch_refusal(os.path.join(self.path, dst_name)))
         os.link(os.path.join(self.path, src_name), os.path.join(self.path, dst_name))
         try:
             os.unlink(os.path.join(self.path, src_name))
@@ -902,7 +915,7 @@ class LocalTarget:
             raise _unavailable(e) from None
 
     def delete(self, name: str) -> None:
-        gateb_entry.require_off_scratch(os.path.join(self.path, name))
+        require_off_scratch(gateb_entry.scratch_refusal(os.path.join(self.path, name)))
         try:
             os.unlink(os.path.join(self.path, name))
         except FileNotFoundError:
@@ -1456,6 +1469,7 @@ class Writer:
           machine where a copy that may still exist was recorded the other way, so the rclone
           name has changed meaning under it (F-I5V-02);
         * ``target_unavailable``: a remote whose chain cannot be resolved, or that cannot be opened;
+        * a reason in ``gateb_entry.SCRATCH_REFUSALS``: its local place is on scratch or unproved;
         * ``target_alias``: another such identity shares the place; or another one is unresolved,
           so it could be anywhere; or, for remote storage, another remote identity has the same
           backend type, since two rclone remotes of one provider account cannot be told apart
@@ -1492,6 +1506,10 @@ class Writer:
                     alias |= p[0] == "unresolved" or (place[0] == "remote" and p[0] == "remote" and p[1] == place[1])
             if alias:
                 out.append((t, None, "target_alias"))
+                continue
+            refused = scratch_refusal(t, dump)
+            if refused is not None:
+                out.append((t, None, refused))
                 continue
             try:
                 if t["class"] == "remote" and self.transfer is not None:
@@ -1608,6 +1626,12 @@ class Writer:
     def _run_with(self, cfg: dict, due: list[dict], config: str | None) -> list[Outcome]:
         checked = self._preflight(cfg, due, config)
         self._clear_staging()
+        if all(why in gateb_entry.SCRATCH_REFUSALS for _, _, why in checked):
+            # No target may receive the archive, so none is built.
+            archive_id, _, name, _ = self.active_run
+            for t, _, why in checked:
+                self._failed_attempt([t], archive_id=archive_id, name=name, reason=why)
+            return [Outcome(t["target_id"], "failed", name, None, why) for t, _, why in checked]
         with self._conn() as conn:
             estimate = archive.staging_estimate(conn, self.tenant_id, os.path.getsize(self.ops.log.local.path))
         self.admission.require(estimate)
@@ -1656,6 +1680,10 @@ class Writer:
         try:
             out = []
             for t, tgt, why in checked:
+                if tgt is not None and tgt.storage_dir is not None:
+                    # Its place may have been re-pointed during the build.
+                    why = gateb_entry.scratch_refusal(tgt.storage_dir)
+                    tgt = None if why is not None else tgt
                 if tgt is not None:
                     try:
                         self.recover(t, tgt)

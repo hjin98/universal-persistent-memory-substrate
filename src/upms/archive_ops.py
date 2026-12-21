@@ -242,9 +242,12 @@ class ArchiveOperations:
                     try:
                         if settings["class"] == "remote":
                             with self._transfer(lock_fd) as transfer:
+                                backup.require_off_scratch(
+                                    backup.scratch_refusal(settings, transfer.config_dump()))
                                 ok = self._put_marker(transfer.target(settings), source.name,
                                                       name, len(encoded), digest)
                         else:
+                            backup.require_off_scratch(backup.scratch_refusal(settings, None))
                             ok = self._put_marker(backup.open_target(settings), source.name,
                                                   name, len(encoded), digest)
                         if ok:

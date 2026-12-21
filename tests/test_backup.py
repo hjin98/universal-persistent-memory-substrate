@@ -22,7 +22,7 @@ import zstandard
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from pyrage import x25519
 
-from upms import archive, backup, recovery_log as rl
+from upms import archive, archive_ops, backup, recovery_log as rl
 from upms.capture import capture_direct, parse_payload_ref
 from upms.errors import UpmsError
 from upms.ids import new_id
@@ -1358,6 +1358,83 @@ class SecondRepairs(BackupCase):
         out = self.writer(rclone_config=self.rclone_conf).run()[0]
         self.assertEqual((out.state, out.failure), ("failed", "target_not_exclusive"))
         self.assertEqual(os.listdir(t["locator"]["path"]), ["holiday-photos.zip"])
+
+
+@unittest.skipUnless(PG_BIN, "UPMS_PG_BIN names the PostgreSQL binaries")
+class ScratchTargets(BackupCase):
+    """A target on a scratch allocation fails alone (R13 r12 round A0, F-2)."""
+
+    def setUp(self):
+        super().setUp()
+        paths = backup.gateb_entry._paths()
+        self.slot = os.path.join(paths.mounts, "verify")
+        os.makedirs(self.slot)
+        self.addCleanup(shutil.rmtree, self.slot)
+        info = os.path.join(paths.proc, "self/mountinfo")
+        os.makedirs(os.path.dirname(info), exist_ok=True)
+        self.assertFalse(os.path.exists(info))
+        with open(info, "w") as f:
+            f.write(f"101 9 253:1 / {self.slot} rw shared:1 - ext4 /dev/mapper/upms-verify rw\n")
+        self.addCleanup(os.unlink, info)
+        self.build = self.enterContext(mock.patch.object(archive, "build", side_effect=archive.build))
+
+    def on_scratch(self) -> dict:
+        t = self.local_target()
+        t["locator"] = {"path": os.path.join(self.slot, new_id())}
+        os.mkdir(t["locator"]["path"], 0o700)
+        return t
+
+    def outcomes(self) -> list[tuple]:
+        return [(o.target_id, o.state, o.failure) for o in self.writer().run()]
+
+    def test_U0_a_target_on_scratch_fails_alone_in_either_order(self):
+        for scratch_first in (True, False):
+            good, bad = self.local_target(), self.on_scratch()
+            self.enable([bad, good] if scratch_first else [good, bad])
+            self.build.reset_mock()
+            with self.subTest(scratch_first=scratch_first):
+                self.assertCountEqual(self.outcomes(), [
+                    (good["target_id"], "current", None),
+                    (bad["target_id"], "failed", "scratch_target_unadmitted")])
+                self.build.assert_called_once()
+                self.assertEqual([s for _, s in self.state_of(good["target_id"])], ["current"])
+                self.assertEqual([(c["state"], c["may_exist"], c["failure"]) for c in
+                                  self.writer().copies(bad["target_id"])],
+                                 [("failed", False, "scratch_target_unadmitted")])
+                self.assertEqual(os.listdir(bad["locator"]["path"]), [])
+
+    def test_U0_scratch_targets_alone_are_recorded_without_a_build(self):
+        bad = [self.on_scratch(), self.on_scratch()]
+        self.enable(bad)
+        slot = backup._now()
+
+        def due():
+            with self.writer()._conn() as conn, mock.patch.object(archive_ops, "daily_slot", return_value=slot):
+                return archive_ops.due_targets(conn, self.tenant, backup._now())
+        self.assertCountEqual(due(), [t["target_id"] for t in bad])
+        self.assertEqual(self.outcomes(), [(t["target_id"], "failed", "scratch_target_unadmitted") for t in bad])
+        self.build.assert_not_called()
+        self.assertEqual(due(), [])                 # the recorded attempt covers this slot
+        for t in bad:
+            self.assertEqual([s for _, s in self.state_of(t["target_id"])], ["failed"])
+            self.assertEqual(os.listdir(t["locator"]["path"]), [])
+
+    def test_U0_a_target_repointed_during_the_build_fails_alone(self):
+        good, moved = self.local_target(), self.local_target()
+        # Outside the data directory, whose own links are operands of every admission.
+        folder = os.path.join(self.enterContext(tempfile.TemporaryDirectory(prefix="upmsmoved")), "target")
+        os.mkdir(folder, 0o700)
+        moved["locator"] = {"path": folder}
+        self.enable([moved, good])
+
+        def hook(point):
+            if point == "archive.before_payloads" and not os.path.islink(folder):
+                os.rmdir(folder)
+                os.symlink(self.slot, folder)
+        self.assertEqual([(o.state, o.failure) for o in self.writer(hook=hook).run()],
+                         [("failed", "scratch_target_unadmitted"), ("current", None)])
+        self.assertTrue(os.path.islink(folder))
+        self.assertEqual(os.listdir(self.slot), [])
 
 
 class _RepairHelpers:

@@ -1590,6 +1590,7 @@ class ProductionRouting(unittest.TestCase):
         self._unenrolled()
         for name in ("verify", "decompress", "diag"):
             (self.tree.paths.mounts / name).rmdir()
+            (self.tree.paths.dev / f"mapper/upms-{name}").unlink()
         self.tree.mountinfo.unlink()
         with self.entry.admit(self.cfg):
             pass
@@ -1607,6 +1608,203 @@ class ProductionRouting(unittest.TestCase):
         put(self.tree.mountinfo, "".join(self.tree.mount_rows) + self.tree.mount_row(
             "verify", 8, device=(os.major(device), os.minor(device))))
         self._hold("scratch_target_unadmitted", self._ordinary)
+
+    def test_U0_scratch_device_mounted_away_from_its_slot_refuses(self):
+        self._unenrolled()
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        cfg = self._with(owner_dir=str(elsewhere / "owner"))
+        others = "".join(self.tree.mount_rows[:1])
+        view = self.tree.mount_row("verify", 8, device=(253, host.ALLOCATIONS.index("verify")), target=elsewhere)
+        with self._on_device(elsewhere, "verify"):
+            for slot in ("present", "absent"):
+                put(self.tree.mountinfo, others)
+                with self.subTest(slot=slot, mounted=False), self.entry.admit(cfg):
+                    pass
+                put(self.tree.mountinfo, others + view)
+                with self.subTest(slot=slot, mounted=True):
+                    self._hold("scratch_target_unadmitted", lambda: self._ordinary(cfg))
+                if slot == "present":
+                    (self.tree.paths.mounts / "verify").rmdir()
+
+    def test_U0_scratch_device_is_known_under_both_names_of_a_linked_mount_root(self):
+        self._unenrolled()
+        for name in ("verify", "decompress", "diag"):
+            (self.tree.paths.dev / f"mapper/upms-{name}").unlink()
+        linked = self.root / "linked-mounts"
+        linked.symlink_to(self.tree.paths.mounts, target_is_directory=True)
+        outside = self.root / "outside"
+        outside.mkdir()
+        cfg = self._with(owner_dir=str(outside / "owner"))
+        with patch.object(self.entry, "_paths", return_value=replace(self.tree.paths, mounts=linked)):
+            with self.entry.admit(cfg):
+                pass
+            with self._on_device(outside, "verify"):
+                self._hold("scratch_target_unadmitted", lambda: self._ordinary(cfg))
+
+    def test_U0_rename_during_a_reading_is_read_again(self):
+        self._unenrolled()
+        store = put(self.root / "keys/kms.json", "")
+        cfg = self._with(key_store=str(store))
+        fstat, reading = os.fstat, self.entry._scratch_reading
+
+        def renaming(times):
+            left = [times]
+
+            def observe(fd):
+                info = fstat(fd)
+                if left[0] and os.path.samestat(info, store.stat()):
+                    left[0] -= 1
+                    put(store.with_suffix(".new"), "").replace(store)
+                return info
+            return patch.object(os, "fstat", side_effect=observe)
+
+        for times, readings in ((0, 1), (1, 2), (2, 3)):
+            with (self.subTest(renames=times), renaming(times),
+                  patch.object(self.entry, "_scratch_reading", side_effect=reading) as read):
+                with self.entry.admit(cfg):
+                    pass
+                self.assertEqual(read.call_count, readings)
+        with renaming(9), patch.object(self.entry, "_scratch_reading", side_effect=reading) as read:
+            self._hold("target_allocation_unproved", lambda: self._ordinary(cfg))
+            self.assertEqual(read.call_count, 3)
+        scratch = self._with(owner_dir=str(self.tree.paths.mounts / "verify/owner"))
+        with patch.object(self.entry, "_scratch_reading", side_effect=reading) as read:
+            self._hold("scratch_target_unadmitted", lambda: self._ordinary(scratch))
+            self.assertEqual(read.call_count, 1)
+
+    def test_U0_links_and_mounts_inside_the_directories_are_operands(self):
+        self._unenrolled()
+        slot = self.tree.paths.mounts / "verify"
+        data, owner, service = (self.root / name for name in ("inside", "inside-owner", "inside-service"))
+        for directory in (data / "pg/pg_tblspc", owner, service):
+            directory.mkdir(parents=True)
+        cfg = self._with(data_dir=str(data), pg_data=str(data / "pg"), owner_dir=str(owner), service_dir=str(service))
+        scopes = {"configured": lambda: self.entry.admit(cfg), "path only": lambda: self.entry.admit(data_dir=str(data))}
+        ordinary = self.root / "volume"
+        ordinary.mkdir()
+        for place in ("pg/pg_wal", "pg/pg_tblspc/16400", "pg.log", "replica-backup", "objects"):
+            link = data / place
+            for name, admitted in scopes.items():
+                link.symlink_to(ordinary)
+                with self.subTest(place=place, scope=name, control=True), admitted():
+                    pass
+                link.unlink()
+                link.symlink_to(slot / "prospective")
+                with self.subTest(place=place, scope=name):
+                    self._hold("scratch_target_unadmitted", lambda: admitted().__enter__(), code="schema_unsupported")
+                link.unlink()
+        for directory in (owner, service):
+            link = directory / "copy"
+            link.symlink_to(slot / "prospective")
+            with self.subTest(directory=directory.name):
+                self._hold("scratch_target_unadmitted", lambda: self._ordinary(cfg))
+            link.unlink()
+        # A mount inside a directory is not a link.
+        wal = data / "pg/pg_wal"
+        wal.mkdir()
+        entries = os.scandir
+
+        class Mounted:
+            path = str(wal)
+
+            def is_symlink(self):
+                return False
+
+            def stat(self, *, follow_symlinks):
+                return SimpleNamespace(st_dev=-1)
+
+        with (patch.object(os, "scandir", side_effect=lambda place: nullcontext(
+                [Mounted()]) if str(place) == str(data / "pg") else entries(place)),
+              self._on_device(wal, "verify")):
+            self._hold("scratch_target_unadmitted", lambda: self._ordinary(cfg))
+        # An unreadable directory is unresolved only beside a mounted allocation.
+        with patch.object(os, "scandir", side_effect=PermissionError):
+            self._hold("target_allocation_unproved", lambda: self._ordinary(cfg))
+            put(self.tree.mountinfo, self.tree.mount_rows[0])
+            with self.entry.admit(cfg):
+                pass
+
+    def test_U0_restore_archive_and_key_on_scratch_refuse_before_they_are_read(self):
+        from upms import restore_command
+
+        self._unenrolled()
+        slot = self.tree.paths.mounts / "verify"
+        files = {name: (str(put(self.root / name, "")), str(put(slot / name, ""))) for name in ("archive", "key", "kit")}
+        ordinary = {name: places[0] for name, places in files.items()}
+        cfg = self._with(tenant="fixture")
+
+        def restore(inputs):
+            return restore_command.main(cfg, ["--archive", inputs["archive"], "--recovery-key", inputs["key"],
+                                              "--kit", inputs["kit"]])
+
+        def repair(inputs):
+            restore_command.repair_payloads(SimpleNamespace(cfg=cfg), archive_name=inputs["archive"],
+                                            kit_path=inputs["kit"], recovery_key=inputs["key"])
+
+        class Reached(Exception):
+            pass
+
+        with (patch.object(restore_command, "_restore_work", side_effect=Reached) as work,
+              patch.object(restore_command, "_read_kit", side_effect=Reached) as kit,
+              redirect_stderr(StringIO()) as output):
+            for archive in (ordinary["archive"], "remote:archive"):
+                for operation in (restore, repair):
+                    with self.subTest(operation=operation.__name__, archive=archive), self.assertRaises(Reached):
+                        operation(ordinary | {"archive": archive})
+            # A remote archive name is not a path below the working directory.
+            self.addCleanup(os.chdir, os.getcwd())
+            os.chdir(slot)
+            for operation in (restore, repair):
+                with self.subTest(operation=operation.__name__, directory="scratch"), self.assertRaises(Reached):
+                    operation(ordinary | {"archive": "remote:archive"})
+            os.chdir(self.root)
+            work.reset_mock()
+            kit.reset_mock()
+            for name in files:
+                inputs = ordinary | {name: files[name][1]}
+                with self.subTest(operation="repair", scratch=name):
+                    self._hold("scratch_target_unadmitted", lambda: repair(inputs), code="schema_unsupported")
+                if name != "kit":            # already an operand of the restore's admission
+                    with self.subTest(operation="restore", scratch=name):
+                        self.assertEqual(restore(inputs), 1)
+            work.assert_not_called()
+            kit.assert_not_called()
+        self.assertEqual(output.getvalue().count("schema_unsupported"), 2)
+
+    def test_U0_remote_that_resolves_to_scratch_is_unavailable_to_restore(self):
+        from upms import restore_command
+
+        self._unenrolled()
+        slot = self.tree.paths.mounts / "verify"
+        ordinary = self.root / "ordinary"
+
+        class Reached(Exception):
+            pass
+
+        dump = {"disk": {"type": "local"}, "away": {"type": "webdav"}, "wrapped": {"type": "crypt"}}
+        transfer = SimpleNamespace(config_dump=lambda: dump, target=lambda _: (_ for _ in ()).throw(Reached()))
+        name = "upms-inst-20261221T000000Z-0123abcd.upmsarc"
+
+        def marker(remote, folder):
+            restore_command._MarkerTarget({"target_id": "t", "class": "remote", "policy": "single", "locator": {
+                "remote": remote, "path": str(folder), "backend": "local"}}, transfer).names()
+
+        def fetch(remote, folder):
+            restore_command._archive_source(self.cfg, f"{remote}:{folder}/{name}", None, str(self.root))
+
+        with patch.object(restore_command, "_transfer", side_effect=lambda *_: nullcontext(transfer)):
+            for operation in (marker, fetch):
+                for place in (("disk", ordinary), ("away", "copies")):
+                    with self.subTest(operation=operation.__name__, place=place), self.assertRaises(Reached):
+                        operation(*place)
+                for place, reason in ((("disk", slot / "copies"), "scratch_target_unadmitted"),
+                                      (("wrapped", "copies"), "target_allocation_unproved")):
+                    with (self.subTest(operation=operation.__name__, place=place),
+                          self.assertRaises(UpmsError) as caught):
+                        operation(*place)
+                    self.assertEqual((caught.exception.code, caught.exception.fields["detail"]),
+                                     ("archive_failed", reason))
 
     def test_A5_unenrolled_init_refuses_scratch_before_its_first_directory(self):
         from upms import cli
@@ -1741,6 +1939,15 @@ class ProductionRouting(unittest.TestCase):
                     self._hold("scratch_target_unadmitted", operation, code="schema_unsupported")
                     probe.assert_not_called()
                 self.assertEqual((slot.stat().st_mtime_ns, list(slot.iterdir())), (before, []))
+                # The candidate after an unusable one is classified too.
+                state = {"TMPDIR": str(self.root / "absent"), "TEMP": str(slot)}
+                with self.subTest(entry=name, second=True), patch.dict(os.environ, state):
+                    self._hold("scratch_target_unadmitted", operation)
+                relative = os.path.relpath(ordinary)
+                with (self.subTest(entry=name, relative=True), patch.object(self.entry.tempfile, "tempdir", relative),
+                      self.assertRaises(Reached) as reached):
+                    operation()
+                self.assertEqual(reached.exception.args, (ordinary,))
                 with self.subTest(entry=name, cached=True), patch.object(self.entry.tempfile, "tempdir", str(slot)):
                     self._hold("scratch_target_unadmitted", operation)
 
@@ -1810,7 +2017,16 @@ class ProductionRouting(unittest.TestCase):
                 before = set((self.root / "ordinary").iterdir())
                 operation(self.root / "ordinary")
                 self.assertNotEqual(set((self.root / "ordinary").iterdir()), before)
-                self._hold("scratch_target_unadmitted", lambda: operation(slot / "placed"), code="schema_unsupported")
+                if operation in (verify_returns, log_copy):
+                    self._hold("scratch_target_unadmitted", lambda: operation(slot / "placed"),
+                               code="schema_unsupported")
+                    continue
+                # A loop over backup targets accepts this code, so the target fails alone.
+                with self.assertRaises(UpmsError) as caught:
+                    operation(slot / "placed")
+                self.assertEqual((caught.exception.code, caught.exception.fields),
+                                 ("archive_failed", {"reason": "target_unavailable",
+                                                     "detail": "scratch_target_unadmitted"}))
         for places in ((slot / "placed", self.root / "ordinary"), (self.root / "ordinary", slot / "placed")):
             with self.subTest(operation="log_copy", places=places):
                 self._hold("scratch_target_unadmitted", lambda: log_copy(*places))

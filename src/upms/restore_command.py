@@ -293,6 +293,8 @@ class _MarkerTarget:
         self.target_id = settings["target_id"]
 
     def _open(self):
+        dump = self.transfer.config_dump() if self.settings["class"] == "remote" and self.transfer else None
+        backup.require_off_scratch(backup.scratch_refusal(self.settings, dump))
         if self.settings["class"] == "remote" and self.transfer is not None:
             return self.transfer.target(self.settings)
         return backup.open_target(self.settings)
@@ -343,6 +345,7 @@ def _archive_source(cfg, name, kit, work):
     with _transfer(cfg, work, True) as transfer:
         settings = backup._check_target({"target_id": new_id(), "class": "remote", "policy": "single",
                                          "locator": {"remote": backend, "path": folder, "backend": "local"}})
+        backup.require_off_scratch(backup.scratch_refusal(settings, transfer.config_dump()))
         target = transfer.target(settings)
         target.fetch(basename, local)
     return archive.validate(local, kit, os.path.join(work, "verified"), pg_bin=cfg.pg_bin)
@@ -364,6 +367,7 @@ def _read_kit(cfg, args):
 def repair_payloads(instance, *, archive_name, kit_path, recovery_key):
     """Verify the whole archive and every selected digest before publishing any object."""
     cfg = instance.cfg
+    require_inputs_off_scratch(archive_name, kit_path, recovery_key)
     args = argparse.Namespace(kit=kit_path, recovery_key=recovery_key)
     kit = _read_kit(cfg, args)
     recovered = 0
@@ -903,6 +907,13 @@ def configured_inputs(args):
         args.kit, args.replica_log, args.source, args.kms, args.mirror, args.credentials_from) if value is not None)
 
 
+def require_inputs_off_scratch(name, *paths):
+    """Refuse scratch inputs that are not operands of ``route``. An archive name may be no file."""
+    if name and os.path.isfile(name):
+        paths = (name, *paths)
+    gateb_entry.require_off_scratch(*(Path(path).absolute() for path in paths if path))
+
+
 def main(cfg, argv):
     parser = argparse.ArgumentParser(prog="upms restore")
     add_arguments(parser)
@@ -918,6 +929,7 @@ def main(cfg, argv):
         transaction = (gateb_entry.Transaction.LAUNCH if archive or physical or args.test
                        else gateb_entry.Transaction.IN_PROCESS)
         distinct = bool(not args.test and (archive or physical))
+        require_inputs_off_scratch(args.archive, args.recovery_key)
         with (checked("prepare", "working_directory"),
               _restore_work(cfg, args.test, distinct=distinct, transaction=transaction,
                             extra=configured_inputs(args)) as work):
