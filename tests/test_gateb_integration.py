@@ -12,6 +12,7 @@ from pathlib import Path
 import shutil
 import stat
 import struct
+import sys
 import tempfile
 from threading import Lock
 from types import SimpleNamespace
@@ -127,7 +128,7 @@ binding = "conservative"
             f"{100 + NAMES.index(name)} 1 {row['maj:min']} {row['fsroot']} {row['target']} "
             f"rw - {row['fstype']} /{Path(row['source']).relative_to(self.root)} rw\n"
             for name, row in self.mount_rows.items())
-        put(self.paths.proc / "self/mountinfo", mountinfo)
+        put(self.paths.proc / "self/mountinfo", owner_fixture.CONTAINING_MOUNT + mountinfo)
 
     def simulate_kernel(self):
         original_acquire = locks.acquire
@@ -792,7 +793,7 @@ binding = "conservative"
         pg.rename(hidden)
         mountinfo = self.paths.proc / "self/mountinfo"
         original = mountinfo.read_bytes()
-        mountinfo.write_bytes(original.splitlines(keepends=True)[0])
+        mountinfo.write_bytes(b"".join(original.splitlines(keepends=True)[:2]))
         try:
             self.assertEqual(self.command("--reconcile-gate-b"), {"state": "projected"})
         finally:
@@ -941,7 +942,10 @@ binding = "conservative"
             self.hold("readiness_absent", self._enter_ordinary)
         finally:
             marker.write_bytes(ready)
-        for mutated in ("", "".join(raw.splitlines(keepends=True)[:-1]), raw.replace(" ext4 ", " xfs ", 1)):
+        rows = raw.splitlines(keepends=True)
+        instance = next(row for row in rows if row.split()[4] == str(self.paths.mounts / "instance"))
+        wrong_instance = raw.replace(instance, instance.replace(" ext4 ", " xfs ", 1), 1)
+        for mutated in ("", "".join(rows[:-1]), wrong_instance):
             mountinfo.write_text(mutated)
             try:
                 self.hold("readiness_unproved", self._enter_ordinary)
@@ -1894,7 +1898,8 @@ class BootReadinessHost(unittest.TestCase):
             point(label)
 
         tool.point = fault
-        with self.assertRaisesRegex(OSError, "fixture sync fault at ready-publication-failed-after-unlink"):
+        with (patch.dict(sys.modules),
+              self.assertRaisesRegex(OSError, "fixture sync fault at ready-publication-failed-after-unlink")):
             tool.locked("open", [])
         self.assertEqual(tuple(hits), faults)
         self.assertFalse(owner.ready.exists())

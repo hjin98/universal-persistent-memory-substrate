@@ -14,6 +14,7 @@ from . import gateb_protocol as model
 from .gateb_b0d_launch import empty_parent, role_path
 from .gateb_b0d_lock import Held, acquire, allocation, identity, require, require_no_pending_close
 from .gateb_lock import trusted_directory
+from .gateb_proc import Reference
 
 PROPOSED_CLOSE_SECONDS = 10
 
@@ -41,15 +42,6 @@ class CloseOperations:
     close_mapping: Callable
     exact_absent: Callable
     sync: Callable
-
-
-@dataclass(frozen=True)
-class Reference:
-    """One reference in the complete sample supplied by the observation owner."""
-
-    pid: int
-    kind: str
-    fd: int | None = None
 
 
 def _noop(_):

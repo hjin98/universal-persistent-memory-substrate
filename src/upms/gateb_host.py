@@ -231,6 +231,7 @@ class _Mount:
     target: str
     filesystem: str
     source: str
+    shared: bool = False
 
 
 def _uuid(value: str) -> str:
@@ -550,7 +551,8 @@ def read_manifest(paths: HostPaths = HostPaths()) -> Manifest:
     return bind_storage(manifest, raw, fixture=paths.etc != Path("/etc"))
 
 
-def _mounts(path: Path, descriptor_id: int, target: str, device: tuple[int, int]) -> dict[int, _Mount]:
+def _mounts(path: Path, descriptor_id: int, target: str | None,
+            device: tuple[int, int] | None) -> dict[int, _Mount]:
     mounts = {}
     for raw_line in path.read_bytes().splitlines(keepends=True):
         # Scan only the fixed identity and target fields before parsing a row.
@@ -559,8 +561,10 @@ def _mounts(path: Path, descriptor_id: int, target: str, device: tuple[int, int]
         matches_id = bool(scan and re.fullmatch(rb"[0-9]+", scan[0])
                           and scan[0].lstrip(b"0") == str(descriptor_id).encode("ascii"))
         candidate = (_decode_mount_field(os.fsdecode(scan[4]), strict=False) if len(scan) >= 5 else "")
-        matches_device = len(scan) >= 3 and scan[2] == f"{device[0]}:{device[1]}".encode("ascii")
-        if not (matches_id or matches_device or candidate == target or candidate.startswith(target + "/")):
+        matches_device = (device is not None and len(scan) >= 3
+                          and scan[2] == f"{device[0]}:{device[1]}".encode("ascii"))
+        matches_target = target is not None and (candidate == target or candidate.startswith(target + "/"))
+        if not (matches_id or matches_device or matches_target):
             continue
         line, = _lines(raw_line, "mountinfo")
         _require("\t" not in line, "mountinfo: unexpected tab")
@@ -577,17 +581,20 @@ def _mounts(path: Path, descriptor_id: int, target: str, device: tuple[int, int]
         _number(left[1])
         _require(mount_id not in mounts, "mountinfo: duplicate mount ID")
         _require(all(left[5].split(",")) and all(right[2].split(",")), "mountinfo: malformed options")
+        propagation = set()
         for tag in left[6:]:
             key, colon, value = tag.partition(":")
             if key in ("shared", "master", "propagate_from"):
                 _positive_number(value)
+                _require(key not in propagation, "mountinfo: duplicate propagation field")
+                propagation.add(key)
             else:
                 _require(re.fullmatch(r"[a-z_]+", key) is not None and (not colon or bool(value)),
                          "mountinfo: malformed optional field")
         mounts[mount_id] = _Mount(mount_id, _device(left[2]),
                                   _absolute_path(_decode_mount_field(left[3])),
                                   _absolute_path(_decode_mount_field(left[4])),
-                                  right[0], _decode_mount_field(right[1]))
+                                  right[0], _decode_mount_field(right[1]), "shared" in propagation)
     return mounts
 
 

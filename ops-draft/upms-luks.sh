@@ -23,6 +23,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from contextlib import ExitStack
 from dataclasses import replace
 from types import ModuleType
 from datetime import datetime, timezone
@@ -69,6 +70,11 @@ FS_IOC_GETVERSION = 0x80087601  # ext4 on Linux x86-64 returns a native u32
 MODEL_SHA256 = "7b1cad4112846cdb1ab9a2c8835dec96245d00318e35df383efb344f1f2ef2f2"
 LOCK_SHA256 = "94b25b6bce81285be7138477097b8aa8e4a41b8a446c4c1ef6dfce29fcdba8f9"
 B0D_LOCK_SHA256 = "5445e112e543ba93c5acf1ed7a211711dd52f41380d34781c561c16665b0ab51"
+PROC_SHA256 = "d84cdf6cc4c3bfc6ad2ab84507510b3efbd4b0a8a736cafb9334c89d1271f046"
+HOST_SHA256 = "8384db541a3b53cea2ab415539eed7c8cfd02a91d7a7d7f9a68500180a7d712d"
+B0D_LAUNCH_SHA256 = "c5d7ca3dbbd6d793c07a983707999c2a04cd73e430f92957b717d65af624dc1f"
+B0D_CLOSE_SHA256 = "c11aaecb43bb15363363f07104b306e441f350b990951728d2381c92a5da718d"
+OWNER_STUB_SHA256 = "a57be98a27aaa01f94e9218aa15609a60743b1145a2af811dca8991208ee24f7"
 POLICY_SHA256 = "421375281302b221d0980125a5d3af46b9255259f3a55589d61cdd75e1327706"
 STORAGE_SHA256 = "37a041c211b03afe8ba225532a2682f4a4f11a1bff53dcf459f7ac288ec1b24d"
 QUOTA_SHA256 = "2b0080ddf42f227b82582ef0bcfccbd2960d9829ceb55b2e644becbffbc7158f"
@@ -319,6 +325,7 @@ def boot_unit(name):
 class Tool:
     def __init__(self, root, account):
         self.root = root
+        self.owner_uid = os.geteuid()
         self.account = account
         if account is not None:
             _, self.owner, self.group, home = account
@@ -403,6 +410,7 @@ class Tool:
             sealed = False
         if not sealed and action in ("setup", "open"):
             self.preflight_boot()
+            self.bind_scratch()
         self.b0d = load_b0d_lock(self.root) if sealed or action == "provision-b0d" else None
         if sealed:
             namespace = self.b0d.Namespace.observe(self.root, owner_uid=os.geteuid(), owner_gid=os.getegid())
@@ -412,7 +420,7 @@ class Tool:
         else:
             context = locks.acquire(self.root, actor="O", mode="exclusive", fixture=STUB,
                                     verifier=self.verify_readiness)
-        with context as acquisition:
+        with context as acquisition, ExitStack() as exclusions:
             self.acquisition = acquisition
             if action == "provision-b0d":
                 require(STUB and not sealed and self.account is not None, "held: fixture provisioning only")
@@ -426,6 +434,7 @@ class Tool:
             self.plan_session = acquisition.identity
             self.fresh_intents = set()
             self.dir_pins = {}
+            self.exclusions = exclusions
             try:
                 self.run_locked(action, args)
             finally:
@@ -1267,6 +1276,57 @@ class Tool:
         require(self.dev_number(Path(rows[0]["source"])) == device, f"wrong mount source: {name}")
         return True
 
+    def mount_id(self, fd):
+        if STUB:
+            return owner_stub.mount_id(fd)
+        return self.host._mount_id(fd, self.host.HostPaths(proc=self.root / "proc"))
+
+    def scratch_slot(self, target, stack):
+        host = self.host
+        mounts = self.root / "proc/self/mountinfo"
+        parent = os.open(self.root if STUB else "/", DIR_FLAGS)
+        stack.callback(os.close, parent)
+        chain = []
+        for name in target.relative_to(self.root).parts:
+            before = os.fstat(parent)
+            require(before.st_uid == os.geteuid() and not before.st_mode & 0o022,
+                    "held: untrusted directory in owner path")
+            child = os.open(name, DIR_FLAGS, dir_fd=parent)
+            stack.callback(os.close, child)
+            chain.append((parent, name, child))
+            parent = child
+        reason = "scratch_slot_second_view: prepare a private mount containing the scratch slots"
+        try:
+            mount_id = self.mount_id(parent)
+            row = host._mounts(mounts, mount_id, None, None)[mount_id]
+            require(not row.shared, reason)
+        except (OSError, KeyError, ValueError, host.HostUnknown) as error:
+            raise ValueError(reason) from error
+        for ancestor, name, child in chain:
+            try:
+                swapped = name.swapcase()
+                if swapped == name:
+                    # Linux x86-64 FS_IOC_GETFLAGS, ext4 returns a native u32.
+                    attrs = bytearray(8)
+                    if not STUB:
+                        fcntl.ioctl(ancestor, 0x80086601, attrs)
+                    require(not struct.unpack_from("=I", attrs)[0] & 0x40000000,
+                            "scratch_slot_second_name")
+                else:
+                    try:
+                        other = os.stat(swapped, dir_fd=ancestor)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        require(not os.path.samestat(other, os.fstat(child)), "scratch_slot_second_name")
+                if not STUB:
+                    ancestor_id = self.mount_id(ancestor)
+                    row = host._mounts(mounts, ancestor_id, None, None)[ancestor_id]
+                    require(row.filesystem == "ext4" and name.isascii(), "scratch_slot_second_name")
+            except (OSError, KeyError, ValueError, host.HostUnknown) as error:
+                raise ValueError("scratch_slot_second_name") from error
+        require(not os.listdir(parent), f"nonempty mount slot: {target.name}; stop the service before emptying it")
+
     def dev_number(self, path):
         if STUB:
             return path.read_text().strip()
@@ -1348,11 +1408,17 @@ class Tool:
             self.cmd("e2fsck", "-fn", path)
         target = self.mounts / name
         directory(target, 0o755)
-        require(not any(target.iterdir()), f"nonempty mount slot: {name}")
-        if not generation.get("mount_intent"):
-            generation["mount_intent"] = True
-            self.save("mount-intent-" + name)
-        self.cmd("mount", "-o", "nodev,nosuid,prjquota", path, target)
+        with ExitStack() as held:
+            if name in SCRATCH:
+                self.scratch_slot(target, held)
+            else:
+                require(not any(target.iterdir()), f"nonempty mount slot: {name}")
+            if not generation.get("mount_intent"):
+                generation["mount_intent"] = True
+                self.save("mount-intent-" + name)
+            self.cmd("mount", "-o", "nodev,nosuid,prjquota", path, target)
+            if name in SCRATCH:
+                require(self.mount_state(name, device), f"held: new scratch mount absent: {name}")
         if format_fs and name in SCRATCH:
             mounted_fd = os.open(target, DIR_FLAGS)
             try:
@@ -1533,6 +1599,72 @@ class Tool:
                                    protection_identity=protection_id)
         finally:
             os.close(fd)
+
+    def scratch_devices(self):
+        devices = {}
+        for name in SCRATCH:
+            if name in self.state["backings"]:
+                device = self.mapped(name, self.active(name))
+                if device is not None:
+                    devices[name] = device
+        return devices
+
+    @property
+    def uid(self):
+        return self.owner
+
+    def bind_scratch(self):
+        load_b0d_lock(self.root)
+        self.proc = owner_extension(self.root, "gateb_proc", PROC_SHA256)
+        self.host = owner_extension(self.root, "gateb_host", HOST_SHA256)
+        self.launch = owner_extension(self.root, "gateb_b0d_launch", B0D_LAUNCH_SHA256)
+        self.close = owner_extension(self.root, "gateb_b0d_close", B0D_CLOSE_SHA256)
+
+    def legacy_last_use(self):
+        reason = "scratch_last_use_unproved"
+        try:
+            acquire = self.acquisition
+            acquire.check()
+            require((acquire.protocol, acquire.actor, acquire.mode)
+                    == (locks.PROTOCOL, "O", "exclusive"), reason)
+            with locks.trusted_directory(self.root, self.root, os.geteuid()) as base, ExitStack() as held:
+                try:
+                    os.stat("upms-alloc", dir_fd=base, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    parent = self.launch.Parent(self)
+                    held.callback(parent.close)
+                    self.launch.empty_parent(parent)
+                devices = self.scratch_devices()
+                pins = []
+                for name, device in devices.items():
+                    if self.mount_state(name, device):
+                        self.observe_directory(name, self.active(name), device)
+                        pins.append(self.dir_pins[self.mounts / name])
+                refs = self.scratch_references(self, devices, match_root=True)(tuple(pins))
+                allowed = {self.proc.Reference(os.getpid(), "fd", fd) for fd in pins}
+                require(all(ref in allowed for ref in refs), reason)
+        except (OSError, ValueError) as error:
+            raise ValueError(reason) from error
+
+    def scratch_references(self, scope, devices, *, match_root=False):
+        numbers = {os.makedev(*map(int, value.split(":"))) for value in devices.values()}
+        if STUB:
+            return owner_stub.references(self.proc.ProcView, scope, self.owner, numbers, match_root)
+        return self.proc.ProcView(scope, service_uid=self.owner, devices=numbers,
+                                  match_root=match_root).references
+
+    def sealed_last_use(self):
+        scope = self.acquisition.fixture
+        devices = self.scratch_devices()
+        pins = tuple(self.enrollment_pins.values())
+        parent = self.launch.Parent(scope)
+        try:
+            self.close.last_use(scope, self.acquisition, self.use_locks, parent, pins,
+                                self.scratch_references(scope, devices))
+        finally:
+            parent.close()
 
     def boot_observations(self):
         observations = {}
@@ -1746,15 +1878,25 @@ class Tool:
 
     def open_all(self, *, setup):
         require(setup or self.state["installed"], "setup has not installed the boot unit")
+        adopting = self.state["phase"] == "ready" and self.state["boot"] == self.boot
+        if adopting and os.path.lexists(self.ready):
+            self.legacy_last_use()
         # On an existing boot this is also the first-effect gate for interrupted open.
         if self.state["installed"] or all(name in self.state["backings"] for name in NAMES):
             self.boot_observations()
         self.policy()
-        if self.state["phase"] == "ready" and self.state["boot"] == self.boot:
-            require(self.observe_readiness().status == "current", "held: readiness is unavailable")
+        if adopting:
+            observation = self.observe_readiness()
+            self.acquisition.check()
+            require(observation.status == "current", "held: readiness is unavailable")
             for name in NAMES:
                 self.measure_storage(name, self.active(name), verify_limits=True)
+            self.acquisition.check()
             return
+        try:
+            self.scratch_references(self, {}, match_root=True)(())
+        except (OSError, ValueError) as error:
+            raise ValueError("scratch_last_use_unproved") from error
         for name in NAMES:
             if setup:
                 self.setup_backing(name)
@@ -1875,8 +2017,13 @@ class Tool:
 
     def first_scope(self):
         self.acquisition.check()
+        if self.b0d is not None:
+            self.sealed_last_use()
         proof = self.check_setup_roots(first=True)
         self.acquisition.check()
+        if self.b0d is not None:
+            for token in self.use_locks:
+                token.check()
         require(proof is not None, "held: empty live root outside FIRST")
         return proof
 
@@ -1884,6 +2031,21 @@ class Tool:
         require(STUB, "held: installed A5 procedure unbound")
         require(locks.read_gate_b_switch(self.acquisition), "held: Gate B enrollment switch closed")
         require(bool(self.ledger_path), "held: known external ledger slot required")
+        if self.b0d is not None:
+            self.bind_scratch()
+            scope = self.acquisition.fixture
+            self.use_locks = tuple(self.exclusions.enter_context(
+                self.b0d.acquire(scope, scope="use", actor="O", mode="exclusive", target=allocation))
+                for allocation in sorted(self.b0d.allocation(role) for role in SCRATCH_ROLES))
+            if STUB:
+                scope.mount_id = self.mount_id
+            self.enrollment_pins = {}
+            for name, device in self.scratch_devices().items():
+                if self.mount_state(name, device):
+                    path = self.mounts / name
+                    pin = self.launch.Pin(scope, path)
+                    self.enrollment_pins[path] = pin
+                    self.dir_pins[path] = pin.fd
         self.policy()
         state = self.snapshot()
         identity_value = args[0] if args else state.enrollment.identity if state.enrollment else ""
@@ -2131,7 +2293,14 @@ class Tool:
         if not self.state.get("teardown"):
             require(not any(item["tainted"] for records in self.state["volumes"].values() for item in records),
                     "held: teardown has a tainted generation")
+            self.bind_scratch()
+            self.legacy_last_use()
             self.check_setup_roots()
+            self.acquisition.check()
+            for name in SCRATCH:
+                pin = self.dir_pins.pop(self.mounts / name, None)
+                if pin is not None:
+                    os.close(pin)
             self.point("validate-never-enrolled-teardown")
             self.withdraw("teardown-withdraw")
             self.state.update(teardown=True, teardown_boot=self.boot, teardown_unit=unit or self.state["installed"])
@@ -2204,17 +2373,32 @@ def pinned_module(root, name, digest, *, qualified=None):
     return module
 
 
+_extensions = {}
+
+
+def owner_extension(root, name, digest):
+    if name not in _extensions:
+        _extensions[name] = pinned_module(root, name, digest, qualified="upms." + name)
+        setattr(sys.modules["upms"], name, _extensions[name])
+    return _extensions[name]
+
+
 def load_b0d_lock(root):
+    if "gateb_b0d_lock" in _extensions:
+        return _extensions["gateb_b0d_lock"]
     package = ModuleType("upms")
     package.__path__ = ()
-    package.gateb_protocol = sys.modules["upms.gateb_protocol"] = model
-    package.gateb_lock = sys.modules["upms.gateb_lock"] = locks
+    for name, module in (("gateb_protocol", model), ("gateb_lock", locks), ("gateb_policy", memory_policy),
+                         ("gateb_storage", storage), ("gateb_project_quota", project_quota)):
+        setattr(package, name, module)
+        sys.modules["upms." + name] = module
     sys.modules["upms"] = package
-    return pinned_module(root, "gateb_b0d_lock", B0D_LOCK_SHA256, qualified="upms.gateb_b0d_lock")
+    return owner_extension(root, "gateb_b0d_lock", B0D_LOCK_SHA256)
 
 
 def load_core_modules(root):
-    global model, locks, OWNER, memory_policy, storage, project_quota, quota_stub, instance_layout
+    global model, locks, OWNER, memory_policy, storage, project_quota, quota_stub, instance_layout, owner_stub
+    _extensions.clear()
     model = pinned_module(root, "gateb_protocol", MODEL_SHA256)
     locks = pinned_module(root, "gateb_lock", LOCK_SHA256)
     memory_policy = pinned_module(root, "gateb_policy", POLICY_SHA256)
@@ -2223,6 +2407,7 @@ def load_core_modules(root):
     if STUB:
         instance_layout = pinned_module(root, "instance_layout", LAYOUT_SHA256)
         quota_stub = pinned_module(root, "gateb_quota_stub", QUOTA_STUB_SHA256)
+        owner_stub = pinned_module(root, "gateb_owner_stub", OWNER_STUB_SHA256)
     OWNER = model.Actor.OWNER_TOOL
 
 
