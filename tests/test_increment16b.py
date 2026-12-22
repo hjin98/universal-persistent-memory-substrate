@@ -425,6 +425,46 @@ fds = [int(value) for value in sys.argv[2:]]
         service._listener.accept.assert_called_once()
         self.assertEqual(service.host_checks.status()["state"], "pending")
 
+    def stopping_service(self):
+        root = tempfile.TemporaryDirectory(prefix="up16b-")
+        self.addCleanup(root.cleanup)
+        cfg = SimpleNamespace(data_dir=root.name, socket=os.path.join(root.name, "run", "s"))
+        return cfg, Mock(cfg=cfg, restore_pending="waiting", archives=None)
+
+    def test_upmsd_waits_for_a_stop_that_another_thread_is_making(self):
+        cfg, instance = self.stopping_service()
+        release, finished = threading.Event(), threading.Event()
+
+        def last_window(server, partial):
+            release.wait(10)
+            finished.set()
+
+        def serve(server):
+            threading.Thread(target=server.shutdown, daemon=True).start()
+            self.assertTrue(server._stop.wait(10))
+            timer = threading.Timer(0.2, release.set)
+            timer.start()
+            self.addCleanup(timer.join)
+
+        with patch.object(daemon, "Instance", return_value=instance), patch("signal.signal"), \
+                patch.object(daemon.Daemon, "serve_forever", serve), \
+                patch.object(daemon.Daemon, "_processing_windows", last_window):
+            status = daemon._run_instance(cfg, SimpleNamespace(bootstrap=False, test_replica=None),
+                                          postgres_running=True)
+        self.assertEqual(status, 0)
+        self.assertTrue(finished.is_set())
+        self.assertFalse(os.path.exists(cfg.socket))
+
+    def test_a_failed_last_log_line_does_not_keep_upmsd_serving(self):
+        cfg, instance = self.stopping_service()
+        service = daemon.Daemon(instance)
+        service.bind()
+        with patch.object(service, "_processing_windows", side_effect=BrokenPipeError), \
+                self.assertRaises(BrokenPipeError):
+            service.shutdown()
+        self.assertEqual(service._listener.fileno(), -1)
+        self.assertFalse(os.path.exists(cfg.socket))
+
     def test_HC1_start_manual_periodic_unknown_and_once_only_notices(self):
         def blocked(signum, frame):
             self.fail("host-check startup, refresh, or shutdown exceeded 10 s")

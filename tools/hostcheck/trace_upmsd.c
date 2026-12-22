@@ -117,12 +117,23 @@ static bool supervisor_exec(pid_t id, uint64_t argv) {
     return false;
 }
 
+/* An unreadable /proc entry counts only while its task still exists. */
+static void present(pid_t id) {
+    int error = errno;
+    struct user_regs_struct regs;
+    if (ptrace(PTRACE_GETREGS, id, 0, &regs) < 0)
+        refused("find task");
+    errno = error;
+}
+
 static bool pipe_identity(pid_t pid, int fd, char identity[64]) {
     char path[64];
     snprintf(path, sizeof(path), "/proc/%d/fd/%d", pid, fd);
     ssize_t length = readlink(path, identity, 63);
-    if (length < 0)
+    if (length < 0) {
+        present(pid);
         return false;
+    }
     identity[length] = 0;
     return strncmp(identity, "pipe:[", 6) == 0;
 }
@@ -131,8 +142,10 @@ static bool executable(pid_t id, const char *expected) {
     char proc[64], actual[4096];
     snprintf(proc, sizeof(proc), "/proc/%d/exe", id);
     ssize_t length = readlink(proc, actual, sizeof(actual) - 1);
-    if (length < 0)
+    if (length < 0) {
+        present(id);
         fail("read executed image");
+    }
     actual[length] = 0;
     return !strcmp(actual, expected);
 }
@@ -278,22 +291,23 @@ static void syscall_stop(struct task *item) {
     if (!reject_clone3 && native && !(flags & CLONE_UNTRACED)
         && (item->role == DAEMON ? (!item->exec_pending || launch) : allowed(item, nr, a)))
         return;
+    if (!reject_clone3) {
+        /* Count the attempt first: the task can be killed before its call is changed. */
+        item->denied = true;
+        ++denials;
+        fprintf(stderr, "hostcheck trace: denied role=%d syscall=%ld", item->role, nr);
+        if (nr == SYS_ioctl)
+            fprintf(stderr, " request=%#lx", (unsigned long)a[1]);
+        if (nr == SYS_write)
+            fprintf(stderr, " fd=%d", (int)a[0]);
+        fputc('\n', stderr);
+    }
     struct user_regs_struct regs;
     if (ptrace(PTRACE_GETREGS, item->tid, 0, &regs) < 0)
         refused("get syscall register");
     regs.orig_rax = -1;
     if (ptrace(PTRACE_SETREGS, item->tid, 0, &regs) < 0)
         refused("deny syscall");
-    if (reject_clone3)
-        return;
-    item->denied = true;
-    ++denials;
-    fprintf(stderr, "hostcheck trace: denied role=%d syscall=%ld", item->role, nr);
-    if (nr == SYS_ioctl)
-        fprintf(stderr, " request=%#lx", (unsigned long)a[1]);
-    if (nr == SYS_write)
-        fprintf(stderr, " fd=%d", (int)a[0]);
-    fputc('\n', stderr);
 }
 
 static void resume(struct task *item, int signal_number) {

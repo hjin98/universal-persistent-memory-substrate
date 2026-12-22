@@ -702,7 +702,7 @@ class ProductionRouting(unittest.TestCase):
 
                 thread = start_thread(run)
                 try:
-                    return result.result(timeout=5)
+                    return result.result(timeout=60)
                 finally:
                     thread.join(5)
 

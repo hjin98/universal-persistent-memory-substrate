@@ -1994,6 +1994,7 @@ class Daemon:
         self._lock = threading.Lock()
         self._listener: socket.socket | None = None
         self._stop = threading.Event()
+        self._shutdown = threading.Lock()
         self._terminating = threading.Event()
         self.exit_status = 0
         self.host_checks = hostcheck.HostChecks(instance.cfg.data_dir, _log)
@@ -2312,20 +2313,24 @@ class Daemon:
                 _log("processing_window", partial=True, **processing.window(end=now, start=start))
 
     def shutdown(self) -> None:
-        self.host_checks.close()
-        if not self._stop.is_set():
-            self._stop.set()
-            self._processing_windows(partial=True)
-        if self._listener is not None:
+        """Stop serving. A second caller waits until the first has finished."""
+        with self._shutdown:
+            self.host_checks.close()
             try:
-                self._listener.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            self._listener.close()
-            try:
-                os.unlink(self.instance.cfg.socket)
-            except FileNotFoundError:
-                pass
+                if not self._stop.is_set():
+                    self._stop.set()
+                    self._processing_windows(partial=True)
+            finally:
+                if self._listener is not None:
+                    try:
+                        self._listener.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    self._listener.close()
+                    try:
+                        os.unlink(self.instance.cfg.socket)
+                    except FileNotFoundError:
+                        pass
 
     def _serve_socket(self, sock: socket.socket) -> None:
         with sock:
@@ -2775,6 +2780,7 @@ def _run_instance(cfg, args, *, postgres_running, startup=None):
                 startup.close()
             with _stop_signals(d):
                 d.serve_forever()
+                d.shutdown()                      # another thread may still be stopping
                 return d.exit_status
         finally:
             inst.close()
