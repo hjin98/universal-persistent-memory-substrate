@@ -44,7 +44,7 @@ from upms import gateb_b3_glue as glue
 from upms import gateb_b3_helper as helper
 from upms.gateb_b3_capacity import AnchorPace, stopped_control
 from upms.db import migrate
-from upms import archive, backup, daemon, gateb_entry, gateb_protocol, gateb_recovery, restore, upgrade
+from upms import archive, backup, daemon, gateb_entry, gateb_protocol, gateb_recovery, gateb_scratch, restore, upgrade
 from upms import upgrade_capture, upgrade_custody, upgrade_image, upgrade_log, upgrade_roles, upgrade_source
 from upms.committer import Committer
 from upms.ids import new_id
@@ -915,6 +915,34 @@ class EndpointFixture(EndpointFixtureSupport):
         with self.assertRaisesRegex(locks.Held, "^b3_verifier_wal_envelope_exceeded$"):
             capacity.check_verifier_wal(terms, 511 * capacity.MIB, 1801)
 
+    def test_failed_anchor_restore_takes_stop_sample_before_success_boundary(self):
+        migration = migrate.MIGRATIONS[0]
+        content = b"fixture"
+        parts = dict.fromkeys(("db/tenant.dump", "db/canonical.dump"), sha256(content).hexdigest())
+        source = SimpleNamespace(manifest={"schema": [(migration.version, migration.digest())], "parts": parts},
+                                 open_part=lambda name: BytesIO(content))
+        launcher = SimpleNamespace(anchor=object(), connect=lambda endpoint: nullcontext())
+        for status, boundaries in ((0, [call.boundary(), call.boundary()]),
+                                   (1, [call.begin_stop(), call.stop_boundary()])):
+            with self.subTest(status=status):
+                pace = Mock()
+                child = Mock(input_closed_early=False)
+                child.wait.return_value = status
+                child.poll.return_value = status
+                launcher.start_anchor_restore = lambda _: nullcontext(child)
+                with (patch.object(capacity, "AnchorPace", return_value=nullcontext(pace)),
+                      patch.object(helper, "child_output", return_value=()),
+                      patch.object(migrate, "migrate_connection"),
+                      patch.object(archive, "check_test_restore", return_value={}) as check):
+                    if status:
+                        with self.assertRaisesRegex(archive.UpmsError, "archive_failed"):
+                            archive._test_restore(source, "", "", launcher)
+                        check.assert_not_called()
+                    else:
+                        self.assertEqual(archive._test_restore(source, "", "", launcher), {})
+                        check.assert_called_once()
+                self.assertEqual(pace.mock_calls, boundaries)
+
     def test_anchor_over_deadline_refuses_even_completed_checkpoint(self):
         pace = AnchorPace(Mock(), None)
         pace.deadline = time.monotonic() - 1
@@ -1130,12 +1158,12 @@ class EndpointFixture(EndpointFixtureSupport):
     def test_option_a_inventory_requires_owner_binding_and_exact_root(self):
         ratification = W / "workplans/active/UPMS_Owner_Ratification_Gate_B_Package_2026-12-20.md"
         digest = sha256(ratification.read_bytes()).hexdigest()
-        self.assertEqual(digest, gateb_recovery._OPTION_A_OWNER_DECISION_SHA256)
+        self.assertEqual(digest, gateb_scratch.OPTION_A_OWNER_DECISION_SHA256)
         for name in ("anchor-data", "anchor-socket", "archive-selection"):
             with self.subTest(name=name):
                 self.assertTrue(gateb_recovery._classify(ROLE, name, None).directory)
                 for other in (None, "", "a" * 64, digest.upper()):
-                    with patch.object(gateb_recovery, "_OPTION_A_OWNER_DECISION_SHA256", other):
+                    with patch.object(gateb_scratch, "OPTION_A_OWNER_DECISION_SHA256", other):
                         with self.assertRaisesRegex(gateb_protocol.Refused, "^recovery_copy_name_unclassifiable$"):
                             gateb_recovery._classify(ROLE, name, None)
                 for root in ("live", "stage", "custody", "scratch:diag", "scratch:decompress"):

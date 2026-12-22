@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from tests import gateb_sparse, test_gateb_protocol as cases
 from upms import gateb_lock as locks, gateb_protocol as p
-from upms import gateb_recovery as r, instance_layout
+from upms import gateb_recovery as r, gateb_scratch, instance_layout
 from upms.gateb_adapter import HostObservation, SupervisorAdapter
 from upms.gateb_owner_records import ScratchObservation
 
@@ -207,7 +207,8 @@ class RecoveryFixture(unittest.TestCase):
                                    options.get("endpoint", self.endpoint),
                                    options.get("cutover", self.cutover), options.get("lease", self.lease),
                                    options.get("enrollment", ENROLLMENT),
-                                   self.copies if obligations is None else obligations)
+                                   self.copies if obligations is None else obligations,
+                                   open_scopes=options.get("open_scopes"))
 
     def alias(self, final_fd, *, final_name=None, selected=False):
         return r.verify_partial_alias(self.acquisition, self.session, self.endpoint, self.cutover, self.lease,
@@ -233,6 +234,55 @@ class RecoveryFixture(unittest.TestCase):
             self.inspect(endpoint=self.endpoint.with_name("elsewhere"))
         with self.assertRaisesRegex(p.Refused, "allocation_unavailable"):
             self.inspect(scratches=(replace(self.scratches[0], mapping=2), *self.scratches[1:]))
+
+    def test_scope_inventory_holds_unplaced_copies_and_checks_option_a_entries(self):
+        role = "scratch:verify"
+        root = self.pins[role][0]
+        scopes = gateb_scratch.SCOPES["verify"]
+        for scope in scopes:
+            (root / scope.name).mkdir(mode=0o700)
+
+        def open_scopes(allocation, fd, held):
+            pins = {}
+            if allocation == role:
+                for scope in scopes:
+                    pin = os.open(scope.name, os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+                    held.callback(os.close, pin)
+                    pins[scope] = pin
+            return pins
+
+        def inspect(obligations=()):
+            return self.inspect(obligations, open_scopes=open_scopes)
+
+        self.assertEqual(inspect().present, ())
+        copy = next(copy for copy in self.copies if copy.role == role)
+        with self.assertRaisesRegex(p.Refused, "^recovery_copy_scope_unbound$"):
+            inspect((copy,))
+        for directory, reason in ((root, "recovery_copy_at_wrong_root"),
+                                  (root / scopes[1].name, "recovery_copy_scope_unbound")):
+            with self.subTest(directory=directory):
+                entry = directory / copy.name
+                entry.mkdir(mode=0o700)
+                with self.assertRaisesRegex(p.Refused, "^" + reason + "$"):
+                    inspect()
+                entry.rmdir()
+        for scope in scopes:
+            for name in scope.option_a_directories:
+                with self.subTest(name=name):
+                    entry = root / scope.name / name
+                    entry.mkdir(mode=0o700)
+                    self.assertEqual(inspect().present, ())
+                    if name == "anchor-socket":
+                        leaf = entry / "unexpected"
+                        leaf.touch()
+                        with self.assertRaisesRegex(p.Refused, "^recovery_copy_name_unclassifiable$"):
+                            inspect()
+                        leaf.unlink()
+                    else:
+                        entry.chmod(0o755)
+                        with self.assertRaisesRegex(p.Refused, "^recovery_copy_unreadable$"):
+                            inspect()
+                    entry.rmdir()
 
     def test_W44a_unreadable_scan_and_recreated_root_are_unknown(self):
         real_list = os.listdir

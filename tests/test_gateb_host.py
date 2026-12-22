@@ -116,7 +116,7 @@ class HostTree(unittest.TestCase):
         (self.live / "nonce").write_bytes(NONCE)
         self.fd = self.open_directory(self.live)
         self.addCleanup(os.close, self.fd)
-        self.entry = gate.read_manifest(self.paths).current[0]
+        self.entry = gate.parse_manifest(self.manifest_path.read_bytes()).current[0]
 
     def mount_row(self, name, index, *, id_offset=100, device=(253, None), root="/", target=None,
                   filesystem="ext4", source=None):
@@ -393,7 +393,7 @@ class HostTree(unittest.TestCase):
             self.sample()
 
     def test_revision7_manifest(self):
-        manifest = gate.read_manifest(self.paths)
+        manifest = gate.parse_manifest(self.manifest_path.read_bytes())
         self.assertEqual([entry.name for entry in manifest.current], list(gate.ALLOCATIONS))
         self.assertEqual(manifest.current[0].size_gib, 8)
         self.assertEqual(manifest.current[1].protection.generation, 2)
@@ -406,7 +406,7 @@ class HostTree(unittest.TestCase):
     def test_revision3_manifest_readable_but_cannot_authorize_readiness(self):
         legacy = self.manifest_text.removeprefix("format\t7\n").replace("\tyes\tno\tyes\n", "\n")
         put(self.manifest_path, legacy.replace("\trestart\t-\tno", "\tmapping-absent-key-never-persisted"))
-        self.assertEqual(gate.read_manifest(self.paths).revision, 3)
+        self.assertEqual(gate.parse_manifest(self.manifest_path.read_bytes()).revision, 3)
         with self.assertRaisesRegex(gate.HostUnknown, "revision 7 required"):
             gate.check_readiness(self.paths)
 
@@ -415,7 +415,7 @@ class HostTree(unittest.TestCase):
             with self.subTest(revision=revision):
                 legacy = self.manifest_text.replace("format\t7", f"format\t{revision}", 1)
                 put(self.manifest_path, legacy.replace("\tyes\tno\tyes\n", "\tyes\tno\n"))
-                self.assertEqual(gate.read_manifest(self.paths).revision, revision)
+                self.assertEqual(gate.parse_manifest(self.manifest_path.read_bytes()).revision, revision)
                 with self.assertRaisesRegex(gate.HostUnknown, "revision 7 required"):
                     gate.check_readiness(self.paths)
 
@@ -445,12 +445,12 @@ class HostTree(unittest.TestCase):
             with self.subTest(case=case):
                 put(self.manifest_path, data)
                 with self.assertRaises(gate.HostUnknown):
-                    gate.read_manifest(self.paths)
+                    gate.parse_manifest(self.manifest_path.read_bytes())
 
     def test_untrusted_owner_metadata(self):
         self.change_owner = self.manifest_path
         with self.assertRaisesRegex(gate.HostUnknown, "root-owned regular file"):
-            gate.read_manifest(self.paths)
+            gate.check_readiness(self.paths)
         self.change_owner = None
         self.marker_path.chmod(0o666)
         with self.assertRaisesRegex(gate.HostUnknown, "root-owned regular file"):

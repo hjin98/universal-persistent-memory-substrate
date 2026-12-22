@@ -4,8 +4,14 @@ import re
 from types import MappingProxyType
 from typing import NamedTuple
 
-COPY_STEM = re.compile(r"upms-b8-[0-9a-f]{64}-[1-9][0-9]*")
+COPY_STEM_PATTERN = r"upms-b8-([0-9a-f]{64})-([1-9][0-9]*)"
+COPY_STEM = re.compile(COPY_STEM_PATTERN)
 OPTION_A_OWNER_DECISION_SHA256 = "5f2190d4ee6feaf5e47ff3819e337c1e0b49f1c43e0d792515f187c5ea867c51"
+
+
+def option_a_enabled():
+    return OPTION_A_OWNER_DECISION_SHA256 == (
+        "5f2190d4ee6feaf5e47ff3819e337c1e0b49f1c43e0d792515f187c5ea867c51")
 
 
 class Scope(NamedTuple):

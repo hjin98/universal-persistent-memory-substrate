@@ -41,7 +41,6 @@ GIB = 4096 if STUB else 1024**3
 ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}")
 OWNER_NAME = re.compile(r"[a-zA-Z0-9_.][a-zA-Z0-9_.-]*")
 DIGEST = re.compile(r"[0-9a-f]{64}")
-RECOVERY_COPY = re.compile(r"upms-b8-([0-9a-f]{64})-([1-9][0-9]*)\.(upmsimg(?:\.partial)?|working|staging)")
 LEGACY_COPY = re.compile(r"upgrade-[a-z2-7]{26}\.upmsimg(?:\.partial)?")
 SCRATCH_ROLES = tuple("scratch:" + name for name in SCRATCH)
 ROLL_BACK = frozenset((
@@ -73,13 +72,13 @@ MODEL_SHA256 = "7b1cad4112846cdb1ab9a2c8835dec96245d00318e35df383efb344f1f2ef2f2
 LOCK_SHA256 = "f0a88fb437734c700c6b04c7489ea87f984a3ebf10f378499d5cb97d29eae13e"
 B0D_LOCK_SHA256 = "5445e112e543ba93c5acf1ed7a211711dd52f41380d34781c561c16665b0ab51"
 PROC_SHA256 = "d84cdf6cc4c3bfc6ad2ab84507510b3efbd4b0a8a736cafb9334c89d1271f046"
-HOST_SHA256 = "aa49da9f2b4a77617edbfda3ede78324145a25e2d2ccd4fbcc7a5e4d71f8cee0"
+HOST_SHA256 = "93509f94778c353b38fd6f602b9f707aa66324e9d0fd4cfb2cff026d18da5673"
 B0D_LAUNCH_SHA256 = "c5d7ca3dbbd6d793c07a983707999c2a04cd73e430f92957b717d65af624dc1f"
 B0D_CLOSE_SHA256 = "c11aaecb43bb15363363f07104b306e441f350b990951728d2381c92a5da718d"
 OWNER_STUB_SHA256 = "77a32c463c1da9f06de63d499ef62a1b09ac03a1cd3eb3d6e852cc1b4afc8c4b"
 POLICY_SHA256 = "421375281302b221d0980125a5d3af46b9255259f3a55589d61cdd75e1327706"
 STORAGE_SHA256 = "a79337229a726f569946e66498330e52dc847430605d89c39283f877e1537d36"
-SCRATCH_SHA256 = "ac791a51425d65cf46662e27c447b6ad10a39da6e899b227fe8537eedf8220fa"
+SCRATCH_SHA256 = "5e61c1e5d202b27f3df7fb724a188fe49a12f1b62ebbb733721f2c758f9ae62f"
 QUOTA_SHA256 = "b6571324f1cad8a4a9f4d5e0f3a01119eba6f89f92001960923f4b96706cbab4"
 QUOTA_STUB_SHA256 = "ddbdef6d509bc30b205763d321935aee1cef1bd0dcf7a0d5c74aa8b989df9b1d"
 LAYOUT_SHA256 = "b8e4026a78920f37b563ab29a1e2e3a939cd57c0315524d02828fbc9b12b7a8c"
@@ -1652,7 +1651,6 @@ class Tool:
             storage.validate_projects(name, projects, account=(self.owner, self.group))
             generation["storage"] = evidence
             generation["scope_binding"] = [self.boot, generation["number"], generation["fs"], device]
-            generation["scope_root_growth"] = root_growth
             self.save("scratch-rows-" + name)
 
     def check_empty_scope(self, quota, fd, row, physical, *, privileged):
@@ -1681,13 +1679,39 @@ class Tool:
         if STUB:
             physical = json.loads(os.getxattr(fd, "user.stub_geometry"))
         else:
-            load_b0d_lock(self.root)
-            self.host = owner_extension(self.root, "gateb_host", HOST_SHA256)
-            require(self.host._ext4_uuid(fd) == generation["fs"], "scratch_scope_unproved")
+            require(self.scratch_uuid(fd) == generation["fs"], "scratch_scope_unproved")
             info = os.fstatvfs(fd)
             physical = [info.f_blocks, info.f_files, info.f_frsize]
         require(physical == generation["storage"]["geometry"], "held: mounted generation geometry or formatter differs")
         return quota, rows, physical
+
+    def scratch_uuid(self, fd):
+        load_b0d_lock(self.root)
+        self.host = owner_extension(self.root, "gateb_host", HOST_SHA256)
+        try:
+            return self.host._ext4_uuid(fd)
+        except self.host.HostUnknown as error:
+            raise ValueError("scratch_scope_unproved") from error
+
+    def check_scratch_root_names(self, root, rows, reason, *, adopting=False):
+        required = {"lost+found", *rows}
+        names = set(os.listdir(root))
+        nonces = names - required
+        require(required <= names, reason)
+        require(not nonces or adopting and nonces <= {".upms-nonce", ".upms-nonce.tmp"}, reason)
+        lost = os.open("lost+found", DIR_FLAGS, dir_fd=root)
+        try:
+            require(self.mount_id(lost) == self.mount_id(root) and not os.listdir(lost), reason)
+        finally:
+            os.close(lost)
+        for name in nonces:
+            info = os.stat(name, dir_fd=root, follow_symlinks=False)
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, reason)
+            # An interrupted write can leave a partial temporary.
+            if name == ".upms-nonce":
+                require(info.st_size == 32, reason)
+            else:
+                require(info.st_size <= 32, reason)
 
     def open_scratch_scopes(self, quota, name, rows, held):
         for scope in scratch.SCOPES[name]:
@@ -1701,12 +1725,8 @@ class Tool:
         try:
             for name in SCRATCH:
                 quota, rows, physical = self.scratch_root(name, self.active(name))
-                require(set(os.listdir(quota.mount_fd)) == {"lost+found", *rows}, "scratch_scope_unproved")
+                self.check_scratch_root_names(quota.mount_fd, rows, "scratch_scope_unproved")
                 with ExitStack() as held:
-                    lost = os.open("lost+found", DIR_FLAGS, dir_fd=quota.mount_fd)
-                    held.callback(os.close, lost)
-                    require(self.mount_id(lost) == self.mount_id(quota.mount_fd) and not os.listdir(lost),
-                            "scratch_scope_unproved")
                     for _, fd, row in self.open_scratch_scopes(quota, name, rows, held):
                         self.check_empty_scope(quota, fd, row, physical, privileged=True)
         except (OSError, ValueError) as error:
@@ -2267,9 +2287,7 @@ class Tool:
             for name in SCRATCH:
                 quota, rows, _ = self.scratch_root(name, self.active(name))
                 self.sync_scratch(quota.mount_fd)
-                required = {"lost+found", *rows}
-                require(required <= set(os.listdir(quota.mount_fd))
-                        <= required | {".upms-nonce", ".upms-nonce.tmp"}, reason)
+                self.check_scratch_root_names(quota.mount_fd, rows, reason, adopting=True)
                 with ExitStack() as held:
                     for scope, fd, row in self.open_scratch_scopes(quota, name, rows, held):
                         charged = self.scope_charge(quota, fd, scope, top=True)
@@ -2288,9 +2306,8 @@ class Tool:
             directory = stat.S_ISDIR(entry.st_mode)
             require(directory or stat.S_ISREG(entry.st_mode), reason)
             if top:
-                option_a = scratch.OPTION_A_OWNER_DECISION_SHA256 == (
-                    "5f2190d4ee6feaf5e47ff3819e337c1e0b49f1c43e0d792515f187c5ea867c51")
-                fixed = directory and (name in scope.directories or option_a and name in scope.option_a_directories)
+                fixed = directory and (name in scope.directories
+                                       or scratch.option_a_enabled() and name in scope.option_a_directories)
                 copy = (scope.copy_suffix and directory != scope.copy_is_file
                         and scratch.COPY_STEM.fullmatch(name.removesuffix(scope.copy_suffix))
                         and name.endswith(scope.copy_suffix))
@@ -2618,6 +2635,16 @@ class Tool:
                     "held: teardown has a tainted generation")
         self.bind_scratch()
         self.legacy_last_use()
+        self.check_store()
+        for name in NAMES:
+            if name in self.state["backings"]:
+                continue
+            filename = self.backing(name).name
+            try:
+                os.stat(filename, dir_fd=self.store_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            raise ValueError(f"held: backing identity unrecorded: {filename}")
         self.check_setup_layout(retry=retry)
         self.acquisition.check()
         for name in SCRATCH:
@@ -2716,6 +2743,7 @@ def load_b0d_lock(root):
 
 def load_core_modules(root):
     global model, locks, OWNER, memory_policy, scratch, storage, project_quota, quota_stub, instance_layout, owner_stub
+    global RECOVERY_COPY
     _extensions.clear()
     model = pinned_module(root, "gateb_protocol", MODEL_SHA256)
     locks = pinned_module(root, "gateb_lock", LOCK_SHA256)
@@ -2728,6 +2756,7 @@ def load_core_modules(root):
         sys.modules["upms." + module.__name__] = module
     sys.modules["upms"] = package
     scratch = owner_extension(root, "gateb_scratch", SCRATCH_SHA256)
+    RECOVERY_COPY = re.compile(scratch.COPY_STEM_PATTERN + r"\.(upmsimg(?:\.partial)?|working|staging)")
     storage = owner_extension(root, "gateb_storage", STORAGE_SHA256)
     if STUB:
         instance_layout = pinned_module(root, "instance_layout", LAYOUT_SHA256)

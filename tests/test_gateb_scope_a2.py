@@ -20,6 +20,10 @@ from upms import gateb_host, gateb_project_quota, gateb_protocol, gateb_scratch,
 from . import test_gateb_owner as fixture
 
 
+SCOPE_PAIRS = tuple((name, scope) for name, scopes in gateb_scratch.SCOPES.items() for scope in scopes)
+FIRST_ROLE, FIRST_SCOPE = SCOPE_PAIRS[0]
+
+
 class ScopeA2(unittest.TestCase):
     @contextmanager
     def owner(self, control):
@@ -303,10 +307,8 @@ class ScopeA2(unittest.TestCase):
         owner.assert_scratch_hold(("status",), "held: generation history missing beneath serial")
         owner.restore_files(clean)
 
-    def change_scope(self, owner, condition):
-        name, scopes = next(iter(gateb_scratch.SCOPES.items()))
+    def change_scope(self, owner, condition, name=FIRST_ROLE, scope=FIRST_SCOPE):
         root = owner.root / "mnt/upms" / name
-        scope = scopes[0]
         path = root / scope.name
         if condition == "name":
             (root / ".upms-nonce.tmp").touch()
@@ -361,6 +363,42 @@ class ScopeA2(unittest.TestCase):
                             self.assertEqual(json.loads(owner.state.read_bytes())["phase"], "ready")
                             owner.assert_scratch_hold((command,), "held: readiness is unavailable")
                         owner.assert_no_close()
+
+    def test_each_scope_is_checked_at_both_replay_edges(self):
+        for edge in ("S6", "S7"):
+            boundary = "before-scratch-replay-" + edge
+            with self.owner("C1") as owner:
+                self.run_at(owner, "setup", boundary, lambda _: None)
+                self.assert_status(owner, "current")
+            for name, scope in SCOPE_PAIRS:
+                with self.subTest(edge=edge, role=name, scope=scope.name), self.owner("C1") as owner:
+                    self.run_at(owner, "setup", boundary,
+                                lambda _: self.change_scope(owner, "entry", name, scope),
+                                "scratch_scope_unproved")
+                    self.assert_status(owner, "absent")
+                    self.assertEqual(owner.storage_record.exists(), edge == "S7")
+                    self.assertFalse(owner.journal.exists())
+                    owner.assert_no_close()
+
+    def test_each_scope_is_checked_during_adoption_teardown_and_status(self):
+        with self.owner("C4") as owner:
+            owner.invoke("open")
+            self.assert_status(owner, "current")
+            for name, scope in SCOPE_PAIRS:
+                with self.subTest(role=name, scope=scope.name):
+                    root = owner.root / "mnt/upms" / name
+                    key = f"user.stub_quota_{scope.project}"
+                    original = os.getxattr(root, key)
+                    self.change_scope(owner, "used-inode", name, scope)
+                    owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
+                    owner.assert_teardown_held("scratch_scope_unproved")
+                    os.setxattr(root, key, original)
+                    self.change_scope(owner, "view", name, scope)
+                    self.assert_status(owner, "unproved")
+                    os.setxattr(root, key, original)
+                    self.assert_status(owner, "current")
+            owner.invoke("teardown")
+            self.assertFalse(owner.state.exists())
 
     def test_A4_three_boots_and_predecessor_refusals(self):
         with self.owner("C2") as owner:
@@ -598,6 +636,232 @@ class ScopeA2(unittest.TestCase):
             owner.seal_owner_fixture()
             owner.assert_scratch_hold(("open",), "held: B-0d owner operation deferred")
 
+    def test_adoption_checks_mount_root_nonce_and_lost_found(self):
+        with self.owner("C4") as owner:
+            root = owner.root / "mnt/upms/verify"
+            lost = root / "lost+found"
+            nonce = root / ".upms-nonce"
+            temporary = root / ".upms-nonce.tmp"
+            owner.invoke("open")
+            (lost / "residue").touch()
+            owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
+            (lost / "residue").unlink()
+            moved = owner.root / "moved-lost"
+            lost.rename(moved)
+            owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
+            lost.symlink_to(root / FIRST_SCOPE.name, target_is_directory=True)
+            owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
+            lost.unlink()
+            moved.rename(lost)
+            owner.mount_ids({str(lost.relative_to(owner.root)): 93})
+            owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
+            owner.mount_ids({})
+            unknown = root / "unexpected"
+            unknown.touch()
+            owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
+            unknown.unlink()
+            for path in (nonce, temporary):
+                with self.subTest(filename=path.name):
+                    path.write_bytes(bytes(32))
+                    owner.invoke("open")
+                    alias = owner.root / "outside-link"
+                    alias.hardlink_to(path)
+                    owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
+                    alias.unlink()
+                    path.unlink()
+                    path.symlink_to("x" * 32)
+                    owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
+                    path.unlink()
+                    path.mkdir()
+                    owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
+                    path.rmdir()
+                    path.write_bytes(bytes(33))
+                    owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
+                    path.write_bytes(bytes(31))
+                    if path == nonce:
+                        owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
+                    else:
+                        owner.invoke("open")  # A cut may leave a partial temporary.
+                    path.unlink()
+            owner.invoke("open")
+
+    def test_adoption_sync_name_rule_and_directory_links(self):
+        with self.owner("C4") as owner, patch.dict(sys.modules):
+            tool, _, _ = owner.fixture_tool()
+            root = owner.root / "mnt/upms" / FIRST_ROLE
+            scope = root / FIRST_SCOPE.name
+            child = scope / FIRST_SCOPE.option_a_directories[0]
+            child.mkdir(mode=0o700)
+            info = child.stat()
+            key = f"user.stub_quota_{FIRST_SCOPE.project}"
+            limits = list(struct.unpack("=QQQQQQ", os.getxattr(root, key)))
+            limits[4] = (scope.stat().st_blocks + info.st_blocks) * 512
+            limits[5] = 2
+            os.setxattr(root, key, struct.pack("=QQQQQQ", *limits))
+
+            synced = set()
+            sync_scratch = tool.sync_scratch
+            open_scopes = tool.open_scratch_scopes
+
+            def sync(fd):
+                self.assert_fence(owner)
+                sync_scratch(fd)
+                synced.add(os.fstat(fd).st_ino)
+
+            def walk(quota, *args):
+                self.assertIn(os.fstat(quota.mount_fd).st_ino, synced)
+                yield from open_scopes(quota, *args)
+
+            # Only trace the walk after verify_storage_record has put its pins away.
+            adopt = tool.adopt_scratch
+
+            def trace_adopt():
+                with patch.object(tool, "open_scratch_scopes", walk):
+                    adopt()
+
+            with patch.object(tool, "sync_scratch", sync), patch.object(tool, "adopt_scratch", trace_adopt):
+                tool.locked("open", [])
+            self.assertEqual(synced, {(root.parent / name).stat().st_ino for name in gateb_scratch.SCOPES})
+            bad = scope / "wrong-root-name"
+            child.rename(bad)
+            owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
+            bad.rename(child)
+            previous = owner.snapshot_files()
+            actual = os.fstat
+
+            def links(fd):
+                measured = actual(fd)
+                if os.path.samestat(measured, info):
+                    return SimpleNamespace(st_blocks=measured.st_blocks, st_nlink=measured.st_nlink + 1,
+                                           st_mode=measured.st_mode, st_ino=measured.st_ino, st_dev=measured.st_dev)
+                return measured
+
+            with patch.object(os, "fstat", links):
+                with self.assertRaisesRegex(ValueError, "^scratch_adoption_unattributed$"):
+                    tool.locked("open", [])
+            self.assertEqual(owner.snapshot_files(), previous)
+            owner.invoke("open")
+
+    def test_provisioning_rechecks_growth_and_scope_charge_after_sync(self):
+        boundary = f"scratch-{FIRST_ROLE}-after-syncfs"
+        for target in ("control", FIRST_ROLE, FIRST_SCOPE.name):
+            with self.subTest(target=target), self.owner("C1") as owner:
+                def change(tool):
+                    if target == "control":
+                        return
+                    actual = os.fstat
+                    root = owner.root / "mnt/upms" / FIRST_ROLE
+                    path = root if target == FIRST_ROLE else root / target
+                    tampered = path.stat()
+
+                    def observed(fd):
+                        info = actual(fd)
+                        if not os.path.samestat(info, tampered):
+                            return info
+                        value = info.st_blocks + 8 if path != root else info.st_blocks + 2**40
+                        return SimpleNamespace(**{
+                            name: value if name == "st_blocks" else getattr(info, name)
+                            for name in ("st_dev", "st_ino", "st_mode", "st_nlink", "st_uid", "st_gid", "st_blocks")
+                        })
+
+                    owner.enterContext(patch.object(os, "fstat", observed))
+
+                self.run_at(owner, "setup", boundary, change,
+                            None if target == "control" else "scratch_scope_unproved")
+                if target == "control":
+                    self.assert_status(owner, "current")
+                else:
+                    self.assertFalse(owner.ready.exists())
+                    self.assertFalse(owner.storage_record.exists())
+                    self.assertNotIn("scope_binding", json.loads(owner.state.read_text())["volumes"][FIRST_ROLE][-1])
+                    owner.assert_no_close()
+
+    def test_enrollment_checker_requires_same_held_scope_object(self):
+        with self.owner("C1") as owner, patch.dict(sys.modules):
+            owner.stopped_live_fixture()
+            tool, _, _ = owner.fixture_tool()
+            verify = tool.verify_storage_record
+            before = owner.snapshot_files()
+
+            def replace_pin(entries, *, pinned=None):
+                verify(entries, pinned=pinned)
+                if pinned is None:
+                    return
+                self.assert_fence(owner)
+                held, pins = pinned
+                wrong = os.open(owner.root / "mnt/upms" / FIRST_ROLE, os.O_RDONLY | os.O_DIRECTORY)
+                held.callback(os.close, wrong)
+                pins[FIRST_ROLE, FIRST_SCOPE.name] = wrong
+
+            with patch.object(tool, "verify_storage_record", replace_pin):
+                with self.assertRaisesRegex(ValueError, "^scratch_scope_unproved$"):
+                    tool.locked("authorize", ["enrollment-a"])
+            self.assertEqual(owner.snapshot_files(), before)
+            owner.invoke("authorize", "enrollment-a")
+
+    def test_malformed_installed_uuid_reply_holds_replay(self):
+        for length in (16, 15):
+            with self.subTest(length=length), self.owner("C1") as owner:
+                def inject(tool):
+                    namespace = type(tool).locked.__globals__
+                    scratch_root = tool.scratch_root
+
+                    def uuid_check(name, generation):
+                        quota, rows, physical = scratch_root(name, generation)
+
+                        def reply(fd, request, buffer):
+                            self.assertEqual((fd, request), (quota.mount_fd, gateb_host._EXT4_IOC_GETFSUUID))
+                            buffer[:4] = struct.pack("=I", length)
+
+                        with (patch.dict(namespace, {"load_b0d_lock": lambda root: None,
+                                                     "owner_extension": lambda *args: gateb_host}),
+                              patch.object(gateb_host.fcntl, "ioctl", reply)):
+                            tool.scratch_uuid(quota.mount_fd)
+                        return quota, rows, physical
+
+                    tool.scratch_root = uuid_check
+
+                self.run_at(owner, "setup", "before-scratch-replay-S6", inject,
+                            None if length == 16 else "scratch_scope_unproved")
+                self.assert_status(owner, "current" if length == 16 else "absent")
+                self.assertEqual(owner.storage_record.exists(), length == 16)
+                owner.assert_no_close()
+
+    def test_teardown_holds_unrecorded_backing_before_any_effect(self):
+        for name in fixture.NAMES:
+            for retry_setup in (False, True):
+                with self.subTest(role=name, retry_setup=retry_setup), self.owner("C1") as owner:
+                    owner.invoke("setup", cut=f"backing-created-{name}", status=fixture.KILLED)
+                    before = json.loads(owner.state.read_bytes())
+                    self.assertEqual(before["allocating"], name)
+                    self.assertNotIn(name, before["backings"])
+                    filename = name + ".img"
+                    backing = owner.store / filename
+                    self.assertTrue(backing.is_file())
+                    backings = {path: path.stat().st_ino for path in owner.store.glob("*.img")}
+                    def effects():
+                        rows = owner.commands.read_text().splitlines() if owner.commands.exists() else ()
+                        return [row for row in rows if not row.startswith("findmnt ")]
+
+                    commands = effects()
+                    owner.assert_scratch_hold(("teardown",), f"held: backing identity unrecorded: {filename}")
+                    self.assertEqual({path: path.stat().st_ino for path in owner.store.glob("*.img")}, backings)
+                    self.assertEqual(effects(), commands)
+                    self.assertFalse(json.loads(owner.state.read_bytes()).get("teardown"))
+                    backing.unlink()  # Stand-in for the owner's separate removal decision.
+                    if name == "instance" and not retry_setup:
+                        backing.symlink_to("missing-backing")
+                        owner.assert_scratch_hold(("teardown",), f"held: backing identity unrecorded: {filename}")
+                        self.assertTrue(backing.is_symlink())
+                        self.assertEqual(effects(), commands)
+                        backing.unlink()
+                    if retry_setup:
+                        owner.invoke("setup")
+                        self.assert_status(owner, "current")
+                    owner.invoke("teardown")
+                    self.assertFalse(owner.state.exists())
+                    self.assertEqual(list(owner.store.glob("*.img")), [])
+
     def test_A10_surviving_postmaster_sidecar_keeps_ordinary_result(self):
         from .test_gateb_integration import EnrolledHost
 
@@ -658,13 +922,28 @@ class ScopeA2(unittest.TestCase):
                     ("missing", lambda row: row.pop("root_inodes")),
                     ("extra", lambda row: row.update(extra=0)),
                     ("unit", lambda row: row.update(hard_kib=row["hard_kib"] * 1024)),
-                    ("root charge", lambda row: row.update(root_bytes=row["root_bytes"] + 1))):
+                    ("root charge", lambda row: row.update(root_bytes=row["root_bytes"] + 1)),
+                    ("zero charge", lambda row: row.update(root_bytes=0)),
+                    ("zero inode", lambda row: row.update(inode=0)),
+                    ("negative generation", lambda row: row.update(inode_generation=-1)),
+                    ("large generation", lambda row: row.update(inode_generation=2**32)),
+                    ("mode", lambda row: row.update(mode=0o755)),
+                    ("UID range", lambda row: row.update(uid=-1)),
+                    ("GID range", lambda row: row.update(gid=-1))):
                 with self.subTest(field=field):
                     bad = json.loads(raw)
                     rows = bad["generations"][1]["projects"]
                     mutate(next(iter(rows.values())))
                     with self.assertRaisesRegex(gateb_host.HostUnknown, "invalid scratch scope charge or identity"):
                         gateb_host.bind_storage(wire, gateb_storage.encode(bad), fixture=True)
+            for field in ("uid", "gid"):
+                with self.subTest(field=field):
+                    bad = json.loads(raw)
+                    projects = bad["generations"][1]["projects"]
+                    row = projects[FIRST_SCOPE.name]
+                    row[field] += 1
+                    with self.assertRaisesRegex(ValueError, "invalid scratch scope charge or identity"):
+                        gateb_storage.validate_projects(FIRST_ROLE, projects, account=(os.getuid(), os.getgid()))
             for args in (("authorize", "enrollment-a"), ("activate",)):
                 for change, reason in (
                     ("absent", "held: generation storage record absent"),
@@ -845,6 +1124,15 @@ class ScopeA2(unittest.TestCase):
                 f_bavail=blocks - 256, f_bfree=blocks - 256, f_favail=inodes - 128, f_ffree=inodes - 128,
             )
         before = host.preparation_stores()
+        self.assertEqual(len(gateb_host.check_readiness(host.paths)), 4)
+        diag_scope = host.paths.mounts / "diag" / gateb_scratch.SCOPES["diag"][0].name
+        os.setxattr(diag_scope, "user.stub_inode_generation", b"1")
+        try:
+            with self.assertRaisesRegex(gateb_host.HostUnknown, "scratch scope identity differs"):
+                gateb_host.check_readiness(host.paths)
+            self.assertEqual(host.preparation_stores(), before)
+        finally:
+            os.removexattr(diag_scope, "user.stub_inode_generation")
         record.unlink()
         host.command(status=3, reason="recovery_copy_scope_unbound")
         self.assertEqual(host.preparation_stores(), before)
@@ -872,6 +1160,23 @@ class ScopeA2(unittest.TestCase):
             owner.state.write_bytes(gateb_storage.encode(clean))
             owner.invoke("open")
             self.assert_status(owner, "current")
+
+    def test_project_view_checks_physical_inode_total_and_counter_order(self):
+        row = {"hard_kib": 40, "hard_inodes": 10}
+        counts = dict(f_frsize=4096, f_blocks=10, f_bfree=7, f_bavail=6,
+                      f_files=10, f_ffree=7, f_favail=6)
+        physical = (100, 100, 4096)
+        self.assertEqual(gateb_project_quota.scope_view(SimpleNamespace(**counts), physical, row), (12288, 3))
+        for field, value in (("f_bavail", -1), ("f_bavail", 8), ("f_bfree", 11),
+                             ("f_favail", -1), ("f_favail", 8), ("f_ffree", 11), ("physical inodes", 10)):
+            with self.subTest(field=field, value=value):
+                changed, geometry = counts.copy(), physical
+                if field == "physical inodes":
+                    geometry = (physical[0], value, physical[2])
+                else:
+                    changed[field] = value
+                with self.assertRaisesRegex(ValueError, "^held: scratch project view unproved$"):
+                    gateb_project_quota.scope_view(SimpleNamespace(**changed), geometry, row)
 
     def test_T6_scope_root_charge_is_a_deduction(self):
         with self.owner("C1") as owner:

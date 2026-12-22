@@ -46,7 +46,7 @@ class OrdinaryHostBoundary(unittest.TestCase):
         # There is one backing filesystem under this temporary root. Supply
         # separate device numbers only at the ledger filesystem boundary.
         self.enterContext(patch.object(adapter, "_different_filesystems", return_value=True))
-        records = {row.name: row for row in host.read_manifest(tree.paths).current}
+        records = {row.name: row for row in host.parse_manifest(tree.manifest_path.read_bytes()).current}
         self.pins = {}
         persistent, scratch = [], []
         for role in model.ROLES:

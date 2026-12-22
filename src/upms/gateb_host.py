@@ -505,35 +505,6 @@ def parse_manifest(raw: bytes) -> Manifest:
                     tuple(receipts.values()), tuple(dispositions.values()), replacement)
 
 
-def _owner_file(path: Path, *, optional=False, limit=None) -> bytes | None:
-    try:
-        with ExitStack() as held:
-            parent = None
-            name = path
-            if limit is not None:
-                parent = os.open(path.parent, _DIRECTORY_FLAGS)
-                held.callback(os.close, parent)
-                name = path.name
-                before = os.stat(name, dir_fd=parent, follow_symlinks=False)
-                _require(stat.S_ISREG(before.st_mode), f"{path.name}: expected a regular file")
-            file = held.enter_context(os.fdopen(os.open(name, _FILE_FLAGS, dir_fd=parent), "rb"))
-            info = os.fstat(file.fileno())
-            _require(stat.S_ISREG(info.st_mode) and info.st_uid == 0
-                     and bool(info.st_mode & stat.S_IROTH) and not info.st_mode & 0o022,
-                     f"{path.name}: expected a world-readable root-owned regular file")
-            if limit is None:
-                return file.read()
-            _require(os.path.samestat(before, info) and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o644,
-                     f"{path.name}: untrusted storage file")
-            raw = file.read(limit + 1)
-            _require(len(raw) <= limit, f"{path.name}: oversized storage file")
-            return raw
-    except OSError as error:
-        if optional and isinstance(error, FileNotFoundError):
-            return None
-        raise HostUnknown(f"{path.name}: unreadable owner file") from error
-
-
 def bind_storage(manifest, raw, *, fixture=False):
     if raw is None:
         return manifest  # Legacy readiness carries no geometry or PREPARE authority.
@@ -560,17 +531,6 @@ def read_storage(acquisition, directory, manifest):
                                          limit=gateb_storage.RECORD_MAX_BYTES)
     except FileNotFoundError:
         return None
-
-
-def read_manifest(paths: HostPaths = HostPaths()) -> Manifest:
-    directory = paths.etc / "upms-luks.d"
-    manifest = parse_manifest(_owner_file(directory / "manifest.tsv"))
-    if manifest.revision != 8 or manifest.boot_state is None or manifest.boot_state[1] != "ready":
-        return manifest
-    if _uuid(_single_line(paths.proc / "sys/kernel/random/boot_id")) != manifest.boot_state[0]:
-        return manifest
-    raw = _owner_file(directory / gateb_storage.RECORD, optional=True, limit=gateb_storage.RECORD_MAX_BYTES)
-    return bind_storage(manifest, raw, fixture=paths.etc != Path("/etc"))
 
 
 def _mounts(path: Path, descriptor_id: int, target: str | None,

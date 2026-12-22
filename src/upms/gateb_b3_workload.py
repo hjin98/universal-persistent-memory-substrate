@@ -20,6 +20,7 @@ from .gateb_b0d_launch import LIVE_PG, SOURCE_SOCKET, SOURCE_SOCKETS, SOURCE_TMP
 from .gateb_b0d_lock import Held, identity
 from .gateb_lock import trusted_directory
 from .gateb_project_quota import ProjectQuota
+from .gateb_scratch import COPY_STEM_PATTERN
 
 PROGRAMS = frozenset(("postgres", "pg_controldata", "pg_dump", "pg_restore", "pg_config", "initdb"))
 _READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
@@ -238,7 +239,7 @@ class PostgresEndpoint:
                 or role == _VERIFY and not anchor and (verification_data is None
                     or verification_data.fixture is not scratch.fixture
                     or verification_data.path.parent != scratch.path
-                    or not re.fullmatch(r"upms-b8-[0-9a-f]{64}-[1-9][0-9]*\.verify",
+                    or not re.fullmatch(COPY_STEM_PATTERN + r"\.verify",
                                         verification_data.path.name))):
             raise Held("b3_postgres_endpoint_unproved")
         self.role = role

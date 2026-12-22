@@ -17,8 +17,7 @@ from .gateb_b3_workload import ANCHOR_DATA, ARCHIVE_SELECTION, SOCKET_DIRECTORIE
 from .gateb_adapter import CustodyView, HostObservation
 from .gateb_ledger import check_supervisor_lifecycle, is_projection_temporary, require
 from .gateb_project_quota import ProjectQuota
-from .gateb_scratch import OPTION_A_OWNER_DECISION_SHA256 as _OPTION_A_OWNER_DECISION_SHA256
-from .gateb_scratch import SCOPES
+from .gateb_scratch import COPY_STEM_PATTERN, SCOPES, option_a_enabled
 from .gateb_storage import INSTANCE_PROJECTS
 from .ids import is_id
 from .instance_layout import NONCE_NAMES, READ as _READ, lookup, resident_use, sparse_segments
@@ -34,7 +33,7 @@ _FORMS = {
     ".diag": ("scratch:diag", "destination", False),
 }
 _SUFFIXES = "|".join(map(re.escape, _FORMS))
-_NAME = re.compile(r"upms-b8-([0-9a-f]{64})-([1-9][0-9]*)(" + _SUFFIXES + ")")
+_NAME = re.compile(COPY_STEM_PATTERN + "(" + _SUFFIXES + ")")
 _PG_SOCKET = re.compile(r"\.s\.PGSQL\.([1-9][0-9]{0,4})(\.lock)?")
 _ROOTS = frozenset(role for role, _, _ in _FORMS.values())
 _NON_COPY = {
@@ -143,14 +142,12 @@ def _checked_namespace(acquisition, descriptor_session, endpoint, cutover, lease
 
 
 _OPTION_A_NAMES = frozenset({ANCHOR_DATA, ARCHIVE_SELECTION, SOCKET_DIRECTORIES["anchor"]})
-# Set only in a reviewed revision that binds the exact owner record choosing
+
+
 def _classify(role, name, tag):
     if name in _OPTION_A_NAMES:
         require(role == "scratch:verify", "recovery_copy_at_wrong_root")
-        # An activation value must name the ratification that authorized these rows.
-        require(_OPTION_A_OWNER_DECISION_SHA256 ==
-                "5f2190d4ee6feaf5e47ff3819e337c1e0b49f1c43e0d792515f187c5ea867c51",
-                "recovery_copy_name_unclassifiable")
+        require(option_a_enabled(), "recovery_copy_name_unclassifiable")
     if name in SOCKET_DIRECTORIES.values():
         require(role == "scratch:verify", "recovery_copy_at_wrong_root")
         return Copy(role, name, "postgres-socket", 0, True)
