@@ -1283,7 +1283,10 @@ class Tool:
     def mount_id(self, fd):
         if STUB:
             return owner_stub.mount_id(self.root, fd)
-        return self.host._mount_id(fd, self.host.HostPaths(proc=self.root / "proc"))
+        try:
+            return self.host._mount_id(fd, self.host.HostPaths(proc=self.root / "proc"))
+        except self.host.HostUnknown as error:
+            raise ValueError("scratch_scope_unproved") from error
 
     def scratch_slot(self, target, stack):
         host = self.host

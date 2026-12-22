@@ -258,10 +258,16 @@ class RecoveryFixture(unittest.TestCase):
         copy = next(copy for copy in self.copies if copy.role == role)
         with self.assertRaisesRegex(p.Refused, "^recovery_copy_scope_unbound$"):
             inspect((copy,))
-        for directory, reason in ((root, "recovery_copy_at_wrong_root"),
-                                  (root / scopes[1].name, "recovery_copy_scope_unbound")):
-            with self.subTest(directory=directory):
-                entry = directory / copy.name
+        wrong_scope = root / "scope-tmp"
+        for directory, name, reason in (
+            (root, copy.name, "recovery_copy_at_wrong_root"),
+            (root / scopes[1].name, copy.name, "recovery_copy_scope_unbound"),
+            (wrong_scope, "anchor-data", "recovery_copy_scope_unbound"),
+            (wrong_scope, "anchor-socket", "recovery_copy_scope_unbound"),
+            (wrong_scope, "source-socket", "recovery_copy_scope_unbound"),
+        ):
+            with self.subTest(directory=directory, name=name):
+                entry = directory / name
                 entry.mkdir(mode=0o700)
                 with self.assertRaisesRegex(p.Refused, "^" + reason + "$"):
                     inspect()

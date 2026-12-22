@@ -370,10 +370,13 @@ class ScopeA2(unittest.TestCase):
             with self.owner("C1") as owner:
                 self.run_at(owner, "setup", boundary, lambda _: None)
                 self.assert_status(owner, "current")
-            for name, scope in SCOPE_PAIRS:
-                with self.subTest(edge=edge, role=name, scope=scope.name), self.owner("C1") as owner:
+            cases = [(name, scope, "entry") for name, scope in SCOPE_PAIRS]
+            if edge == "S6":
+                cases.extend((name, scopes[0], "lost-found") for name, scopes in gateb_scratch.SCOPES.items())
+            for name, scope, condition in cases:
+                with self.subTest(edge=edge, role=name, scope=scope.name, condition=condition), self.owner("C1") as owner:
                     self.run_at(owner, "setup", boundary,
-                                lambda _: self.change_scope(owner, "entry", name, scope),
+                                lambda _: self.change_scope(owner, condition, name, scope),
                                 "scratch_scope_unproved")
                     self.assert_status(owner, "absent")
                     self.assertEqual(owner.storage_record.exists(), edge == "S7")
@@ -561,7 +564,7 @@ class ScopeA2(unittest.TestCase):
             limits[5] = 3
             os.setxattr(root, key, struct.pack("=QQQQQQ", *limits))
             owner.invoke("open")
-            for kind in ("socket", "fifo", "symlink", "links", "usage", "mount", "flag", "id"):
+            for kind in ("socket", "fifo", "symlink", "links", "used-inode", "used-block", "mount", "flag", "id"):
                 with self.subTest(kind=kind):
                     name = child / "unattributed"
                     with socket.socket(socket.AF_UNIX) as sock:
@@ -573,8 +576,8 @@ class ScopeA2(unittest.TestCase):
                             name.symlink_to(leaf)
                         elif kind == "links":
                             name.hardlink_to(leaf)
-                        elif kind == "usage":
-                            self.change_scope(owner, "used-inode")
+                        elif kind in ("used-inode", "used-block"):
+                            self.change_scope(owner, kind)
                         elif kind == "mount":
                             owner.mount_ids({str(child.relative_to(owner.root)): 93})
                         elif kind in ("flag", "id"):
@@ -587,7 +590,7 @@ class ScopeA2(unittest.TestCase):
                         self.assert_status(owner, "current")
                         self.assertEqual(name.exists(), kind in ("socket", "fifo", "symlink", "links"))
                     name.unlink(missing_ok=True)
-                    if kind == "usage":
+                    if kind in ("used-inode", "used-block"):
                         os.setxattr(root, key, struct.pack("=QQQQQQ", *limits))
                     if kind == "mount":
                         owner.mount_ids({})
@@ -637,57 +640,89 @@ class ScopeA2(unittest.TestCase):
             owner.assert_scratch_hold(("open",), "held: B-0d owner operation deferred")
 
     def test_adoption_checks_mount_root_nonce_and_lost_found(self):
-        with self.owner("C4") as owner:
-            root = owner.root / "mnt/upms/verify"
-            lost = root / "lost+found"
-            nonce = root / ".upms-nonce"
-            temporary = root / ".upms-nonce.tmp"
-            owner.invoke("open")
-            (lost / "residue").touch()
-            owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
-            (lost / "residue").unlink()
-            moved = owner.root / "moved-lost"
-            lost.rename(moved)
-            owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
-            lost.symlink_to(root / FIRST_SCOPE.name, target_is_directory=True)
-            owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
-            lost.unlink()
-            moved.rename(lost)
-            owner.mount_ids({str(lost.relative_to(owner.root)): 93})
-            owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
-            owner.mount_ids({})
-            unknown = root / "unexpected"
-            unknown.touch()
-            owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
-            unknown.unlink()
-            for path in (nonce, temporary):
-                with self.subTest(filename=path.name):
-                    path.write_bytes(bytes(32))
-                    owner.invoke("open")
-                    alias = owner.root / "outside-link"
-                    alias.hardlink_to(path)
-                    owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
-                    alias.unlink()
-                    path.unlink()
-                    path.symlink_to("x" * 32)
-                    owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
-                    path.unlink()
-                    path.mkdir()
-                    owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
-                    path.rmdir()
-                    path.write_bytes(bytes(33))
-                    owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
-                    path.write_bytes(bytes(31))
-                    if path == nonce:
+        for name, scopes in gateb_scratch.SCOPES.items():
+            with self.subTest(role=name), self.owner("C4") as owner:
+                root = owner.root / "mnt/upms" / name
+                lost = root / "lost+found"
+                nonce = root / ".upms-nonce"
+                temporary = root / ".upms-nonce.tmp"
+                owner.invoke("open")
+                (lost / "residue").touch()
+                owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
+                (lost / "residue").unlink()
+                moved = owner.root / "moved-lost"
+                lost.rename(moved)
+                owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
+                lost.symlink_to(root / scopes[0].name, target_is_directory=True)
+                owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
+                lost.unlink()
+                moved.rename(lost)
+                owner.mount_ids({str(lost.relative_to(owner.root)): 93})
+                owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
+                owner.mount_ids({})
+                unknown = root / "unexpected"
+                unknown.touch()
+                owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
+                unknown.unlink()
+                for path in (nonce, temporary):
+                    with self.subTest(filename=path.name):
+                        path.write_bytes(bytes(32))
+                        owner.invoke("open")
+                        alias = owner.root / "outside-link"
+                        alias.hardlink_to(path)
                         owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
-                    else:
-                        owner.invoke("open")  # A cut may leave a partial temporary.
-                    path.unlink()
-            owner.invoke("open")
+                        alias.unlink()
+                        path.unlink()
+                        path.symlink_to("x" * 32)
+                        owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
+                        path.unlink()
+                        path.mkdir()
+                        owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
+                        path.rmdir()
+                        path.write_bytes(bytes(33))
+                        owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
+                        path.write_bytes(bytes(31))
+                        if path == nonce:
+                            owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
+                        else:
+                            owner.invoke("open")  # A cut may leave a partial temporary.
+                        path.unlink()
+                owner.invoke("open")
 
     def test_adoption_sync_name_rule_and_directory_links(self):
         with self.owner("C4") as owner, patch.dict(sys.modules):
             tool, _, _ = owner.fixture_tool()
+            mounts = owner.root / "mnt/upms"
+            cases = [(name, scope, "wrong-root-name", False, False) for name, scope in SCOPE_PAIRS]
+            for name, scope in SCOPE_PAIRS:
+                if scope.copy_suffix:
+                    copy = "upms-b8-" + "a" * 64 + "-1" + scope.copy_suffix
+                    cases.extend(((name, scope, copy, not scope.copy_is_file, True),
+                                  (name, scope, copy, scope.copy_is_file, False)))
+            for name, scope, leaf, directory, allowed in cases:
+                with self.subTest(role=name, scope=scope.name, leaf=leaf, directory=directory):
+                    root = mounts / name
+                    path = root / scope.name
+                    child = path / leaf
+                    if directory:
+                        child.mkdir(mode=0o700)
+                    else:
+                        child.touch(mode=0o600)
+                    key = f"user.stub_quota_{scope.project}"
+                    limits = list(struct.unpack("=QQQQQQ", os.getxattr(root, key)))
+                    limits[4:] = ((path.stat().st_blocks + child.stat().st_blocks) * 512, 2)
+                    os.setxattr(root, key, struct.pack("=QQQQQQ", *limits))
+                    if allowed:
+                        owner.invoke("open")
+                    else:
+                        owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
+                    if directory:
+                        child.rmdir()
+                    else:
+                        child.unlink()
+                    limits[4:] = (path.stat().st_blocks * 512, 1)
+                    os.setxattr(root, key, struct.pack("=QQQQQQ", *limits))
+
             root = owner.root / "mnt/upms" / FIRST_ROLE
             scope = root / FIRST_SCOPE.name
             child = scope / FIRST_SCOPE.option_a_directories[0]
@@ -722,10 +757,6 @@ class ScopeA2(unittest.TestCase):
             with patch.object(tool, "sync_scratch", sync), patch.object(tool, "adopt_scratch", trace_adopt):
                 tool.locked("open", [])
             self.assertEqual(synced, {(root.parent / name).stat().st_ino for name in gateb_scratch.SCOPES})
-            bad = scope / "wrong-root-name"
-            child.rename(bad)
-            owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
-            bad.rename(child)
             previous = owner.snapshot_files()
             actual = os.fstat
 
@@ -744,7 +775,7 @@ class ScopeA2(unittest.TestCase):
 
     def test_provisioning_rechecks_growth_and_scope_charge_after_sync(self):
         boundary = f"scratch-{FIRST_ROLE}-after-syncfs"
-        for target in ("control", FIRST_ROLE, FIRST_SCOPE.name):
+        for target in ("control", FIRST_ROLE, FIRST_SCOPE.name, gateb_scratch.SCOPES[FIRST_ROLE][1].name):
             with self.subTest(target=target), self.owner("C1") as owner:
                 def change(tool):
                     if target == "control":
@@ -827,7 +858,25 @@ class ScopeA2(unittest.TestCase):
                 self.assertEqual(owner.storage_record.exists(), length == 16)
                 owner.assert_no_close()
 
+    def test_malformed_installed_mount_id_reply_refuses(self):
+        with self.owner("C1") as owner, patch.dict(sys.modules):
+            tool, _, _ = owner.fixture_tool()
+            namespace = type(tool).mount_id.__globals__
+            tool.host = gateb_host
+            fd = 19
+            reply = fixture.put(owner.root / "proc/self/fdinfo" / str(fd), "mnt_id:\t7\n")
+            # Only the reader takes the installed branch, against fixture fdinfo.
+            with patch.dict(namespace, STUB=False):
+                self.assertEqual(tool.mount_id(fd), 7)
+                reply.write_text("mnt_id:\tnot-a-number\n")
+                with self.assertRaisesRegex(ValueError, "^scratch_scope_unproved$"):
+                    tool.mount_id(fd)
+
     def test_teardown_holds_unrecorded_backing_before_any_effect(self):
+        def effects(owner):
+            rows = owner.commands.read_text().splitlines() if owner.commands.exists() else ()
+            return [row for row in rows if not row.startswith("findmnt ")]
+
         for name in fixture.NAMES:
             for retry_setup in (False, True):
                 with self.subTest(role=name, retry_setup=retry_setup), self.owner("C1") as owner:
@@ -839,21 +888,17 @@ class ScopeA2(unittest.TestCase):
                     backing = owner.store / filename
                     self.assertTrue(backing.is_file())
                     backings = {path: path.stat().st_ino for path in owner.store.glob("*.img")}
-                    def effects():
-                        rows = owner.commands.read_text().splitlines() if owner.commands.exists() else ()
-                        return [row for row in rows if not row.startswith("findmnt ")]
-
-                    commands = effects()
+                    commands = effects(owner)
                     owner.assert_scratch_hold(("teardown",), f"held: backing identity unrecorded: {filename}")
                     self.assertEqual({path: path.stat().st_ino for path in owner.store.glob("*.img")}, backings)
-                    self.assertEqual(effects(), commands)
+                    self.assertEqual(effects(owner), commands)
                     self.assertFalse(json.loads(owner.state.read_bytes()).get("teardown"))
                     backing.unlink()  # Stand-in for the owner's separate removal decision.
                     if name == "instance" and not retry_setup:
                         backing.symlink_to("missing-backing")
                         owner.assert_scratch_hold(("teardown",), f"held: backing identity unrecorded: {filename}")
                         self.assertTrue(backing.is_symlink())
-                        self.assertEqual(effects(), commands)
+                        self.assertEqual(effects(owner), commands)
                         backing.unlink()
                     if retry_setup:
                         owner.invoke("setup")
@@ -861,6 +906,36 @@ class ScopeA2(unittest.TestCase):
                     owner.invoke("teardown")
                     self.assertFalse(owner.state.exists())
                     self.assertEqual(list(owner.store.glob("*.img")), [])
+
+        with self.subTest(latched_retry=True), self.owner("C1") as owner:
+            name = fixture.NAMES[-1]
+            filename = name + ".img"
+            backing = owner.store / filename
+            owner.invoke("setup", cut=f"backing-created-{name}", status=fixture.KILLED)
+            backing.unlink()
+            owner.invoke("teardown", cut="teardown-intent", status=fixture.KILLED)
+            state = json.loads(owner.state.read_bytes())
+            self.assertTrue(state["teardown"])
+            self.assertNotIn(name, state["backings"])
+            backing.write_bytes(b"unrecorded fixture backing")
+
+            def snapshot_backings():
+                snapshots = {}
+                for path in owner.store.glob("*.img"):
+                    info = path.stat()
+                    snapshots[path] = (info.st_ino, info.st_ctime_ns, path.read_bytes(),
+                                       {key: os.getxattr(path, key) for key in os.listxattr(path)})
+                return snapshots
+
+            backings = snapshot_backings()
+            commands = effects(owner)
+            owner.assert_scratch_hold(("teardown",), f"held: backing identity unrecorded: {filename}")
+            self.assertEqual(snapshot_backings(), backings)
+            self.assertEqual(effects(owner), commands)
+            backing.unlink()
+            owner.invoke("teardown")
+            self.assertFalse(owner.state.exists())
+            self.assertEqual(list(owner.store.glob("*.img")), [])
 
     def test_A10_surviving_postmaster_sidecar_keeps_ordinary_result(self):
         from .test_gateb_integration import EnrolledHost
@@ -1125,14 +1200,16 @@ class ScopeA2(unittest.TestCase):
             )
         before = host.preparation_stores()
         self.assertEqual(len(gateb_host.check_readiness(host.paths)), 4)
-        diag_scope = host.paths.mounts / "diag" / gateb_scratch.SCOPES["diag"][0].name
-        os.setxattr(diag_scope, "user.stub_inode_generation", b"1")
-        try:
-            with self.assertRaisesRegex(gateb_host.HostUnknown, "scratch scope identity differs"):
-                gateb_host.check_readiness(host.paths)
-            self.assertEqual(host.preparation_stores(), before)
-        finally:
-            os.removexattr(diag_scope, "user.stub_inode_generation")
+        for name in ("diag", "verify"):
+            with self.subTest(role=name):
+                scope = host.paths.mounts / name / gateb_scratch.SCOPES[name][0].name
+                os.setxattr(scope, "user.stub_inode_generation", b"1")
+                try:
+                    with self.assertRaisesRegex(gateb_host.HostUnknown, "scratch scope identity differs"):
+                        gateb_host.check_readiness(host.paths)
+                    self.assertEqual(host.preparation_stores(), before)
+                finally:
+                    os.removexattr(scope, "user.stub_inode_generation")
         record.unlink()
         host.command(status=3, reason="recovery_copy_scope_unbound")
         self.assertEqual(host.preparation_stores(), before)
