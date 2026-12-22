@@ -19,7 +19,7 @@ from .gateb_ledger import check_supervisor_lifecycle, is_projection_temporary, r
 from .gateb_project_quota import ProjectQuota
 from .gateb_storage import INSTANCE_PROJECTS
 from .ids import is_id
-from .instance_layout import NONCE_NAMES, READ as _READ, confirm_sparse, lookup, resident_use
+from .instance_layout import NONCE_NAMES, READ as _READ, lookup, resident_use, sparse_segments
 
 
 _FORMS = {
@@ -47,9 +47,10 @@ def check_live_project(live, pg):
     project = INSTANCE_PROJECTS["live"][0]
     quota = ProjectQuota(live, ioctl=fcntl.ioctl)
     quota.check_tag(live, project)
-    _, sparse = resident_use(live, os.geteuid())
+    sparse = sparse_segments(pg, os.geteuid())
+    resident_use(live, pg, os.geteuid(), sparse)
     quota.check_descendants(live, os.fstat(live).st_dev, project)
-    confirm_sparse(pg, sparse)
+    require(sparse_segments(pg, os.geteuid()) == sparse, "live_instance_inventory_unproved")
 
 
 @dataclass(frozen=True)

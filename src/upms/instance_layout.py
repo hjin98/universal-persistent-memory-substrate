@@ -132,38 +132,41 @@ def check_live_inventory(live, pg):
     _require(names == set(os.listdir(live)) and cluster == set(os.listdir(pg)))
 
 
-def resident_use(live, owner):
-    """Return each resident's allocated bytes, and the sparse files to confirm.
+def sparse_segments(pg, owner):
+    """Read the sparse files that layout rule SP-3 admits, and the state it admits them in.
 
-    A hole reads as zeros, so a sparse file holds. Layout rule SP-3 excepts a
-    segment of pg_subtrans, which nothing reads after a clean stop without
-    prepared transactions.
+    A hole reads as zeros, so a sparse file holds. The exception is a segment
+    of pg_subtrans, which nothing reads after a clean stop without prepared
+    transactions. The caller reads this before and after every other rule for
+    the entries. Two equal readings inside one clean stop are one observation.
     """
+    found = {}
+    with ExitStack() as held:
+        segments = os.open("pg_subtrans", READ | os.O_DIRECTORY, dir_fd=pg)
+        held.callback(os.close, segments)
+        prepared = os.open("pg_twophase", READ | os.O_DIRECTORY, dir_fd=pg)
+        held.callback(os.close, prepared)
+        for name in os.listdir(segments):
+            info = os.stat(name, dir_fd=segments, follow_symlinks=False)
+            if stat.S_ISREG(info.st_mode) and info.st_blocks * 512 < info.st_size:
+                _require(_STATUS_SEGMENT.fullmatch(name) and info.st_uid == owner and info.st_nlink == 1
+                         and info.st_size % _PAGE == 0 and info.st_size <= 32 * _PAGE)
+                found[info.st_dev, info.st_ino] = name, info.st_ctime_ns
+        _require(not found or not os.listdir(prepared))
+    return found
+
+
+def resident_use(live, pg, owner, sparse):
+    """Return each resident's allocated bytes. Only the given files may be sparse."""
     def fail(error):
         raise error
 
-    residents, sparse = {}, {}
+    residents = {}
     for path, directories, files, parent in os.fwalk(".", dir_fd=live, follow_symlinks=False, onerror=fail):
+        _require(path != "./pg" or os.path.samestat(os.fstat(parent), os.fstat(pg)))
         for name in (None, *directories, *files):
             info = os.fstat(parent) if name is None else os.stat(name, dir_fd=parent, follow_symlinks=False)
-            _require(info.st_uid == owner)
-            allocated = info.st_blocks * 512
-            if stat.S_ISREG(info.st_mode) and allocated < info.st_size:
-                _require(path == "./pg/pg_subtrans" and _STATUS_SEGMENT.fullmatch(name) and info.st_nlink == 1
-                         and info.st_size % _PAGE == 0 and info.st_size <= 32 * _PAGE)
-                sparse[os.path.relpath(os.path.join(path, name), "pg")] = info
-            residents[(info.st_dev, info.st_ino)] = allocated
-    return residents, sparse
-
-
-def confirm_sparse(pg, sparse):
-    """Bind the conditions of SP-3 to one moment. Run this after every other rule for the entries.
-
-    No transaction is prepared now, and each segment is unchanged since before
-    now. The caller proves the clean stop before the walk and after this.
-    """
-    if sparse:
-        _require(lookup(pg, "pg_twophase", directory=True, empty=True) is not None)
-    for name, info in sparse.items():
-        current = os.stat(name, dir_fd=pg, follow_symlinks=False)
-        _require(os.path.samestat(current, info) and current.st_ctime_ns == info.st_ctime_ns)
+            _require(info.st_uid == owner and (not stat.S_ISREG(info.st_mode) or info.st_blocks * 512 >= info.st_size
+                                               or (info.st_dev, info.st_ino) in sparse))
+            residents[info.st_dev, info.st_ino] = info.st_blocks * 512
+    return residents

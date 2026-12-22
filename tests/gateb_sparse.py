@@ -8,12 +8,15 @@ import pwd
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import tempfile
 import time
 from unittest.mock import patch
 
 import psycopg
+
+from upms.gateb_first_write import _crc32c
 
 PAGE = 8192
 SEGMENT = "pg/pg_subtrans/0000"
@@ -61,6 +64,14 @@ def at_walk(module, name, number, change):
 
     with patch.object(module, name, walked):
         yield calls
+
+
+def running(control):
+    """The same control file in the state of a running server."""
+    raw = bytearray(control)
+    struct.pack_into("<I", raw, 16, 6)
+    struct.pack_into("<I", raw, 288, _crc32c(raw[:288]))
+    return bytes(raw)
 
 
 def allocated(live):

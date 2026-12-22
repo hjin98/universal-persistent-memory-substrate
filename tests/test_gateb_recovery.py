@@ -5,13 +5,12 @@ from dataclasses import replace
 import os
 from pathlib import Path
 import tempfile
-import time
 import unittest
 from unittest.mock import patch
 
 from tests import gateb_sparse, test_gateb_protocol as cases
 from upms import gateb_lock as locks, gateb_protocol as p
-from upms import gateb_recovery as r, instance_layout
+from upms import gateb_recovery as r
 from upms.gateb_adapter import HostObservation, SupervisorAdapter
 from upms.gateb_owner_records import ScratchObservation
 
@@ -21,67 +20,85 @@ class SparseMoment(unittest.TestCase):
 
     def setUp(self):
         self.live = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="upms-sparse-")))
+        self.pg = self.live / "pg"
         for name in ("pg_subtrans", "pg_twophase"):
-            (self.live / "pg" / name).mkdir(parents=True, mode=0o700)
+            (self.pg / name).mkdir(parents=True, mode=0o700)
         self.segment = self.live / gateb_sparse.SEGMENT
+        self.prepared = self.pg / "pg_twophase/00000001"
         gateb_sparse.holed(self.segment, gateb_sparse.PAGE)
-        self.prepared = self.live / "pg/pg_twophase/00000001"
 
-    def observe(self, change):
-        with ExitStack() as held:
-            live, pg = (os.open(path, os.O_RDONLY | os.O_DIRECTORY) for path in (self.live, self.live / "pg"))
+    def observe(self, change=lambda: None, *, before="check_descendants"):
+        """Run the service's check. Make the change at its quota walk, or before its first reading."""
+        with ExitStack() as held, patch.object(r, "ProjectQuota") as quota:
+            live, pg = (os.open(path, os.O_RDONLY | os.O_DIRECTORY) for path in (self.live, self.pg))
             held.callback(os.close, live)
             held.callback(os.close, pg)
-            _, sparse = instance_layout.resident_use(live, os.geteuid())
-            self.assertEqual(set(sparse), {"pg_subtrans/0000"})
-            change()
-            instance_layout.confirm_sparse(pg, sparse)
+            getattr(quota.return_value, before).side_effect = lambda *_: change()
+            r.check_live_project(live, pg)
 
-    def test_sparse_segment_and_no_prepared_transaction_share_a_moment(self):
+    def test_sparse_segment_changed_during_the_check_holds(self):
+        # These changes last, so the second reading refuses their state itself.
         def replaced():
             copy = self.live / "copy"
             gateb_sparse.holed(copy, gateb_sparse.PAGE)
             copy.replace(self.segment)
 
-        changes = {"prepared": lambda: self.prepared.write_bytes(b"1"),
-                   "linked": lambda: os.link(self.segment, self.segment.with_name("0001")),
-                   "grown": lambda: os.truncate(self.segment, 2 * gateb_sparse.PAGE), "replaced": replaced,
-                   "tagged": lambda: os.setxattr(self.segment, "user.project", b"2"), "gone": self.segment.unlink}
-        for name, change in changes.items():
-            with self.subTest(change=name):
-                for path in self.segment.parent.iterdir():
-                    path.unlink()
-                gateb_sparse.holed(self.segment, gateb_sparse.PAGE)
-                self.prepared.unlink(missing_ok=True)
-                self.observe(lambda: None)
-                time.sleep(0.02)
+        def moved():
+            directory = self.segment.parent
+            aside = directory.rename(self.live / "aside")
+            directory.symlink_to(aside)
+
+        def turned_sparse():
+            self.prepared.write_bytes(b"1")
+            gateb_sparse.holed(self.segment, gateb_sparse.PAGE)
+
+        for change in (lambda: self.prepared.write_bytes(b"1"),
+                       lambda: os.link(self.segment, self.segment.with_name("0001")),
+                       lambda: os.truncate(self.segment, 2 * gateb_sparse.PAGE),
+                       lambda: gateb_sparse.holed(self.segment.with_name("0001"), gateb_sparse.PAGE),
+                       self.segment.unlink, replaced, moved):
+            with self.subTest(change=change):
+                self.observe()
                 with self.assertRaises((OSError, ValueError)):
                     self.observe(change)
-
-    def test_sparse_transaction_prepared_during_the_walk_holds(self):
-        # The segment is dense until pg_twophase has been seen empty.
+                self.doCleanups()
+                self.setUp()
         gateb_sparse.holed(self.segment, gateb_sparse.PAGE, ((0, gateb_sparse.PAGE),))
-        entries = os.fwalk
+        self.observe()
+        with self.assertRaises(ValueError):
+            self.observe(turned_sparse)
 
-        def walk(*args, **options):
-            def order(item):
-                return item[0] == "./pg/pg_subtrans"
-            seen = [(path, names, files, os.dup(fd)) for path, names, files, fd in entries(*args, **options)]
-            for item in sorted(seen, key=order):
-                if order(item):
-                    self.prepared.write_bytes(b"1")
-                    gateb_sparse.holed(self.segment, gateb_sparse.PAGE)
-                yield item
-                os.close(item[3])
+    def test_sparse_segment_changed_and_restored_during_the_check_holds(self):
+        def restored():
+            os.truncate(self.segment, 33 * gateb_sparse.PAGE)
+            os.truncate(self.segment, gateb_sparse.PAGE)
 
-        with patch.object(os, "fwalk", walk), self.assertRaisesRegex(ValueError, "unclassifiable"):
-            self.observe(lambda: None)
+        # The file system's clock is coarse. Wait until it has moved on since the segment was made.
+        clock = self.live / "clock"
+        while not clock.exists() or clock.stat().st_ctime_ns == self.segment.stat().st_ctime_ns:
+            clock.write_bytes(b"")
+            clock.chmod(0o600)
+        self.observe()
+        with self.assertRaisesRegex(ValueError, "^live_instance_inventory_unproved$"):
+            self.observe(restored)
+
+    def test_sparse_walk_visits_the_held_cluster(self):
+        def swapped():
+            self.pg.rename(self.live / "aside")
+            for name in ("pg_subtrans", "pg_twophase"):
+                (self.pg / name).mkdir(parents=True, mode=0o700)
+
+        with self.assertRaisesRegex(ValueError, "^live_instance_inventory_unproved$"):
+            self.observe(swapped, before="check_tag")
 
     def test_sparse_walk_refuses_a_directory_it_cannot_read(self):
-        self.prepared.parent.chmod(0)
-        self.addCleanup(self.prepared.parent.chmod, 0o700)
+        closed = self.live / "closed"
+        closed.mkdir()
+        self.observe()
+        closed.chmod(0)
+        self.addCleanup(closed.chmod, 0o700)
         with self.assertRaises(PermissionError):
-            self.observe(lambda: None)
+            self.observe()
 
 
 ENROLLMENT = "fixture-enrollment"

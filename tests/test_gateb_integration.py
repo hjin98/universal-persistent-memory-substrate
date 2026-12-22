@@ -20,7 +20,7 @@ from unittest.mock import patch
 
 from upms import cli, config, daemon, gateb_adapter as adapter, gateb_entry as entry
 from upms import gateb_first_write as first_write, gateb_host as host, gateb_lock as locks
-from upms import gateb_protocol as model, upgrade, upgrade_capture
+from upms import gateb_protocol as model, gateb_recovery as recovery, upgrade, upgrade_capture
 from upms.errors import UpmsError
 from upms.gateb_ledger import Chains, LedgerStore
 from upms.gateb_nonce import NoncePublisher, RegisteredAllocation, _PHYSICAL
@@ -1100,9 +1100,7 @@ binding = "conservative"
         self.enroll()
         pid, control = self.live / "pg/postmaster.pid", self.live / "pg/global/pg_control"
         clean = control.read_bytes()
-        running = bytearray(clean)
-        struct.pack_into("<I", running, 16, 6)
-        struct.pack_into("<I", running, 288, first_write._crc32c(running[:288]))
+        prepared = self.live / "pg/pg_twophase/00000001"
 
         with gateb_sparse.residents(self.live, gateb_sparse.SEGMENT):
             gateb_sparse.holed(self.live / gateb_sparse.SEGMENT, 2 * gateb_sparse.PAGE)
@@ -1111,16 +1109,22 @@ binding = "conservative"
             self.restore_stores()
             self.enroll()
             before = self.preparation_stores(), self.owner.snapshot_files()
-            for name, change in (("pid", lambda: put(pid, "1\n")), ("state", lambda: control.write_bytes(running))):
+            stopped = entry, "check_live_project", "stopped_source_unproved"
+            for name, change, (module, walk, reason) in (
+                    ("pid", lambda: put(pid, "1\n"), stopped),
+                    ("state", lambda: control.write_bytes(gateb_sparse.running(clean)), stopped),
+                    ("prepared", lambda: put(prepared, "1\n"),
+                     (recovery, "resident_use", "live_instance_inventory_unproved"))):
                 for number in range(len(calls) + 1):
                     with self.subTest(change=name, walk=number):
                         try:
                             if number == 0:
                                 change()
-                            with gateb_sparse.at_walk(entry, "check_live_project", number, change):
-                                self.command(status=3, reason="stopped_source_unproved")
+                            with gateb_sparse.at_walk(module, walk, number, change):
+                                self.command(status=3, reason=reason)
                         finally:
                             pid.unlink(missing_ok=True)
+                            prepared.unlink(missing_ok=True)
                             control.write_bytes(clean)
                         self.assertEqual((self.preparation_stores(), self.owner.snapshot_files()), before)
 

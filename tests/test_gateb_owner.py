@@ -1003,16 +1003,21 @@ class Owner(unittest.TestCase):
             with gateb_sparse.at_walk(layout, "resident_use", 0, None) as calls:
                 tool.locked(args[0], [args[1]])
             self.assertEqual(self.read().enrollment[-1], "pending")
-            for item, reason in ((pid, "held: stopped source unproved: postmaster.pid present"), (prepared, charge)):
+            control = live / "pg/global/pg_control"
+            clean = control.read_bytes()
+            for item, raw, reason in ((pid, b"1", "held: stopped source unproved: postmaster.pid present"),
+                                      (prepared, b"1", charge),
+                                      (control, gateb_sparse.running(clean),
+                                       "held: stopped-source pg_control is not DB_SHUTDOWNED")):
                 for number in range(1, len(calls) + 1):
                     self.restore_files(before)
                     tool, _, _ = self.fixture_tool()
                     layout = tool.fixture_first_live.__globals__["instance_layout"]
                     with (self.subTest(appears=item.name, walk=number),
-                          gateb_sparse.at_walk(layout, "resident_use", number, lambda: put(item, "1\n")),
+                          gateb_sparse.at_walk(layout, "resident_use", number, lambda: item.write_bytes(raw)),
                           self.assertRaisesRegex(ValueError, f"^{reason}$")):
                         tool.locked(args[0], [args[1]])
-                    item.unlink()
+                    control.write_bytes(clean) if item == control else item.unlink()
                     self.assertIsNone(self.read().enrollment)
 
     def test_sparse_first_admits_a_recovered_cluster(self):

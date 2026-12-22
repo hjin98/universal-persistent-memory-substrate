@@ -73,7 +73,7 @@ POLICY_SHA256 = "421375281302b221d0980125a5d3af46b9255259f3a55589d61cdd75e132770
 STORAGE_SHA256 = "37a041c211b03afe8ba225532a2682f4a4f11a1bff53dcf459f7ac288ec1b24d"
 QUOTA_SHA256 = "2b0080ddf42f227b82582ef0bcfccbd2960d9829ceb55b2e644becbffbc7158f"
 QUOTA_STUB_SHA256 = "cdf4d7ecee452f35089ead5e7b1b3e9f1ded30cae7264838b836063b7b2db56c"
-LAYOUT_SHA256 = "1feea1164095622d0a41f54dcdb87e339e5d736456b16544be330407bc03aa03"
+LAYOUT_SHA256 = "208a9584e7896cb5d0609bedefd0f1d38b2afd37ff07df68492303782789e69a"
 UNIT_NAME = "upms-luks.service"
 UNIT_TEMPLATE = """[Unit]
 Description=UPMS Gate B test allocations (host-managed unlock)
@@ -2000,16 +2000,18 @@ class Tool:
                 instance_layout.check_live_inventory(live, pg)
             except (OSError, ValueError):
                 raise ValueError("held: A5 live instance inventory unproved") from None
-            charge = "held: A5 resident type or charge unproved"
-            try:
-                residents, sparse = instance_layout.resident_use(live, self.owner)
-            except (OSError, ValueError):
-                raise ValueError(charge) from None
+
+            def charged(check, *args):
+                try:
+                    return check(*args)
+                except (OSError, ValueError):
+                    raise ValueError("held: A5 resident type or charge unproved") from None
+
+            sparse = charged(instance_layout.sparse_segments, pg, self.owner)
+            residents = charged(instance_layout.resident_use, live, pg, self.owner, sparse)
             quota.check_descendants(live, os.fstat(live).st_dev, project)
-            try:
-                instance_layout.confirm_sparse(pg, sparse)
-            except (OSError, ValueError):
-                raise ValueError(charge) from None
+            require(charged(instance_layout.sparse_segments, pg, self.owner) == sparse,
+                    "held: A5 resident type or charge unproved")
             require(stopped_source(pg, self.owner, os.listdir(pg)) == identifier,
                     "held: A5 stopped instance proof changed")
         finally:
