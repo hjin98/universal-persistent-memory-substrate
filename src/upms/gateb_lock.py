@@ -141,12 +141,12 @@ def acquire(root, target=None, *, actor="H", mode="shared", scope="lifecycle",
             os.close(fd)
 
 
-def read_owner_file(acquisition, path, *, mode=0o644, group=None):
+def read_owner_file(acquisition, path, *, mode=0o644, group=None, limit=None):
     uid = acquisition._uid
     return _read_scoped_file(acquisition, path, (uid,),
                              lambda info: _checked_file(info, uid, mode, group),
                              "expected a world-readable root-owned regular file"
-                             if mode == 0o644 else "untrusted owner file")
+                             if mode == 0o644 else "untrusted owner file", limit=limit)
 
 
 def check_owner_publication(acquisition, directory):
@@ -177,15 +177,19 @@ def read_supervisor_file(acquisition, path, uid):
     return _read_scoped_file(acquisition, path, owners, valid, "untrusted external ledger document")
 
 
-def _read_scoped_file(acquisition, path, owners, valid, error):
+def _read_scoped_file(acquisition, path, owners, valid, error, *, limit=None):
     acquisition.check()
     path = Path(path)
     with trusted_directory(acquisition.root, path.parent, owners) as parent:
+        if limit is not None and not stat.S_ISREG(os.stat(path.name, dir_fd=parent, follow_symlinks=False).st_mode):
+            raise LockUnavailable(f"{path.name}: {error}")
         with os.fdopen(os.open(path.name, _FILE, dir_fd=parent), "rb") as stream:
             before = os.fstat(stream.fileno())
             if not valid(before):
                 raise LockUnavailable(f"{path.name}: {error}")
-            raw = stream.read()
+            raw = stream.read() if limit is None else stream.read(limit + 1)
+            if limit is not None and len(raw) > limit:
+                raise LockUnavailable(f"{path.name}: oversized owner file")
             after = os.fstat(stream.fileno())
         with trusted_directory(acquisition.root, path.parent, owners) as fresh:
             visible = os.stat(path.name, dir_fd=fresh, follow_symlinks=False)
@@ -236,7 +240,7 @@ def observe_readiness(acquisition):
         acquisition.check()
         path = acquisition.target.with_name("ready")
         try:
-            marker = read_owner_file(acquisition, path)
+            marker = read_owner_file(acquisition, path, limit=1024)
         except FileNotFoundError:
             with trusted_directory(acquisition.root, path.parent, acquisition._uid) as parent:
                 if _identity(os.fstat(parent)) != _identity(os.fstat(acquisition._parent)):
@@ -252,7 +256,7 @@ def observe_readiness(acquisition):
         boot, rows, observations = acquisition._verifier(acquisition, marker)
         if tuple(name for name, _, _ in rows) != ROLES:
             raise LockUnavailable("ready: incomplete generation projection")
-        if read_owner_file(acquisition, path) != marker:
+        if read_owner_file(acquisition, path, limit=1024) != marker:
             raise LockUnavailable("ready: publication changed during observation")
         projection = boot, tuple(("scratch:" + name, number) for name, number, _ in rows[1:])
         return Readiness("current", projection, tuple(observations))

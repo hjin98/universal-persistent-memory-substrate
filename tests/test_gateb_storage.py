@@ -22,7 +22,7 @@ from contextlib import ExitStack
 from unittest.mock import Mock, patch
 
 from tests import test_gateb_owner as fixture
-from upms import gateb_host as host, gateb_project_quota as quota, gateb_storage as storage
+from upms import gateb_host as host, gateb_project_quota as quota, gateb_scratch as scratch, gateb_storage as storage
 from upms.gateb_owner_records import parse_serials
 
 
@@ -393,7 +393,7 @@ class OwnerStorage(unittest.TestCase):
         for row in record["generations"]:
             self.assertIn("64bit", row["format_argv"][row["format_argv"].index("-O") + 1].split(","))
             if row["name"] != "instance":
-                self.assertEqual(row["projects"], {})
+                self.assertEqual(set(row["projects"]), {scope.name for scope in scratch.SCOPES[row["name"]]})
             image = self.root / "format-images" / f"upms-{row['name']}.img"
             self.assertEqual(image.stat().st_size, row["mapping"]["length"])
             self.assertLess(image.stat().st_blocks * 512, image.stat().st_size)

@@ -17,6 +17,8 @@ from .gateb_b3_workload import ANCHOR_DATA, ARCHIVE_SELECTION, SOCKET_DIRECTORIE
 from .gateb_adapter import CustodyView, HostObservation
 from .gateb_ledger import check_supervisor_lifecycle, is_projection_temporary, require
 from .gateb_project_quota import ProjectQuota
+from .gateb_scratch import OPTION_A_OWNER_DECISION_SHA256 as _OPTION_A_OWNER_DECISION_SHA256
+from .gateb_scratch import SCOPES
 from .gateb_storage import INSTANCE_PROJECTS
 from .ids import is_id
 from .instance_layout import NONCE_NAMES, READ as _READ, lookup, resident_use, sparse_segments
@@ -142,10 +144,6 @@ def _checked_namespace(acquisition, descriptor_session, endpoint, cutover, lease
 
 _OPTION_A_NAMES = frozenset({ANCHOR_DATA, ARCHIVE_SELECTION, SOCKET_DIRECTORIES["anchor"]})
 # Set only in a reviewed revision that binds the exact owner record choosing
-# SC-R4-1 option (a) and authorizing these inventory rows.
-_OPTION_A_OWNER_DECISION_SHA256 = "5f2190d4ee6feaf5e47ff3819e337c1e0b49f1c43e0d792515f187c5ea867c51"
-
-
 def _classify(role, name, tag):
     if name in _OPTION_A_NAMES:
         require(role == "scratch:verify", "recovery_copy_at_wrong_root")
@@ -214,14 +212,15 @@ def _socket_sidecars(fd, name, expected):
         os.close(directory)
 
 
-def observe_inventory(acquisition, observed, endpoint, cutover, lease, enrollment, obligations=()):
+def observe_inventory(acquisition, observed, endpoint, cutover, lease, enrollment, obligations=(), *,
+                      open_scopes=None):
     """Observe even names whose attempt is absent from the ledger.
 
     Each root is positively enumerated and each expected name is looked up
     against its pin. A failed scan returns no absence claim to the adapter.
     """
     return _observe_inventory(acquisition, observed, endpoint, cutover, lease, enrollment, obligations,
-                              disposition=False)
+                              disposition=False, open_scopes=open_scopes)
 
 
 def observe_disposition_inventory(acquisition, observed, endpoint, cutover, lease, enrollment):
@@ -230,7 +229,8 @@ def observe_disposition_inventory(acquisition, observed, endpoint, cutover, leas
                               disposition=True).project(observed)
 
 
-def _observe_inventory(acquisition, observed, endpoint, cutover, lease, enrollment, obligations, *, disposition):
+def _observe_inventory(acquisition, observed, endpoint, cutover, lease, enrollment, obligations, *, disposition,
+                       open_scopes=None):
     try:
         tag = _tag(enrollment) if enrollment is not None else None
         pins = _checked_namespace(acquisition, observed.descriptor_session, endpoint, cutover, lease,
@@ -261,9 +261,27 @@ def _observe_inventory(acquisition, observed, endpoint, cutover, lease, enrollme
                 "recovery_copy_allocation_unavailable")
         copies = []
         links = defaultdict(list)
-        for role in sorted(roots if disposition else _ROOTS):
-            _, fd = pins[role]
+        def inspect(role, fd, scopes):
             listed = set(os.listdir(fd))
+            if not scopes:
+                names = {scope.name for scope in SCOPES.get(role.removeprefix("scratch:"), ())}
+                require(not (listed & names), "recovery_copy_scope_unbound")
+            if scopes:
+                require(not any(root == role for root, _ in expected), "recovery_copy_scope_unbound")
+                fixed = {scope.name for scope in scopes}
+                require(fixed <= listed, "recovery_copy_inventory_unproved")
+                for scope, scope_fd in scopes.items():
+                    for name in os.listdir(scope_fd):
+                        copy = _classify(role, name, tag)
+                        info = _lookup(scope_fd, name, directory=copy.directory)
+                        require(info is not None, "recovery_copy_inventory_changed")
+                        if name in scope.directories + scope.option_a_directories and copy.kind == "postgres-socket":
+                            _socket_sidecars(scope_fd, name, info)
+                        elif name in scope.option_a_directories and copy.kind == "postgres-scratch":
+                            _check_postgres_scratch(scope_fd, info)
+                        else:
+                            raise model.Refused("recovery_copy_scope_unbound")
+                listed -= fixed
             for name in sorted(listed | {name for root, name in expected if root == role}):
                 if is_projection_temporary(role, name):
                     continue
@@ -277,6 +295,7 @@ def _observe_inventory(acquisition, observed, endpoint, cutover, lease, enrollme
                     require(info is not None, "recovery_copy_inventory_changed")
                     continue
                 copy = _classify(role, name, tag)
+                require(not scopes, "recovery_copy_at_wrong_root")
                 info = _lookup(fd, name, directory=copy.directory)
                 require((info is not None) == (name in listed), "recovery_copy_inventory_changed")
                 if info is not None:
@@ -289,6 +308,11 @@ def _observe_inventory(acquisition, observed, endpoint, cutover, lease, enrollme
                     copies.append(replace(copy, generation=generations.get(role)))
                     if not copy.directory:
                         links[info.st_dev, info.st_ino].append((copy, info.st_nlink))
+        with ExitStack() as held:
+            for role in sorted(roots if disposition else _ROOTS):
+                _, fd = pins[role]
+                scopes = open_scopes(role, fd, held) if open_scopes is not None else {}
+                inspect(role, fd, scopes)
         for aliases in links.values():
             names = {copy.name for copy, _ in aliases if copy.role == "custody"}
             require(all(count == len(aliases) for _, count in aliases)

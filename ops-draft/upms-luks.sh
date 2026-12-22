@@ -1,7 +1,7 @@
 #!/bin/bash
 # Gate B owner tool, format 8 (B-0b implementation revision 6).
 # Before setup, stage the reviewed gateb_protocol, gateb_lock, gateb_policy,
-# gateb_storage, gateb_project_quota, gateb_b0d_lock, gateb_b0d_launch,
+# gateb_storage, gateb_scratch, gateb_project_quota, gateb_b0d_lock, gateb_b0d_launch,
 # gateb_b0d_close, gateb_proc and gateb_host modules as root-owned mode 0644
 # in R/usr/local/lib/upms-gateb. The interpreter loads
 # exactly the verified bytes. Setup installs the exact reviewed script bytes.
@@ -70,17 +70,18 @@ DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 FS_IOC_GETVERSION = 0x80087601  # ext4 on Linux x86-64 returns a native u32
 MODEL_SHA256 = "7b1cad4112846cdb1ab9a2c8835dec96245d00318e35df383efb344f1f2ef2f2"
-LOCK_SHA256 = "94b25b6bce81285be7138477097b8aa8e4a41b8a446c4c1ef6dfce29fcdba8f9"
+LOCK_SHA256 = "f0a88fb437734c700c6b04c7489ea87f984a3ebf10f378499d5cb97d29eae13e"
 B0D_LOCK_SHA256 = "5445e112e543ba93c5acf1ed7a211711dd52f41380d34781c561c16665b0ab51"
 PROC_SHA256 = "d84cdf6cc4c3bfc6ad2ab84507510b3efbd4b0a8a736cafb9334c89d1271f046"
-HOST_SHA256 = "8384db541a3b53cea2ab415539eed7c8cfd02a91d7a7d7f9a68500180a7d712d"
+HOST_SHA256 = "aa49da9f2b4a77617edbfda3ede78324145a25e2d2ccd4fbcc7a5e4d71f8cee0"
 B0D_LAUNCH_SHA256 = "c5d7ca3dbbd6d793c07a983707999c2a04cd73e430f92957b717d65af624dc1f"
 B0D_CLOSE_SHA256 = "c11aaecb43bb15363363f07104b306e441f350b990951728d2381c92a5da718d"
-OWNER_STUB_SHA256 = "77cf3164519553f213b4244a8563130b1c5f46a929f696d4f3b64e25f27fbe4a"
+OWNER_STUB_SHA256 = "77a32c463c1da9f06de63d499ef62a1b09ac03a1cd3eb3d6e852cc1b4afc8c4b"
 POLICY_SHA256 = "421375281302b221d0980125a5d3af46b9255259f3a55589d61cdd75e1327706"
-STORAGE_SHA256 = "37a041c211b03afe8ba225532a2682f4a4f11a1bff53dcf459f7ac288ec1b24d"
-QUOTA_SHA256 = "2b0080ddf42f227b82582ef0bcfccbd2960d9829ceb55b2e644becbffbc7158f"
-QUOTA_STUB_SHA256 = "cdf4d7ecee452f35089ead5e7b1b3e9f1ded30cae7264838b836063b7b2db56c"
+STORAGE_SHA256 = "a79337229a726f569946e66498330e52dc847430605d89c39283f877e1537d36"
+SCRATCH_SHA256 = "ac791a51425d65cf46662e27c447b6ad10a39da6e899b227fe8537eedf8220fa"
+QUOTA_SHA256 = "b6571324f1cad8a4a9f4d5e0f3a01119eba6f89f92001960923f4b96706cbab4"
+QUOTA_STUB_SHA256 = "ddbdef6d509bc30b205763d321935aee1cef1bd0dcf7a0d5c74aa8b989df9b1d"
 LAYOUT_SHA256 = "b8e4026a78920f37b563ab29a1e2e3a939cd57c0315524d02828fbc9b12b7a8c"
 UNIT_NAME = "upms-luks.service"
 UNIT_TEMPLATE = """[Unit]
@@ -476,12 +477,17 @@ class Tool:
         self.load(action, args)
         self.read_config()
         self.check_history()
+        if action == "status":
+            readiness = self.observe_readiness()
+            if readiness.status != "unproved":
+                self.back_check_owner_records(readiness=readiness)
+            print(readiness.status)
+            require(readiness.status != "unproved", readiness.reason)
+            return
         self.inner_gate(action)
         if incident_only:
             self.policy(failures=incident_only)
-        if action == "status":
-            print(self.observe_readiness().status)
-        elif action == "teardown":
+        if action == "teardown":
             self.teardown()
         elif action == "restore":
             self.restore(args[0])
@@ -582,7 +588,7 @@ class Tool:
         self.check_store()
         if action in ("setup", "open"):
             require(all(item["step"] != "current" or "storage" in item
-                        for name in NAMES for item in self.state["volumes"][name]),
+                        for item in self.state["volumes"]["instance"]),
                     "held: legacy generation storage unbound")
             require(self.state.get("formatter") == self.formatter, "held: formatter binding differs from setup")
         if self.state.get("teardown") and action == "teardown":
@@ -617,9 +623,9 @@ class Tool:
             raise ValueError("held: owner manifest missing") from None
         require(manifest == self.manifest_bytes(), PREFIX_HOLD)
 
-    def read_optional(self, path, *, mode=0o644):
+    def read_optional(self, path, *, mode=0o644, limit=None):
         try:
-            return locks.read_owner_file(self.acquisition, path, mode=mode)
+            return locks.read_owner_file(self.acquisition, path, mode=mode, limit=limit)
         except FileNotFoundError:
             return None
 
@@ -740,10 +746,10 @@ class Tool:
         self.replace_file(self.state_file, raw, label + "-state", mode=0o600)
         self.point(label)
 
-    def replace_file(self, path, raw, label, *, mode=0o644):
+    def replace_file(self, path, raw, label, *, mode=0o644, limit=None):
         self.acquisition.check()
         atomic(path, raw, mode, point=lambda cut: self.point(label + "-" + cut))
-        require(locks.read_owner_file(self.acquisition, path, mode=mode) == raw,
+        require(locks.read_owner_file(self.acquisition, path, mode=mode, limit=limit) == raw,
                 "held: publication readback differs")
         self.point(label)
 
@@ -883,8 +889,8 @@ class Tool:
         require(len({row[:3] for row in tuples}) == len(tuples), "held: duplicate owner disposition")
         return tuple(tuples)
 
-    def back_check_owner_records(self):
-        view = self.snapshot(physical=False)
+    def back_check_owner_records(self, *, readiness=None):
+        view = self.snapshot(physical=False, readiness=readiness)
         reason = model._loss_or_restore(view)
         require(reason is None, reason)
         by_digest = {row.digest: row for row in self.ledger.records}
@@ -965,9 +971,6 @@ class Tool:
 
     def inner_gate(self, action):
         records = self.state["requests"]
-        if action == "status":
-            self.back_check_owner_records()
-            return
         if action in ("setup", "open", "teardown", "authorize", "activate", "disposition"):
             if any(item["step"] in ("intent", "closed") for item in records.values()):
                 raise ValueError("held: interrupted_close_requires_owner_reconciliation")
@@ -1535,6 +1538,8 @@ class Tool:
                             projects[role] = saved["projects"][role]
                     finally:
                         os.close(child)
+            elif not fresh:
+                projects = self.private_scopes(name, generation, device)
             evidence = {"name": name, "generation": generation["number"], "filesystem": generation["fs"],
                         "mapping": storage.mapping(name), "formatter": self.formatter, "geometry": measured,
                         "format_argv": list(storage.format_args(name, generation["fs"], "/dev/mapper/upms-" + name)),
@@ -1546,9 +1551,197 @@ class Tool:
         finally:
             os.close(fd)
 
-    def storage_bytes(self):
-        return storage.encode({"version": 1, "boot": self.boot, "fixture": STUB,
-                               "generations": [self.active(name)["storage"] for name in NAMES]})
+    def private_scopes(self, name, generation, device):
+        require(generation is not None and generation.get("mount_intent")
+                and generation.get("scope_binding") == [self.boot, generation["number"], generation["fs"], device]
+                and "storage" in generation, "scratch_scope_unproved")
+        row = generation["storage"]
+        require((row.get("name"), row.get("generation"), row.get("filesystem"))
+                == (name, generation["number"], generation["fs"]), "scratch_scope_unproved")
+        try:
+            storage.validate_projects(name, row.get("projects"), account=(self.owner, self.group))
+        except ValueError as error:
+            raise ValueError("scratch_scope_unproved") from error
+        return row["projects"]
+
+    def scratch_quota(self, fd):
+        if STUB:
+            kernel = quota_stub.Kernel(fd)
+            return project_quota.ProjectQuota(fd, ioctl=kernel.ioctl, control=kernel.control)
+        return project_quota.ProjectQuota(fd)
+
+    def scope_inode_generation(self, fd):
+        if STUB:
+            return int(quota_stub.read(fd, "user.stub_inode_generation", b"0"))
+        return directory_generation(fd)
+
+    def sync_scratch(self, fd):
+        if STUB:
+            os.fsync(fd)
+        else:
+            project_quota.syncfs(fd)
+
+    def provision_scratch(self, name, generation):
+        root = self.dir_pins[self.mounts / name]
+        device = self.mapped(name, generation)
+        evidence = self.measure_storage(name, generation, fresh=True)
+        require(evidence["root_inode"] == os.fstat(root).st_ino, "scratch_scope_unproved")
+        quota = self.scratch_quota(root)
+        quota.check_scratch_mount()
+        require(set(os.listdir(root)) == {"lost+found"}, "scratch_scope_unproved")
+        root_blocks = os.fstat(root).st_blocks
+        pins = {}
+
+        def policy():
+            self.acquisition.check()
+            failures = self.policy_failures()
+            if failures:
+                self.policy(failures=failures)
+
+        with ExitStack() as held:
+            for scope in scratch.SCOPES[name]:
+                def cut(label):
+                    self.point(f"scratch-{name}-{scope.name}-{label}")
+
+                cut("before-mkdir")
+                self.acquisition.check()
+                os.mkdir(scope.name, 0o700, dir_fd=root)
+                cut("after-mkdir")
+                fd = os.open(scope.name, DIR_FLAGS, dir_fd=root)
+                held.callback(os.close, fd)
+                cut("before-chown")
+                self.acquisition.check()
+                os.fchown(fd, self.owner, self.group)
+                cut("after-chown")
+                charge = quota.apply(fd, scope.project, scope.hard_kib // 4, scope.hard_inodes, fresh=True,
+                                     before_effect=policy, point=cut)
+                pins[scope] = fd, charge["used_bytes"]
+            for scope, (fd, _) in pins.items():
+                self.point(f"scratch-{name}-{scope.name}-before-fsync")
+                os.fsync(fd)
+                self.point(f"scratch-{name}-{scope.name}-after-fsync")
+            self.point(f"scratch-{name}-before-root-fsync")
+            os.fsync(root)
+            self.point(f"scratch-{name}-after-root-fsync")
+            self.point(f"scratch-{name}-before-quota-sync")
+            quota.sync_quota()
+            self.point(f"scratch-{name}-after-quota-sync")
+            self.point(f"scratch-{name}-before-syncfs")
+            self.sync_scratch(root)
+            self.point(f"scratch-{name}-after-syncfs")
+            quota.check_scratch_mount()
+            # Any growth stays in project 0. The later mount-root statvfs
+            # sample includes it in physical occupancy.
+            root_growth = (os.fstat(root).st_blocks - root_blocks) * 512
+            require(0 <= root_growth <= evidence["geometry"][0] * evidence["geometry"][2],
+                    "scratch_scope_unproved")
+            projects = evidence["projects"]
+            for scope, (fd, charged_bytes) in pins.items():
+                info = os.fstat(fd)
+                require(info.st_blocks * 512 == charged_bytes, "scratch_scope_unproved")
+                row = {"id": scope.project, "hard_kib": scope.hard_kib, "hard_inodes": scope.hard_inodes,
+                       "root_bytes": charged_bytes, "root_inodes": 1, "inode": info.st_ino,
+                       "inode_generation": self.scope_inode_generation(fd),
+                       "uid": info.st_uid, "gid": info.st_gid, "mode": stat.S_IMODE(info.st_mode)}
+                opened = quota.open_scope(scope.name, row, mount_id=self.mount_id,
+                                          inode_generation=self.scope_inode_generation)
+                os.close(opened)
+                self.check_empty_scope(quota, fd, row, evidence["geometry"], privileged=True)
+                self.point(f"scratch-{name}-{scope.name}-durable-readback")
+                projects[scope.name] = row
+            storage.validate_projects(name, projects, account=(self.owner, self.group))
+            generation["storage"] = evidence
+            generation["scope_binding"] = [self.boot, generation["number"], generation["fs"], device]
+            generation["scope_root_growth"] = root_growth
+            self.save("scratch-rows-" + name)
+
+    def check_empty_scope(self, quota, fd, row, physical, *, privileged):
+        require(not os.listdir(fd), "scratch_scope_unproved")
+        if privileged:
+            value = quota.check_limits(row["id"], (row["hard_kib"], 0, row["hard_inodes"], 0))
+            usage = value.used_bytes, value.used_inodes
+        else:
+            usage = self.scratch_view(quota.mount_fd, fd, row, physical)
+        require(usage == (row["root_bytes"], 1), "scratch_scope_unproved")
+
+    def scratch_view(self, root, fd, row, physical):
+        counts = quota_stub.Kernel(root).project_view(fd) if STUB else os.fstatvfs(fd)
+        return project_quota.scope_view(counts, physical, row)
+
+    def scratch_root(self, name, generation):
+        device = self.mapped(name, generation)
+        require(device is not None and self.mount_state(name, device)
+                and self.probe_fs(name) == generation["fs"], "scratch_scope_unproved")
+        self.observe_directory(name, generation, device)
+        fd = self.dir_pins[self.mounts / name]
+        rows = self.private_scopes(name, generation, device)
+        require(os.fstat(fd).st_ino == generation["storage"]["root_inode"], "scratch_scope_unproved")
+        quota = self.scratch_quota(fd)
+        quota.check_scratch_mount()
+        if STUB:
+            physical = json.loads(os.getxattr(fd, "user.stub_geometry"))
+        else:
+            load_b0d_lock(self.root)
+            self.host = owner_extension(self.root, "gateb_host", HOST_SHA256)
+            require(self.host._ext4_uuid(fd) == generation["fs"], "scratch_scope_unproved")
+            info = os.fstatvfs(fd)
+            physical = [info.f_blocks, info.f_files, info.f_frsize]
+        require(physical == generation["storage"]["geometry"], "held: mounted generation geometry or formatter differs")
+        return quota, rows, physical
+
+    def open_scratch_scopes(self, quota, name, rows, held):
+        for scope in scratch.SCOPES[name]:
+            row = rows[scope.name]
+            fd = quota.open_scope(scope.name, row, mount_id=self.mount_id,
+                                  inode_generation=self.scope_inode_generation)
+            held.callback(os.close, fd)
+            yield scope, fd, row
+
+    def replay_scratch(self):
+        try:
+            for name in SCRATCH:
+                quota, rows, physical = self.scratch_root(name, self.active(name))
+                require(set(os.listdir(quota.mount_fd)) == {"lost+found", *rows}, "scratch_scope_unproved")
+                with ExitStack() as held:
+                    lost = os.open("lost+found", DIR_FLAGS, dir_fd=quota.mount_fd)
+                    held.callback(os.close, lost)
+                    require(self.mount_id(lost) == self.mount_id(quota.mount_fd) and not os.listdir(lost),
+                            "scratch_scope_unproved")
+                    for _, fd, row in self.open_scratch_scopes(quota, name, rows, held):
+                        self.check_empty_scope(quota, fd, row, physical, privileged=True)
+        except (OSError, ValueError) as error:
+            raise ValueError("scratch_scope_unproved") from error
+
+    def storage_bytes(self, boot, items):
+        return storage.encode({"version": storage.VERSION, "boot": boot, "fixture": STUB,
+                               "generations": [item["storage"] for item in items]})
+
+    def current_storage(self):
+        return self.storage_bytes(self.boot, [self.active(name) for name in NAMES])
+
+    def read_storage_record(self):
+        return self.read_optional(self.storage_record, limit=storage.RECORD_MAX_BYTES)
+
+    def classify_storage_predecessor(self, record):
+        reason = "held: generation storage predecessor unproved"
+        try:
+            raw = self.read_storage_record()
+            if raw is None or raw == record:
+                return
+            boot = canonical_uuid(json.loads(raw)["boot"])
+            require(boot != self.boot, reason)
+            predecessors = [self.active("instance")]
+            for name in SCRATCH:
+                matches = [item for item in self.state["volumes"][name]
+                           if item["boot"] == boot and item.get("metadata_csum") and "storage" in item]
+                require(len(matches) == 1, reason)
+                predecessors.extend(matches)
+            require(raw == self.storage_bytes(boot, predecessors), reason)
+            storage.load_record(raw, boot, [(name, item["number"], item["fs"])
+                                           for name, item in zip(NAMES, predecessors)],
+                                fixture=STUB, account=(self.owner, self.group))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as error:
+            raise ValueError(reason) from error
 
     def close_generation(self, name, generation, label):
         device = self.mapped(name, generation)
@@ -1718,7 +1911,7 @@ class Tool:
         return tuple(self.observe_directory("instance", instance, device, role=role, beneath=role)
                      for role in model.PERSISTENT_ROLES)
 
-    def snapshot(self, *, physical=True):
+    def snapshot(self, *, physical=True, readiness=None):
         self.acquisition.check()
         require(canonical_uuid((self.root / "proc/sys/kernel/random/boot_id").read_text().strip()) == self.boot,
                 "held: kernel boot identity changed")
@@ -1769,7 +1962,7 @@ class Tool:
             slots.append(model.Scratch(role, records, current, generation["number"] if directory else None,
                                        directory, self.state["generation_serials"][name], opening, intent,
                                        interrupted, completions=tuple(completions), close_intents=tuple(close_intents)))
-        marker = self.observe_readiness()
+        marker = self.observe_readiness() if readiness is None else readiness
         incident, refs = self.state.get("policy_sample", ("", ()))
         line = self.state.get("enrollment")
         return model.State(
@@ -1896,20 +2089,26 @@ class Tool:
     def open_all(self, *, setup):
         require(setup or self.state["installed"], "setup has not installed the boot unit")
         adopting = self.state["phase"] == "ready" and self.state["boot"] == self.boot
-        if adopting and os.path.lexists(self.ready):
+        visible_marker = adopting and os.path.lexists(self.ready)
+        if visible_marker:
             self.legacy_last_use()
         # On an existing boot this is also the first-effect gate for interrupted open.
+        observations = {}
         if self.state["installed"] or all(name in self.state["backings"] for name in NAMES):
-            self.boot_observations()
+            observations = self.boot_observations()
         self.policy()
         if adopting:
             observation = self.observe_readiness()
             self.acquisition.check()
-            require(observation.status == "current", "held: readiness is unavailable")
-            for name in NAMES:
-                self.measure_storage(name, self.active(name), verify_limits=True)
+            require(visible_marker and observation.status == "current", "held: readiness is unavailable")
+            self.measure_storage("instance", self.active("instance"), verify_limits=True)
+            self.adopt_scratch()
             self.acquisition.check()
             return
+        for name in SCRATCH:
+            item = self.active(name)
+            if item is not None and item["boot"] == self.boot and observations.get(name, ("",))[0] == "usable":
+                self.private_scopes(name, item, self.mapped(name, item))
         try:
             self.scratch_references(self, {}, match_root=True)(())
         except (OSError, ValueError) as error:
@@ -1944,18 +2143,24 @@ class Tool:
             return model.reconcile(current, measured).step
         if op == "publish_readiness":
             self.validate(step, evidence=evidence, replan=plan)
-            if not self.state["installed"]:
-                self.install()
             for name in NAMES:
                 self.measure_storage(name, self.active(name))
-            record = self.storage_bytes()
-            self.replace_file(self.storage_record, record, "generation-storage")
-            require(self.read_optional(self.storage_record) == record, "held: generation storage readback differs")
+            rows = [(name, self.active(name)["number"], self.active(name)["fs"]) for name in NAMES]
+            record = self.current_storage()
+            storage.load_record(record, self.boot, rows, fixture=STUB, account=(self.owner, self.group))
+            self.classify_storage_predecessor(record)
+            if not self.state["installed"]:
+                self.install()
+            self.point("before-scratch-replay-S6")
+            self.replay_scratch()
+            self.replace_file(self.storage_record, record, "generation-storage", limit=storage.RECORD_MAX_BYTES)
             self.state["phase"] = "ready"
             self.publish("boot-settled")
-            rows = [(name, self.active(name)["number"], self.active(name)["fs"]) for name in NAMES]
+            self.point("before-scratch-replay-S7")
+            self.replay_scratch()
+            require(self.read_storage_record() == self.current_storage(), "held: generation storage readback differs")
             try:
-                self.replace_file(self.ready, locks.readiness_bytes(self.boot, rows), "ready")
+                self.replace_file(self.ready, locks.readiness_bytes(self.boot, rows), "ready", limit=1024)
                 self.observed(step, self.snapshot())
             except (OSError, ValueError):
                 # Abort a publication we can still fence while O holds the
@@ -1980,6 +2185,7 @@ class Tool:
             require(model._slot(self.snapshot(), step.role) == model._slot(after, step.role),
                     "opened mapping readback differs")
             self.point("observe-open_mapping")
+            self.provision_scratch(name, item)
             return
         after = self.validate(step, evidence=evidence, replan=plan)
         slot = model._slot(after, step.role)
@@ -1995,7 +2201,7 @@ class Tool:
             item["step"] = "opening"
             self.fresh_intents.add(name)
         elif op == "publish_generation":
-            item["storage"] = self.measure_storage(name, item, fresh="storage" not in item)
+            self.private_scopes(name, item, self.mapped(name, item))
             item.update(step="current", at=utc(), metadata_csum=True)
         elif op in ("record_restart_retirement", "retire_interrupted_open"):
             item.update(step="retired", reason=slot.generations[-1].retired_by, request="-", at=utc())
@@ -2025,14 +2231,79 @@ class Tool:
             self.preallocation(name)
             rows.append((name, gen["number"], gen["fs"]))
         self.pin_formatter()
-        require(all("storage" in self.active(name) for name in NAMES), "held: legacy generation storage unbound")
-        raw = self.read_optional(self.storage_record)
-        require(raw == self.storage_bytes(), "held: generation storage readback differs")
-        storage.load_record(raw, self.boot, rows, fixture=STUB)
+        self.verify_storage_record(rows)
         for name in NAMES:
             self.measure_storage(name, self.active(name))
         require(marker == locks.readiness_bytes(self.boot, rows), "held: readiness projection differs")
         return self.boot, rows, ()
+
+    def verify_storage_record(self, entries, *, pinned=None):
+        require(all("storage" in self.active(name) for name in NAMES), "held: legacy generation storage unbound")
+        raw = self.read_storage_record()
+        require(raw is not None, "held: generation storage record absent")
+        storage.load_record(raw, self.boot, entries, fixture=STUB, account=(self.owner, self.group))
+        require(raw == self.current_storage(), "held: generation storage readback differs")
+        for name in SCRATCH:
+            quota, rows, physical = self.scratch_root(name, self.active(name))
+            with ExitStack() as held:
+                for scope, fd, row in self.open_scratch_scopes(quota, name, rows, pinned[0] if pinned else held):
+                    self.scratch_view(quota.mount_fd, fd, row, physical)
+                    if pinned is not None:
+                        pinned[1][name, scope.name] = fd
+
+    def adopt_scratch(self):
+        """Attribute the settled project charge after the independent stop proof."""
+        reason = "scratch_adoption_unattributed"
+        try:
+            for name in SCRATCH:
+                quota, rows, _ = self.scratch_root(name, self.active(name))
+                self.sync_scratch(quota.mount_fd)
+                required = {"lost+found", *rows}
+                require(required <= set(os.listdir(quota.mount_fd))
+                        <= required | {".upms-nonce", ".upms-nonce.tmp"}, reason)
+                with ExitStack() as held:
+                    for scope, fd, row in self.open_scratch_scopes(quota, name, rows, held):
+                        charged = self.scope_charge(quota, fd, scope, top=True)
+                        value = quota.check_limits(row["id"], (row["hard_kib"], 0, row["hard_inodes"], 0))
+                        require(charged == (value.used_bytes, value.used_inodes), reason)
+        except (OSError, ValueError, RecursionError) as error:
+            raise ValueError(reason) from error
+
+    def scope_charge(self, quota, fd, scope, *, top=False):
+        reason = "scratch_adoption_unattributed"
+        root = os.fstat(fd)
+        used, count, children = root.st_blocks * 512, 1, 0
+        names = os.listdir(fd)
+        for name in names:
+            entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            directory = stat.S_ISDIR(entry.st_mode)
+            require(directory or stat.S_ISREG(entry.st_mode), reason)
+            if top:
+                option_a = scratch.OPTION_A_OWNER_DECISION_SHA256 == (
+                    "5f2190d4ee6feaf5e47ff3819e337c1e0b49f1c43e0d792515f187c5ea867c51")
+                fixed = directory and (name in scope.directories or option_a and name in scope.option_a_directories)
+                copy = (scope.copy_suffix and directory != scope.copy_is_file
+                        and scratch.COPY_STEM.fullmatch(name.removesuffix(scope.copy_suffix))
+                        and name.endswith(scope.copy_suffix))
+                require(fixed or copy, reason)
+            child = os.open(name, DIR_FLAGS if directory else FILE_FLAGS, dir_fd=fd)
+            try:
+                info = os.fstat(child)
+                require(os.path.samestat(info, entry) and info.st_dev == root.st_dev
+                        and self.mount_id(child) == self.mount_id(quota.mount_fd), reason)
+                if directory:
+                    quota.check_tag(child, scope.project)
+                    child_bytes, child_count = self.scope_charge(quota, child, scope)
+                    children += 1
+                else:
+                    require(info.st_nlink == 1 and quota.attributes(child)[3] == scope.project, reason)
+                    child_bytes, child_count = info.st_blocks * 512, 1
+                used += child_bytes
+                count += child_count
+            finally:
+                os.close(child)
+        require(root.st_nlink == 2 + children and set(os.listdir(fd)) == set(names), reason)
+        return used, count
 
     def first_scope(self):
         self.acquisition.check()
@@ -2040,7 +2311,14 @@ class Tool:
             self.legacy_last_use()
         else:
             self.sealed_last_use()
-        proof = self.check_setup_roots(first=True)
+        items = [self.active(name) for name in NAMES]
+        require(all(item is not None and item["step"] == "current" for item in items),
+                "held: generation storage record absent")
+        entries = [(name, item["number"], item["fs"]) for name, item in zip(NAMES, items)]
+        with ExitStack() as held:
+            pins = {}
+            self.verify_storage_record(entries, pinned=(held, pins))
+            proof = self.check_setup_layout(first=True, scope_pins=pins)
         self.acquisition.check()
         if self.b0d is not None:
             for token in self.use_locks:
@@ -2213,7 +2491,7 @@ class Tool:
         require(set(names) == set(os.listdir(live)), "held: A5 live instance inventory changed")
         return [row["revision"], row["digest"], identifier, os.fstat(live).st_ino]
 
-    def check_setup_roots(self, *, first=False):
+    def check_setup_layout(self, *, first=False, scope_pins=None, retry=False):
         proof = None
         for name, records in self.state["volumes"].items():
             # A prior generation may have held registrations we can no longer inspect.
@@ -2224,10 +2502,11 @@ class Tool:
                 require(not self.mapper(name).exists() and not self.mount_state(name),
                         f"held: unanchored mapper or mount: {name}")
                 continue
-            device = self.mapped(name, generation)
+            device = self.mapped(name, generation, allow_removed_backing=retry)
             mounted = device is not None and self.mount_state(name, device)
             if not mounted:
-                require(not generation or (generation["step"] != "current" and not generation.get("mount_intent")),
+                require(retry or not generation
+                        or (generation["step"] != "current" and not generation.get("mount_intent")),
                         f"held: setup mount or mount intent unverified: {name}")
                 continue
             require(self.probe_fs(name) == generation["fs"], f"held: setup filesystem differs: {name}")
@@ -2243,9 +2522,22 @@ class Tool:
                 expected = {"lost+found"}
                 if name == "instance" and generation["step"] == "current":
                     expected.update(model.PERSISTENT_ROLES)
+                elif name in SCRATCH:
+                    expected.update(scope.name for scope in scratch.SCOPES[name])
                 self.check_copy_names(name, names)
                 require(set(names) == expected, f"held: unaccounted setup root content: {name}")
-                for role in expected - {"lost+found"}:
+                if name in SCRATCH:
+                    quota, rows, physical = self.scratch_root(name, generation)
+                    require(os.path.samestat(os.fstat(quota.mount_fd), os.fstat(root)), "scratch_scope_unproved")
+                    with ExitStack() as held:
+                        for scope, fd, row in self.open_scratch_scopes(quota, name, rows, held):
+                            if first:
+                                original = scope_pins[name, scope.name]
+                                require(os.path.samestat(os.fstat(fd), os.fstat(original))
+                                        and self.mount_id(fd) == self.mount_id(original),
+                                        "scratch_scope_unproved")
+                            self.check_empty_scope(quota, fd, row, physical, privileged=False)
+                for role in model.PERSISTENT_ROLES if name == "instance" and generation["step"] == "current" else ():
                     reason = f"held: unaccounted setup role content or identity: {role}"
                     try:
                         fd = os.open(role, DIR_FLAGS, dir_fd=root)
@@ -2317,8 +2609,7 @@ class Tool:
                     "held: teardown has a tainted generation")
         self.bind_scratch()
         self.legacy_last_use()
-        if not retry:
-            self.check_setup_roots()
+        self.check_setup_layout(retry=retry)
         self.acquisition.check()
         for name in SCRATCH:
             pin = self.dir_pins.pop(self.mounts / name, None)
@@ -2411,26 +2702,24 @@ def owner_extension(root, name, digest):
 
 
 def load_b0d_lock(root):
-    if "gateb_b0d_lock" in _extensions:
-        return _extensions["gateb_b0d_lock"]
-    package = ModuleType("upms")
-    package.__path__ = ()
-    for name, module in (("gateb_protocol", model), ("gateb_lock", locks), ("gateb_policy", memory_policy),
-                         ("gateb_storage", storage), ("gateb_project_quota", project_quota)):
-        setattr(package, name, module)
-        sys.modules["upms." + name] = module
-    sys.modules["upms"] = package
     return owner_extension(root, "gateb_b0d_lock", B0D_LOCK_SHA256)
 
 
 def load_core_modules(root):
-    global model, locks, OWNER, memory_policy, storage, project_quota, quota_stub, instance_layout, owner_stub
+    global model, locks, OWNER, memory_policy, scratch, storage, project_quota, quota_stub, instance_layout, owner_stub
     _extensions.clear()
     model = pinned_module(root, "gateb_protocol", MODEL_SHA256)
     locks = pinned_module(root, "gateb_lock", LOCK_SHA256)
     memory_policy = pinned_module(root, "gateb_policy", POLICY_SHA256)
-    storage = pinned_module(root, "gateb_storage", STORAGE_SHA256)
     project_quota = pinned_module(root, "gateb_project_quota", QUOTA_SHA256)
+    package = ModuleType("upms")
+    package.__path__ = ()
+    for module in (model, locks, memory_policy, project_quota):
+        setattr(package, module.__name__, module)
+        sys.modules["upms." + module.__name__] = module
+    sys.modules["upms"] = package
+    scratch = owner_extension(root, "gateb_scratch", SCRATCH_SHA256)
+    storage = owner_extension(root, "gateb_storage", STORAGE_SHA256)
     if STUB:
         instance_layout = pinned_module(root, "instance_layout", LAYOUT_SHA256)
         quota_stub = pinned_module(root, "gateb_quota_stub", QUOTA_STUB_SHA256)

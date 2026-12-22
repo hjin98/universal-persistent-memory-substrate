@@ -22,7 +22,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from upms import gateb_host as host, gateb_storage as storage
+from upms import gateb_host as host, gateb_scratch as scratch, gateb_storage as storage
 from upms import gateb_protocol as model
 from tests import gateb_sparse
 from tests.test_gateb_host import BOOT, fs_uuid, put
@@ -202,6 +202,10 @@ elif program == "umount":
             path = Path(args[0]) / role
             if path.is_dir():
                 path.rmdir()
+    else:
+        target = Path(args[0])
+        shutil.rmtree(target)
+        target.mkdir(mode=0o755)
 elif program == "systemctl":
     assert args[0] in {"daemon-reload", "enable", "stop", "disable"}
     if args[0] != "daemon-reload":
@@ -345,7 +349,8 @@ class Owner(unittest.TestCase):
         self.code.mkdir(parents=True)
         for name in ("gateb_protocol.py", "gateb_lock.py"):
             shutil.copyfile(R / "src/upms" / name, self.code / name)
-        for name in ("gateb_policy.py", "gateb_storage.py", "gateb_project_quota.py", "instance_layout.py"):
+        for name in ("gateb_policy.py", "gateb_storage.py", "gateb_scratch.py",
+                     "gateb_project_quota.py", "instance_layout.py"):
             shutil.copyfile(R / "src/upms" / name, self.code / name)
         for name in ("gateb_b0d_lock", "gateb_b0d_launch", "gateb_b0d_close", "gateb_proc", "gateb_host"):
             shutil.copyfile(R / "src/upms" / (name + ".py"), self.code / (name + ".py"))
@@ -457,6 +462,9 @@ class Owner(unittest.TestCase):
                     # Preserve persistent contents across a simulated reboot.
                     target.rename(target.with_suffix(".offline"))
                     target.mkdir(mode=0o755)
+                else:
+                    shutil.rmtree(target)
+                    target.mkdir(mode=0o755)
 
     def seed_interrupted_open(self):
         state = json.loads(self.state.read_text())
@@ -470,6 +478,8 @@ class Owner(unittest.TestCase):
                                         row.replace("\tready\n", "\tbooting\n")
                                         if row.startswith("boot_state\t") else row for row in lines))
         self.ready.unlink()
+        # This control represents an opening before the current boot's S6.
+        self.storage_record.unlink(missing_ok=True)
         return item["fs"]
 
     def snapshot_files(self):
@@ -690,7 +700,7 @@ class Owner(unittest.TestCase):
         before = self.snapshot_files()
         with patch.dict(sys.modules):
             tool, _, _ = self.fixture_tool()
-            check = tool.check_setup_roots
+            check = tool.check_setup_layout
 
             def invalidate_use(**kwargs):
                 proof = check(**kwargs)
@@ -698,7 +708,7 @@ class Owner(unittest.TestCase):
                     token_path.chmod(0)
                 return proof
 
-            tool.check_setup_roots = invalidate_use
+            tool.check_setup_layout = invalidate_use
             mode = stat.S_IMODE(token_path.stat().st_mode)
             try:
                 with self.assertRaisesRegex(ValueError, "^b0d_lock_identity_unproved$"):
@@ -721,6 +731,7 @@ class Owner(unittest.TestCase):
                 tool, _, _ = self.fixture_tool()
                 observe = tool.observe_readiness
                 measure = tool.measure_storage
+                adopt = tool.adopt_scratch
                 policy = tool.policy
                 after_policy = False
                 after_ready = False
@@ -745,20 +756,23 @@ class Owner(unittest.TestCase):
                 def storage(name, *args, **kwargs):
                     if after_ready:
                         measured.append(name)
-                    result = measure(name, *args, **kwargs)
-                    if after_ready and boundary == "measurement" and name == NAMES[-1]:
+                    return measure(name, *args, **kwargs)
+
+                def walk():
+                    adopt()
+                    if boundary == "measurement":
                         lock_path.chmod(0o666)
-                    return result
 
                 tool.observe_readiness = readiness
                 tool.measure_storage = storage
+                tool.adopt_scratch = walk
                 tool.policy = pass_policy
                 try:
                     with self.assertRaisesRegex(ValueError, "^untrusted lifecycle lock$"):
                         tool.locked("open", [])
                 finally:
                     lock_path.chmod(0o644)
-                self.assertEqual(measured, list(NAMES) if boundary == "measurement" else [])
+                self.assertEqual(measured, ["instance"] if boundary == "measurement" else [])
                 self.assertEqual(self.snapshot_files(), before)
         self.invoke("open")
 
@@ -1971,7 +1985,7 @@ class Owner(unittest.TestCase):
                              (os.getuid(), os.getgid(), 0o700))
             self.assertEqual(list(lost.iterdir()), [])
         tool, _, _ = self.fixture_tool()
-        namespace = tool.check_setup_roots.__func__.__globals__
+        namespace = tool.check_setup_layout.__func__.__globals__
         fd = os.open(mounts / "verify/lost+found", os.O_RDONLY | os.O_DIRECTORY)
         try:
             with patch.dict(namespace, STUB=False), patch.object(os, "fchown") as change_owner:
@@ -2630,7 +2644,8 @@ class Owner(unittest.TestCase):
             *((f"backing-{name}", None) for name in NAMES),
             *((f"{stage}-{name}", "unpublished_mapping_unverified")
               for name in NAMES for stage in ("mapped", "formatted")),
-            *((f"mounted-{name}", None) for name in NAMES),
+            ("mounted-instance", None),
+            *((f"mounted-{name}", "scratch_scope_unproved") for name in scratch.SCOPES),
             ("install-script", None), ("install-unit", None), ("enable-unit", None),
         )
         for cut, reason in cuts:
@@ -2650,7 +2665,9 @@ class Owner(unittest.TestCase):
     def test_W04i_installed_boot_reopen_cuts_keep_the_instance_key(self):
         for cut, reason in (("instance-reopen-intent", None), ("mapped-instance", "unpublished_mapping_unverified"),
                             ("mounted-instance", None),
-                            ("mapped-verify", "unpublished_mapping_unverified"), ("mounted-verify", None)):
+                            ("mapped-verify", "unpublished_mapping_unverified"),
+                            ("mounted-verify", "scratch_scope_unproved"),
+                            ("scratch-rows-verify-state-after-parent-sync", None)):
             with self.subTest(cut=cut):
                 self.setUp()
                 self.invoke("setup")
@@ -2658,7 +2675,10 @@ class Owner(unittest.TestCase):
                 key = self.key.stat().st_ino, self.key.read_bytes()
                 self.reboot()
                 self.invoke("open", installed=True, status=KILLED, cut=cut)
+                before = self.snapshot_files()
                 self.assert_torn_or_complete("open", reason, installed=True)
+                if reason == "scratch_scope_unproved":
+                    self.assertEqual(self.snapshot_files(), before)
                 if reason is None:
                     reopened = self.read().current[0]
                     self.assertEqual((reopened.protection, reopened.filesystem_uuid),

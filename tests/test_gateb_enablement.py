@@ -440,7 +440,7 @@ class Enablement(unittest.TestCase):
                     self.assertEqual((backing.stat().st_ino, sha256(backing.read_bytes()).digest()), before)
                 self.assertEqual(owner.boot.read_text().strip(), owner_fixture.BOOT)
 
-    def test_W04k_W34b_supplied_exact_disposition_at_installed_entries(self):
+    def test_W04k_W34b_mounted_disposition_holds_without_scope_pins(self):
         fixture = self.host()
         owner = fixture.owner
         fixture.command()
@@ -483,22 +483,14 @@ class Enablement(unittest.TestCase):
             self.assertEqual(fixture.read(), baseline)
         finally:
             mountinfo.write_bytes(mounted)
-        for record, reason in ((conflict, "owner_disposition_authorization_missing"),
-                               (fields, "gate_b_reconciliation_advanced")):
+        for record in (conflict, fields):
             with self.subTest(attempt=record[1]):
                 owner.manifest.write_text(prefix + "\t".join(("disposition", *record)) + "\n")
-                self.daemon_refuses(fixture, reason)
-                if record == conflict:
-                    self.assertEqual(fixture.read(), baseline)
-        after = fixture.read()
-        self.assertEqual(after.ledger.records[:-1], baseline.ledger.records)
-        last = after.ledger.records[-1]
-        self.assertEqual((last.kind, last.attempt, last.data),
-                         ("owner_disposition", 1, ("scratch:verify", 1, False, "", "mapping-unavailable", "", proof)))
-        self.assertEqual(after.policy, baseline.policy)
-        self.daemon_refuses(fixture, "directory_continuity_unproved")
-        fixture.command("--reconcile-gate-b", status=3, reason="directory_continuity_unproved")
-        self.assertEqual(fixture.read(), after)
+                owner_prefix = owner.snapshot_files()
+                self.daemon_refuses(fixture, "recovery_copy_scope_unbound")
+                fixture.command("--reconcile-gate-b", status=3, reason="recovery_copy_scope_unbound")
+                self.assertEqual(fixture.read(), baseline)
+                self.assertEqual(owner.snapshot_files(), owner_prefix)
         fixture.require_ordinary_hold()
         self.assertFalse(owner.ready.exists())
         self.assertEqual(owner.boot.read_text().strip(), owner_fixture.BOOT)

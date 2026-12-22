@@ -3,8 +3,12 @@
 import json
 import re
 
+from .gateb_scratch import SCOPES
+
 ALLOCATIONS = ("instance", "verify", "decompress", "diag")
-RECORD = "generation-storage-v1.json"
+RECORD = "generation-storage-v2.json"
+VERSION = 2
+RECORD_MAX_BYTES = 64 * 1024
 BLOCK_SIZE = 4096
 INODE_SIZE = 256
 INODE_RATIO = 16384
@@ -46,16 +50,18 @@ def validate_geometry(name, values):
     return tuple(values)
 
 
-def load_record(raw, boot, expected, *, fixture):
+def load_record(raw, boot, expected, *, fixture, account=None):
+    if len(raw) > RECORD_MAX_BYTES:
+        raise ValueError("held: oversized generation storage record")
     document = json.loads(raw)
     if (type(document) is not dict or set(document) != {"version", "boot", "fixture", "generations"}
-            or type(document["version"]) is not int or document["version"] != 1
+            or type(document["version"]) is not int or document["version"] != VERSION
             or document["fixture"] is not fixture
             or raw != encode(document) or document["boot"] != boot
             or type(document["generations"]) is not list
             or len(document["generations"]) != len(expected)):
         raise ValueError("held: invalid or stale generation storage record")
-    geometry = {}
+    entries = {}
     for entry, (name, generation, filesystem) in zip(document["generations"], expected):
         if (type(entry) is not dict
                 or set(entry) != {"name", "generation", "filesystem", "mapping", "formatter",
@@ -79,15 +85,32 @@ def load_record(raw, boot, expected, *, fixture):
         expected_superblock = [mapping(name)["length"] // BLOCK_SIZE, inodes, JOURNAL_BYTES]
         if encode(entry["superblock"]) != encode(expected_superblock):
             raise ValueError("held: superblock geometry differs from mounted geometry")
-        validate_projects(name, entry["projects"])
-        geometry[name] = ((blocks, inodes, fragment), entry["root_inode"])
-    return geometry
+        validate_projects(name, entry["projects"], account=account)
+        entries[name] = entry
+    return entries
 
 
-def validate_projects(name, projects):
-    # Scratch scope ownership is held for the R13 interface successor. The fixture
-    # record makes that absence explicit.
-    expected = INSTANCE_PROJECTS if name == "instance" else {}
+def validate_projects(name, projects, *, account=None):
+    if name in SCOPES:
+        if type(projects) is not dict or set(projects) != {scope.name for scope in SCOPES[name]}:
+            raise ValueError("held: malformed scratch scope evidence")
+        for scope in SCOPES[name]:
+            row = projects[scope.name]
+            if (type(row) is not dict
+                    or set(row) != {"id", "hard_kib", "hard_inodes", "root_bytes", "root_inodes",
+                                    "inode", "inode_generation", "uid", "gid", "mode"}
+                    or any(type(value) is not int for value in row.values())
+                    or (row["id"], row["hard_kib"], row["hard_inodes"])
+                    != (scope.project, scope.hard_kib, scope.hard_inodes)
+                    or not 0 < row["root_bytes"] <= scope.hard_kib * 1024
+                    or row["root_bytes"] % BLOCK_SIZE or row["root_inodes"] != 1
+                    or row["inode"] <= 0 or not 0 <= row["inode_generation"] < 2**32
+                    or not 0 <= row["uid"] < 2**32 - 1 or not 0 <= row["gid"] < 2**32 - 1
+                    or account is not None and (row["uid"], row["gid"]) != account
+                    or row["mode"] != 0o700):
+                raise ValueError("held: invalid scratch scope charge or identity")
+        return
+    expected = INSTANCE_PROJECTS
     if type(projects) is not dict or set(projects) != set(expected):
         raise ValueError("held: malformed project evidence")
     for role, (project, mib, inodes) in expected.items():

@@ -21,7 +21,8 @@ import stat
 import struct
 import uuid
 
-from upms import gateb_b0d_lock as successor_lock, gateb_lock, gateb_policy, gateb_storage
+from upms import gateb_b0d_lock as successor_lock, gateb_lock, gateb_policy, gateb_project_quota, gateb_scratch
+from upms import gateb_storage
 from upms.gateb_policy import (
     HostUnknown, Status, _absolute_path, _decode_mount_field, _device, _lines,
     _number, _positive_number, _require, _single_line,
@@ -110,6 +111,7 @@ class CurrentGeneration:
     metadata_csum: bool = False
     mounted_geometry: MountedGeometry | None = None
     storage_root_inode: int | None = None
+    scratch_scopes: dict | None = None
 
     @property
     def name(self) -> str:
@@ -195,6 +197,7 @@ class ChainObservation:
     device: tuple[int, int]
     mount_id: int
     mounted_geometry: MountedGeometry | None = None
+    scratch_scopes: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -502,14 +505,29 @@ def parse_manifest(raw: bytes) -> Manifest:
                     tuple(receipts.values()), tuple(dispositions.values()), replacement)
 
 
-def _owner_file(path: Path, *, optional=False) -> bytes | None:
+def _owner_file(path: Path, *, optional=False, limit=None) -> bytes | None:
     try:
-        with os.fdopen(os.open(path, _FILE_FLAGS), "rb") as file:
+        with ExitStack() as held:
+            parent = None
+            name = path
+            if limit is not None:
+                parent = os.open(path.parent, _DIRECTORY_FLAGS)
+                held.callback(os.close, parent)
+                name = path.name
+                before = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                _require(stat.S_ISREG(before.st_mode), f"{path.name}: expected a regular file")
+            file = held.enter_context(os.fdopen(os.open(name, _FILE_FLAGS, dir_fd=parent), "rb"))
             info = os.fstat(file.fileno())
             _require(stat.S_ISREG(info.st_mode) and info.st_uid == 0
                      and bool(info.st_mode & stat.S_IROTH) and not info.st_mode & 0o022,
                      f"{path.name}: expected a world-readable root-owned regular file")
-            return file.read()
+            if limit is None:
+                return file.read()
+            _require(os.path.samestat(before, info) and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o644,
+                     f"{path.name}: untrusted storage file")
+            raw = file.read(limit + 1)
+            _require(len(raw) <= limit, f"{path.name}: oversized storage file")
+            return raw
     except OSError as error:
         if optional and isinstance(error, FileNotFoundError):
             return None
@@ -524,12 +542,13 @@ def bind_storage(manifest, raw, *, fixture=False):
     try:
         rows = tuple((entry.name, entry.protection.generation, entry.filesystem_uuid)
                      for entry in manifest.current)
-        geometry = gateb_storage.load_record(raw, manifest.boot_state[0], rows, fixture=fixture)
+        evidence = gateb_storage.load_record(raw, manifest.boot_state[0], rows, fixture=fixture)
     except (ValueError, KeyError, TypeError) as error:
         raise HostUnknown(str(error)) from error
     return replace(manifest, current=tuple(
-        replace(entry, mounted_geometry=MountedGeometry(*geometry[entry.name][0]),
-                storage_root_inode=geometry[entry.name][1])
+        replace(entry, mounted_geometry=MountedGeometry(*evidence[entry.name]["geometry"]),
+                storage_root_inode=evidence[entry.name]["root_inode"],
+                scratch_scopes=evidence[entry.name]["projects"] if entry.name in gateb_scratch.SCOPES else None)
         for entry in manifest.current))
 
 
@@ -537,7 +556,8 @@ def read_storage(acquisition, directory, manifest):
     if manifest.revision != 8 or manifest.boot_state is None or manifest.boot_state[1] != "ready":
         return None
     try:
-        return gateb_lock.read_owner_file(acquisition, directory / gateb_storage.RECORD)
+        return gateb_lock.read_owner_file(acquisition, directory / gateb_storage.RECORD,
+                                         limit=gateb_storage.RECORD_MAX_BYTES)
     except FileNotFoundError:
         return None
 
@@ -547,7 +567,9 @@ def read_manifest(paths: HostPaths = HostPaths()) -> Manifest:
     manifest = parse_manifest(_owner_file(directory / "manifest.tsv"))
     if manifest.revision != 8 or manifest.boot_state is None or manifest.boot_state[1] != "ready":
         return manifest
-    raw = _owner_file(directory / gateb_storage.RECORD, optional=True)
+    if _uuid(_single_line(paths.proc / "sys/kernel/random/boot_id")) != manifest.boot_state[0]:
+        return manifest
+    raw = _owner_file(directory / gateb_storage.RECORD, optional=True, limit=gateb_storage.RECORD_MAX_BYTES)
     return bind_storage(manifest, raw, fixture=paths.etc != Path("/etc"))
 
 
@@ -692,7 +714,39 @@ def _observe_chain(fd: int, record: CurrentGeneration, paths: HostPaths) -> tupl
         os.close(visible)
     fs = _ext4_uuid(fd)
     _require(fs == record.filesystem_uuid, "filesystem UUID differs from manifest")
-    return ChainObservation(fs, protection, device, mount_id, record.mounted_geometry), info.st_ino
+    return ChainObservation(fs, protection, device, mount_id, record.mounted_geometry, record.scratch_scopes), info.st_ino
+
+
+def _scope_quota(fd):
+    return gateb_project_quota.ProjectQuota(fd)
+
+
+def _scope_statvfs(quota, fd):
+    return os.fstatvfs(fd)
+
+
+@contextmanager
+def storage_scope_fds(fd, record, paths):
+    quota = _scope_quota(fd)
+    owner = os.fstat(fd)
+    scopes = gateb_scratch.SCOPES[record.protection.allocation]
+    with ExitStack() as held:
+        descriptors = {}
+        try:
+            quota.check_scratch_mount()
+            geometry = _scope_statvfs(quota, fd)
+            physical = geometry.f_blocks, geometry.f_files, geometry.f_frsize
+            for scope in scopes:
+                row = record.scratch_scopes[scope.name]
+                _require((row["uid"], row["gid"]) == (owner.st_uid, owner.st_gid), "scratch scope owner differs")
+                scope_fd = quota.open_scope(scope.name, row, mount_id=lambda pin: _mount_id(pin, paths),
+                                            inode_generation=lambda pin: directory_object_witness(pin).value)
+                held.callback(os.close, scope_fd)
+                gateb_project_quota.scope_view(_scope_statvfs(quota, scope_fd), physical, row)
+                descriptors[scope] = scope_fd
+        except (OSError, ValueError) as error:
+            raise HostUnknown(str(error)) from error
+        yield descriptors
 
 
 def _registered_nonce(fd: int, name: str) -> bytes:
@@ -837,6 +891,9 @@ def _verify_readiness(paths, acquisition, marker):
                 backing = acquisition.root / entry.protection.backing_path.lstrip("/")
                 physical = replace(entry, protection=replace(entry.protection, backing_path=str(backing)))
             observation, _ = _observe_chain(fd, physical, paths)
+            if entry.scratch_scopes is not None:
+                with storage_scope_fds(fd, entry, paths):
+                    pass
             observed.append(observation)
         _require(_single_line(boot_path) == current_boot
                  and gateb_lock.read_owner_file(acquisition, manifest_path) == manifest_raw

@@ -788,8 +788,15 @@ class _Entry:
     def _inventory(self, target, acquisition, measured):
         if self.endpoint_locks is None:
             raise model.Refused("recovery_copy_namespace_exclusion_unproved")
+
+        def open_scopes(role, fd, held):
+            chain = self.chains.get(role.removeprefix("scratch:"))
+            if role in model.PROFILE_SCRATCH and chain is not None and chain.scratch_scopes is not None:
+                return held.enter_context(host.storage_scope_fds(fd, chain, self.paths))
+            return {}
+
         return observe_inventory(acquisition, measured, self.cfg.socket, *self.endpoint_locks,
-                                 self.owner.manifest.enrollment[1])
+                                 self.owner.manifest.enrollment[1], open_scopes=open_scopes)
 
     def require_configured_locator(self, *, require_pg):
         if self.cfg is None:
@@ -909,6 +916,9 @@ class _Entry:
     def reconcile(self, *, project=False, point=lambda _: None, acquire_endpoints=None):
         try:
             if project and host.observe_readiness(self.lock).status == "absent":
+                if self.owner.manifest.policy_receipts:
+                    store = LedgerStore(self.lock.root / self.owner.ledger_path.lstrip("/"), self.lock)
+                    self.owner.policy(store.read().policy)
                 # The marker is absent. Reobserve the actual pins rather
                 # than fabricating a ready set or relying on mount names.
                 self._bind(disposition_only=True)

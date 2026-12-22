@@ -16,6 +16,10 @@ MIB = 1024 * 1024
 ORDINARY_DUMP_CEILING = 192 * MIB
 ANCHOR_SLICE = 8 * MIB
 CHECKPOINT_SECONDS = 30
+ANCHOR_ADMITTED_WAL = (288 * MIB, 384)
+ANCHOR_STOP_WAL = (384 * MIB, 512)
+VERIFIER_WAL_TERMS = (128 * MIB, 256 * MIB, 64 * MIB, 64 * MIB)
+VERIFIER_WAL_LIMIT = (512 * MIB, 2048)
 _DIR = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC
 
 
@@ -54,6 +58,7 @@ class AnchorPace:
         self.sample_remaining = MIB
         self.pending = None
         self.peak = 0
+        self.stop_tail = False
         self.pauses = 0
 
     def __enter__(self):
@@ -105,6 +110,7 @@ class AnchorPace:
             wal = os.open("pg_wal", _DIR, dir_fd=anchor)
             try:
                 allocated = 0
+                inodes = 0
                 segments = set()
                 for name in os.listdir(wal):
                     info = os.stat(name, dir_fd=wal, follow_symlinks=False)
@@ -112,6 +118,7 @@ class AnchorPace:
                         re.fullmatch(r"[0-9A-F]{24}", name) or re.fullmatch(r"xlogtemp\.[0-9]+", name)
                     ):
                         allocated += info.st_blocks * 512
+                        inodes += 1
                         if re.fullmatch(r"[0-9A-F]{24}", name) and info.st_size == 16 * MIB:
                             segments.add(name)
                     elif name not in {"archive_status", "summaries"} or not stat.S_ISDIR(info.st_mode):
@@ -122,9 +129,24 @@ class AnchorPace:
                 os.close(wal)
         finally:
             os.close(anchor)
+        self.check_wal_charge(allocated, inodes)
+
+    def check_wal_charge(self, allocated, inodes):
         self.peak = max(self.peak, allocated)
-        if self.peak > 288 * MIB:
+        block_limit, inode_limit = ANCHOR_STOP_WAL if self.stop_tail else ANCHOR_ADMITTED_WAL
+        if allocated > block_limit or inodes > inode_limit:
+            if self.stop_tail:
+                raise Held("b3_anchor_wal_stop_exceeded")
+            self.stop_tail = True
             raise Held("b3_anchor_wal_peak_exceeded")
+
+    def begin_stop(self):
+        self.stop_tail = True
+
+    def stop_boundary(self):
+        self.begin_stop()
+        self._join_checkpoint()
+        self._sample()
 
     def _positions(self):
         redo, inserted, checkpoint = self.conn.execute(
@@ -206,3 +228,17 @@ class AnchorPace:
         self.sample_remaining = MIB
         self.pauses += 1
         return True
+
+
+def check_verifier_wal(terms, allocated, inodes):
+    """Compare a fixture charge with its independently bounded structural terms."""
+    byte_limit, inode_limit = VERIFIER_WAL_LIMIT
+    if (len(terms) != len(VERIFIER_WAL_TERMS)
+            or any(not 0 <= blocks <= ceiling or count < 0
+                   for (blocks, count), ceiling in zip(terms, VERIFIER_WAL_TERMS))):
+        raise Held("b3_verifier_wal_term_exceeded")
+    envelope_bytes = sum(blocks for blocks, _ in terms)
+    envelope_inodes = sum(count for _, count in terms)
+    if (not 0 <= allocated <= envelope_bytes <= byte_limit
+            or not 0 <= inodes <= envelope_inodes <= inode_limit):
+        raise Held("b3_verifier_wal_envelope_exceeded")

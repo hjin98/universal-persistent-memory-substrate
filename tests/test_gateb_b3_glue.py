@@ -890,6 +890,31 @@ class EndpointFixture(EndpointFixtureSupport):
             sample.assert_called_once()
             pause.assert_called_once()
 
+    def test_r13_wal_phase_limits_and_verifier_envelope(self):
+        for blocks, inodes in ((288 * capacity.MIB + 512, 384), (288 * capacity.MIB, 385)):
+            with self.subTest(blocks=blocks, inodes=inodes):
+                pace = AnchorPace(None, None)
+                pace.check_wal_charge(288 * capacity.MIB, 384)
+                with self.assertRaisesRegex(locks.Held, "^b3_anchor_wal_peak_exceeded$"):
+                    pace.check_wal_charge(blocks, inodes)
+                pace.check_wal_charge(blocks, inodes)
+        for blocks, inodes in ((384 * capacity.MIB + 512, 512), (384 * capacity.MIB, 513)):
+            with self.subTest(blocks=blocks, inodes=inodes):
+                pace = AnchorPace(None, None)
+                pace.begin_stop()
+                pace.check_wal_charge(384 * capacity.MIB, 512)
+                with self.assertRaisesRegex(locks.Held, "^b3_anchor_wal_stop_exceeded$"):
+                    pace.check_wal_charge(blocks, inodes)
+        terms = ((128 * capacity.MIB, 100), (256 * capacity.MIB, 600),
+                 (64 * capacity.MIB, 100), (64 * capacity.MIB, 1000))
+        capacity.check_verifier_wal(terms, 512 * capacity.MIB, 1800)
+        smaller = (terms[0], (255 * capacity.MIB, 600), *terms[2:])
+        capacity.check_verifier_wal(smaller, 300 * capacity.MIB, 900)
+        with self.assertRaisesRegex(locks.Held, "^b3_verifier_wal_term_exceeded$"):
+            capacity.check_verifier_wal(((129 * capacity.MIB, 100), *smaller[1:]), 300 * capacity.MIB, 900)
+        with self.assertRaisesRegex(locks.Held, "^b3_verifier_wal_envelope_exceeded$"):
+            capacity.check_verifier_wal(terms, 511 * capacity.MIB, 1801)
+
     def test_anchor_over_deadline_refuses_even_completed_checkpoint(self):
         pace = AnchorPace(Mock(), None)
         pace.deadline = time.monotonic() - 1
@@ -1358,6 +1383,8 @@ class EndpointFixture(EndpointFixtureSupport):
                 archive._test_restore(v, None, None, launch)
             self.assertEqual(refused.exception.fields["part"], "db/tenant.dump")
             pace.boundary.assert_not_called()
+            pace.begin_stop.assert_called_once_with()
+            pace.stop_boundary.assert_called_once_with()
             check.assert_not_called()
 
     def test_helper_stops_clients_before_postmasters(self):

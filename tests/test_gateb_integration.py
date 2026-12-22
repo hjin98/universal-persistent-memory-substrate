@@ -22,13 +22,14 @@ from unittest.mock import patch
 from upms import cli, config, daemon, gateb_adapter as adapter, gateb_entry as entry
 from upms import gateb_first_write as first_write, gateb_host as host, gateb_lock as locks
 from upms import gateb_protocol as model, gateb_recovery as recovery, upgrade, upgrade_capture
+from upms import gateb_scratch as scratch
 from upms.errors import UpmsError
 from upms.gateb_ledger import Chains, LedgerStore
 from upms.gateb_nonce import NoncePublisher, RegisteredAllocation, _PHYSICAL
-from upms.gateb_project_quota import FSGETXATTR, PROJINHERIT
+from upms.gateb_project_quota import FSGETXATTR, PROJINHERIT, ProjectQuota
 from upms.gateb_recovery import NONCE_NAMES, prospective_copies
 
-from . import gateb_sparse, test_gateb_owner as owner_fixture
+from . import gateb_quota_stub, gateb_sparse, test_gateb_owner as owner_fixture
 from . import test_gateb_protocol as cases
 from .test_gateb_host import put
 from .test_gateb_layout import check_managed_socket_parents
@@ -47,7 +48,14 @@ def check_configured_socket_parents(test, fixture, refuse):
     check_managed_socket_parents(test, fixture.root, fixture.stage, with_socket)
 
 
-class EnrolledHost(unittest.TestCase):
+class _WithPinnedOwner(unittest.TestCase):
+    def run(self, result=None):
+        # The fixture owner loads a closed package in its own module namespace.
+        with patch.dict(sys.modules):
+            return super().run(result)
+
+
+class EnrolledHost(_WithPinnedOwner):
     """Share the starting stores. Reboot cases build a separate host like BootReadinessHost."""
 
     @classmethod
@@ -189,8 +197,17 @@ binding = "conservative"
 
         def generation(fd):
             info = os.fstat(fd)
+            path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+            if path.parent == self.paths.mounts / (role(fd) or "") and any(
+                    scope.name == path.name for scope in scratch.SCOPES.get(role(fd), ())):
+                return host.DirectoryObjectWitness("ext4-inode-generation",
+                                                   int(gateb_quota_stub.read(fd, "user.stub_inode_generation", b"0")))
             return host.DirectoryObjectWitness("ext4-inode-generation",
                                                self.inode_generations.get(info.st_ino, 123))
+
+        def scope_quota(fd):
+            kernel = gateb_quota_stub.Kernel(fd)
+            return ProjectQuota(fd, ioctl=kernel.ioctl, control=kernel.control)
 
         def observe(fd, record, paths):
             if paths == self.paths and self.mounted_geometry is not None:
@@ -228,6 +245,8 @@ binding = "conservative"
             (host, "_mount_id", lambda fd, _: 100 + NAMES.index(role(fd))),
             (host, "_ext4_uuid", fs_uuid),
             (host, "_observe_chain", observe),
+            (host, "_scope_quota", scope_quota),
+            (host, "_scope_statvfs", lambda quota, fd: gateb_quota_stub.Kernel(quota.mount_fd).project_view(fd)),
             (host.fcntl, "ioctl", capacity_ioctl),
             (host.os, "fstatvfs", capacity_statvfs),
             (host, "directory_object_witness", generation),
@@ -1853,7 +1872,7 @@ binding = "conservative"
         self.require_ordinary_hold()
 
 
-class BootReadinessHost(unittest.TestCase):
+class BootReadinessHost(_WithPinnedOwner):
     def test_W04j_enrolled_boot_readiness_marker_cuts(self):
         fixture = EnrolledHost()
         self.addCleanup(fixture.doCleanups)

@@ -1247,10 +1247,18 @@ def _test_restore(v, scratch_conninfo, pg_bin, launcher):
                     if child.input_closed_early:
                         raise UpmsError("archive_failed", reason="verification_failed", part=part)
                     checked.require_digest()
+                    if status != 0:
+                        raise UpmsError("archive_failed", reason="verification_failed", part=part, detail="pg_dump")
                     pace.boundary()
-                finally:
-                    if child.poll() is None:
-                        child.kill()
+                except BaseException as error:
+                    pace.begin_stop()
+                    try:
+                        if child.poll() is None:
+                            child.kill()
+                        pace.stop_boundary()
+                    except (OSError, ValueError) as stop_error:
+                        error.add_note(str(stop_error))
+                    raise
         if status != 0:
             raise UpmsError("archive_failed", reason="verification_failed", part=part, detail="pg_dump")
     return check_test_restore(v, scratch_conninfo, launcher=launcher)

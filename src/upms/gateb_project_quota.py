@@ -11,12 +11,14 @@ FSSETXATTR = 0x401C5820
 PROJINHERIT = 0x200
 Q_GETQUOTA = 0x800007
 Q_SETQUOTA = 0x800008
+Q_SYNC = 0x800001
 Q_XGETQSTATV = 0x5808
 PRJQUOTA = 2
 PROJECT_ACTIVE = 0x30
 LIMITS = 0x5
 READBACK = 0xf
 _XATTR = struct.Struct("=IIIII8s")
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
 class Dqblk(ctypes.Structure):
@@ -48,6 +50,12 @@ def quotactl(fd, command, project, arg):
         raise OSError(error, os.strerror(error))
 
 
+def syncfs(fd):
+    if ctypes.CDLL(None, use_errno=True).syncfs(fd) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
 class ProjectQuota:
     def __init__(self, mount_fd, *, ioctl=fcntl.ioctl, control=quotactl):
         self.mount_fd = mount_fd
@@ -66,6 +74,14 @@ class ProjectQuota:
         self.control(self.mount_fd, Q_XGETQSTATV, 0, state)
         if state.version != 1 or state.flags & PROJECT_ACTIVE != PROJECT_ACTIVE:
             raise ValueError("held: project accounting or enforcement absent")
+
+    def check_scratch_mount(self):
+        self.check_mount()
+        if self.attributes(self.mount_fd)[3] != 0:
+            raise ValueError("held: nonzero scratch allocation project ID")
+
+    def sync_quota(self):
+        self.control(self.mount_fd, Q_SYNC, 0, ctypes.c_int())
 
     def read(self, project):
         value = Dqblk()
@@ -86,7 +102,8 @@ class ProjectQuota:
             raise ValueError("held: project usage exceeds bound")
         return value
 
-    def apply(self, root_fd, project, blocks_4k, inodes, *, fresh=False, stage=False):
+    def apply(self, root_fd, project, blocks_4k, inodes, *, fresh=False, stage=False,
+              before_effect=lambda: None, point=lambda label: None):
         """Initialize an empty scope or verify a previously recorded one."""
         self.check_mount()
         root = os.fstat(root_fd)
@@ -99,23 +116,32 @@ class ProjectQuota:
             if (existing_id or flags & PROJINHERIT or os.listdir(root_fd)
                     or any(self.limits(old)) or old.used_bytes or old.used_inodes):
                 raise ValueError("held: nonempty or part-tagged project setup")
+            point("zero-readback")
             limits = Dqblk(block_hard=expected[0], inode_hard=inodes, valid=LIMITS)
             if stage:
                 self.control(self.mount_fd, Q_SETQUOTA, project, limits)
                 empty = self.check_limits(project, expected)
                 if empty.used_bytes or empty.used_inodes:
                     raise ValueError("held: stage project is already charged")
+            point("before-tag")
+            before_effect()
             self.ioctl(root_fd, FSSETXATTR, _XATTR.pack(flags | PROJINHERIT, extsize, extents,
                                                       project, cowextsize, padding))
+            point("after-tag")
             self.check_tag(root_fd, project)
+            point("tag-readback")
             if not stage:
+                point("before-limit")
+                before_effect()
                 self.control(self.mount_fd, Q_SETQUOTA, project, limits)
+                point("after-limit")
         else:
             self.check_tag(root_fd, project)
             self.check_descendants(root_fd, root.st_dev, project)
         value = self.check_limits(project, expected)
         if fresh and (value.used_bytes, value.used_inodes) != (root.st_blocks * 512, 1):
             raise ValueError("held: initial project charge differs from root")
+        point("limit-readback")
         return {"id": project, "hard_kib": value.block_hard, "hard_inodes": value.inode_hard,
                 "used_bytes": value.used_bytes, "used_inodes": value.used_inodes,
                 "inode": root.st_ino}
@@ -124,6 +150,24 @@ class ProjectQuota:
         flags, _, _, existing_id, _, _ = self.attributes(fd)
         if existing_id != project or not flags & PROJINHERIT:
             raise ValueError("held: project ID or inheritance differs")
+
+    def open_scope(self, name, row, *, mount_id, inode_generation):
+        """Open the recorded inode from the held allocation root."""
+        before = os.stat(name, dir_fd=self.mount_fd, follow_symlinks=False)
+        root = os.fstat(self.mount_fd)
+        fd = os.open(name, DIR_FLAGS, dir_fd=self.mount_fd)
+        try:
+            info = os.fstat(fd)
+            if (not os.path.samestat(before, info) or not info.st_nlink or info.st_dev != root.st_dev
+                    or mount_id(fd) != mount_id(self.mount_fd)
+                    or (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode), info.st_ino, inode_generation(fd))
+                    != (row["uid"], row["gid"], row["mode"], row["inode"], row["inode_generation"])):
+                raise ValueError("held: scratch scope identity differs")
+            self.check_tag(fd, row["id"])
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
 
 
     def check_descendants(self, root_fd, device, project):
@@ -160,3 +204,15 @@ class ProjectQuota:
         inspect(root_fd)
         if any(found != total for found, total in links.values()):
             raise ValueError("held: project descendant linked outside scope")
+
+
+def scope_view(info, physical, row):
+    """Read usage in bytes and inodes only from a discriminating project view."""
+    if (info.f_frsize <= 0 or (info.f_blocks * info.f_frsize, info.f_files)
+            != (row["hard_kib"] * 1024, row["hard_inodes"])
+            or not 0 < info.f_blocks * info.f_frsize < physical[0] * physical[2]
+            or not 0 < info.f_files < physical[1]
+            or not 0 <= info.f_bavail <= info.f_bfree <= info.f_blocks
+            or not 0 <= info.f_favail <= info.f_ffree <= info.f_files):
+        raise ValueError("held: scratch project view unproved")
+    return (info.f_blocks - info.f_bfree) * info.f_frsize, info.f_files - info.f_ffree

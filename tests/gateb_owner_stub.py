@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 import json
 import os
+from pathlib import Path
 import shutil
 
 
@@ -15,6 +16,11 @@ def mount_id(root, fd):
     for path, number in mounts.items():
         if os.path.samestat(actual, (root / path).stat()):
             return number
+    visible = Path(os.readlink(f"/proc/self/fd/{fd}"))
+    if visible.is_relative_to(root):
+        for parent in visible.relative_to(root).parents:
+            if str(parent) in mounts:
+                return mounts[str(parent)]
     return 1
 
 
