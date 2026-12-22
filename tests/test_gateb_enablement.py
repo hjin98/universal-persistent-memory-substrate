@@ -44,6 +44,28 @@ class Enablement(unittest.TestCase):
             if before_postmaster:
                 probe.assert_not_called()
 
+    def policy_socket_control(self, fixture):
+        before = self.stores(fixture)
+        with fixture.backup_endpoint() as backup:
+            backup.rmdir()
+            backup.symlink_to(fixture.stage, target_is_directory=True)
+            integration.check_configured_socket_parents(
+                self, fixture, lambda: self.daemon_refuses(fixture, "target_allocation_unproved"))
+            self.assertEqual(self.stores(fixture), before)
+            self.daemon_refuses(fixture, "host_memory_policy_violated")
+
+    def test_layout_startup_in_process_refuses_aliased_backup(self):
+        fixture = self.host()
+        with (fixture.backup_endpoint() as backup,
+              patch.object(daemon, "disable_dumps"),
+              patch.object(daemon, "_enrolled_postmaster", return_value=True),
+              patch.object(daemon, "_run_instance", return_value=0) as run):
+            self.assertEqual(daemon.main(["--config", str(fixture.config_file)]), 0)
+            run.assert_called_once()
+            backup.rmdir()
+            backup.symlink_to(fixture.stage, target_is_directory=True)
+            self.daemon_refuses(fixture, "target_allocation_unproved", before_postmaster=False)
+
     def stores(self, fixture):
         owner = fixture.owner
         return fixture.preparation_stores(), owner.snapshot_files(), owner.commands.read_bytes()
@@ -330,7 +352,7 @@ class Enablement(unittest.TestCase):
             self.daemon_refuses(fixture, "target_allocation_unproved")
         self.assertEqual(fixture.read(), original)
 
-        self.daemon_refuses(fixture, "host_memory_policy_violated")
+        self.policy_socket_control(fixture)
         after = fixture.read()
         witness, = after.policy.records
         ordered = tuple((f"scratch:{row.name}", row.protection.generation)
@@ -353,7 +375,7 @@ class Enablement(unittest.TestCase):
         original = fixture.read()
         owner.invoke("policy-check", status=1, reason="core pattern")
         self.assertFalse(owner.ready.exists())
-        self.daemon_refuses(fixture, "host_memory_policy_violated")
+        self.policy_socket_control(fixture)
         after = fixture.read()
         witness, = after.policy.records
         incident = owner.read().incident

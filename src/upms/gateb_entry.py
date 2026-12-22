@@ -425,6 +425,22 @@ def _targets(cfg, extra):
                                     *extra) if path is not None)
 
 
+def _require_external_paths(paths, targets):
+    slots = tuple(paths.mounts / name for name in host.ALLOCATIONS)
+    if (not all(path.is_absolute() for path in targets)
+            or any(path.is_relative_to(slot) or path.resolve().is_relative_to(slot)
+                   for path in targets for slot in slots)):
+        raise model.Refused("target_allocation_unproved")
+
+
+def require_external_socket_parent(cfg, paths):
+    """Check where the endpoint locks can write, without binding the instance."""
+    try:
+        _require_external_paths(paths, (Path(cfg.socket).parent,))
+    except (OSError, ValueError, RuntimeError):
+        raise refusal("target_allocation_unproved") from None
+
+
 def _require_unenrolled(cfg, extra, data_dir):
     """Classify every operand, and what PostgreSQL and the service follow out of their directories."""
     def fields(*names):
@@ -792,13 +808,10 @@ class _Entry:
                       if (value := getattr(cfg, field, None)) is not None)
         if (owner := getattr(cfg, "owner_dir", None)) is not None:
             paths += (Path(owner) / "backup",)
-        slots = {name: {str(self.paths.mounts / name)} for name in host.ALLOCATIONS}
         targets = set(paths) | {path.parent for path in paths}
-        if (not all(path.is_absolute() for path in targets)
-                or any(path.is_relative_to(slot) or path.resolve().is_relative_to(slot)
-                       for path in targets for names in slots.values() for slot in names)):
-            raise model.Refused("target_allocation_unproved")
+        _require_external_paths(self.paths, targets)
         chains = getattr(self, "chains", None)
+        slots = {name: {str(self.paths.mounts / name)} for name in host.ALLOCATIONS}
         devices = ({os.makedev(*chain.device) for chain in chains.values()} if chains
                    else _scratch_devices(self.paths, slots))
         with ExitStack() as held:

@@ -937,6 +937,25 @@ class UpgradeEntry(unittest.TestCase):
         self.box._hold("readiness_absent", self.box._ordinary)
         self.assertFalse(self.box.tree.marker_path.exists())
 
+    def test_layout_mapped_fallback_checks_backup_before_endpoint_locks(self):
+        self.absent_disposition(generation=1)
+        self.assertFalse(self.box.entry._scratch_unmapped(self.box.tree.paths))
+        ledger = self.box.ledger.read_bytes()
+        stage = self.box.live.with_name("stage")
+        owner_dir = self.box.tree.paths.run.parent / "private-owner"
+        backup = owner_dir / "backup"
+        backup.mkdir(parents=True)
+        cfg = SimpleNamespace(**(vars(self.cfg) | {"owner_dir": str(owner_dir)}))
+        self.assertEqual(upgrade.reconcile_gate_b(cfg), "projected")
+        self.box.ledger.write_bytes(ledger)
+        before = self.stores()
+        backup.rmdir()
+        backup.symlink_to(stage, target_is_directory=True)
+        with patch.object(daemon, "endpoint_acquisitions", wraps=daemon.endpoint_acquisitions) as acquire:
+            self.box._hold("target_allocation_unproved", lambda: upgrade.reconcile_gate_b(cfg))
+            acquire.assert_not_called()
+        self.assertEqual(self.stores(), before)
+
     def test_B72_wrong_disposition_scope_holds_before_append(self):
         self.absent_disposition(generation=2)
         self.box._hold("owner_disposition_authorization_missing", lambda: upgrade.reconcile_gate_b(self.cfg))

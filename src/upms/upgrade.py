@@ -502,6 +502,7 @@ def take_upgrade_lease(cfg: config.Config, stack: ExitStack) -> int:
 
 
 def _gate_b_endpoints(entry, stack):
+    gateb_entry.require_external_socket_parent(entry.cfg, entry.paths)
     try:
         entry.endpoint_locks = daemon.endpoint_acquisitions(entry.cfg, stack)
     except UpmsError as error:

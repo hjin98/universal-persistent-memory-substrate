@@ -30,11 +30,20 @@ from upms.gateb_recovery import NONCE_NAMES, prospective_copies
 from . import gateb_sparse, test_gateb_owner as owner_fixture
 from . import test_gateb_protocol as cases
 from .test_gateb_host import put
+from .test_gateb_layout import check_managed_socket_parents
 from .test_gateb_upgrade import kill_at, no_launch
 
 
 ENROLLMENT = "enrollment-a"
 NAMES = owner_fixture.NAMES
+
+
+def check_configured_socket_parents(test, fixture, refuse):
+    def with_socket(socket):
+        with fixture.socket_setting(socket):
+            refuse()
+
+    check_managed_socket_parents(test, fixture.root, fixture.stage, with_socket)
 
 
 class EnrolledHost(unittest.TestCase):
@@ -813,6 +822,17 @@ binding = "conservative"
                 if os.path.lexists(previous):
                     previous.rename(backup)
 
+    @contextmanager
+    def socket_setting(self, socket):
+        original = self.config_file.read_text()
+        field = f'socket = "{self.cfg.socket}"'
+        self.assertIn(field, original)
+        self.config_file.write_text(original.replace(field, f'socket = "{socket}"', 1))
+        try:
+            yield
+        finally:
+            self.config_file.write_text(original)
+
     def test_layout_supervisor_policy_keeps_its_anchor_with_aliased_backup(self):
         self.check_layout_policy_anchor(supervisor_first=True)
 
@@ -843,6 +863,10 @@ binding = "conservative"
             backup.rmdir()
             backup.symlink_to(self.stage, target_is_directory=True)
             self.assertTrue(os.path.samefile(backup, self.stage))
+            check_configured_socket_parents(self, self,
+                lambda: self.command("--reconcile-gate-b", status=3, reason="target_allocation_unproved"))
+            self.assertEqual(self.preparation_stores(), prefix)
+            self.assertEqual(self.owner.snapshot_files(), owner)
             aliased = witness()
             self.assertEqual(aliased.data[1], control.data[1])
             if not supervisor_first:
@@ -1967,6 +1991,19 @@ class DispositionHost(unittest.TestCase):
         self.assertEqual(set(fixture.mount_rows), {"instance"})
         self.assertFalse(owner.ready.exists())
         before = fixture.read()
+        owner_prefix = owner.snapshot_files()
+
+        def automatic(reason):
+            with (patch.object(daemon, "disable_dumps"),
+                  patch.object(daemon, "_enrolled_postmaster") as probe,
+                  patch.object(daemon, "_run_instance") as run,
+                  patch.object(entry, "refusal", wraps=entry.refusal) as refused,
+                  redirect_stderr(StringIO()) as stderr):
+                self.assertEqual(daemon.main(["--config", str(fixture.config_file)]), 3, stderr.getvalue())
+                self.assertIn((reason,), [call.args for call in refused.call_args_list], stderr.getvalue())
+                probe.assert_not_called()
+                run.assert_not_called()
+
         self.assertEqual(fixture.command("--reconcile-gate-b"), {"state": "projected"})
         after = fixture.read()
         self.assertEqual(after.ledger.records[:-1], before.ledger.records)
@@ -1974,10 +2011,17 @@ class DispositionHost(unittest.TestCase):
         self.assertEqual((row.kind, row.attempt, *row.data), ("owner_disposition", *step.after.owner_dispositions[-1]))
         self.assertEqual(after.policy, before.policy)
         fixture.ledger.write_bytes(before.encode())
-        owner_prefix = owner.snapshot_files()
         with fixture.backup_endpoint() as backup:
             backup.rmdir()
             backup.symlink_to(fixture.stage, target_is_directory=True)
+            check_configured_socket_parents(self, fixture,
+                lambda: fixture.command("--reconcile-gate-b", status=3, reason="target_allocation_unproved"))
+            check_configured_socket_parents(self, fixture, lambda: automatic("target_allocation_unproved"))
+            self.assertEqual(fixture.read(), before)
+            self.assertEqual(owner.snapshot_files(), owner_prefix)
+            automatic("gate_b_reconciliation_advanced")
+            self.assertEqual(fixture.read(), after)
+            fixture.ledger.write_bytes(before.encode())
             self.assertEqual(fixture.command("--reconcile-gate-b"), {"state": "projected"})
         self.assertEqual(fixture.read(), after)
         self.assertEqual(owner.snapshot_files(), owner_prefix)

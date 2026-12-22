@@ -2630,9 +2630,11 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         with ExitStack() as cutover_scope, ExitStack() as running, ExitStack() as startup:
-            entry, _ = startup.enter_context(gateb_entry.route(cfg))
+            entry, enrolled_host = startup.enter_context(gateb_entry.route(cfg))
             gateb_entry.require_off_scratch(*filter(None, (
                 args.test_replica_mirror, *(args.test_replica or ())[2:], *(args.test_replica_backups or ()))))
+            if enrolled_host:
+                gateb_entry.require_external_socket_parent(cfg, gateb_entry._paths())
             if entry is None:
                 startup.close()
             cutover = cutover_scope.enter_context(runtime_acquisition(cfg, suffix=".cutover"))
