@@ -5,12 +5,13 @@ from dataclasses import replace
 import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from tests import gateb_sparse, test_gateb_protocol as cases
 from upms import gateb_lock as locks, gateb_protocol as p
-from upms import gateb_recovery as r
+from upms import gateb_recovery as r, instance_layout
 from upms.gateb_adapter import HostObservation, SupervisorAdapter
 from upms.gateb_owner_records import ScratchObservation
 
@@ -69,18 +70,68 @@ class SparseMoment(unittest.TestCase):
             self.observe(turned_sparse)
 
     def test_sparse_segment_changed_and_restored_during_the_check_holds(self):
-        def restored():
+        def resized():
             os.truncate(self.segment, 33 * gateb_sparse.PAGE)
             os.truncate(self.segment, gateb_sparse.PAGE)
 
-        # The file system's clock is coarse. Wait until it has moved on since the segment was made.
-        clock = self.live / "clock"
-        while not clock.exists() or clock.stat().st_ctime_ns == self.segment.stat().st_ctime_ns:
-            clock.write_bytes(b"")
-            clock.chmod(0o600)
-        self.observe()
-        with self.assertRaisesRegex(ValueError, "^live_instance_inventory_unproved$"):
-            self.observe(restored)
+        def prepared():
+            self.prepared.write_bytes(b"1")
+            self.prepared.unlink()
+
+        def swapped():
+            aside = self.pg.rename(self.live / "aside")
+            aside.rename(self.pg)
+
+        def rehoused():
+            directory = self.segment.parent
+            aside = directory.rename(self.live / "aside")
+            directory.mkdir(mode=0o700)
+            (aside / self.segment.name).rename(self.segment)
+
+        for change in (resized, prepared, swapped, rehoused):
+            with self.subTest(change=change.__name__):
+                # The file system's clock is coarse. Wait until it has moved on since the segment was made.
+                clock = self.live / "clock"
+                while not clock.exists() or clock.stat().st_ctime_ns == self.segment.stat().st_ctime_ns:
+                    clock.write_bytes(b"")
+                    clock.chmod(0o600)
+                self.observe()
+                with self.assertRaisesRegex(ValueError, "^live_instance_inventory_unproved$"):
+                    self.observe(change)
+                self.doCleanups()
+                self.setUp()
+
+    def test_sparse_segment_changed_within_one_step_of_the_clock_holds(self):
+        real = os.stat
+
+        def still(*args, **kwargs):
+            info = real(*args, **kwargs)
+            return SimpleNamespace(**{name: getattr(info, name) for name in dir(info) if name.startswith("st_")}
+                                   | {"st_ctime_ns": 0})
+
+        def written():
+            with self.segment.open("r+b") as file:
+                file.write(b"1")
+                os.fsync(file.fileno())
+
+        os.truncate(self.segment, 2 * gateb_sparse.PAGE)
+        for change in (lambda: self.segment.chmod(0o640), written,
+                       lambda: os.truncate(self.segment, 3 * gateb_sparse.PAGE)):
+            with self.subTest(change=change), patch.object(instance_layout.os, "stat", still):
+                self.observe()
+                with self.assertRaisesRegex(ValueError, "^live_instance_inventory_unproved$"):
+                    self.observe(change)
+
+    def test_sparse_segment_needs_its_owner_and_no_prepared_transaction(self):
+        with ExitStack() as held:
+            pg = os.open(self.pg, os.O_RDONLY | os.O_DIRECTORY)
+            held.callback(os.close, pg)
+            self.assertTrue(instance_layout.sparse_segments(pg, os.geteuid()))
+            with self.assertRaises(ValueError):
+                instance_layout.sparse_segments(pg, os.geteuid() + 1)
+            self.prepared.write_bytes(b"1")
+            with self.assertRaises(ValueError):
+                instance_layout.sparse_segments(pg, os.geteuid())
 
     def test_sparse_walk_visits_the_held_cluster(self):
         def swapped():
@@ -88,6 +139,9 @@ class SparseMoment(unittest.TestCase):
             for name in ("pg_subtrans", "pg_twophase"):
                 (self.pg / name).mkdir(parents=True, mode=0o700)
 
+        # A dense segment, because the state of the held directories covers a sparse one.
+        gateb_sparse.holed(self.segment, gateb_sparse.PAGE, ((0, gateb_sparse.PAGE),))
+        self.observe()
         with self.assertRaisesRegex(ValueError, "^live_instance_inventory_unproved$"):
             self.observe(swapped, before="check_tag")
 

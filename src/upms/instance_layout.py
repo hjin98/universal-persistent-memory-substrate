@@ -133,13 +133,17 @@ def check_live_inventory(live, pg):
 
 
 def sparse_segments(pg, owner):
-    """Read the sparse files that layout rule SP-3 admits, and the state it admits them in.
+    """Read the state of the sparse files that layout rule SP-3 admits, by path from the live root.
 
     A hole reads as zeros, so a sparse file holds. The exception is a segment
     of pg_subtrans, which nothing reads after a clean stop without prepared
-    transactions. The caller reads this before and after every other rule for
+    transactions. With such a file, the state of the directories is part of
+    the reading. The caller reads this before and after every other rule for
     the entries. Two equal readings inside one clean stop are one observation.
     """
+    def state(info):
+        return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_blocks, info.st_ctime_ns
+
     found = {}
     with ExitStack() as held:
         segments = os.open("pg_subtrans", READ | os.O_DIRECTORY, dir_fd=pg)
@@ -151,13 +155,15 @@ def sparse_segments(pg, owner):
             if stat.S_ISREG(info.st_mode) and info.st_blocks * 512 < info.st_size:
                 _require(_STATUS_SEGMENT.fullmatch(name) and info.st_uid == owner and info.st_nlink == 1
                          and info.st_size % _PAGE == 0 and info.st_size <= 32 * _PAGE)
-                found[info.st_dev, info.st_ino] = name, info.st_ctime_ns
-        _require(not found or not os.listdir(prepared))
+                found[f"./pg/pg_subtrans/{name}"] = state(info)
+        if found:
+            _require(not os.listdir(prepared))
+            found["directories"] = tuple(state(os.fstat(fd)) for fd in (pg, segments, prepared))
     return found
 
 
 def resident_use(live, pg, owner, sparse):
-    """Return each resident's allocated bytes. Only the given files may be sparse."""
+    """Return each resident's allocated bytes. Only the files that sparse_segments read may be sparse."""
     def fail(error):
         raise error
 
@@ -167,6 +173,6 @@ def resident_use(live, pg, owner, sparse):
         for name in (None, *directories, *files):
             info = os.fstat(parent) if name is None else os.stat(name, dir_fd=parent, follow_symlinks=False)
             _require(info.st_uid == owner and (not stat.S_ISREG(info.st_mode) or info.st_blocks * 512 >= info.st_size
-                                               or (info.st_dev, info.st_ino) in sparse))
+                                               or f"{path}/{name}" in sparse))
             residents[info.st_dev, info.st_ino] = info.st_blocks * 512
     return residents

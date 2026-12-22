@@ -1005,19 +1005,29 @@ class Owner(unittest.TestCase):
             self.assertEqual(self.read().enrollment[-1], "pending")
             control = live / "pg/global/pg_control"
             clean = control.read_bytes()
-            for item, raw, reason in ((pid, b"1", "held: stopped source unproved: postmaster.pid present"),
-                                      (prepared, b"1", charge),
-                                      (control, gateb_sparse.running(clean),
-                                       "held: stopped-source pg_control is not DB_SHUTDOWNED")):
+
+            def passing():
+                prepared.write_bytes(b"1")
+                prepared.unlink()
+
+            for name, change, reason in (
+                    # A PID file also changes the PostgreSQL directory, which the second reading sees first.
+                    ("server", lambda: pid.write_bytes(b"1"), charge),
+                    ("prepared", lambda: prepared.write_bytes(b"1"), charge),
+                    ("prepared and gone", passing, charge),
+                    ("state", lambda: control.write_bytes(gateb_sparse.running(clean)),
+                     "held: stopped-source pg_control is not DB_SHUTDOWNED")):
                 for number in range(1, len(calls) + 1):
                     self.restore_files(before)
                     tool, _, _ = self.fixture_tool()
                     layout = tool.fixture_first_live.__globals__["instance_layout"]
-                    with (self.subTest(appears=item.name, walk=number),
-                          gateb_sparse.at_walk(layout, "resident_use", number, lambda: item.write_bytes(raw)),
+                    with (self.subTest(change=name, walk=number),
+                          gateb_sparse.at_walk(layout, "resident_use", number, change),
                           self.assertRaisesRegex(ValueError, f"^{reason}$")):
                         tool.locked(args[0], [args[1]])
-                    control.write_bytes(clean) if item == control else item.unlink()
+                    control.write_bytes(clean)
+                    pid.unlink(missing_ok=True)
+                    prepared.unlink(missing_ok=True)
                     self.assertIsNone(self.read().enrollment)
 
     def test_sparse_first_admits_a_recovered_cluster(self):
