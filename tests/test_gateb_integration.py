@@ -866,27 +866,41 @@ binding = "conservative"
         self.check_layout_policy_anchor(supervisor_first=False)
 
     def test_layout_instance_device_alias_refuses_before_either_endpoint_lock(self):
+        self.check_socket_parent_device_alias("instance")
+
+    def test_layout_scratch_device_alias_refuses_before_either_endpoint_lock(self):
+        self.check_socket_parent_device_alias("verify")
+
+    def test_layout_socket_link_out_of_device_alias_refuses_before_either_endpoint_lock(self):
+        self.check_socket_parent_device_alias("instance", outward=True)
+
+    def check_socket_parent_device_alias(self, allocation, *, outward=False):
         self.enroll()
         self.owner.pattern.write_text("|fixture-pipe\n")
-        alias = self.root / "second-instance-mount"
-        alias.mkdir(mode=0o700)
+        alias = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="alias-", dir=self.root)))
+        endpoint = alias / "s"
+        if outward:
+            endpoint.symlink_to(Path(self.cfg.socket).with_name("elsewhere"))
+        original_entries = set(alias.iterdir())
         mountinfo = self.paths.proc / "self/mountinfo"
         raw = mountinfo.read_text()
-        canonical = next(line for line in raw.splitlines() if line.split()[4] == str(self.paths.mounts / "instance"))
+        slot = str(self.paths.mounts / allocation)
+        canonical = next(line for line in raw.splitlines() if line.split()[4] == slot)
+        device = os.makedev(*map(int, canonical.split()[2].split(":")))
         existing_stat = host._descriptor_stat
         aliased = False
 
         def descriptor_stat(fd):
             info = existing_stat(fd)
             if aliased and os.path.samestat(os.fstat(fd), alias.stat()):
-                return SimpleNamespace(st_dev=os.makedev(253, 0))
+                return SimpleNamespace(st_dev=device)
             return info
 
         def start():
             return daemon.main(["--config", str(self.config_file)])
 
         prefix = self.preparation_stores()
-        with (self.socket_setting(alias / "s"), patch.object(daemon, "disable_dumps"),
+        with (self.socket_setting(endpoint), patch.object(daemon, "disable_dumps"),
               patch.object(host, "_descriptor_stat", side_effect=descriptor_stat)):
             self.assertEqual(self.command("--reconcile-gate-b"), {"state": "projected"})
             self.restore_preparation_stores(prefix)
@@ -895,11 +909,10 @@ binding = "conservative"
                 self.assertEqual(start(), 3, stderr.getvalue())
             refused.assert_any_call("host_memory_policy_violated")
             self.restore_preparation_stores(prefix)
-            for lock in alias.iterdir():
+            for lock in set(alias.iterdir()) - original_entries:
                 lock.unlink()
 
-            mountinfo.write_text(raw + canonical.replace("100 ", "200 ", 1).replace(
-                str(self.paths.mounts / "instance"), str(alias), 1) + "\n")
+            mountinfo.write_text(raw + "200 " + canonical.split(" ", 1)[1].replace(slot, str(alias), 1) + "\n")
             aliased = True
             before = self.preparation_stores(), self.owner.snapshot_files()
             try:
@@ -910,7 +923,7 @@ binding = "conservative"
                         self.assertEqual(start(), 3, stderr.getvalue())
                     refused.assert_any_call("target_allocation_unproved")
                     acquire.assert_not_called()
-                self.assertEqual(list(alias.iterdir()), [])
+                self.assertEqual(set(alias.iterdir()), original_entries)
                 self.assertEqual((self.preparation_stores(), self.owner.snapshot_files()), before)
             finally:
                 mountinfo.write_text(raw)

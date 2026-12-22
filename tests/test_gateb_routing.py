@@ -1526,6 +1526,21 @@ class ProductionRouting(unittest.TestCase):
             status = daemon.main(["--config", "fixture", *args])
         return status, [call.args[0] for call in refused.call_args_list], acquire.call_count, run.call_count
 
+    def test_layout_unenrolled_daemon_keeps_instance_slot_endpoint(self):
+        self._unenrolled()
+        parent = self.tree.paths.mounts / "instance" / "runtime"
+        self.assertEqual(self._start_daemon(self._with(socket=str(parent / "upms.sock"))), (0, [], 2, 1))
+        self.assertEqual({path.name for path in parent.iterdir()}, {"upms.sock.cutover", "upms.sock.lease"})
+
+    def test_layout_full_endpoint_check_still_probes_paths_without_devices(self):
+        with (patch.object(self.entry, "_mounted_devices", return_value=set()),
+              patch.object(self.entry, "_path_device", side_effect=OSError("fixture observation failed")) as probe):
+            self.entry.require_external_socket_parent(self.cfg, self.tree.paths)
+            probe.assert_not_called()
+            routed = self.entry._Entry(self.cfg, self.tree.paths, None, None, None, None)
+            with self.assertRaisesRegex(OSError, "fixture observation failed"):
+                routed.require_external_endpoints()
+
     def test_U0_unenrolled_daemon_endpoint_on_scratch_precedes_its_first_creation(self):
         for lifecycle in (True, False):
             self._unenrolled(lifecycle=lifecycle)

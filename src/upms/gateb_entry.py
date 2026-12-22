@@ -425,24 +425,23 @@ def _targets(cfg, extra):
                                     *extra) if path is not None)
 
 
-def _require_external_paths(paths, targets):
-    slots = tuple(paths.mounts / name for name in host.ALLOCATIONS)
+def _require_external_paths(paths, targets, *, chains=None, probe_unmapped=False):
+    slots = {name: paths.mounts / name for name in host.ALLOCATIONS}
     if (not all(path.is_absolute() for path in targets)
             or any(path.is_relative_to(slot) or path.resolve().is_relative_to(slot)
-                   for path in targets for slot in slots)):
+                   for path in targets for slot in slots.values())):
         raise model.Refused("target_allocation_unproved")
+    devices = ({os.makedev(*chain.device) for chain in chains.values()} if chains
+               else _mounted_devices(paths, {name: {str(slot)} for name, slot in slots.items()}))
+    with ExitStack() as held:
+        if (devices or probe_unmapped) and any(_path_device(path, held)[1] in devices for path in targets):
+            raise model.Refused("target_allocation_unproved")
 
 
 def require_external_socket_parent(cfg, paths):
     """Check where the endpoint locks can write, without binding the instance."""
     try:
-        parent = Path(cfg.socket).parent
-        _require_external_paths(paths, (parent,))
-        slots = {name: {str(paths.mounts / name)} for name in host.ALLOCATIONS}
-        devices = _mounted_devices(paths, slots)
-        with ExitStack() as held:
-            if devices and _path_device(parent, held)[1] in devices:
-                raise model.Refused("target_allocation_unproved")
+        _require_external_paths(paths, (Path(cfg.socket).parent,))
     except (OSError, ValueError, RuntimeError):
         raise refusal("target_allocation_unproved") from None
 
@@ -822,14 +821,8 @@ class _Entry:
         if (owner := getattr(cfg, "owner_dir", None)) is not None:
             paths += (Path(owner) / "backup",)
         targets = set(paths) | {path.parent for path in paths}
-        _require_external_paths(self.paths, targets)
-        chains = getattr(self, "chains", None)
-        slots = {name: {str(self.paths.mounts / name)} for name in host.ALLOCATIONS}
-        devices = ({os.makedev(*chain.device) for chain in chains.values()} if chains
-                   else _mounted_devices(self.paths, slots))
-        with ExitStack() as held:
-            if any(_path_device(path, held)[1] in devices for path in targets):
-                raise model.Refused("target_allocation_unproved")
+        # Full admission also checks that the endpoint paths can be observed.
+        _require_external_paths(self.paths, targets, chains=getattr(self, "chains", None), probe_unmapped=True)
 
     def _require_configured_live(self, *, require_pg=True):
         if self.cfg is None or self.endpoint_locks is None:
