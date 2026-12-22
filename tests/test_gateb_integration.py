@@ -865,6 +865,56 @@ binding = "conservative"
     def test_layout_owner_policy_keeps_its_anchor_with_aliased_backup_and_unknown_stage(self):
         self.check_layout_policy_anchor(supervisor_first=False)
 
+    def test_layout_instance_device_alias_refuses_before_either_endpoint_lock(self):
+        self.enroll()
+        self.owner.pattern.write_text("|fixture-pipe\n")
+        alias = self.root / "second-instance-mount"
+        alias.mkdir(mode=0o700)
+        mountinfo = self.paths.proc / "self/mountinfo"
+        raw = mountinfo.read_text()
+        canonical = next(line for line in raw.splitlines() if line.split()[4] == str(self.paths.mounts / "instance"))
+        existing_stat = host._descriptor_stat
+        aliased = False
+
+        def descriptor_stat(fd):
+            info = existing_stat(fd)
+            if aliased and os.path.samestat(os.fstat(fd), alias.stat()):
+                return SimpleNamespace(st_dev=os.makedev(253, 0))
+            return info
+
+        def start():
+            return daemon.main(["--config", str(self.config_file)])
+
+        prefix = self.preparation_stores()
+        with (self.socket_setting(alias / "s"), patch.object(daemon, "disable_dumps"),
+              patch.object(host, "_descriptor_stat", side_effect=descriptor_stat)):
+            self.assertEqual(self.command("--reconcile-gate-b"), {"state": "projected"})
+            self.restore_preparation_stores(prefix)
+            with (patch.object(entry, "refusal", wraps=entry.refusal) as refused,
+                  redirect_stderr(StringIO()) as stderr):
+                self.assertEqual(start(), 3, stderr.getvalue())
+            refused.assert_any_call("host_memory_policy_violated")
+            self.restore_preparation_stores(prefix)
+            for lock in alias.iterdir():
+                lock.unlink()
+
+            mountinfo.write_text(raw + canonical.replace("100 ", "200 ", 1).replace(
+                str(self.paths.mounts / "instance"), str(alias), 1) + "\n")
+            aliased = True
+            before = self.preparation_stores(), self.owner.snapshot_files()
+            try:
+                with patch.object(daemon, "runtime_acquisition", wraps=daemon.runtime_acquisition) as acquire:
+                    self.command("--reconcile-gate-b", status=3, reason="target_allocation_unproved")
+                    with (patch.object(entry, "refusal", wraps=entry.refusal) as refused,
+                          redirect_stderr(StringIO()) as stderr):
+                        self.assertEqual(start(), 3, stderr.getvalue())
+                    refused.assert_any_call("target_allocation_unproved")
+                    acquire.assert_not_called()
+                self.assertEqual(list(alias.iterdir()), [])
+                self.assertEqual((self.preparation_stores(), self.owner.snapshot_files()), before)
+            finally:
+                mountinfo.write_text(raw)
+
     def check_layout_policy_anchor(self, *, supervisor_first):
         self.enroll()
         self.owner.pattern.write_text("|fixture-pipe\n")

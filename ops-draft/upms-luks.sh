@@ -1833,8 +1833,11 @@ class Tool:
             acquire.check()
             require((acquire.protocol, acquire.actor, acquire.mode)
                     == (locks.PROTOCOL, "O", "exclusive"), reason)
-            # An installed permit must bind the delegated cgroup work parent.
-            require(STUB, reason)
+        except (OSError, ValueError) as error:
+            raise ValueError(reason) from error
+        # An installed permit must bind the delegated cgroup work parent.
+        require(STUB, "scratch_work_parent_unbound")
+        try:
             with locks.trusted_directory(self.root, self.root, os.geteuid()) as base, ExitStack() as held:
                 try:
                     os.stat("upms-alloc", dir_fd=base, follow_symlinks=False)
@@ -2113,6 +2116,12 @@ class Tool:
             self.scratch_references(self, {}, match_root=True)(())
         except (OSError, ValueError) as error:
             raise ValueError("scratch_last_use_unproved") from error
+        # A private containing mount must be prepared before a new instance
+        # mount could be hidden by that preparation.
+        with ExitStack() as held:
+            for name in SCRATCH:
+                if observations.get(name, ("absent",))[0] == "absent":
+                    self.check_mount_slot(name, held)
         for name in NAMES:
             if setup:
                 self.setup_backing(name)

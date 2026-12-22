@@ -303,8 +303,8 @@ def _routed(directory):
         pass
 
 
-def _scratch_devices(paths, slots):
-    """Devices mounted at a slot, and scratch mappings mounted anywhere."""
+def _mounted_devices(paths, slots):
+    """Devices mounted at a slot, and its allocation mapping mounted anywhere."""
     devices = set()
     for name, places in slots.items():
         # A name that leads nowhere is unresolved, not absent.
@@ -339,7 +339,7 @@ def _scratch_reading(targets, followed):
                # abspath keeps two leading slashes, which name the same root.
                for place in (os.path.abspath(path).replace("//", "/"), os.path.realpath(path))):
             return "scratch_target_unadmitted"
-        devices = _scratch_devices(paths, slots)
+        devices = _mounted_devices(paths, slots)
         if not devices:
             return None
         if unread:
@@ -436,7 +436,13 @@ def _require_external_paths(paths, targets):
 def require_external_socket_parent(cfg, paths):
     """Check where the endpoint locks can write, without binding the instance."""
     try:
-        _require_external_paths(paths, (Path(cfg.socket).parent,))
+        parent = Path(cfg.socket).parent
+        _require_external_paths(paths, (parent,))
+        slots = {name: {str(paths.mounts / name)} for name in host.ALLOCATIONS}
+        devices = _mounted_devices(paths, slots)
+        with ExitStack() as held:
+            if devices and _path_device(parent, held)[1] in devices:
+                raise model.Refused("target_allocation_unproved")
     except (OSError, ValueError, RuntimeError):
         raise refusal("target_allocation_unproved") from None
 
@@ -820,7 +826,7 @@ class _Entry:
         chains = getattr(self, "chains", None)
         slots = {name: {str(self.paths.mounts / name)} for name in host.ALLOCATIONS}
         devices = ({os.makedev(*chain.device) for chain in chains.values()} if chains
-                   else _scratch_devices(self.paths, slots))
+                   else _mounted_devices(self.paths, slots))
         with ExitStack() as held:
             if any(_path_device(path, held)[1] in devices for path in targets):
                 raise model.Refused("target_allocation_unproved")
@@ -1009,6 +1015,15 @@ def route(cfg=None, *, extra=(), data_dir=None, endpoint_locks=None, distinct=Fa
 
 
 @contextmanager
+def endpoint_route(cfg, *, extra=()):
+    """Classify first, then check the lock-file parent on an enrolled host."""
+    with route(cfg, extra=extra) as (entry, enrolled_host):
+        if enrolled_host:
+            require_external_socket_parent(cfg, _paths())
+        yield entry, enrolled_host
+
+
+@contextmanager
 def admit(cfg=None, transaction=Transaction.IN_PROCESS, **scope):
     with route(cfg, **scope) as (entry, enrolled_host):
         if entry is not None:
@@ -1022,7 +1037,7 @@ def admit_direct(cfg, transaction, *, extra=(), distinct=False, new_runtime=Fals
     from .daemon import endpoint_acquisitions
 
     with ExitStack() as held:
-        entry, enrolled_host = held.enter_context(route(cfg, extra=extra))
+        entry, enrolled_host = held.enter_context(endpoint_route(cfg, extra=extra))
         if entry is not None or distinct and enrolled_host:
             if entry is not None:
                 try:

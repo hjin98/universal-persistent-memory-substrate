@@ -862,7 +862,7 @@ def restore_lease(cfg):
 
     acquisitions = gateb_entry.endpoint_locks_for(cfg)
     if acquisitions is None:
-        with runtime_lock(cfg):
+        with gateb_entry.endpoint_route(cfg), runtime_lock(cfg):
             yield
     else:
         try:

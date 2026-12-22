@@ -605,6 +605,82 @@ class ProductionRouting(unittest.TestCase):
                                    side_effect=AssertionError("created restore work"))):
                     self._hold("gate_b_enablement_closed", restore)
 
+    def test_layout_unmanaged_routes_check_the_parent_even_when_the_socket_points_out(self):
+        from upms import daemon, restore_command, upgrade
+
+        self._enrolled_ledger()
+        outside = self.root / "outside"
+        outside.mkdir(mode=0o700)
+        cfg = SimpleNamespace(**(vars(self.cfg) | {
+            "data_dir": str(outside / "data"), "pg_data": str(outside / "data/pg"),
+            "socket": str(outside / "s"),
+        }))
+
+        class AtLock(Exception):
+            pass
+
+        def enter(context):
+            with context:
+                self.fail("acquired endpoint locks")
+
+        routes = (
+            ("start", lambda: daemon.main(["--config", "fixture"])),
+            ("upgrade", lambda: upgrade.upgrade(cfg)),
+            ("abandon", lambda: upgrade.abandon_prepared(cfg)),
+            ("direct", lambda: enter(self.entry.admit_direct(cfg, self.entry.Transaction.LAUNCH, distinct=True))),
+            ("restore test", lambda: enter(restore_command._restore_work(cfg, True))),
+            ("restore", lambda: enter(restore_command._restore_work(cfg, False))),
+            ("restore lease", lambda: enter(restore_command.restore_lease(cfg))),
+        )
+        with (patch.object(daemon.config, "load", return_value=cfg), patch.object(daemon, "disable_dumps"),
+              patch.object(daemon, "runtime_acquisition", side_effect=AtLock)):
+            for name, operation in routes:
+                with self.subTest(route=name, placement="external"), self.assertRaises(AtLock):
+                    operation()
+
+        for target in (self.live, self.live.with_name("stage"), self.live.with_name("custody"),
+                       self.tree.paths.mounts / "diag"):
+            target.mkdir(exist_ok=True, mode=0o700)
+            parent = target / "endpoint"
+            parent.mkdir(mode=0o700)
+            (parent / "s").symlink_to(outside / "s")
+            alias = outside / "in"
+            alias.symlink_to(parent, target_is_directory=True)
+            cfg.socket = str(alias / "s")
+            try:
+                with self.entry.route(cfg) as (entry, enrolled_host):
+                    self.assertIsNone(entry)
+                    self.assertTrue(enrolled_host)
+                with (patch.object(daemon.config, "load", return_value=cfg), patch.object(daemon, "disable_dumps"),
+                      patch.object(daemon, "runtime_acquisition", wraps=daemon.runtime_acquisition) as acquire):
+                    for name, operation in routes:
+                        with self.subTest(route=name, allocation=target.name):
+                            if name == "start":
+                                with (patch.object(self.entry, "refusal", wraps=self.entry.refusal) as refused,
+                                      redirect_stderr(StringIO()) as stderr):
+                                    self.assertEqual(operation(), 3, stderr.getvalue())
+                                refused.assert_any_call("target_allocation_unproved")
+                            else:
+                                self._hold("target_allocation_unproved", operation)
+                            acquire.assert_not_called()
+                            self.assertEqual({path.name for path in parent.iterdir()}, {"s"})
+            finally:
+                alias.unlink()
+
+            # The spelling is under the allocation and its outward link
+            # leads to an external device. The path rule alone must refuse.
+            (parent / "out").symlink_to(outside, target_is_directory=True)
+            cfg.socket = str(parent / "out/s")
+            with (self.subTest(written_under=target.name),
+                  patch.object(daemon.config, "load", return_value=cfg), patch.object(daemon, "disable_dumps"),
+                  patch.object(daemon, "runtime_acquisition", wraps=daemon.runtime_acquisition) as acquire,
+                  patch.object(self.entry, "refusal", wraps=self.entry.refusal) as refused,
+                  redirect_stderr(StringIO()) as stderr):
+                self.assertEqual(daemon.main(["--config", "fixture"]), 3, stderr.getvalue())
+                refused.assert_any_call("target_allocation_unproved")
+                acquire.assert_not_called()
+                self.assertFalse((outside / "s.cutover").exists())
+
     def test_W12_E01_E04_startup_refusal_precedes_sweeps_and_launch(self):
         from contextlib import redirect_stderr
         from io import StringIO

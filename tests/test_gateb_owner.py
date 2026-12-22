@@ -541,10 +541,18 @@ class Owner(unittest.TestCase):
         self.assertEqual(result.stderr.strip(), "upms-luks: " + reason)
         self.assertEqual(self.snapshot_files(), saved)
 
-    def assert_setup_mount_hold(self, reason, *, mounted=False, opening=True):
+    def assert_setup_mount_hold(self, reason, *, mounted=False, opening=True, before_instance=False):
         result = self.invoke("setup", status=1, reason=reason)
         self.assertEqual(result.stderr.strip(), "upms-luks: " + reason)
-        scratch = json.loads(self.state.read_text())["volumes"]["verify"]
+        state = json.loads(self.state.read_text())
+        if before_instance:
+            self.assertEqual(state["backings"], {})
+            self.assertTrue(all(not items for items in state["volumes"].values()))
+            self.assertFalse(self.commands.exists())
+            self.assertFalse(self.ready.exists())
+            self.assertFalse(self.storage_record.exists())
+            return
+        scratch = state["volumes"]["verify"]
         trace = self.trace_rows()
         rows = json.loads((self.root / "mounts.json").read_text())
         self.assertEqual(any(Path(row["target"]).name == "verify" for row in rows), mounted)
@@ -876,6 +884,40 @@ class Owner(unittest.TestCase):
         shutil.rmtree(dm_name.parents[1])
         self.invoke("teardown")
 
+    def test_R13_teardown_loop_checks_for_mapper_after_retry_proof(self):
+        self.invoke("setup")
+        self.invoke("teardown", status=KILLED, cut="teardown-remove-instance")
+        before = self.snapshot_files()
+        tool, _, _ = self.fixture_tool()
+        check = tool.check_setup_layout
+        node = self.root / "dev/mapper/upms-instance"
+
+        def leave_mapper(*args, **kwargs):
+            check(*args, **kwargs)
+            put(node, "253:0\n")
+
+        with (patch.object(tool, "check_setup_layout", side_effect=leave_mapper),
+              self.assertRaisesRegex(ValueError, "^held: missing backing for mapper: instance$")):
+            tool.locked("teardown", [])
+        self.assertEqual(self.snapshot_files(), before)
+        self.assertTrue((self.store / "verify.img").is_file())
+        node.unlink()
+        self.invoke("teardown")
+
+    def test_R13_teardown_retry_rejects_mount_without_mapper_or_backing(self):
+        self.invoke("setup")
+        mounts = self.root / "mounts.json"
+        row = next(row for row in json.loads(mounts.read_bytes()) if Path(row["target"]).name == "instance")
+        self.invoke("teardown", status=KILLED, cut="teardown-remove-instance")
+        remaining = json.loads(mounts.read_bytes())
+        mounts.write_text(json.dumps([*remaining, row]))
+        self.commands.write_text("")
+        self.assert_scratch_hold(("teardown",), "wrong, stacked or shared mount: instance")
+        self.assert_no_close()
+        self.assertTrue((self.store / "verify.img").is_file())
+        mounts.write_text(json.dumps(remaining))
+        self.invoke("teardown")
+
     def test_R13_U8_legacy_guard_refuses_seal_and_legacy_uses_no_b0d_token(self):
         self.invoke("setup")
         self.assertFalse(self.ready.with_name("b0d").exists())
@@ -918,7 +960,7 @@ class Owner(unittest.TestCase):
 
             tool.legacy_last_use = installed_guard
             before = self.snapshot_files()
-            with self.assertRaisesRegex(ValueError, "^scratch_last_use_unproved$"):
+            with self.assertRaisesRegex(ValueError, "^scratch_work_parent_unbound$"):
                 tool.locked("open", [])
             self.assertEqual(self.snapshot_files(), before)
 
@@ -947,7 +989,7 @@ class Owner(unittest.TestCase):
                     self.invoke("setup")
                     self.assertIn("mounted-verify", self.trace_rows())
                 else:
-                    self.assert_setup_mount_hold(expected, opening=False)
+                    self.assert_setup_mount_hold(expected, before_instance=True)
 
     def test_R13_containing_mount_id_is_read_from_slot(self):
         hold = "scratch_slot_second_view: prepare a private mount containing the scratch slots"
@@ -968,7 +1010,7 @@ class Owner(unittest.TestCase):
                 if shared == 1:
                     self.invoke("setup")
                 else:
-                    self.assert_setup_mount_hold(hold, opening=False)
+                    self.assert_setup_mount_hold(hold, before_instance=True)
 
     def test_R13_U10_slot_and_ancestor_aliases_hold(self):
         self.invoke("setup")
@@ -979,7 +1021,7 @@ class Owner(unittest.TestCase):
                 path = self.root / target
                 path.mkdir(parents=True)
                 path.with_name(path.name.swapcase()).symlink_to(path)
-                self.assert_setup_mount_hold("scratch_slot_second_name", opening=False)
+                self.assert_setup_mount_hold("scratch_slot_second_name", before_instance=True)
 
     def test_R13_U11_service_root_and_namespace_before_mount_and_adoption(self):
         cases = ({"root": "different"}, {"root": "unreadable"},
@@ -1061,7 +1103,7 @@ class Owner(unittest.TestCase):
                     put(self.root / "writable-slot-ancestor", "")
                     expected = "held: untrusted directory in owner path"
                 # The formatter shim changes the ancestor after the early check.
-                self.assert_setup_mount_hold(expected, opening=case == "ancestor-mode")
+                self.assert_setup_mount_hold(expected, before_instance=case != "ancestor-mode")
                 if case == "link":
                     self.assertEqual((self.root / "outside-link").read_bytes(), b"fixture\n")
 
@@ -1111,7 +1153,7 @@ class Owner(unittest.TestCase):
 
     def test_R13_slot_refusals_can_be_repaired_and_retried(self):
         for action in ("setup", "open"):
-            for name, defect in (("verify", "shared"), ("verify", "nonempty"), ("instance", "nonempty")):
+            for name, defect in (("instance", "nonempty"), *((name, "shared") for name in NAMES[1:])):
                 with self.subTest(action=action, name=name, defect=defect):
                     self.setUp()
                     if action == "open":
@@ -1122,18 +1164,30 @@ class Owner(unittest.TestCase):
                     if defect == "shared":
                         fault = self.root / "proc/self/mountinfo"
                         self.mount_ids({str(target.relative_to(self.root)): 2})
-                        fault.write_text(CONTAINING_MOUNT + "2 1 8:1 / /mnt/upms/verify rw shared:7 - ext4 /dev/fixture rw\n")
+                        fault.write_text(CONTAINING_MOUNT
+                                         + f"2 1 8:1 / /mnt/upms/{name} rw shared:7 - ext4 /dev/fixture rw\n")
                         reason = "scratch_slot_second_view: prepare a private mount containing the scratch slots"
                     else:
                         fault = put(target / "entry", "")
                         reason = f"nonempty mount slot: {name}"
-                        if name != "instance":
-                            reason += "; stop the service before emptying it"
                     self.commands.write_text("")
                     self.invoke(action, status=1, reason=reason)
-                    self.assertFalse((self.root / "dev/mapper" / f"upms-{name}").exists())
-                    self.assertEqual(self.commands.read_text().splitlines().count("cryptsetup open"),
-                                     NAMES.index(name))
+                    self.assertFalse(any((self.root / "dev/mapper").iterdir()))
+                    commands = self.commands.read_text()
+                    self.assertNotIn("cryptsetup open", commands)
+                    self.assertNotIn("cryptsetup luksFormat", commands)
+                    state = json.loads(self.state.read_bytes())
+                    instance = state["volumes"]["instance"]
+                    if action == "setup":
+                        if defect == "shared":
+                            self.assertEqual(state["backings"], {})
+                            self.assertEqual(instance, [])
+                        else:
+                            self.assertEqual(instance[0]["step"], "reserved")
+                    else:
+                        self.assertNotIn("reopen_boot", instance[0])
+                        if defect == "shared":
+                            self.assertEqual(state["boot"], BOOT)
                     self.assertFalse(self.ready.exists())
                     if defect == "shared":
                         self.mount_ids({})
@@ -1145,31 +1199,62 @@ class Owner(unittest.TestCase):
                     if action == "setup":
                         self.invoke("teardown")
 
+    def fixture_setup(self):
+        (self.root / "run").mkdir()
+        tool, _, _ = self.fixture_tool()
+        namespace = type(tool).locked.__globals__
+        tool.account = namespace["owner_account"](self.owner, self.root)
+        tool.owner, tool.group = os.getuid(), os.getgid()
+        tool.requests = self.root / "requests"
+        tool.install_bytes = self.source.read_bytes()
+        return tool, ["--expect-sha256", hashlib.sha256(tool.install_bytes).hexdigest()]
+
+    def test_R13_scratch_slot_checked_again_before_opening_intent(self):
+        for name in NAMES[1:]:
+            with self.subTest(name=name), patch.dict(sys.modules):
+                self.setUp()
+                tool, args = self.fixture_setup()
+                point = tool.point
+                entry = self.root / "mnt/upms" / name / "late-entry"
+
+                def add_entry(label):
+                    point(label)
+                    if label == "plan-record_open_intent" and tool.active(name):
+                        put(entry, "")
+
+                tool.point = add_entry
+                reason = f"nonempty mount slot: {name}; stop the service before emptying it"
+                with self.assertRaisesRegex(ValueError, f"^{reason}$"):
+                    tool.locked("setup", args)
+                state = json.loads(self.state.read_bytes())
+                self.assertEqual(state["volumes"][name][0]["step"], "reserved")
+                self.assertFalse((self.root / "dev/mapper" / f"upms-{name}").exists())
+                entry.unlink()
+                self.invoke("setup")
+
     def test_R13_slot_is_checked_again_after_mapping_open(self):
-        (self.root / "run").mkdir()  # The CLI normally creates the fixture run directory.
-        with patch.dict(sys.modules):
-            tool, _, _ = self.fixture_tool()
-            cmd = tool.cmd
-            namespace = type(tool).locked.__globals__
-            tool.account = namespace["owner_account"](self.owner, self.root)
-            tool.owner, tool.group = os.getuid(), os.getgid()
-            tool.requests = self.root / "requests"
+        for name in ("instance", "verify"):
+            with self.subTest(name=name), patch.dict(sys.modules):
+                self.setUp()
+                tool, args = self.fixture_setup()
+                cmd = tool.cmd
 
-            def add_entry(program, *args, **kwargs):
-                result = cmd(program, *args, **kwargs)
-                if program == "cryptsetup" and args[0] == "open" and args[-1] == "upms-verify":
-                    put(self.root / "mnt/upms/verify/late-entry", "")
-                return result
+                def add_entry(program, *args, **kwargs):
+                    result = cmd(program, *args, **kwargs)
+                    if program == "cryptsetup" and args[0] == "open" and args[-1] == f"upms-{name}":
+                        put(self.root / "mnt/upms" / name / "late-entry", "")
+                    return result
 
-            tool.cmd = add_entry
-            tool.install_bytes = self.source.read_bytes()
-            digest = hashlib.sha256(tool.install_bytes).hexdigest()
-            with self.assertRaisesRegex(ValueError, "^nonempty mount slot: verify; stop the service before emptying it$"):
-                tool.locked("setup", ["--expect-sha256", digest])
-        self.assertFalse(self.ready.exists())
-        self.assertFalse(self.storage_record.exists())
-        self.assertNotIn("mount-intent-verify", self.trace_rows())
-        self.assertTrue((self.root / "dev/mapper/upms-verify").exists())
+                tool.cmd = add_entry
+                reason = f"nonempty mount slot: {name}"
+                if name != "instance":
+                    reason += "; stop the service before emptying it"
+                with self.assertRaisesRegex(ValueError, f"^{reason}$"):
+                    tool.locked("setup", args)
+                self.assertFalse(self.ready.exists())
+                self.assertFalse(self.storage_record.exists())
+                self.assertNotIn(f"mount-intent-{name}", self.trace_rows())
+                self.assertTrue((self.root / "dev/mapper" / f"upms-{name}").exists())
 
     def test_R13_U13_other_device_mount_before_and_after_mount(self):
         self.invoke("setup")
@@ -2805,6 +2890,14 @@ class Owner(unittest.TestCase):
         with patch.object(sys, "argv", ["fixture", str(self.source), "--stub", str(self.root), "status"]):
             exec(compile(raw, str(self.source), "exec"), namespace)
         namespace["load_core_modules"](self.root)
+        # The in-process harness bypasses the shell entry. Apply its core limit
+        # to command children while preserving the test runner's hard limit.
+        def run_child(command, **kwargs):
+            return subprocess.run(
+                ["/bin/bash", "-c", 'ulimit -Sc 0 && ulimit -Hc 0 && exec "$@"',
+                 "owner-fixture", *command], **kwargs)
+
+        namespace["subprocess"] = SimpleNamespace(run=run_child, DEVNULL=subprocess.DEVNULL, PIPE=subprocess.PIPE)
         return namespace["Tool"](self.root, None), namespace["model"], namespace["locks"]
 
     def test_W02_owner_revalidates_actor_state_lock_and_first_proof(self):
