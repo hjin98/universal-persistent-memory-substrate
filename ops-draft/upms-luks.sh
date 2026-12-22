@@ -1,7 +1,9 @@
 #!/bin/bash
 # Gate B owner tool, format 8 (B-0b implementation revision 6).
-# Before setup, stage the reviewed protocol, lock, policy, storage and quota modules as
-# root-owned mode 0644 in R/usr/local/lib/upms-gateb. The interpreter loads
+# Before setup, stage the reviewed gateb_protocol, gateb_lock, gateb_policy,
+# gateb_storage, gateb_project_quota, gateb_b0d_lock, gateb_b0d_launch,
+# gateb_b0d_close, gateb_proc and gateb_host modules as root-owned mode 0644
+# in R/usr/local/lib/upms-gateb. The interpreter loads
 # exactly the verified bytes. Setup installs the exact reviewed script bytes.
 # The boot entry is "open". Enrolled close, replacement and teardown are held.
 set -euo pipefail
@@ -74,7 +76,7 @@ PROC_SHA256 = "d84cdf6cc4c3bfc6ad2ab84507510b3efbd4b0a8a736cafb9334c89d1271f046"
 HOST_SHA256 = "8384db541a3b53cea2ab415539eed7c8cfd02a91d7a7d7f9a68500180a7d712d"
 B0D_LAUNCH_SHA256 = "c5d7ca3dbbd6d793c07a983707999c2a04cd73e430f92957b717d65af624dc1f"
 B0D_CLOSE_SHA256 = "c11aaecb43bb15363363f07104b306e441f350b990951728d2381c92a5da718d"
-OWNER_STUB_SHA256 = "a57be98a27aaa01f94e9218aa15609a60743b1145a2af811dca8991208ee24f7"
+OWNER_STUB_SHA256 = "77cf3164519553f213b4244a8563130b1c5f46a929f696d4f3b64e25f27fbe4a"
 POLICY_SHA256 = "421375281302b221d0980125a5d3af46b9255259f3a55589d61cdd75e1327706"
 STORAGE_SHA256 = "37a041c211b03afe8ba225532a2682f4a4f11a1bff53dcf459f7ac288ec1b24d"
 QUOTA_SHA256 = "2b0080ddf42f227b82582ef0bcfccbd2960d9829ceb55b2e644becbffbc7158f"
@@ -1278,7 +1280,7 @@ class Tool:
 
     def mount_id(self, fd):
         if STUB:
-            return owner_stub.mount_id(fd)
+            return owner_stub.mount_id(self.root, fd)
         return self.host._mount_id(fd, self.host.HostPaths(proc=self.root / "proc"))
 
     def scratch_slot(self, target, stack):
@@ -1334,8 +1336,14 @@ class Tool:
         require(stat.S_ISBLK(info.st_mode), "mapper source is not a block device")
         return f"{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}"
 
-    def mapped(self, name, generation):
-        self.backing_stat(name)
+    def mapped(self, name, generation, *, allow_removed_backing=False):
+        try:
+            self.backing_stat(name)
+            backed = True
+        except FileNotFoundError:
+            if not allow_removed_backing:
+                raise
+            backed = False
         path = self.mapper(name)
         require((self.sys / "block").is_dir() and self.dev.is_dir(),
                 "held: mapper namespace unavailable")
@@ -1350,6 +1358,7 @@ class Tool:
         if not matches and not node_present:
             self.mount_state(name)
             return None
+        require(backed, f"held: missing backing for mapper: {name}")
         require(len(matches) == 1 and node_present and generation is not None, f"unidentified mapping: {name}")
         dm = matches[0].resolve(strict=True)
         require(dm.is_relative_to(self.sys.resolve(strict=True)), f"mapper escapes sysfs: {name}")
@@ -1377,6 +1386,14 @@ class Tool:
         facts = dict(line.split("=", 1) for line in raw.splitlines())
         require(facts.get("TYPE") == "ext4", f"unexpected filesystem type: {name}")
         return facts["UUID"]
+
+    def check_mount_slot(self, name, held):
+        target = self.mounts / name
+        directory(target, 0o755)
+        if name in SCRATCH:
+            self.scratch_slot(target, held)
+        else:
+            require(not any(target.iterdir()), f"nonempty mount slot: {name}")
 
     def make_mapping(self, name, generation, *, format_fs):
         self.policy()
@@ -1407,12 +1424,8 @@ class Tool:
         if format_fs:
             self.cmd("e2fsck", "-fn", path)
         target = self.mounts / name
-        directory(target, 0o755)
         with ExitStack() as held:
-            if name in SCRATCH:
-                self.scratch_slot(target, held)
-            else:
-                require(not any(target.iterdir()), f"nonempty mount slot: {name}")
+            self.check_mount_slot(name, held)
             if not generation.get("mount_intent"):
                 generation["mount_intent"] = True
                 self.save("mount-intent-" + name)
@@ -1604,7 +1617,7 @@ class Tool:
         devices = {}
         for name in SCRATCH:
             if name in self.state["backings"]:
-                device = self.mapped(name, self.active(name))
+                device = self.mapped(name, self.active(name), allow_removed_backing=self.state.get("teardown", False))
                 if device is not None:
                     devices[name] = device
         return devices
@@ -1627,6 +1640,8 @@ class Tool:
             acquire.check()
             require((acquire.protocol, acquire.actor, acquire.mode)
                     == (locks.PROTOCOL, "O", "exclusive"), reason)
+            # An installed permit must bind the delegated cgroup work parent.
+            require(STUB, reason)
             with locks.trusted_directory(self.root, self.root, os.geteuid()) as base, ExitStack() as held:
                 try:
                     os.stat("upms-alloc", dir_fd=base, follow_symlinks=False)
@@ -1839,6 +1854,8 @@ class Tool:
             require(setup and observed["instance"][0] == "absent", "instance provisioning is absent")
             instance = self.reserve_instance()
         if observed["instance"][0] == "absent":
+            with ExitStack() as held:
+                self.check_mount_slot("instance", held)
             new = instance["step"] != "current"
             self.instance_header(instance)
             if new:
@@ -1973,6 +1990,8 @@ class Tool:
                                                 "luks": "-", "step": "reserved", "at": utc(),
                                                 "boot": self.boot, "tainted": False})
         elif op == "record_open_intent":
+            with ExitStack() as held:
+                self.check_mount_slot(name, held)
             item["step"] = "opening"
             self.fresh_intents.add(name)
         elif op == "publish_generation":
@@ -2017,7 +2036,9 @@ class Tool:
 
     def first_scope(self):
         self.acquisition.check()
-        if self.b0d is not None:
+        if self.b0d is None:
+            self.legacy_last_use()
+        else:
             self.sealed_last_use()
         proof = self.check_setup_roots(first=True)
         self.acquisition.check()
@@ -2031,8 +2052,8 @@ class Tool:
         require(STUB, "held: installed A5 procedure unbound")
         require(locks.read_gate_b_switch(self.acquisition), "held: Gate B enrollment switch closed")
         require(bool(self.ledger_path), "held: known external ledger slot required")
+        self.bind_scratch()
         if self.b0d is not None:
-            self.bind_scratch()
             scope = self.acquisition.fixture
             self.use_locks = tuple(self.exclusions.enter_context(
                 self.b0d.acquire(scope, scope="use", actor="O", mode="exclusive", target=allocation))
@@ -2290,17 +2311,20 @@ class Tool:
         if os.path.lexists(self.installed):
             require(hashlib.sha256(read_regular(self.installed, os.geteuid(), 0o755)).hexdigest()
                     == self.state["install_sha256"], "held: installed binary differs from owner state")
-        if not self.state.get("teardown"):
+        retry = self.state.get("teardown", False)
+        if not retry:
             require(not any(item["tainted"] for records in self.state["volumes"].values() for item in records),
                     "held: teardown has a tainted generation")
-            self.bind_scratch()
-            self.legacy_last_use()
+        self.bind_scratch()
+        self.legacy_last_use()
+        if not retry:
             self.check_setup_roots()
-            self.acquisition.check()
-            for name in SCRATCH:
-                pin = self.dir_pins.pop(self.mounts / name, None)
-                if pin is not None:
-                    os.close(pin)
+        self.acquisition.check()
+        for name in SCRATCH:
+            pin = self.dir_pins.pop(self.mounts / name, None)
+            if pin is not None:
+                os.close(pin)
+        if not retry:
             self.point("validate-never-enrolled-teardown")
             self.withdraw("teardown-withdraw")
             self.state.update(teardown=True, teardown_boot=self.boot, teardown_unit=unit or self.state["installed"])
@@ -2310,8 +2334,7 @@ class Tool:
             try:
                 self.backing_stat(name)
             except FileNotFoundError:
-                require(not self.mapper(name).exists(), f"held: missing backing for mapper: {name}")
-                self.mount_state(name)
+                self.mapped(name, self.active(name), allow_removed_backing=True)
                 continue
             self.close_generation(name, self.active(name), "teardown-" + name)
             self.backing_stat(name)
@@ -2321,13 +2344,17 @@ class Tool:
         os.fsync(self.store_fd)
         if unit:
             self.cmd("systemctl", "stop", UNIT_NAME)
+            self.point("teardown-unit-stopped")
             self.cmd("systemctl", "disable", UNIT_NAME)
+            self.point("teardown-unit-disabled")
         remove_owner_file(self.unit)
         self.point("teardown-unit-removed")
         if unit or self.state.get("teardown_unit", self.state["installed"]):
             self.cmd("systemctl", "daemon-reload")
+            self.point("teardown-unit-reloaded")
         for path in (self.installed, self.key, self.ready, self.manifest, self.serials, self.journal, self.storage_record):
             remove_owner_file(path)
+            self.point("teardown-removed-" + path.name)
         # Clear the latch last so each earlier cleanup step can retry.
         remove_owner_file(self.state_file)
         self.point("teardown-complete")

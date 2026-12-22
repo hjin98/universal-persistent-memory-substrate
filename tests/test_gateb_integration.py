@@ -130,6 +130,13 @@ binding = "conservative"
             for name, row in self.mount_rows.items())
         put(self.paths.proc / "self/mountinfo", owner_fixture.CONTAINING_MOUNT + mountinfo)
 
+    def hide_scratch_mounts(self):
+        path = self.paths.proc / "self/mountinfo"
+        original = path.read_bytes()
+        targets = {os.fsencode(row["target"]) for name, row in self.mount_rows.items() if name != "instance"}
+        path.write_bytes(b"".join(row for row in original.splitlines(keepends=True) if row.split()[4] not in targets))
+        return original
+
     def simulate_kernel(self):
         original_acquire = locks.acquire
         original_observe = host._observe_chain
@@ -792,8 +799,7 @@ binding = "conservative"
         hidden = pg.with_name("saved-pg")
         pg.rename(hidden)
         mountinfo = self.paths.proc / "self/mountinfo"
-        original = mountinfo.read_bytes()
-        mountinfo.write_bytes(b"".join(original.splitlines(keepends=True)[:2]))
+        original = self.hide_scratch_mounts()
         try:
             self.assertEqual(self.command("--reconcile-gate-b"), {"state": "projected"})
         finally:

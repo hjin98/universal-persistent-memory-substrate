@@ -6,7 +6,15 @@ import os
 import shutil
 
 
-def mount_id(_fd):
+def mount_id(root, fd):
+    try:
+        mounts = json.loads((root / "proc/fixture-mount-ids.json").read_text())
+    except FileNotFoundError:
+        return 1
+    actual = os.fstat(fd)
+    for path, number in mounts.items():
+        if os.path.samestat(actual, (root / path).stat()):
+            return number
     return 1
 
 

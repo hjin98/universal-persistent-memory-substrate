@@ -333,8 +333,7 @@ class Enablement(unittest.TestCase):
         self.assertEqual(self.stores(fixture), before)
 
         owner.ready.write_text("unproved marker\n")
-        mountinfo = fixture.paths.proc / "self/mountinfo"
-        mountinfo.write_bytes(mountinfo.read_bytes().splitlines(keepends=True)[0])
+        fixture.hide_scratch_mounts()
         owner.pattern.write_text("|fixture-pipe\n")
         original = fixture.read()
 
