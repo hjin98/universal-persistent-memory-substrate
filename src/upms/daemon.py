@@ -59,6 +59,7 @@ import binascii
 import json
 import os
 import select
+import signal
 import socket
 import stat
 import struct
@@ -1956,6 +1957,35 @@ def _start_thread(target, *args):
     return thread
 
 
+@contextmanager
+def _stop_signals(server):
+    """SIGTERM and SIGINT stop ``server``, whichever thread the kernel gives them to.
+
+    Python runs a handler only in the main thread, and that thread waits in ``accept``. So the
+    handlers do nothing. Python writes the signal's number to the wakeup descriptor in the thread
+    that received it, and a thread of our own reads it and stops the server."""
+    wakened, wake = socket.socketpair()
+    wake.setblocking(False)
+
+    def stop():
+        with wakened:
+            while number := wakened.recv(1):
+                if number[0] == signal.SIGTERM:
+                    server.terminate()
+                elif number[0] == signal.SIGINT:
+                    server.shutdown()
+
+    with wake:
+        previous = signal.set_wakeup_fd(wake.fileno())       # before the handlers: none is missed
+        try:
+            for number in (signal.SIGTERM, signal.SIGINT):
+                signal.signal(number, lambda signum, frame: None)
+            _start_thread(stop)
+            yield
+        finally:
+            signal.set_wakeup_fd(previous)
+
+
 class Daemon:
     def __init__(self, instance: Instance, *, owner_uid: int | None = None) -> None:
         self.instance = instance
@@ -2743,17 +2773,9 @@ def _run_instance(cfg, args, *, postgres_running, startup=None):
             d.bind()
             if startup is not None:
                 startup.close()
-            import signal
-
-            def stop(signum, frame):
-                if signum == signal.SIGTERM:
-                    d.terminate()
-                else:
-                    d.shutdown()
-            signal.signal(signal.SIGTERM, stop)
-            signal.signal(signal.SIGINT, stop)
-            d.serve_forever()
-            return d.exit_status
+            with _stop_signals(d):
+                d.serve_forever()
+                return d.exit_status
         finally:
             inst.close()
     finally:

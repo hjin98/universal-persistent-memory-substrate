@@ -1,6 +1,7 @@
 """Increment 16c-8a cases through the canonical and send owners."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr
+import ctypes
 from datetime import datetime, timedelta, timezone
 import hashlib
 import io
@@ -36,6 +37,8 @@ from .test_increment16c_db import BatchFixture
 from .test_increment10b import MODEL_DIR
 from .test_lifecycle import LifecycleCase
 from .test_skeleton import FakeClient
+
+SYS_TGKILL = 234                                                  # Linux x86-64
 
 
 class CaptureTime(LifecycleCase):
@@ -702,6 +705,22 @@ class ProjectionReplay(BatchFixture):
 @unittest.skipUnless(test_restore_assembly.UNIX and test_restore.PG_BIN, "requires a local daemon")
 class DaemonFencing(test_restore_assembly.ProcessFixture, unittest.TestCase):
     setUp = test_restore_assembly.ArchiveRestoreCommands.setUp
+
+    def test_a_stop_signal_given_to_another_thread_stops_upmsd_without_a_client(self):
+        libc = ctypes.CDLL(None, use_errno=True)
+        for number in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=number.name):
+                if self.proc is None:
+                    self.start()
+                pid = self.proc.pid
+                others = sorted(int(name) for name in os.listdir(f"/proc/{pid}/task") if int(name) != pid)
+                # tgkill has no wrapper in the standard library. A thread may end meanwhile: take the next.
+                self.assertTrue(any(libc.syscall(ctypes.c_long(SYS_TGKILL), pid, tid, int(number)) == 0
+                                    for tid in others), "no other thread took the signal")
+                self.assertEqual(self.proc.wait(20), 0)
+                self.assertFalse(os.path.exists(self.product_cfg.socket))
+                self.proc.stderr.close()
+                self.proc = None
 
     def test_T10_second_upmsd_fences_first_process_before_any_commit(self):
         first = self.proc

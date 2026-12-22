@@ -7,6 +7,7 @@
 #include <linux/audit.h>
 #include <linux/ptrace.h>
 #include <linux/sched.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -49,6 +50,16 @@ static _Noreturn void fail(const char *operation) {
     exit(125);
 }
 
+static jmp_buf ended;
+
+/* A task can be killed between waitpid and a request on it. The request then
+ * gives ESRCH and the task's stop is over. waitpid still reports its end. */
+static _Noreturn void refused(const char *operation) {
+    if (errno == ESRCH)
+        longjmp(ended, 1);
+    fail(operation);
+}
+
 static struct task *lookup(pid_t id) {
     for (struct task *item = tasks; item; item = item->next)
         if (item->tid == id)
@@ -75,7 +86,7 @@ static long peek(pid_t id, uint64_t address) {
     errno = 0;
     long value = ptrace(PTRACE_PEEKDATA, id, address, 0);
     if (errno)
-        fail("read syscall arguments");
+        refused("read syscall arguments");
     return value;
 }
 
@@ -132,7 +143,7 @@ static void exec_stop(struct task *item) {
         fail("unconfined descendant exec");
     struct user_regs_struct regs;
     if (ptrace(PTRACE_GETREGS, item->tid, 0, &regs) < 0)
-        fail("get exec stack");
+        refused("get exec stack");
     /* At Linux's exec stop the new image has executed no user code. */
     if (item->tid == daemon_pid && ++daemon_execs == 1 && executable(item->tid, interpreter))
         return;
@@ -222,15 +233,15 @@ static bool allowed(struct task *item, long nr, const uint64_t a[6]) {
 static void syscall_stop(struct task *item) {
     struct ptrace_syscall_info info;
     if (ptrace(PTRACE_GET_SYSCALL_INFO, item->tid, sizeof(info), &info) < 0)
-        fail("get syscall");
+        refused("get syscall");
     if (info.op == PTRACE_SYSCALL_INFO_EXIT) {
         if (item->denied) {
             struct user_regs_struct regs;
             if (ptrace(PTRACE_GETREGS, item->tid, 0, &regs) < 0)
-                fail("get return register");
+                refused("get return register");
             regs.rax = -EPERM;
             if (ptrace(PTRACE_SETREGS, item->tid, 0, &regs) < 0)
-                fail("set denied return");
+                refused("set denied return");
             item->denied = false;
         }
         item->fork_expected = false;
@@ -269,10 +280,10 @@ static void syscall_stop(struct task *item) {
         return;
     struct user_regs_struct regs;
     if (ptrace(PTRACE_GETREGS, item->tid, 0, &regs) < 0)
-        fail("get syscall register");
+        refused("get syscall register");
     regs.orig_rax = -1;
     if (ptrace(PTRACE_SETREGS, item->tid, 0, &regs) < 0)
-        fail("deny syscall");
+        refused("deny syscall");
     if (reject_clone3)
         return;
     item->denied = true;
@@ -293,7 +304,7 @@ static void resume(struct task *item, int signal_number) {
 static void clone_event(struct task *parent) {
     unsigned long id;
     if (ptrace(PTRACE_GETEVENTMSG, parent->tid, 0, &id) < 0)
-        fail("get child");
+        refused("get child");
     struct task *child = lookup((pid_t)id);
     child->known = true;
     child->role = parent->role;
@@ -312,6 +323,24 @@ static void clone_event(struct task *parent) {
     }
     if (child->parked)
         resume(child, 0);
+}
+
+static void stopped(struct task *item, int status) {
+    unsigned event = (unsigned)status >> 16;
+    int sig = WSTOPSIG(status);
+    if (sig == (SIGTRAP | 0x80)) {
+        syscall_stop(item);
+        sig = 0;
+    } else if (event == PTRACE_EVENT_FORK || event == PTRACE_EVENT_VFORK || event == PTRACE_EVENT_CLONE) {
+        clone_event(item);
+        sig = 0;
+    } else if (event == PTRACE_EVENT_EXEC) {
+        exec_stop(item);
+        sig = 0;
+    } else if (sig == SIGTRAP || sig == SIGSTOP) {
+        sig = 0;
+    }
+    resume(item, sig);
 }
 
 static void request_diagnostic(int signal_number) {
@@ -380,21 +409,8 @@ int main(int argc, char **argv) {
             item->parked = true;
             continue;
         }
-        unsigned event = (unsigned)status >> 16;
-        int sig = WSTOPSIG(status);
-        if (sig == (SIGTRAP | 0x80)) {
-            syscall_stop(item);
-            sig = 0;
-        } else if (event == PTRACE_EVENT_FORK || event == PTRACE_EVENT_VFORK || event == PTRACE_EVENT_CLONE) {
-            clone_event(item);
-            sig = 0;
-        } else if (event == PTRACE_EVENT_EXEC) {
-            exec_stop(item);
-            sig = 0;
-        } else if (sig == SIGTRAP || sig == SIGSTOP) {
-            sig = 0;
-        }
-        resume(item, sig);
+        if (!setjmp(ended))
+            stopped(item, status);
     }
     printf("summary %u %u %u %lu %lu %lu\n", supervisors, checkers, denials,
            calls[DAEMON], calls[SUPERVISOR], calls[CHECKER]);
