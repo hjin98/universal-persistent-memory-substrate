@@ -8526,7 +8526,7 @@ MUTANTS += [
      ['test_a_stop_signal_given_to_another_thread_stops_upmsd_without_a_client']),
     ('ffs01_exit_before_the_stop_ends', 'F-FS-01 upmsd does not exit while another thread is stopping it',
      'upms/daemon.py',
-     [('                d.shutdown()                      # another thread may still be stopping\n', '')],
+     [('                    d.shutdown()                  # another thread may still be stopping\n', '                    pass\n')],
      ['test_upmsd_waits_for_a_stop_that_another_thread_is_making']),
     ('c16cm4_worker_guard_reconnects', "M5 a worker's lost serving session is never taken again",
      'upms/worker.py',

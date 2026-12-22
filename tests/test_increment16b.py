@@ -455,6 +455,14 @@ fds = [int(value) for value in sys.argv[2:]]
         self.assertTrue(finished.is_set())
         self.assertFalse(os.path.exists(cfg.socket))
 
+    def test_upmsd_closes_its_socket_when_serving_fails(self):
+        cfg, instance = self.stopping_service()
+        with patch.object(daemon, "Instance", return_value=instance), patch("signal.signal"), \
+                patch.object(daemon.Daemon, "serve_forever", side_effect=OSError("fixture")), \
+                patch.object(daemon, "_log"), self.assertRaisesRegex(OSError, "fixture"):
+            daemon._run_instance(cfg, SimpleNamespace(bootstrap=False, test_replica=None), postgres_running=True)
+        self.assertFalse(os.path.exists(cfg.socket))
+
     def test_a_failed_last_log_line_does_not_keep_upmsd_serving(self):
         cfg, instance = self.stopping_service()
         service = daemon.Daemon(instance)

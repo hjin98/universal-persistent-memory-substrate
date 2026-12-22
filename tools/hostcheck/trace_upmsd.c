@@ -162,8 +162,10 @@ static void exec_stop(struct task *item) {
         return;
     uint64_t argv = regs.rsp + sizeof(long);
     if (executable(item->tid, interpreter) && supervisor_exec(item->tid, argv)) {
-        if (++supervisors != 1 || !pipe_identity(item->tid, STDOUT_FILENO, item->output_pipe))
+        /* Count it only when bound: the task can be killed during the check. */
+        if (supervisors || !pipe_identity(item->tid, STDOUT_FILENO, item->output_pipe))
             fail("bind supervisor report pipe");
+        supervisors = 1;
         item->role = SUPERVISOR;
         item->thread = false;
         item->output = STDOUT_FILENO;
@@ -317,8 +319,12 @@ static void resume(struct task *item, int signal_number) {
 
 static void clone_event(struct task *parent) {
     unsigned long id;
-    if (ptrace(PTRACE_GETEVENTMSG, parent->tid, 0, &id) < 0)
-        refused("get child");
+    if (ptrace(PTRACE_GETEVENTMSG, parent->tid, 0, &id) < 0) {
+        /* A thread ends with its process. Another process would stay stopped. */
+        if (parent->clones_thread)
+            refused("get child");
+        fail("get child");
+    }
     struct task *child = lookup((pid_t)id);
     child->known = true;
     child->role = parent->role;

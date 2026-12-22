@@ -719,6 +719,7 @@ class DaemonFencing(test_restore_assembly.ProcessFixture, unittest.TestCase):
                                     for tid in others), "no other thread took the signal")
                 self.assertEqual(self.proc.wait(20), 0)
                 self.assertFalse(os.path.exists(self.product_cfg.socket))
+                self.assertIn(b"processing_window partial=True", self.proc.stderr.read())
                 self.proc.stderr.close()
                 self.proc = None
 

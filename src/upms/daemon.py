@@ -2779,8 +2779,10 @@ def _run_instance(cfg, args, *, postgres_running, startup=None):
             if startup is not None:
                 startup.close()
             with _stop_signals(d):
-                d.serve_forever()
-                d.shutdown()                      # another thread may still be stopping
+                try:
+                    d.serve_forever()
+                finally:
+                    d.shutdown()                  # another thread may still be stopping
                 return d.exit_status
         finally:
             inst.close()
