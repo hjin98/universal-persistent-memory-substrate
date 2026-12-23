@@ -661,6 +661,62 @@ class ContextShares(test_increment11e_db.RetrievalFixture):
         self.assertLess(hub, room // 4)
         self.assertGreater(hits, room * 3 // 4)
 
+    def test_X21_oversized_checkpoint_first_and_whole(self):
+        """Amendment 2: pack a checkpoint, one other hub line and two hits with fixed identities."""
+        headings = ["objective", "confirmed_work", "decision_refs", "open_questions",
+                    "obligation_refs", "blockers", "artifact_refs", "next_steps"]
+        doc = {**{field: [] for field in headings[1:]}, "task_state": "open",
+               "objective": "Resume the synthetic task", "next_steps": ["Verify the last result"]}
+        source = overview.Source("checkpoint-source-246813579", ("A",), ())
+        checkpoint = overview.Line("checkpoint", "Task checkpoint", "scope",
+                                   {"kind": "task_checkpoint", "status": "open", "checkpoint": doc}, (source,))
+        change = overview.Line("change", "Change", "scope", {"kind": "overlay", "value": "Updated"}, ())
+        hits = []
+        for ref in ("first-hit", "second-hit"):
+            item = {"revision_ref": ref, "selected_span": {"span": [ref, 0]}, "source_classes": ["A"],
+                    "attribution": {"channel": "direct_entry", "witness": "owner"},
+                    "excerpt": "Synthetic result" + " detail" * 28}
+            hits.append((item, {**item, "excerpt": item["excerpt"] + " in its section"}, []))
+
+        continuations = {}
+
+        def opaque(kind, position, extra=None):
+            if kind != "continuation":
+                return kind
+            token = f"page-{extra['n']}-{extra.get('h', 0)}"
+            continuations[token] = extra
+            return token
+
+        def page(layer, bound, cursor=None):
+            cursor = cursor or {}
+            result = overview.pack(
+                [checkpoint, change], None, 1, 1, False, cursor.get("n", 0), cursor.get("f"),
+                layer, "L0", "get_context", "selection", opaque, "release", bound, self.sizer,
+                retrieval=(hits, {"status": "complete"}, None), retrieval_position=1,
+                hit_start=cursor.get("h", 0), hit_expected=cursor.get("g"))
+            self.assertLessEqual(self.sizer.count(result.result) + self.sizer.count(result.text), bound)
+            return json.loads(result.result), result.text.splitlines()
+
+        for layer, bound, projection, whole in (("index", 463, "headings", headings),
+                                                ("excerpt", 530, "checkpoint", doc)):
+            with self.subTest(layer=layer):
+                first, lines = page(layer, bound)
+                self.assertEqual([row["handle"] for row in first["lines"]], ["checkpoint"],
+                                 "only the checkpoint belongs on the first hub page")
+                self.assertEqual(first["lines"][0][projection], whole, "checkpoint projection must be whole")
+                checkpoint_line = next(i for i, line in enumerate(lines) if "Task checkpoint [checkpoint]" in line)
+                self.assertLess(checkpoint_line, lines.index("Retrieval: complete."), "checkpoint must precede hits")
+                if layer == "excerpt":
+                    self.assertIn(doc["next_steps"][0], lines[checkpoint_line])
+                cost = _json_size(self.sizer, first["lines"][0]) + self.sizer.count(lines[checkpoint_line])
+                self.assertGreater(cost, bound // 4)
+                self.assertEqual([row["revision_ref"] for row in first["retrieval"]["items"]], ["first-hit"])
+                self.assertEqual((first["remaining"], first["retrieval"]["omitted"]), (1, 1))
+                second, _ = page(layer, bound, continuations[first["continuation_token"]])
+                self.assertEqual([row["handle"] for row in second["lines"]], ["change"])
+                self.assertEqual([row["revision_ref"] for row in second["retrieval"]["items"]], ["second-hit"])
+                self.assertIsNone(second["continuation_token"])
+
 
 # Core 6.34 §10.3's budget fields; the other lists are test_skeleton's, written from core §10.3 and R4.
 CORE_BUDGET = ("requested_tokens", "selected_tokens", "omissions")

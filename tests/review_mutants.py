@@ -10151,6 +10151,38 @@ MUTANTS += [
      ["test_started_intent_stays_in_custody_even_when_the_registry_is_current"]),
 ]
 
+MUTANTS += [
+    ("a2_checkpoint_omitted", "X21 Amendment 2: serve the task checkpoint", "upms/overview.py",
+     [('        if line is None:\n            continue\n        item = line.public(detail, stale, check=check)',
+       '        if line is None or operation == "get_context" and line.fields.get("kind") == "task_checkpoint":\n'
+       '            continue\n        item = line.public(detail, stale, check=check)')],
+     ["test_X21_oversized_checkpoint_first_and_whole"]),
+    ("a2_checkpoint_cut", "X21 Amendment 2: serve the whole checkpoint at its layer", "upms/overview.py",
+     [('        item = line.public(detail, stale, check=check)\n        public.append(item)',
+       '        item = line.public(detail, stale, check=check)\n'
+       '        if operation == "get_context" and item.get("kind") == "task_checkpoint":\n'
+       '            if "headings" in item:\n'
+       '                item["headings"] = item["headings"][:-1]\n'
+       '            if "checkpoint" in item:\n'
+       '                item["checkpoint"] = {**item["checkpoint"], "next_steps": []}\n'
+       '        public.append(item)')],
+     ["test_X21_oversized_checkpoint_first_and_whole"]),
+    ("a2_checkpoint_after_hits", "X21 Amendment 2: the checkpoint precedes hits", "upms/overview.py",
+     [('                for item in projected_hits[hit_first:hit_end]:\n'
+       '                    text.append(_retrieval_text(item))',
+       '                for item in projected_hits[hit_first:hit_end]:\n'
+       '                    text.append(_retrieval_text(item))\n'
+       '                if hit_end > hit_first and end > first and public[first].get("kind") == "task_checkpoint":\n'
+       '                    rows_in_text = end - first + 1 + hit_end - hit_first\n'
+       '                    text.append(text.pop(-rows_in_text))')],
+     ["test_X21_oversized_checkpoint_first_and_whole"]),
+    ("a2_hub_reuses_while_hits_wait", "X21 Amendment 2: other hub lines wait behind an oversized checkpoint",
+     "upms/overview.py",
+     [('        if hub_size <= hub_quota or hit_end >= len(hits):\n            grow_hub(room - retrieval_size)',
+       '        grow_hub(room - retrieval_size)')],
+     ["test_X21_oversized_checkpoint_first_and_whole"]),
+]
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check-anchors"]:
         sys.exit(0 if check_anchors(Path(ROOT) / "src") else 2)
