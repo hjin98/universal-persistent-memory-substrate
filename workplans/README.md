@@ -1106,6 +1106,7 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_D4_0_85_Amendment_2_Sol_Review_4_2026-12-23.md` | Review record (GPT-6.2 Sol) | Review of draft 4: F-A2-10 and -11 closed; **NO-PASS** on an inherited point of section 10.10 (F-A2-12). |
 | `UPMS_D4_0_85_Amendment_2_Reviews_Disposition_2026-12-23.md` | Disposition (Claude) | Answers all four reviews; F-A2-12 is outside the amendment and is kept for the next D4 revision. |
 | `UPMS_Owner_Ratification_D4_0_85_Amendment_2_2026-12-23.md` | Owner ratification record | D-211: Amendment 2 (draft 4) of D4 0.85 and evidence 1.89 accepted-current; no code accepted |
+| `UPMS_D4_0_85_Amendment_3_2026-12-23.md` | Proposed amendment (Claude) | D4 0.85 sections 9.3 and 12.7, evidence 1.89 X32: a deletion discards an index part whose stored bytes are damaged, and its surviving notes are indexed again. **PROPOSED, not ratified.** |
 | `UPMS_Slice_1a_Core_Chunker_Implementation_Report_R2_2026-12-23.md` | Implementation report (GPT-6.2 Sol) | Chunker R2: the rules of Amendment 1; answers F-CHR1-01 to -04. Reports a counting gap in index and search files that it did not own. Not accepted; Claude recheck required. |
 | `UPMS_Slice_1a_Core_Chunker_Claude_Recheck_R2_2026-12-23.md` | Review record (Claude, cross-family) | **PASS** for the chunker at `6e48d69`, with F-CHR2-01 to -03, none of which blocks. |
 | `UPMS_Slice_1a_Core_Chunker_Recheck_R2_Disposition_2026-12-23.md` | Disposition (Claude, integrator) | Accepts all three; one small round repairs them before the owner is asked. |
