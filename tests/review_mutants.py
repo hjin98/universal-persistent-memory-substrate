@@ -8356,6 +8356,26 @@ MUTANTS += [
      ["test_next_window_does_not_claim_spans_skipped_in_an_earlier_window"]),
 ]
 
+MUTANTS += [
+    ("sws_r6_double_skip", "Subtract whole E1 skips again after counting distinct missed spans", "upms/search.py",
+     [('and s["part"] not in ("E1", "E2",', 'and s["part"] not in ("E2",')],
+     ["test_whole_e1_outage_counts_all_spans_once_per_phrasing_and_scope"]),
+    ("sws_r6_skip_originals_only", "Leave renderings out of a whole E1 skip", "upms/search.py",
+     [("if whole or s.representation == analyzer.ORIGINAL", "if s.representation == analyzer.ORIGINAL")],
+     ["test_whole_e1_outage_counts_all_spans_once_per_phrasing_and_scope"]),
+    ("sws_r6_availability_no_scope", "Count unavailable parts across scopes as one", "upms/search.py",
+     [('unavailable.update((row["scope"], row["part"], identity)',
+       'unavailable.update((row["part"], identity)')],
+     ["test_whole_e1_outage_counts_all_spans_once_per_phrasing_and_scope"]),
+    ("sws_r6_availability_no_name", "Omit the part name from the availability key", "upms/search.py",
+     [('unavailable.update((row["scope"], row["part"], identity)',
+       'unavailable.update((row["scope"], identity)')],
+     ["test_availability_keeps_named_components_and_embedding_damage"]),
+    ("sws_r6_availability_no_a_damage", "Exclude damaged embedding parts from availability", "upms/search.py",
+     [('"missing", "key", "embedding_segment")', '"missing", "key")')],
+     ["test_availability_keeps_named_components_and_embedding_damage"]),
+]
+
 
 # D4 0.85 §9.7 source ranges and exact window arithmetic.
 MUTANTS += [

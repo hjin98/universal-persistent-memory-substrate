@@ -651,7 +651,7 @@ def _complete(ex) -> bool:
             and (ex.rendering is None or _complete(ex.rendering)))
 
 
-def _skipped(ex, route, scope, spans, representation=analyzer.ORIGINAL):
+def _skipped(ex, route, scope, spans):
     """Unevaluated parts with eligible span refs and reasons, for grouping across blocks."""
     from . import e2
     out = []
@@ -674,8 +674,11 @@ def _skipped(ex, route, scope, spans, representation=analyzer.ORIGINAL):
             out.extend(_skipped(e, route, scope, spans))
         return out
     if ex.unavailable is not None:
+        whole = ex.rendering is None or ex.rendering.unavailable is not None
         out.append({"route": route, "scope": scope, "part": "E1", "reason": ex.unavailable,
-                    "_refs": {s.ref for s in spans if s.representation == representation}})
+                    "_refs": {s.ref for s in spans if whole or s.representation == analyzer.ORIGINAL}})
+        if whole:
+            return out
     else:
         for name, part in ex.segments.items():
             if part.status not in ("evaluated", "pruned"):
@@ -690,7 +693,8 @@ def _skipped(ex, route, scope, spans, representation=analyzer.ORIGINAL):
     if ex.pruning_disabled:
         out.append({"route": route, "scope": scope, "part": "E1 pruning", "_ids": (), "reason": "pruning_disabled"})
     if ex.rendering is not None:
-        out.extend(_skipped(ex.rendering, route + " (rendering)", scope, spans, analyzer.RENDERING))
+        rendered = (s for s in spans if s.representation == analyzer.RENDERING)
+        out.extend(_skipped(ex.rendering, route + " (rendering)", scope, rendered))
     return out
 
 
@@ -3045,12 +3049,13 @@ def _memory_result(plan, request, outcome, snapshot, watermarks, release_id, det
         if s["route"] not in ("ranking statistics", "similarity")
         and s["part"] not in ("E1", "E2", "E1 segment", "E2 segment", "E1 delta", "E2 delta", "spans"))
     own = [s for s in outcome.skipped if s["route"] != "unexplored"]      # the search's own parts
-    # The cursor carries whether an earlier window missed spans, but not their count.
+    # The exact-total mark also covers non-span gaps such as coordination records.
     evaluated = ({"value": None, "unit": "span", "status": "unknown"} if outcome.carried_unknown else
                  _n(max(0, outcome.population - skipped_spans), "span", "exact" if not own else "lower_bound"))
     # A payload can become unavailable while assembling excerpts after exact matching.
     unavailable_sources = {item["revision_ref"] for item in items
                            if item["exact_facts"]["source_integrity"] == "unavailable"}
+    partial_availability = outcome.cursor is not None or outcome.generation_stopped or "work_budget" in events
     not_evaluated = {"value": None, "unit": None, "status": "not_evaluated"}
     return {
         "operation": "search", "query_id": plan.plan_id, "intent": request.intent,
@@ -3092,7 +3097,8 @@ def _memory_result(plan, request, outcome, snapshot, watermarks, release_id, det
             # Quantities this execution did not establish are reported as not evaluated, never as zero.
             "availability": {"unavailable_bytes": not_evaluated, "deletion_markers": not_evaluated,
                              "private_source_endpoints": not_evaluated,
-                             "unavailable_parts": _n(outcome.unavailable_parts + len(unavailable_sources), "part"),
+                             "unavailable_parts": _n(outcome.unavailable_parts + len(unavailable_sources), "part",
+                                                     "lower_bound" if partial_availability else "exact"),
                              "unavailable_coordination_records": _n(outcome.unavailable_records, "record")},
             "interpretation": {"interpretation_only_matches": _n(outcome.rendering_only, "item"),
                                "ambiguous_sources": not_evaluated},

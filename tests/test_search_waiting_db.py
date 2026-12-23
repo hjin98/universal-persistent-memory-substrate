@@ -238,6 +238,15 @@ class SkippedCoverage(unittest.TestCase):
         self.assertEqual(outcome.skipped_exact_spans, 3)
         self.assertEqual(outcome.unavailable_parts, 3)
 
+    def test_availability_keeps_named_components_and_embedding_damage(self):
+        outcome = search.Outcome(1, ["home"], skipped=[
+            {"route": "query_text", "scope": "home", "part": tier, "reason": "index_key"}
+            for tier in ("E1", "E2")
+        ] + [{"route": "similarity", "scope": "home", "part": "A segment",
+              "reason": "embedding_segment", "_ids": ("damaged",)}])
+        search._group_skipped(outcome)
+        self.assertEqual(outcome.unavailable_parts, 3)
+
 
 class SkippedParts(WaitingFixture):
     def many_parts(self, tier, count=80):
@@ -368,6 +377,37 @@ class SkippedParts(WaitingFixture):
 
 class SkippedBoundaries(WaitingFixture):
     check_group = SkippedParts.check_group
+
+    def test_whole_e1_outage_counts_all_spans_once_per_phrasing_and_scope(self):
+        peer_refs = [self.put_spans(self.a, 2, 20, "Cobalt note. ")]
+        source = self.put_spans(self.b, 1, 21, "Cobalt note.")
+        rendered = self.stamp(self.b, self.applied_rendering(source), 22)
+        self.publish(self.a, "E1", peer_refs)
+        self.publish(self.b, "E1", [source, rendered])
+        index_key = self.jobs.index_key
+        unavailable = {self.b}
+
+        def key(conn, scope, version, **kwargs):
+            if scope in unavailable:
+                raise UpmsError("payload_unavailable", reason="index_key")
+            return index_key(conn, scope, version, **kwargs)
+
+        with (patch.object(search, "_query_vector", return_value=NO_VECTOR),
+              patch.object(self.jobs, "index_key", side_effect=key)):
+            for missed in (1, 2):
+                with self.subTest(scopes=missed):
+                    _, page, _ = self.answer(alternatives=["cobalt note"])
+                    execution = page["coverage"]["execution"]
+                    self.assertEqual(execution["population"]["value"], 4)
+                    self.assertEqual(execution["evaluated"]["value"], 4 - 2 * missed)
+                    self.assertCountEqual(
+                        [(row["route"], row["scope"], row["part"], row["spans"])
+                         for row in execution["skipped"] if row["reason"] == "index_key"],
+                        [(route, scope, "E1", 2) for route in ("query_text", "alternative:1")
+                         for scope in unavailable])
+                    self.assertEqual(page["coverage"]["availability"]["unavailable_parts"],
+                                     {"value": missed, "unit": "part", "status": "exact"})
+                unavailable.add(self.a)
 
     def test_availability_counts_one_part_across_blocks_and_routes(self):
         self.grant(False)
@@ -517,6 +557,33 @@ class SkippedBoundaries(WaitingFixture):
                                        ("similarity", self.a, "work_budget")])
         else:
             self.check_group(page, "similarity", "A", "work_budget", 2)
+        self.assertEqual(page["coverage"]["availability"]["unavailable_parts"]["status"], "lower_bound")
+
+
+class AvailabilityWindows(WaitingFixture):
+    def test_availability_is_a_lower_bound_across_candidate_windows(self):
+        from numpy import zeros
+
+        self.grant(False)
+        refs = [self.put_spans(self.b, 1, 20 + n, "Cobalt note.") for n in range(2)]
+        self.publish(self.b, "E1", refs)
+        for ref in refs:
+            self.publish(self.b, "A", [ref])
+        self.sql("DELETE FROM serving.a_body WHERE segment_id IN (SELECT segment_id FROM canonical.segment"
+                 " WHERE tier='A' AND span_ranges ? %s)", (refs[0],))
+
+        def availability(page):
+            return page["coverage"]["availability"]["unavailable_parts"]
+
+        with patch.object(search, "_query_vector", return_value=(zeros(embedding.DIMENSIONS), None, 1)):
+            _, complete, _ = self.answer(page_size=2)
+            self.assertEqual(availability(complete), {"value": 1, "unit": "part", "status": "exact"})
+            with patch.object(search, "CANDIDATE_CAP", 1), patch.object(search, "FIRST_BLOCK_ITEMS", 1):
+                _, first, _ = self.answer()
+                self.assertEqual(availability(first), {"value": 1, "unit": "part", "status": "lower_bound"})
+                _, later, _ = self.answer(continuation_token=first["continuation_token"])
+                self.assertEqual(availability(later), {"value": 0, "unit": "part", "status": "lower_bound"})
+                self.assertIsNone(later["continuation_token"])
 
 
 class WaitingSizes(WaitingFixture):
