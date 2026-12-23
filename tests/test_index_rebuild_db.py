@@ -1,4 +1,5 @@
 """A rebuild owns the coverage proof for the parts it will publish."""
+from collections import Counter
 from dataclasses import replace
 from unittest.mock import patch
 
@@ -101,6 +102,8 @@ class RebuildCoverage(waiting.WaitingFixture):
             restarted = IndexJobs(self.inst.committer, self.inst.store, model_directory=self.jobs.model_directory,
                                   served=self.jobs.served, batch_spans=self.jobs.batch_spans)
             with patch.object(self.inst, "index_jobs", restarted):
+                self.assertIn(REBUILD, {job["mode"] for job in restarted.schedule(tier=tier)
+                                        if job["scope"] == self.b})
                 self.resume(tier, version)
         if tier == "A":
             needed, actual = self.vectors_for(record, version)
@@ -111,8 +114,10 @@ class RebuildCoverage(waiting.WaitingFixture):
             self.assertEqual(actual, stored if lasting else needed,
                              f"search reports embedding {row['total']} ({row['status']})")
             self.assertEqual((row["status"], row["total"]), ("exact", int(lasting)))
+            # An append across the cut keeps its tail. Keep the old prefix
+            # with it so the old tail still has a complete stream on its own.
             self.assertEqual(self.sql("SELECT state FROM canonical.segment WHERE segment_id=%s",
-                                      (prefix.identity,)), [("published" if lasting else "retired",)])
+                                      (prefix.identity,)), [("published" if lasting or later else "retired",)])
             if lasting:
                 self.sql("UPDATE serving.index_retry SET retry_at='-infinity' WHERE revision_id=%s", (record,))
                 self.build_tier(APPEND, tier, version)
@@ -143,3 +148,239 @@ class RebuildCoverage(waiting.WaitingFixture):
 
     def test_lasting_failure_keeps_a_prefix_v2(self):
         self.interleave("A", 2, False, lasting=True)
+
+
+class WholeVectorStreams(waiting.WaitingFixture):
+    build_tier = RebuildCoverage.build_tier
+    resume = RebuildCoverage.resume
+    vectors_for = RebuildCoverage.vectors_for
+
+    def configure(self, version):
+        self.grant(False)
+        self.jobs.served = embedding.VERSIONS[version]
+        self.jobs.batch_spans = 1000
+        patcher = patch.object(self.inst, "cfg", replace(self.inst.cfg, retrieval_configuration=version))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.drain_append(version)
+
+    def drain_append(self, version):
+        for _ in range(20):
+            try:
+                self.build_tier(APPEND, "A", version)
+            except UpmsError as error:
+                self.assertEqual(error.fields.get("reason"), "index_not_due")
+                return
+        self.fail("append did not drain")
+
+    def add(self, text):
+        return self.put_spans(self.b, 1, 20, text)
+
+    def fail_record(self, target):
+        native = worker.Worker._embedding_inputs
+
+        def inputs(builder, span, *args):
+            if span.revision == target:
+                raise UpmsError("payload_unavailable", reason="embedding_inference")
+            return native(builder, span, *args)
+
+        return patch.object(worker.Worker, "_embedding_inputs", inputs)
+
+    def wake(self):
+        self.sql("UPDATE serving.index_retry SET retry_at='-infinity' WHERE scope_id=%s", (self.b,))
+
+    def finish_purge(self):
+        for _ in range(40):
+            self.inst.purge.tick()
+            if self.sql(
+                    "SELECT EXISTS (SELECT 1 FROM canonical.deletion WHERE state IN"
+                    " ('requested','serving_blocked','purging','purge_failed')) OR"
+                    " EXISTS (SELECT 1 FROM serving.a_cleanup) OR EXISTS (SELECT 1 FROM serving.a_rewrite)"
+            ) == [(False,)]:
+                return
+        self.fail("purge did not drain")
+
+    def purge_during_rebuild(self, version, action):
+        self.configure(version)
+        private = self.add("Short private note.")
+        long = self.add("garden bread water " * 450)
+        self.add("Last unaffected note.")
+        self.drain_append(version)
+        prefix, = self.sql(
+            "SELECT count(*) FROM canonical.span WHERE revision_id IN"
+            " (SELECT revision_id FROM canonical.record WHERE home_scope=%s AND"
+            " commit_position < (SELECT commit_position FROM canonical.record WHERE revision_id=%s))",
+            (self.b, private))[0]
+        self.jobs.queue(self.b, new_id(), "A")
+        if prefix:
+            self.jobs.batch_spans = prefix
+            self.build_tier(REBUILD, "A", version)
+        self.jobs.batch_spans, self.jobs.body_cap = 2, 6000
+        first = self.build_tier(REBUILD, "A", version)
+        self.assertEqual(self.sql("SELECT continuation->>0 FROM canonical.segment WHERE segment_id=%s",
+                                  (first.identity,)), [(long,)])
+        self.jobs.batch_spans, self.jobs.body_cap = 1, None
+        last = self.build_tier(REBUILD, "A", version)
+        self.assertEqual(self.sql("SELECT span_ranges ? %s FROM canonical.segment WHERE segment_id=%s",
+                                  (long, last.identity)), [(True,)])
+        if action == "delete":
+            token, _, _ = self.preview([private], self.owner)
+            self.confirm(token, self.owner)
+        elif action == "correct":
+            self.applied("correct", private, conn=self.owner, replacement="Corrected private note.")
+        elif action == "redact":
+            self.applied("redact", private, conn=self.owner, remove_spans=[{"byte_start": 0, "byte_end": 1}])
+        else:
+            self.sql("DELETE FROM serving.a_body WHERE segment_id=%s", (first.identity,))
+        if action != "stage_body":
+            self.finish_purge()
+        self.jobs.batch_spans = 1000
+        self.assertIn(REBUILD, self.scheduled())
+        self.resume("A", version)
+        self.assertEqual(*self.vectors_for(long, version))
+        self.assert_waiting(int(action in ("correct", "redact")))
+
+    def scheduled(self):
+        return {job["mode"] for job in self.jobs.schedule(tier="A") if job["scope"] == self.b}
+
+    def schedule_cleared_retry(self, version):
+        self.configure(version)
+        interrupted = self.add("garden bread water " * 450)
+        self.jobs.body_cap = 6000
+        self.build_tier(APPEND, "A", version)
+        self.jobs.body_cap = None
+        tail = self.add("Last note through the rebuild cut.")
+        self.jobs.queue(self.b, new_id(), "A")
+        with self.fail_record(interrupted):
+            piece = self.build_tier(REBUILD, "A", version)
+        self.assertEqual(self.sql(
+            "SELECT state, span_ranges ? %s, span_ranges ? %s, scan->>2"
+            " FROM canonical.segment WHERE segment_id=%s", (tail, interrupted, piece.identity)),
+            [("building", True, False, tail)])
+        self.wake()
+        self.build_tier(APPEND, "A", version)
+        self.assertFalse(self.sql("SELECT 1 FROM serving.index_retry WHERE revision_id=%s", (interrupted,)))
+        self.assertIn(REBUILD, self.scheduled())
+        self.resume("A", version)
+        self.assertEqual(*self.vectors_for(interrupted, version))
+
+    def assert_waiting(self, total):
+        with patch.object(search, "_query_vector", return_value=waiting.NO_VECTOR):
+            _, page, _ = self.answer(filters={})
+        row = self.summary(page)["embedding"]
+        self.assertEqual((row["total"], row["status"]), (total, "exact"))
+
+    def compared(self, revision, *, all_copies=False):
+        from numpy import zeros
+
+        actual = []
+        best = similarity.best
+
+        def collect(query, rows, maximum):
+            def observe():
+                for loc, score in rows:
+                    if loc.revision == revision and loc.rendering is None:
+                        actual.append(loc.chunk)
+                    yield loc, score
+            return best(query, observe(), maximum)
+
+        with patch.object(search, "_query_vector", return_value=(zeros(embedding.DIMENSIONS), None, 1)), \
+                patch.object(similarity, "best", collect):
+            self.answer(query_text="unrelated", filters={}, intent="historical_recall")
+        return Counter(actual) if all_copies else set(actual)
+
+    def overlap_after_failed_rebuild(self, version):
+        self.configure(version)
+        long = self.add("garden bread water " * 450)
+        failed = self.add("Hedge note.")
+        self.jobs.batch_spans, self.jobs.body_cap = 1, 6000
+        self.build_tier(APPEND, "A", version)
+        self.jobs.batch_spans, self.jobs.body_cap = 1000, None
+        last = self.build_tier(APPEND, "A", version)
+        need, have = self.vectors_for(long, version)
+        self.assertEqual(need, have)
+        self.assertEqual(self.compared(long), need)
+        # The incumbent tail sorts before the healthy replacement. Give the
+        # replacement its own earlier batch and a later endpoint than the tail.
+        self.add("A note beyond the incumbent.")
+        self.jobs.queue(self.b, new_id(), "A")
+        self.jobs.batch_spans = 1
+        self.build_tier(REBUILD, "A", version)
+        self.jobs.batch_spans = 1000
+        with self.fail_record(failed):
+            self.build_tier(REBUILD, "A", version)
+            self.wake()
+            self.resume("A", version)
+        self.assertEqual(self.compared(long), need)
+        with reads.read_snapshot(self.core_dsn) as conn:
+            physical = Counter(
+                loc.chunk for part in index.published(conn, self.tenant, self.b, "A")
+                if part.version == embedding.VERSIONS[version].identity
+                for loc, _ in similarity.vectors(self.tenant, part, similarity.segment_body(conn, self.tenant, part),
+                                                  self.jobs.segment_key(conn, part), self.jobs.clock)
+                if loc.revision == long and loc.rendering is None)
+        self.assertGreater(sum(physical.values()), len(need))
+        self.assertEqual(self.compared(long, all_copies=True), physical)
+        self.assertEqual(self.sql("SELECT state FROM canonical.segment WHERE segment_id=%s", (last.identity,)),
+                         [("published",)])
+        self.assertEqual(self.compared(failed), {0})
+        self.assert_waiting(0)
+
+    def damage_during_failed_rebuild(self, version, damage):
+        self.configure(version)
+        long = self.add("garden bread water " * 450)
+        healthy = self.add("Healthy final note.")
+        self.jobs.batch_spans, self.jobs.body_cap = 1, 6000
+        first = self.build_tier(APPEND, "A", version)
+        self.jobs.batch_spans, self.jobs.body_cap = 1000, None
+        self.drain_append(version)
+        if damage == "all":
+            self.sql("DELETE FROM serving.a_body WHERE scope_id=%s", (self.b,))
+        elif damage == "prefix":
+            self.sql("DELETE FROM serving.a_body WHERE segment_id=%s", (first.identity,))
+        else:
+            self.assertTrue(self.compared(long))  # warm the segment cache before removing the live key
+            self.sql("UPDATE canonical.key_inventory SET state='retired' WHERE subject_ref=%s", (first.identity,))
+        if damage != "all":
+            with patch.object(search, "_query_vector", return_value=waiting.NO_VECTOR):
+                _, page, _ = self.answer(filters={})
+            early = self.summary(page)["embedding"], self.compared(healthy), self.compared(long)
+        else:
+            early = None
+        with self.fail_record(long):
+            self.build_tier(REBUILD, "A", version)
+            self.wake()
+            self.resume("A", version)
+            self.assertNotIn(REBUILD, self.scheduled())
+            self.assert_waiting(1)
+            self.assertEqual(self.compared(healthy), {0})
+        if early is not None:
+            row, healthy_chunks, long_chunks = early
+            self.assertEqual((row["total"], row["status"]), (1, "exact"))
+            self.assertEqual(healthy_chunks, {0})
+            self.assertNotIn(0, long_chunks)
+        self.wake()
+        self.drain_append(version)
+        self.assertEqual(*self.vectors_for(long, version))
+        self.assert_waiting(0)
+
+
+def add_vector_case(method, name, version, *args):
+    # The fixture holds its database across methods. Each history starts clean.
+    def run(self):
+        method(self, version, *args)
+
+    cls = f"Vector_{name}_{version}"
+    globals()[cls] = type(cls, (WholeVectorStreams,),
+                          {"__module__": __name__, f"test_{name}_{version}": run})
+
+
+for configuration in (1, 2):
+    for action in ("delete", "correct", "redact"):
+        add_vector_case(WholeVectorStreams.purge_during_rebuild, f"purge_{action}", configuration, action)
+    add_vector_case(WholeVectorStreams.purge_during_rebuild, "stage_body", configuration, "stage_body")
+    add_vector_case(WholeVectorStreams.overlap_after_failed_rebuild, "overlap", configuration)
+    add_vector_case(WholeVectorStreams.schedule_cleared_retry, "schedule_cleared_retry", configuration)
+    for damage_kind in ("all", "prefix", "key"):
+        add_vector_case(WholeVectorStreams.damage_during_failed_rebuild, f"damage_{damage_kind}",
+                        configuration, damage_kind)

@@ -113,8 +113,14 @@ def _rewrite(txn, jobs, identity):
     if row is None:
         return
     previous = index.Segment(*row[:-1])
-    if row[-1] == "building":
-        jobs.discard_pieces(txn, previous.scope, previous.tier, (previous,))
+    building = row[-1] == "building"
+    if building or previous.tier == "A" and similarity.unbacked_parts(conn, tenant, (previous,)):
+        pieces = (previous,)
+        if previous.tier == "A":
+            catalog = index.segments(conn, tenant, previous.scope, "A", row[-1])
+            lost = similarity.stream_closure(catalog, {identity})
+            pieces = [part for part in catalog if part.identity in lost]
+        jobs.discard_pieces(txn, previous.scope, previous.tier, pieces)
         return
     relation = table(previous.tier, "body")
     old = conn.execute(f"SELECT postings, summary, statistics FROM {relation} WHERE tenant_id = %s AND segment_id = %s",

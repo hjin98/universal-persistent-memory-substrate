@@ -17,6 +17,59 @@ _FORMAT = 1
 MAX_BODY_BYTES = 128 << 20
 
 
+def unbacked_parts(conn, tenant, parts):
+    """Parts with no complete body or no live segment key in this snapshot."""
+    ids = {part.identity for part in parts}
+    if not ids:
+        return set()
+    backed = {ref for ref, in conn.execute(
+        "SELECT b.segment_id FROM serving.a_body b WHERE b.tenant_id=%s AND b.segment_id=ANY(%s)"
+        " AND b.summary IS NOT NULL AND b.statistics IS NOT NULL"
+        " AND EXISTS (SELECT 1 FROM canonical.key_inventory k WHERE k.tenant_id=b.tenant_id"
+        " AND k.key_kind='segment' AND k.subject_ref=b.segment_id AND k.state='live'"
+        " AND k.wrapped_key IS NOT NULL)", (tenant, list(ids)))}
+    return ids - backed
+
+
+def stream_closure(parts, seeds, *, prefixes=False):
+    """A completion mark depends on the parts that supplied its prefix.
+
+    Keep the prefixes of a retained tail, or discard the tails of a lost
+    prefix. Old catalogs do not identify which copy supplied the prefix, so
+    treat all parts touching that split owner as possible dependencies.
+    """
+    included = set(seeds)
+    streams = {}
+    for part in parts:
+        if part.continuation:
+            revision, number = part.continuation[:2]
+            heads, tails = streams.setdefault((part.version, revision), {}).setdefault(number, (set(), set()))
+            heads.add(part.identity)
+            tails.add(part.identity)
+    if not included or not streams:
+        return included
+    for part in parts:
+        for revision in part.span_ranges or ():
+            for number, (_, tails) in streams.get((part.version, revision), {}).items():
+                if index.covers_ref(part, (revision, number)):
+                    tails.add(part.identity)
+    links, groups = {}, []
+    for owners in streams.values():
+        for heads, tails in owners.values():
+            start, end = (tails, heads) if prefixes else (heads, tails)
+            for identity in start:
+                links.setdefault(identity, []).append(len(groups))
+            groups.append(end)
+    pending = list(included)
+    while pending:
+        for group in links.get(pending.pop(), ()):
+            unseen = groups[group] - included
+            groups[group].clear()
+            pending.extend(unseen)
+            included.update(unseen)
+    return included
+
+
 @dataclass(frozen=True)
 class Locator:
     revision: str
@@ -278,8 +331,17 @@ def rewrite(jobs, txn, previous, parts):
         return replacement, parts
 
 
-def ready_scopes(conn, tenant, version=None):
-    """The served version is ready only if its policy, bodies and segment keys exist."""
+def ready_scopes(conn, tenant, version=None, *, allow_damaged=False):
+    """The served version has a catalog and policy, and normally all parts are backed."""
+    intact = "" if allow_damaged else (
+        " AND NOT EXISTS (SELECT 1 FROM canonical.segment s"
+        " WHERE s.tenant_id = r.tenant_id AND s.scope_id = r.scope_id"
+        " AND s.embedding_version = r.embedding_version AND s.state = 'published'"
+        " AND (NOT EXISTS (SELECT 1 FROM serving.a_body b WHERE b.segment_id = s.segment_id"
+        "     AND b.tenant_id = s.tenant_id AND b.scope_id = s.scope_id"
+        "     AND b.summary IS NOT NULL AND b.statistics IS NOT NULL)"
+        " OR NOT EXISTS (SELECT 1 FROM canonical.key_inventory k WHERE k.tenant_id = s.tenant_id"
+        "     AND k.key_kind = 'segment' AND k.subject_ref = s.segment_id AND k.state = 'live')))")
     return {scope for scope, in conn.execute(
         "SELECT r.scope_id FROM serving.a_ready r"
         " JOIN canonical.scope sc USING (tenant_id, scope_id)"
@@ -288,15 +350,7 @@ def ready_scopes(conn, tenant, version=None):
         " WHERE r.tenant_id = %s AND r.embedding_version = %s AND sc.containment IS NULL"
         " AND cfg.eligible_processors ? %s AND EXISTS (SELECT 1 FROM canonical.segment s"
         " WHERE s.tenant_id = r.tenant_id AND s.scope_id = r.scope_id"
-        " AND s.embedding_version = r.embedding_version AND s.state = 'published')"
-        " AND NOT EXISTS (SELECT 1 FROM canonical.segment s"
-        " WHERE s.tenant_id = r.tenant_id AND s.scope_id = r.scope_id"
-        " AND s.embedding_version = r.embedding_version AND s.state = 'published'"
-        " AND (NOT EXISTS (SELECT 1 FROM serving.a_body b WHERE b.segment_id = s.segment_id"
-        "     AND b.tenant_id = s.tenant_id AND b.scope_id = s.scope_id"
-        "     AND b.summary IS NOT NULL AND b.statistics IS NOT NULL)"
-        " OR NOT EXISTS (SELECT 1 FROM canonical.key_inventory k WHERE k.tenant_id = s.tenant_id"
-        "     AND k.key_kind = 'segment' AND k.subject_ref = s.segment_id AND k.state = 'live')))",
+        " AND s.embedding_version = r.embedding_version AND s.state = 'published')" + intact,
         (tenant, (version or embedding.SERVED).identity, embedding.PROCESSOR))}
 
 

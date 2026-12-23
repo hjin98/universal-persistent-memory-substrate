@@ -749,7 +749,7 @@ def _waiting_stats(spans, evaluated_at):
 
 
 def _missing_chunks(conn, jobs, records, catalog, version, deadline):
-    """A missing owner can affect its neighbours, including through overlapping windows."""
+    """Resolve ambiguous coverage against the locators in the usable parts."""
     from . import chunks
 
     model = getattr(jobs.committer, "label_model", None)
@@ -775,17 +775,35 @@ def _missing_chunks(conn, jobs, records, catalog, version, deadline):
         for i, (locator, _) in enumerate(similarity.vectors(jobs.tenant, part, body, lease, jobs.clock)):
             if i % 256 == 0 and deadline is not None and accounting_clock() >= deadline:
                 raise MetadataBudget()
-            if locator.rendering is None and locator.revision in records:
-                present.add((locator.revision, locator.chunk))
+            revision = locator.rendering or locator.revision
+            if revision in records and similarity.current_rendering(part, locator):
+                present.add((revision, locator.chunk, locator.window))
     pending = set()
     for revision, spans in records.items():
         _metadata_check(conn, deadline)
-        raw = jobs.read(conn, spans[0])
+        first = spans[0]
+        if first.original_revision is not None:
+            source = jobs.source_span(conn, first)
+            origin = lexical.spans(conn, jobs.tenant, catalog[0].scope, 1, 2**63 - 1, revision=source.revision)
+            raw = jobs.read(conn, source)
+            ranges = [(s.number, s.start, s.end) for s in origin]
+            edits = [(source.start + item["insert_at"], item["text"], source.end)
+                     for item in jobs.read_edits(conn, first)]
+            for locator, _, _ in similarity.vector_inputs(
+                    model.get(), raw, source.revision, ranges, None, version, rendering=revision,
+                    rendering_span=source.number, edits=edits):
+                if deadline is not None and accounting_clock() >= deadline:
+                    raise MetadataBudget()
+                if (revision, locator.chunk, locator.window) not in present:
+                    pending.add(first.ref)
+                    break
+            continue
+        raw = jobs.read(conn, first)
         ranges = [(s.number, s.start, s.end) for s in spans]
         for chunk in chunks.split(model.get(), raw, ranges, version):
             if deadline is not None and accounting_clock() >= deadline:
                 raise MetadataBudget()
-            if (revision, chunk.number) not in present:
+            if (revision, chunk.number, 0) not in present:
                 pending.update((revision, number) for number, _, _ in chunk.spans)
     if deadline is not None and accounting_clock() >= deadline:
         raise MetadataBudget()
@@ -793,7 +811,7 @@ def _missing_chunks(conn, jobs, records, catalog, version, deadline):
 
 
 def _waiting_scope(conn, tenant, scope, population, version, evaluated_at, deadline, *, jobs,
-                   unfiltered, indexing, embedding_delta, catalog):
+                   unfiltered, indexing, embedding_delta, catalog, recheck=()):
     """Use the search's coverage deltas. Only ambiguous records need chunk locators."""
     counts = {"indexing": _waiting_stats(indexing, evaluated_at)}
     ineligible = embedding.policy(conn, tenant, scope) is None
@@ -803,21 +821,21 @@ def _waiting_scope(conn, tenant, scope, population, version, evaluated_at, deadl
         (tenant, scope, version.identity))}
     pending = {s.ref for s in embedding_delta}
     try:
-        if version.renderings and (pending or population is not unfiltered):
-            originals = {}
+        if recheck or version.renderings and (pending or population is not unfiltered):
+            records = {}
             for span in population:
-                if span.original_revision is None and span.revision not in excluded:
-                    originals.setdefault(span.revision, []).append(span)
+                if (span.original_revision is None or span.revision in recheck) and span.revision not in excluded:
+                    records.setdefault(span.revision, []).append(span)
             if population is not unfiltered:
                 selected = {s.ref for s in population}
-                siblings = [s for s in unfiltered if s.ref not in selected and s.revision in originals]
+                siblings = [s for s in unfiltered if s.ref not in selected and s.revision in records]
                 if siblings:
                     _, delta = index.coverage(siblings, catalog, version.identity)
                     pending.update(s.ref for s in delta)
                     for span in siblings:
-                        originals[span.revision].append(span)
-            mixed = {revision: sorted(spans, key=lambda s: s.number) for revision, spans in originals.items()
-                     if 0 < sum(s.ref in pending for s in spans) < len(spans)}
+                        records[span.revision].append(span)
+            mixed = {revision: sorted(spans, key=lambda s: s.number) for revision, spans in records.items()
+                     if revision in recheck or 0 < sum(s.ref in pending for s in spans) < len(spans)}
             if mixed:
                 with _metadata_window(conn, deadline):
                     exact = _missing_chunks(conn, jobs, mixed, catalog, version, deadline)
@@ -838,10 +856,11 @@ def _waiting(conn, jobs, tenant, scopes, snapshots, layouts, unfiltered, version
         counts = None
         try:
             if snapshot is not None and snapshot.stopped is None:
-                catalog, indexing, embedding_delta = layouts[scope]
+                catalog, indexing, embedding_delta, recheck = layouts[scope]
                 ineligible, counts = _waiting_scope(
                     conn, tenant, scope, snapshot.spans, version, evaluated_at, deadline, jobs=jobs,
-                    unfiltered=unfiltered[scope], indexing=indexing, embedding_delta=embedding_delta, catalog=catalog)
+                    unfiltered=unfiltered[scope], indexing=indexing, embedding_delta=embedding_delta, catalog=catalog,
+                    recheck=recheck)
                 if ineligible:
                     entry["reason"] = "processor_ineligible"
         except MetadataBudget:
@@ -1456,11 +1475,22 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
     for scope, snapshot in snapshots.items():
         covered = index.published(conn, tenant, scope, tier="A")
         assigned, embedding_delta = index.coverage(snapshot.spans, covered, version.identity,
-                                                   include_incompatible=True)
-        a_layout[scope] = covered, assigned
+                                                   include_incompatible=True, first_owner=False)
+        unbacked = similarity.unbacked_parts(conn, tenant, [part for part in covered
+                                                           if part.version == version.identity])
+        a_layout[scope] = covered, assigned, unbacked
         e1_assigned, indexing = index.coverage(snapshot.spans, snapshot.segments, analyzer.VERSION)
         if waiting_coverage:
-            waiting_layout[scope] = covered, indexing, embedding_delta
+            backed = [part for part in covered if part.identity not in unbacked]
+            lost = similarity.stream_closure(covered, unbacked)
+            recheck = set()
+            if lost:
+                _, embedding_delta = index.coverage(
+                    snapshot.spans, [part for part in backed if part.identity not in lost], version.identity)
+                affected, _ = index.coverage(unfiltered[scope], [part for part in backed if part.identity in lost],
+                                             version.identity)
+                recheck = {span.revision for rows in affected.values() for span in rows}
+            waiting_layout[scope] = backed, indexing, embedding_delta, recheck
         e2_assigned, _ = index.coverage(snapshot.spans, index.published(conn, tenant, scope, tier="E2"), eq.VERSION)
         for tier, entries in (("E1", e1_assigned), ("E2", e2_assigned), ("A", assigned)):
             out.watermarks[scope][tier] = max((s.position for rows in entries.values() for s in rows), default=None)
@@ -1507,7 +1537,7 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
         out.skipped.append({"route": "similarity", "scope": None, "part": "A", "spans": None, "reason": reason})
     else:
         scopes_of, problems = {}, []
-        ready = similarity.ready_scopes(conn, tenant, embedding.VERSIONS[conf.embedding])
+        ready = similarity.ready_scopes(conn, tenant, version, allow_damaged=True)
         visited, reached = set(), set()
 
         def rows():
@@ -1530,7 +1560,7 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                     continue
                 population = {s.ref for s in snapshot.spans}
                 renderings = {s.revision for s in snapshot.spans if s.original_revision is not None}
-                catalog, assigned = a_layout[scope]
+                catalog, assigned, unbacked = a_layout[scope]
 
                 def covers(segment, assigned=assigned):
                     return bool(assigned.get(segment.identity)) or (segment.continuation is not None
@@ -1540,27 +1570,24 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                     return (bool(locator.spans)
                             and all((locator.revision, no) in population for no, *_ in locator.spans)
                             and (locator.rendering is None or locator.rendering in renderings))
-                try:
-                    for segment, problem, segment_rows in similarity.published_vectors(
-                            conn, jobs, scope, embedding.VERSIONS[conf.embedding], eligible, covers=covers, catalog=catalog,
-                            timing=out.segment_timing, stop=budget_only, population=snapshot.spans, query=vector):
-                        if budget_only() is not None:
-                            problems.append({"route": "similarity", "scope": scope, "part": "A segment",
-                                             "spans": None, "reason": "work_budget"})
-                            note("work_budget")
-                            break
-                        if problem is not None:
-                            problems.append({"route": "similarity", "scope": scope, "part": "A segment",
-                                             "spans": None, "reason": problem})
-                            continue
-                        owned = {span.ref for span in assigned.get(segment.identity, ())}
-                        if segment.continuation is not None:
-                            owned.add(tuple(segment.continuation[:2]))
+                for segment, problem, segment_rows in similarity.published_vectors(
+                        conn, jobs, scope, embedding.VERSIONS[conf.embedding], eligible, covers=covers, catalog=catalog,
+                        timing=out.segment_timing, stop=budget_only, population=snapshot.spans, query=vector):
+                    if budget_only() is not None:
+                        problems.append({"route": "similarity", "scope": scope, "part": "A segment",
+                                         "spans": None, "reason": "work_budget"})
+                        note("work_budget")
+                        break
+                    if problem is not None:
+                        problems.append({"route": "similarity", "scope": scope, "part": "A segment",
+                                         "spans": None, "reason": problem})
+                        continue
+                    if segment.identity in unbacked:
+                        problems.append({"route": "similarity", "scope": scope, "part": "A segment",
+                                         "spans": None, "reason": "key"})
+                        continue
+                    try:
                         for locator, score in segment_rows:
-                            origin = ((locator.rendering, 0) if locator.rendering is not None
-                                      else (locator.revision, locator.spans[0][0]))
-                            if origin not in owned:
-                                continue
                             # Reached once a vector is read: the rows are read lazily, so a key or
                             # body that fails is a problem before any vector (R16-1).
                             reached.add(scope)
@@ -1574,11 +1601,11 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                             yield locator, score
                         # Read to its end without a failure: evaluated, if vacuously (R16-1).
                         reached.add(scope)
-                except UpmsError as error:
-                    if error.fields.get("reason") == "work_budget":
-                        note("work_budget")
-                    problems.append({"route": "similarity", "scope": scope, "part": "A segment", "spans": None,
-                                     "reason": error.fields.get("reason") or error.code})
+                    except UpmsError as error:
+                        if error.fields.get("reason") == "work_budget":
+                            note("work_budget")
+                        problems.append({"route": "similarity", "scope": scope, "part": "A segment", "spans": None,
+                                         "reason": error.fields.get("reason") or error.code})
 
         best = similarity.best(None, rows(), K)
         reached_any = bool(reached)
@@ -2009,6 +2036,7 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
     internal_limit = approved["budget"]["internal_tokens"] if approved is not None else caps[1]
     reserved_once = False
     fresh_budget = None
+    fresh_reserved = 0
     metadata_seconds = compile_seconds
     # The query embedding is request-local. ``execute`` computes it after the exact routes, within
     # the same engine cap, and only in the window that serves proposals (N-9; F-I11AR2-04, R10-1).
@@ -2018,28 +2046,33 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
                              embedding.VERSIONS[conf.embedding], remaining=remaining)
 
     def build(bound_tokens, release_id, readable):
-        nonlocal reserved_once, reserve_failed, metadata_seconds
+        nonlocal reserved_once, reserve_failed, metadata_seconds, fresh_reserved
         spent_compiling, metadata_seconds = metadata_seconds, 0.0
-        if approved is None or reserve_failed:
-            return assemble(bound_tokens, release_id, build_budget / 1000, spent_compiling, readable)
+        charge = approved is not None and not reserve_failed
         reserved = 0
-        if not reserved_once:
+        if charge and not reserved_once:
             reserved = escalation.reserve_engine(delivery, caller, allowance, build_budget,
                                                  approved=not approved["self_service"])
             reserved_once = True
             if reserved < build_budget:
                 escalation.settle_engine(delivery, caller, allowance, reserved, 0.0)
                 reserve_failed = True
-                return assemble(bound_tokens, release_id, build_budget / 1000, spent_compiling, readable)
+                charge = False
         started = accounting_clock()
         try:
             return assemble(bound_tokens, release_id, build_budget / 1000, spent_compiling, readable)
         finally:
-            elapsed = spent_compiling + accounting_clock() - started
-            escalation.settle_engine(delivery, caller, allowance, reserved, min(build_budget / 1000, elapsed))
+            if fresh_budget is not None:
+                elapsed = spent_compiling + accounting_clock() - started
+                escalation.settle_engine(delivery, caller, allowance, fresh_reserved,
+                                         min(fresh_budget["engine_ms"] / 1000, elapsed))
+                fresh_reserved = 0
+            elif charge:
+                elapsed = spent_compiling + accounting_clock() - started
+                escalation.settle_engine(delivery, caller, allowance, reserved, min(build_budget / 1000, elapsed))
 
     def assemble(bound_tokens, release_id, budget, spent_compiling, readable):
-        nonlocal fresh_budget
+        nonlocal fresh_budget, fresh_reserved
         build_start = accounting_clock()
         with read_snapshot(committer.conninfo) as conn:
             access = _release_access(conn, tenant, caller, readable)
@@ -2141,11 +2174,11 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
                         fresh = escalation.consume(delivery, caller, "search", task_ref, reissue,
                                                    self_service=True, reserve_budget=estimate)
                         if fresh is not None:
-                            fresh_budget, reserved = estimate, ms
+                            fresh_budget, fresh_reserved = estimate, ms
                     else:
                         reserved = escalation.reserve_engine(delivery, caller, allowance, ms)
                         if reserved == ms:
-                            fresh_budget = estimate
+                            fresh_budget, fresh_reserved = estimate, reserved
                         else:
                             escalation.settle_engine(delivery, caller, allowance, reserved, 0.0)
                 if fresh_budget is None:
@@ -2166,16 +2199,11 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
                     content.status = "refused"
                     return checked(content, effective_plan, _release_epochs(conn, tenant, readable), prepare=attach_offer(
                         content, deep_budget, {"plan_ref": plan.plan_id}, ref=plan.plan_id))
-            try:
-                outcome = execute(conn, committer, jobs, caller, request, effective_plan.compiled, query, conf=conf,
-                                  bound=bound, cursor=cursor, answered=answered, unknown=unknown,
-                                  first_block=first_block, proposals_owed=owed, unserved=unserved,
-                                  partial=partial, replay=replay, within=frozenset(readable),
-                                  budget=budget, metadata_deadline=deadline, waiting_coverage=True)
-            finally:
-                if reserved:
-                    elapsed = spent_compiling + accounting_clock() - build_start
-                    escalation.settle_engine(delivery, caller, allowance, reserved, min(budget, elapsed))
+            outcome = execute(conn, committer, jobs, caller, request, effective_plan.compiled, query, conf=conf,
+                              bound=bound, cursor=cursor, answered=answered, unknown=unknown,
+                              first_block=first_block, proposals_owed=owed, unserved=unserved,
+                              partial=partial, replay=replay, within=frozenset(readable),
+                              budget=budget, metadata_deadline=deadline, waiting_coverage=True)
             if alias_cut:
                 _metadata_cut(outcome, "declared_referents")
             outcome.versions["compiler"] = plan.fields["compiler_version"]

@@ -496,28 +496,33 @@ class IndexJobs:
     def cap(self):
         return self.body_cap or similarity.MAX_BODY_BYTES
 
+    def _backed_stage(self, conn, parts):
+        lost = similarity.stream_closure(parts, similarity.unbacked_parts(conn, self.tenant, parts))
+        return [part for part in parts if part.identity not in lost]
+
     def _work(self, conn, scope, tier, program):
         published, serving, live = self._catalog(conn, scope, tier, program, details=False)
         barrier = self._epoch(conn, scope)
         waiting = self._missing(conn, scope, tier, program, serving, barrier)
         requests = _pending(conn, self.tenant, scope, tier)
-        building = index.segments(conn, self.tenant, scope, tier, "building", details=False)
+        building = index.segments(conn, self.tenant, scope, tier, "building")
         if tier == "A":
             shadow = {v.identity for v in embedding.VERSIONS.values()} - {program}
             building = [seg for seg in building if seg.version not in shadow]
         relation = table(tier, "body")
         # The catalog above already resolved the segment IDs. Probe only
         # the bodies and, for A, their key custody instead of joining it again.
-        a_key = (" AND EXISTS (SELECT 1 FROM canonical.key_inventory k"
-                 " WHERE k.tenant_id=b.tenant_id AND k.key_kind='segment' AND k.subject_ref=b.segment_id"
-                 " AND k.state='live')") if tier == "A" else ""
-        damaged = bool(serving) and conn.execute(
-            f"SELECT count(*) FROM {relation} b WHERE b.tenant_id=%s AND b.segment_id=ANY(%s)"
-            " AND b.summary IS NOT NULL AND b.statistics IS NOT NULL" + a_key,
-            (self.tenant, [s.identity for s in serving])).fetchone()[0] != len(serving)
+        if tier == "A":
+            damaged = bool(similarity.unbacked_parts(conn, self.tenant, serving))
+        else:
+            damaged = bool(serving) and conn.execute(
+                f"SELECT count(*) FROM {relation} b WHERE b.tenant_id=%s AND b.segment_id=ANY(%s)"
+                " AND b.summary IS NOT NULL AND b.statistics IS NOT NULL",
+                (self.tenant, [s.identity for s in serving])).fetchone()[0] != len(serving)
         incompatible = not serving and (published or tier == "A" and index.published(conn, self.tenant, scope, tier))
         rotation = _rotation(conn, self.tenant, scope) if tier != "A" else None
-        work = [(APPEND, waiting)] if waiting and not incompatible and (not rotation or serving) else []
+        work = [(APPEND, waiting)] if waiting and not incompatible and (not rotation or serving) and not (
+            tier == "A" and damaged) else []
         if rotation:
             live = rotation[0]
             if rotation[1 if tier == "E1" else 2]:
@@ -526,6 +531,8 @@ class IndexJobs:
         if replacing:
             building = [seg for seg in building if seg.version == program and seg.key_version == live
                         and (not rotation or not seg.scan or seg.scan[0] == barrier)]
+            if tier == "A":
+                building = self._backed_stage(conn, building)
             cut = self._cut(building, published, live)
             next_span = self._rebuild_missing(conn, scope, tier, program, building, barrier, cut=cut)
             if next_span or not self._rebuild_missing(conn, scope, tier, program, building, barrier,
@@ -766,6 +773,10 @@ class IndexJobs:
                         f"SELECT segment_id FROM {table(tier, 'body')} WHERE tenant_id=%s AND segment_id=ANY(%s)",
                         (self.tenant, [s.identity for s in used]))}
                     used = [s for s in used if s.identity in backed]
+                if tier == "A":
+                    used = self._backed_stage(c, used)
+                    if mode != REBUILD and similarity.unbacked_parts(c, self.tenant, serving):
+                        raise UpmsError("processing_deferred", reason="index_not_due")
                 carry = ()
                 cut = None
                 requests = _pending(c, self.tenant, scope, tier)
@@ -1146,6 +1157,8 @@ class IndexJobs:
                         (tier != "A" or seg.version == self.served.identity) and
                         _pending(c, self.tenant, seg.scope, tier) != job.requests):
                     raise UpmsError("revision_conflict", reason="index_selection")
+                if tier == "A" and similarity.unbacked_parts(c, self.tenant, pending):
+                    raise UpmsError("revision_conflict", reason="index_selection")
             self._record_failures(c, job, reasons, covered if job.mode != REBUILD else (), isolated=isolated)
             if tier == "A" and self.hook is not None:
                 self.hook("segment.mid_publish")
@@ -1171,11 +1184,9 @@ class IndexJobs:
                 if not complete or not pending:
                     return "failed"
             if job.mode == REBUILD:
-                # Qualify holes against the retry rows as they stand in this
-                # transaction, including this attempt's recorded failures.
-                if not complete or partial and self._missing(
-                        c, seg.scope, tier, seg.version, pending, job.barrier, cut=seg.rebuild_cut,
-                        retry=False, persistent=True, exclude=covered, seek=False):
+                # The tier worker lock and the catalog, request and barrier
+                # checks preserve the proof, including the retries just recorded.
+                if not complete:
                     self._clean_orphans(c, seg)
                     return "staged"
                 # Clear only retries handled by the replacement. Its holes still
@@ -1194,16 +1205,23 @@ class IndexJobs:
                         return "staged"
                     return self._publish_rotation(txn, seg.scope, tier, seg.key_version)
                 replaced = job.retiring
-                if partial and tier == "A":
-                    holes = self._missing(c, seg.scope, tier, seg.version, pending, job.barrier,
-                                          cut=seg.rebuild_cut, retry=False, exclude=covered, seek=False, limit=None)
-                    revisions = {span.revision for span in holes}
-                    # An A part can contain the only prefix of a vector stream.
-                    # Keep the old pieces of any record that has a replacement hole.
-                    replaced = [part for part in replaced if not (
-                        (part.span_ranges is None and any(part.first <= span.position <= part.last for span in holes))
-                        or revisions.intersection(part.span_ranges or {})
-                        or part.continuation and part.continuation[0] in revisions)]
+                if tier == "A":
+                    old = index.published(c, self.tenant, seg.scope, tier)
+                    old = [part for part in old if part.version == seg.version]
+                    lost = similarity.stream_closure(old, similarity.unbacked_parts(c, self.tenant, old))
+                    retiring = {part.identity for part in replaced}
+                    backed = [part for part in old if part.identity not in lost]
+                    keep = {part.identity for part in backed if part.identity not in retiring}
+                    if partial:
+                        holes = self._missing(c, seg.scope, tier, seg.version, pending, job.barrier,
+                                              cut=seg.rebuild_cut, retry=False, exclude=covered, seek=False, limit=None)
+                        revisions = {span.revision for span in holes}
+                        keep.update(part.identity for part in backed if (
+                            (part.span_ranges is None and any(part.first <= span.position <= part.last for span in holes))
+                            or revisions.intersection(part.span_ranges or {})
+                            or part.continuation and part.continuation[0] in revisions))
+                    keep = similarity.stream_closure(backed, keep, prefixes=True)
+                    replaced = [part for part in old if part.identity not in keep]
                 self.discard_pieces(txn, seg.scope, tier, replaced)
                 c.execute("UPDATE canonical.segment SET state = 'published' WHERE tenant_id = %s AND segment_id = ANY(%s)",
                           (self.tenant, replacements))

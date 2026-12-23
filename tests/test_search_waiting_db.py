@@ -343,6 +343,27 @@ class WaitingPublication(WaitingFixture):
                 self.assertEqual(self.summary(result)["embedding"]["status"], "unknown")
                 self.assertEqual(self.summary(result)["indexing"]["status"], "exact")
 
+    def test_locator_deadline_checks_after_the_last_chunk(self):
+        from upms import chunks
+
+        self.grant(False)
+        ref = self.put_spans(self.b, 2, 20, "# Independent section\nOrdinary material.\n")
+        self.publish(self.b, "A", [ref], ordinals=[0])
+        native = chunks.split
+        clock = search.accounting_clock
+        finished = []
+
+        def exhaust(*args):
+            yield from native(*args)
+            if len(args[2]) == 2:
+                finished.append(True)
+
+        with patch.object(chunks, "split", exhaust), patch.object(search, "_query_vector", return_value=NO_VECTOR), \
+                patch.object(search, "accounting_clock", side_effect=lambda: clock() + 120 * bool(finished)):
+            _, result, _ = self.answer()
+        self.assertEqual(finished, [True])
+        self.assertEqual(self.summary(result)["embedding"]["status"], "unknown")
+
     def test_partial_multispan_vector_catalog_needs_locators(self):
         from upms import index, reads, similarity
         from upms.errors import UpmsError
@@ -941,6 +962,83 @@ class WaitingCases(WaitingFixture):
                 self.assertLessEqual(self.engine_used(self.mcp, task), 29_500)
                 repeated, _, _ = self.search(**args)
                 self.assertEqual(repeated["error"]["error"], "not_found_or_unauthorized")
+
+    def test_every_fresh_build_pays_for_execution_and_assembly(self):
+        from upms import authz
+
+        self.base()
+        caller = authz.Caller(self.ids["owner"], self.mcp.session_id)
+        task = new_id()[:12]
+        estimate = {"engine_ms": 7000, "internal_tokens": 37, "content_ref": 80}
+        clock = [1000.0]
+        calls, token_limits = [], []
+        execute, ordering = search.execute, search._ordering
+
+        def run(*args, **kwargs):
+            calls.append((kwargs["budget"], kwargs["metadata_deadline"] - clock[0]))
+            result = execute(*args, **kwargs)
+            clock[0] += .25
+            return result
+
+        def order(*args, **kwargs):
+            clock[0] += .25
+            return ordering(*args, **kwargs)
+
+        def query(committer, processing, text, limit, version, *, remaining):
+            token_limits.append(limit)
+            return NO_VECTOR
+
+        with patch.object(search, "WORK_BUDGET", 2), patch.object(search, "_query_vector", query), \
+                patch.object(escalation, "estimate", return_value=estimate):
+            initial, _, _ = self.answer(consequence_class="decision_basis", task_ref=task)
+            args = next(c["args"] for c in initial["next_calls"] if c["args"].get("escalate"))
+            allowance = self.inst.delivery.allowance(caller, task)
+            escalation.reserve_engine(self.inst.delivery, caller, allowance, 23_500)
+            point, context = self.crossing(AFTER_ASSEMBLY, lambda: self.grant(False))
+            with context, patch.object(search, "execute", run), patch.object(search, "_ordering", order), \
+                    patch.object(search, "accounting_clock", side_effect=lambda: clock[0]), \
+                    patch.object(escalation, "estimate", return_value={**estimate, "engine_ms": 6000,
+                                                                       "internal_tokens": 59}):
+                env, page, _ = self.search(**args)
+        self.assertIsNone(env["error"])
+        self.assertEqual(page["effective_scope"], [self.b])
+        self.assertEqual(point.fired, [AFTER_ASSEMBLY] * 2)
+        self.assertEqual(calls, [(6, 6), (6, 6)])
+        self.assertEqual(token_limits[-2:], [59, 59])
+        self.assertEqual(self.engine_used(self.mcp, task), 24_500)
+        self.assertEqual(self.grant_state(args["plan_ref"])[0], escalation.USED)
+
+    def test_fresh_estimate_must_fit_content_allowance(self):
+        from upms import authz
+
+        self.base()
+        caller = authz.Caller(self.ids["owner"], self.mcp.session_id)
+        task = new_id()[:12]
+        estimate = {"engine_ms": 7000, "internal_tokens": 37, "content_ref": 80}
+        consume = escalation.consume
+        allowance = self.inst.delivery.allowance(caller, task)
+
+        def spend_after_consume(*args, **kwargs):
+            state = consume(*args, **kwargs)
+            self.assertIsNotNone(state)
+            escalation.reserve_engine(self.inst.delivery, caller, allowance, 23_500)
+            return state
+
+        with patch.object(search, "WORK_BUDGET", 2), patch.object(search, "_query_vector", return_value=NO_VECTOR), \
+                patch.object(escalation, "estimate", return_value=estimate):
+            initial, _, _ = self.answer(consequence_class="decision_basis", task_ref=task)
+            args = next(c["args"] for c in initial["next_calls"] if c["args"].get("escalate"))
+            fresh = {**estimate, "engine_ms": 6000, "content_ref": self.inst.delivery.initial_allowance + 1}
+            # The consumed-offer path reserves engine time on its own. It
+            # cannot rely on consume() to reject the fresh estimate's content.
+            with patch.object(escalation, "estimate", return_value=fresh), \
+                    patch.object(escalation, "consume", spend_after_consume):
+                env, page, _ = self.search(**args)
+        self.assertIsNone(page)
+        self.assertEqual(env["error"]["error"], "escalation_required")
+        self.assertEqual(env["error"]["estimate"], fresh)
+        self.assertEqual(self.engine_used(self.mcp, task), 23_500)
+        self.assertEqual(self.grant_state(args["plan_ref"])[0], escalation.USED)
 
     def test_spent_offer_without_estimate_offers_plain_search(self):
         from upms import authz

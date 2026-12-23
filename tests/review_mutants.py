@@ -5656,7 +5656,7 @@ MUTANTS += [
 
 MUTANTS += [
     ("c16c_r4_count_overlapping_spans_twice", "R3-01: only the first compatible segment owns a span",
-     "upms/index.py", [("for span in rows if span.ref not in assigned}", "for span in rows}")],
+     "upms/index.py", [("for span in rows if span.ref not in assigned]", "for span in rows]")],
      ["test_R3_01_retry_crossing_cut_has_one_owner"]),
     ("c16c_r4_treat_outage_failures_as_isolated", "R4: whole-store outage failures do not qualify as isolated holes",
      "upms/index_jobs.py", [("AND w.attempts >= 2 AND w.isolated", "AND w.attempts >= 2"),
@@ -8061,8 +8061,8 @@ MUTANTS += [
                          '    counts = {"indexing": _waiting_stats(indexing, evaluated_at)}')],
      ['test_waiting_counts_survive_spent_route_cap']),
     ('sws_r2_n02_rendering_as_original', 'A rendering vector stands in for missing original text',
-     'upms/search.py', [('if locator.rendering is None and locator.revision in records:',
-                         'if locator.revision in records:')],
+     'upms/search.py', [('            revision = locator.rendering or locator.revision\n',
+                         '            revision = locator.revision\n')],
      ['test_missing_original_stays_missing_with_other_version_and_rendering']),
     ('sws_r2_n03_skip_pointer_only', 'Skip the part holding the first vectors',
      'upms/search.py', [('        elif not (any(ref in records for ref in part.span_ranges)\n'
@@ -8077,8 +8077,8 @@ MUTANTS += [
      'upms/search.py', [('                    pending.update(s.ref for s in delta)\n', '')],
      ['test_filtered_neighbour_and_failed_owner_need_stored_locators']),
     ('sws_r2_n09_no_filtered_lookup', 'Skip filtered scopes with no selected delta',
-     'upms/search.py', [('if version.renderings and (pending or population is not unfiltered):',
-                         'if version.renderings and pending:')],
+     'upms/search.py', [('if recheck or version.renderings and (pending or population is not unfiltered):',
+                         'if recheck or version.renderings and pending:')],
      ['test_filtered_neighbour_and_failed_owner_need_stored_locators']),
     ('sws_r2_n10_skip_missing_body', 'A missing body is silently ignored',
      'upms/search.py', [('        if body is None:\n            raise MetadataBudget()\n'
@@ -8098,8 +8098,8 @@ MUTANTS += [
     ('sws_r2_chunk_loop_unbounded', 'F-SWSR1-04: chunk iteration omits its deadline check',
      'upms/search.py', [('            if deadline is not None and accounting_clock() >= deadline:\n'
                          '                raise MetadataBudget()\n'
-                         '            if (revision, chunk.number) not in present:',
-                         '            if (revision, chunk.number) not in present:')],
+                         '            if (revision, chunk.number, 0) not in present:',
+                         '            if (revision, chunk.number, 0) not in present:')],
      ['test_locator_deadline_interrupts_vector_and_chunk_loops']),
     ('sws_r2_n13_v1_counts_renderings', 'Configuration 1 treats renderings as waiting for embedding',
      'upms/search.py', [('if (version.renderings or s.original_revision is None)\n'
@@ -8136,8 +8136,8 @@ MUTANTS += [
                          'content, estimate, {"plan_ref": plan.plan_id}))')],
      ['test_spent_escalation_is_reestimated_and_reservation_refusal_survives_rebuild']),
     ('sws_r2_n21_first_chunk_never_missing', 'The missing first chunk never contributes a span',
-     'upms/search.py', [('if (revision, chunk.number) not in present:',
-                         'if chunk.number and (revision, chunk.number) not in present:')],
+     'upms/search.py', [('if (revision, chunk.number, 0) not in present:',
+                         'if chunk.number and (revision, chunk.number, 0) not in present:')],
      ['test_missing_original_stays_missing_with_other_version_and_rendering']),
     ('sws_r2_n25_any_analyzer_version', 'An earlier analyzer version counts as indexed',
      'upms/search.py', [('e1_assigned, indexing = index.coverage(snapshot.spans, snapshot.segments, analyzer.VERSION)',
@@ -8145,8 +8145,8 @@ MUTANTS += [
      ['test_old_analyzer_catalog_cannot_count_as_indexed']),
     ('sws_r2_n26_any_embedding_version', 'An earlier embedding version counts as current',
      'upms/search.py', [('index.coverage(snapshot.spans, covered, version.identity,\n'
-                         '                                                   include_incompatible=True)',
-                         'index.coverage(snapshot.spans, covered, include_incompatible=True)')],
+                         '                                                   include_incompatible=True, first_owner=False)',
+                         'index.coverage(snapshot.spans, covered, include_incompatible=True, first_owner=False)')],
      ['test_missing_original_stays_missing_with_other_version_and_rendering']),
     ('sws_r2_seek_proves_rebuild', 'F-SWSR1-02: a cleared retry hides holes behind the seek point',
      'upms/index_jobs.py', [('return (self._missing(conn, scope, tier, program, used, barrier, **options)\n'
@@ -8156,9 +8156,65 @@ MUTANTS += [
       'test_rebuild_keeps_vectors_when_append_ends_at_cut_v2',
       'test_e1_rebuild_checks_its_own_coverage', 'test_e2_rebuild_checks_its_own_coverage']),
     ('sws_r2_retire_a_prefix', 'F-SWSR1-02: retire the old prefix of a recorded persistent hole',
-     'upms/index_jobs.py', [('                if partial and tier == "A":\n                    holes = self._missing(',
-                             '                if False:\n                    holes = self._missing(')],
+     'upms/index_jobs.py', [('                            or part.continuation and part.continuation[0] in revisions))',
+                             '                            ))')],
      ['test_lasting_failure_keeps_a_prefix_v1', 'test_lasting_failure_keeps_a_prefix_v2']),
+]
+
+
+# Search waiting spans, third repair. k-numbers are from the R2 recheck.
+MUTANTS += [
+    ("sws_r3_k01_schedule_by_seek", "Offer no work for a gap behind the rebuild seek point",
+     "upms/index_jobs.py", [("            next_span = self._rebuild_missing(conn",
+                             "            next_span = self._missing(conn")],
+     ["test_schedule_cleared_retry_1", "test_schedule_cleared_retry_2"]),
+    ("sws_r3_k06_drop_marking_part", "Retire a healthy old marking part needed by a failed replacement",
+     "upms/index_jobs.py", [("                            or revisions.intersection(part.span_ranges or {})\n", "")],
+     ["test_overlap_1", "test_overlap_2"]),
+    ("sws_r3_k08_free_fresh_reassembly", "Settle only the first fresh build",
+     "upms/search.py", [("            if fresh_budget is not None:\n                elapsed",
+                         "            if fresh_budget is not None and fresh_reserved:\n                elapsed")],
+     ["test_every_fresh_build_pays_for_execution_and_assembly"]),
+    ("sws_r3_k08_hold_fresh_reservation", "Keep the unused reservation from the first fresh build",
+     "upms/search.py", [("                escalation.settle_engine(delivery, caller, allowance, fresh_reserved,\n"
+                         '                                         min(fresh_budget["engine_ms"] / 1000, elapsed))\n', "")],
+     ["test_every_fresh_build_pays_for_execution_and_assembly"]),
+    ("sws_r3_k11_old_token_limit", "Use the class or stored token limit under the fresh budget",
+     "upms/search.py", [('limit = fresh_budget["internal_tokens"] if fresh_budget is not None else internal_limit',
+                         "limit = internal_limit")],
+     ["test_every_fresh_build_pays_for_execution_and_assembly"]),
+    ("sws_r3_k12_old_deadline", "Use the class or stored metadata deadline with the fresh budget",
+     "upms/search.py", [("                deadline = build_start + max(0.0, budget - spent_compiling)\n", "")],
+     ["test_every_fresh_build_pays_for_execution_and_assembly"]),
+    ("sws_r3_k13_ignore_content", "Run a fresh estimate beyond the remaining content allowance",
+     "upms/search.py", [('if estimate["content_ref"] <= bound_tokens.whole:', "if True:")],
+     ["test_fresh_estimate_must_fit_content_allowance"]),
+    ("sws_r3_k15_no_final_locator_deadline", "Accept the count when the last locator step runs out of time",
+     "upms/search.py", [("    if deadline is not None and accounting_clock() >= deadline:\n"
+                         "        raise MetadataBudget()\n    return pending", "    return pending")],
+     ["test_locator_deadline_checks_after_the_last_chunk"]),
+    ("sws_r3_purge_loses_prefix", "Drop a staged prefix and keep its tail",
+     "upms/purge.py", [("            lost = similarity.stream_closure(catalog, {identity})",
+                        "            lost = {identity}")],
+     ["test_purge_delete_1", "test_purge_delete_2"]),
+    ("sws_r3_search_first_owner", "Search only the first marker and its continuation",
+     "upms/search.py", [("include_incompatible=True, first_owner=False)", "include_incompatible=True)"),
+                         ("                        for locator, score in segment_rows:\n",
+                          "                        for locator, score in segment_rows:\n"
+                          "                            owner = (locator.rendering, 0) if locator.rendering else ("
+                          "locator.revision, locator.spans[0][0])\n"
+                          "                            if not (any(span.ref == owner for span in assigned[segment.identity])"
+                          " or segment.continuation and tuple(segment.continuation[:2]) == owner):\n"
+                          "                                continue\n")],
+     ["test_overlap_1", "test_overlap_2"]),
+    ("sws_r3_keep_damaged", "Let a damaged old part survive publication",
+     "upms/index_jobs.py", [("                    lost = similarity.stream_closure(old, similarity.unbacked_parts(c, self.tenant, old))",
+                             "                    lost = set()")],
+     ["test_damage_all_1", "test_damage_all_2"]),
+    ("sws_r3_damage_loses_prefix", "Keep the tail of a damaged old prefix",
+     "upms/index_jobs.py", [("                    lost = similarity.stream_closure(old, similarity.unbacked_parts(c, self.tenant, old))",
+                             "                    lost = similarity.unbacked_parts(c, self.tenant, old)")],
+     ["test_damage_prefix_1", "test_damage_prefix_2"]),
 ]
 
 

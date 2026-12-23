@@ -392,18 +392,21 @@ class CoverageOwnership(SearchCase):
                     self.assertEqual((stats.documents, stats.df, stats.tf[(bad, 0)]["beta"]),
                                      (len(snap.spans), {"alpha": 2, "beta": 1}, 2))
                 if tier == "A":
-                    seen = []
+                    seen, grouped = [], []
                     best = similarity.best
 
                     def observe(query, candidates, k):
                         candidates = list(candidates)
                         seen.extend(locator.revision for locator, _ in candidates)
-                        return best(query, candidates, k)
+                        hits = best(query, candidates, k)
+                        grouped.extend(locator.revision for _, locator in hits)
+                        return hits
 
                     with patch.object(similarity, "best", observe):
                         envelope, _, _ = self.search(query_text="duplicate fixture")
                     self.assertIsNone(envelope["error"])
-                    self.assertEqual(seen.count(bad), 1)
+                    self.assertEqual(seen.count(bad), len(copies))
+                    self.assertEqual(grouped.count(bad), 1)
 
 
 class RebuildHoles(BatchFixture):

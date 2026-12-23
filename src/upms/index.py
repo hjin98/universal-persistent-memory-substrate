@@ -164,12 +164,12 @@ def current_analysis(segment, span):
     return (segment.analysis_generations or {}).get(span.revision, {}).get(str(span.number), 0) == span.generation
 
 
-def coverage(spans, segments, version=None, *, include_incompatible=False):
+def coverage(spans, segments, version=None, *, include_incompatible=False, first_owner=True):
     """Covered population by segment and the remaining population in input order.
 
     The physical position range remains the envelope and crypto binding.
     Pre-migration segments retain their original coverage declaration. The first
-    compatible segment in catalog order owns each span.
+    compatible segment in catalog order owns each span unless all copies are requested.
     """
     population = {span.ref: span for span in spans}
     covered, assigned = {}, set()
@@ -185,9 +185,9 @@ def coverage(spans, segments, version=None, *, include_incompatible=False):
                     for number in range(start, end) if (ref := (revision, number)) in population]
         rows = [span for span in rows if current_analysis(segment, span)]
         if compatible:
-            owned = {span.ref: span for span in rows if span.ref not in assigned}
-            assigned.update(owned)
-            rows = owned.values()
+            if first_owner:
+                rows = [span for span in rows if span.ref not in assigned]
+            assigned.update(span.ref for span in rows)
         covered[segment.identity] = sorted(rows, key=lambda span: (span.position, span.ref))
     return covered, [span for ref, span in population.items() if ref not in assigned]
 
