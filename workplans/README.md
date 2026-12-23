@@ -1064,6 +1064,7 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_D4_0_85_Evidence_1_88_Independent_7_Sol_Review.md` | Review record (GPT-6.2 Sol, cross-family) | D4 0.85 **PASS**; evidence 1.88 **PASS with repairs**: F-088-01, one row of Appendix B. |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_89.md` | Evidence specification candidate | 1.89: the repair of F-088-01, bound with D4 0.85; for the owner to ratify |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_89_Change_History.md` | Change map | From its predecessor candidate |
+| `UPMS_Owner_Ratification_D4_0_85_Evidence_1_89_2026-12-22.md` | Owner ratification record | D-209: D4 0.85, evidence 1.89 and the reading of D1 F-46.3 accepted-current; no code accepted |
 | `UPMS_Gate_B_R13_r12_Implementation_Report_PB1_2026-12-22.md` | Implementation report (GPT-6.2 Sol) | R13 part B, round 1: scope pins, launch placement, connections, archive selection. Fixture candidate, unbound; Claude review requested. |
 | `UPMS_Gate_B_R13_r12_PB1_Claude_Review_2026-12-22.md` | Review record (Claude, cross-family) | **NO-PASS** for part B, round 1 at `a7e889b`: F-PB1-01 to -06, small repairs. |
 | `UPMS_Gate_B_R13_r12_PB1_Review_Disposition_2026-12-22.md` | Disposition (Claude, integrator) | Accepts all six; the lock-name bound; the initializer hold covers the installed path, not the fixture. |

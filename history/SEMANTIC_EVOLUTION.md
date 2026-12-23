@@ -508,3 +508,11 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** the ordinary archive's inventory-only replay lost three complete results and their key rows. A stopped physical copy reproduced the cut in a fixture and could also carry already-erased material in source pages and WAL.
 - **Decision:** the owner ratified exact recovery-image D3 0.3 after independent review. In the supervised archives-only pilot a single attempt uses a signed, encrypted logical image of the pre-upgrade cut. The ordinary archive and the failed-source forensic guard retain their established roles. The original writer's in-place log supplies the position proof. Durable active-instance selection precedes image retirement, and replacement storage inherits existing live protection.
 - **Disposition:** `UPMS_Owner_Ratification_Increment_16c_Recovery_Image_D3_0_3_2026-12-15.md` binds the architecture and its two interpretations. The pilot's pending migrations continue to refuse before writes until D4 qualifies and the owner authorizes a profile.
+
+## A search answer counts waiting text exactly and names a few pieces (22 December 2026)
+
+- **Previous:** D4 0.77 §10.5 named every span not yet indexed or embedded inside the bounded structure part, so `search` stopped answering when a few hundred spans waited (SC-16C8C-01).
+- **Replacement (D-209):** exact numbers per scope and the age of the oldest, with at most 10 names of each kind. Every `search` answer that rests on the eligible population now commits a release record and is checked against every effective scope.
+- **Trigger:** SC-16C8C-01, and the owner's direction "Short list plus totals".
+- **Affected:** the reading of D1 F-46.3; D4 §§10.3, 10.4, 10.5, 10.10, 13.1 to 13.3 and R-46; evidence Q4-7, Q4-8 and CM-8. D2 1.18 and core 6.34 are unchanged.
+- **Disposition:** ratified by the owner on 22 December 2026 (`UPMS_Owner_Ratification_D4_0_85_Evidence_1_89_2026-12-22.md`). The code does not follow it yet.
