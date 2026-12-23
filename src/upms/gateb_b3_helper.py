@@ -20,12 +20,13 @@ from psycopg.generators import execute as receive_results
 from psycopg.pq import ExecStatus
 
 from .gateb_b0d_cutover import Cutover
-from .gateb_b0d_launch import SOURCE_SOCKET, SOURCE_SOCKETS, SOURCE_TMP, Pin, empty_parent
+from .gateb_b0d_launch import Pin, check_scratch_pin, empty_parent
 from .gateb_b0d_lock import Held, acquire, allocation, endpoint_key
 from .gateb_b3_capacity import ANCHOR_SLICE, CHECKPOINT_SECONDS, MIB, ORDINARY_DUMP_CEILING, stopped_control
 from .gateb_first_write import stopped_system_identifier
 from .gateb_b3_glue import DraftSupervisor, _fixture, key_absent
-from .gateb_b3_workload import (ANCHOR_DATA, ARCHIVE_SELECTION, check_capacity_settings, check_source_settings,
+from .gateb_b3_workload import (ANCHOR_DATA, ANCHOR_SCOPE, ARCHIVE_SELECTION, SELECTION_SCOPE,
+                                check_capacity_settings, check_source_settings,
                                 verifier_inventory_empty)
 
 _LAUNCHES = {
@@ -65,6 +66,7 @@ _CONTROL_TIMEOUT = 5
 _START_TIMEOUT = 30
 _BIRTH_TIMEOUT = 120
 VERIFIER_RESTORE_HELD = "b3_verifier_restore_operation_deadlines_unproved"
+INITIALIZER_HELD = "b3_initializer_first_access_unproved"
 _STAGE_SECONDS = 30
 _STAGE_TEMPLATE_BYTES = 32 * MIB
 
@@ -86,7 +88,7 @@ _REFUSALS = frozenset({
     "b3_workload_inventory_unproved", "b3_scratch_in_use", "b0d_placement_unproved",
     "b0d_postlaunch_identity_unproved", "b0d_postlaunch_hold", "b0d_pin_unproved",
     "b3_initializer_shell_unproved", "b3_initializer_path_unproved",
-    "b3_initializer_loader_unproved", "b3_initializer_libc_unproved", VERIFIER_RESTORE_HELD,
+    "b3_initializer_loader_unproved", "b3_initializer_libc_unproved", VERIFIER_RESTORE_HELD, INITIALIZER_HELD,
 })
 # The fixture bootstrap forks closures and pins. Its dedicated runner starts
 # with public memory and supplies these assignments from public fixture inputs.
@@ -119,7 +121,7 @@ def _send(channel, data, fds=()):
 
 
 def _receive(channel, peer, descriptors, stack):
-    room = socket.CMSG_SPACE(_PIDS.size) + socket.CMSG_SPACE(3 * _FDS)
+    room = socket.CMSG_SPACE(_PIDS.size) + socket.CMSG_SPACE(4 * _FDS)
     data, controls, flags, _ = channel.recvmsg(64, room, socket.MSG_CMSG_CLOEXEC)
     fds = []
     credentials = []
@@ -188,16 +190,15 @@ class _Producer:
             self.supervisor.require_launch_healthy()
             if self.inputs["authorize"](self.supervisor.lifecycle) is not True or not key_absent():
                 raise Held("b3_helper_operation_held")
-            endpoint.scratch.check()
             try:
                 if operation in _POSTMASTERS:
                     endpoint._create_socket()
                     return
-                name = ANCHOR_DATA if operation == "anchor-init" else ARCHIVE_SELECTION
-                os.mkdir(name, mode=0o700, dir_fd=endpoint.scratch.fd)
+                role = (*ANCHOR_SCOPE, ANCHOR_DATA) if operation == "anchor-init" else (
+                    *SELECTION_SCOPE, ARCHIVE_SELECTION)
+                pin = endpoint.create_child(role)
             except FileExistsError:
                 raise Held("b3_scratch_in_use") from None
-            pin = Pin(self.supervisor.fixture, endpoint.scratch.path / name)
             if operation == "anchor-init":
                 endpoint.verification_data = pin
                 endpoint._check_verification_data()
@@ -207,6 +208,8 @@ class _Producer:
     def launch(self, operation, snapshot, channel):
         if operation == "verify-restore":
             raise Held(VERIFIER_RESTORE_HELD)
+        if operation in {"anchor-init", "verify-init"}:
+            raise Held(INITIALIZER_HELD)
         if operation in self.used:
             raise Held("b3_helper_request_unproved")
         role, program = _LAUNCHES[operation]
@@ -253,14 +256,18 @@ class _Producer:
                 raise Held("b3_postgres_stopped_state_unproved") from None
         self.used.add(operation)
         if operation in _POSTMASTERS:
+            if role != "source":
+                endpoint._check_verification_data()
             endpoint._require_no_recovery(stopped=True)
-        if operation == "verify-init":
-            endpoint._require_empty_verification_data()
-        if operation == "anchor-init" or operation in _POSTMASTERS:
+        if operation in _POSTMASTERS:
             self.provision(endpoint, operation)
         setting = "data_directory" if "-config" in operation else None
         restore = (operation.removeprefix("selection-") if operation in _SELECTION else
                    "anchor" if operation in {"anchor-tenant", "anchor-canonical"} else None)
+        cwd, reachable = endpoint.launch_pins(program, setting=setting, restore=restore,
+                                              selection=self.selection if operation in _SELECTION else None)
+        if any(pin is None for pin in reachable.values()):
+            raise Held("b3_postgres_endpoint_unproved")
         with ExitStack() as pipes:
             def pipe():
                 pair = os.pipe2(os.O_CLOEXEC)
@@ -271,15 +278,6 @@ class _Producer:
             stdin, supply = pipe()
             output, stdout = pipe()
             notices, stderr = pipe()
-            reachable = {endpoint.data_role: endpoint.data, "scratch:verify": endpoint.scratch}
-            source_probe = endpoint.role == "live" and program in {"postgres", "pg_controldata"}
-            if endpoint.role == "live":
-                reachable["live"] = endpoint.data.live
-                reachable[SOURCE_TMP] = endpoint.source_tmp
-                if operation == "source" or not source_probe:
-                    reachable[SOURCE_SOCKETS] = endpoint.socket_parent
-                    reachable[SOURCE_SOCKET] = endpoint.source_socket
-            client_cwd = SOURCE_TMP if endpoint.role == "live" else "scratch:verify"
 
             def born(pid):
                 if type(pid) is int and pid > 0:
@@ -288,7 +286,7 @@ class _Producer:
             try:
                 child = self.supervisor.start_postgres(
                     program=program, endpoint=endpoint, reachable=reachable, pipes=(stdin, stdout, stderr),
-                    cwd_role=endpoint.data_role if operation in _POSTMASTERS or source_probe else client_cwd,
+                    cwd_role=cwd,
                     peer_pid=peer, snapshot=snapshot or None, setting=setting,
                     schema_only=operation.endswith("-catalog"), restore=restore, observe_child=born, **self.inputs)
             except Exception:
@@ -296,7 +294,10 @@ class _Producer:
                     self.control("stop" if operation in _POSTMASTERS else "cancel", operation)
                 raise
             try:
-                _send(channel, str(child).encode("ascii"), (supply, output, notices))
+                fds = (supply, output, notices)
+                if operation in _POSTMASTERS:
+                    fds += (endpoint.socket_pin.fd,)
+                _send(channel, str(child).encode("ascii"), fds)
             except (OSError, Held) as error:
                 raise EOFError("birth reply not delivered") from error
 
@@ -332,6 +333,7 @@ class _Producer:
         if operation == "drain":
             if any(self.status(child) is None for child in self.children):
                 return b"populated"
+            self.endpoints["source"]._check_tmp()
             try:
                 self.supervisor.drain()
             except Held as error:
@@ -553,17 +555,23 @@ class LaunchHelper:
             if self._channel not in ready:
                 raise Held("b3_helper_lost")
             with ExitStack() as received:
-                count = (0, 3) if launch else (0, 1) if operation == "selection" else 0
+                count = (0, 4 if operation in _POSTMASTERS else 3) if launch else (
+                    (0, 1) if operation == "selection" else 0)
                 data, fds = _receive(self._channel, self._peer, count, received)
                 if operation != "drain" and not _alive(self._pidfd):
                     raise Held("b3_helper_lost")
                 if not fds and data.startswith(b"!") and data[1:].decode("ascii") in _REFUSALS:
                     refusal = data[1:].decode("ascii")
                 elif launch:
-                    if (len(fds) != 3 or not re.fullmatch(rb"[1-9][0-9]{0,9}", data)
-                            or any(not stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in fds)):
+                    if (len(fds) != count[-1] or not re.fullmatch(rb"[1-9][0-9]{0,9}", data)
+                            or any(not stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in fds[:3])):
                         raise Held("b3_helper_channel_unproved")
-                    return Child(self, operation, int(data), fds)
+                    if operation in _POSTMASTERS:
+                        endpoint = {"source": self.source, "verify": self.verification, "anchor": self.anchor}[operation]
+                        with ExitStack() as checked:
+                            endpoint.socket_pin = self._joined_child(endpoint, endpoint.socket_role, fds[3], checked)
+                            self._stack.enter_context(checked.pop_all())
+                    return Child(self, operation, int(data), fds[:3])
                 elif operation == "selection" and data == b"ok" and len(fds) == 1:
                     return os.dup(fds[0])
                 elif operation == "health" and data == b"ok":
@@ -707,23 +715,36 @@ class LaunchHelper:
             raise Held("b3_helper_request_unproved")
         return self._call(f"selection-{table}")
 
+    @staticmethod
+    def _joined_child(endpoint, role, fd, stack):
+        parent = endpoint.scope_pin(role[:-1])
+        pin = Pin.from_parent(parent, role[-1])
+        stack.callback(pin.close)
+        check_scratch_pin(role, pin, parent)
+        if (not os.path.samestat(os.fstat(fd), os.fstat(pin.fd))
+                or parent.fixture.mount_id(fd) != parent.fixture.mount_id(parent.fd)):
+            raise Held("b3_postgres_endpoint_unproved")
+        return pin
+
+    def selection_path(self):
+        return self.anchor.scope_pin(SELECTION_SCOPE).path / ARCHIVE_SELECTION
+
     def prepare_selection(self):
-        self.anchor.scratch.check()
-        fd = self._call("selection")
+        expected = self.selection_path()
+        if self.selection_fd is not None:
+            raise Held("b3_helper_request_unproved")
+
         def release():
             self.selection_fd = None
             os.close(fd)
 
-        self._stack.callback(release)
-        opened = os.fstat(fd)
-        scratch = self.anchor.scratch
-        entry = os.stat(ARCHIVE_SELECTION, dir_fd=scratch.fd, follow_symlinks=False)
-        if (not os.path.samestat(opened, entry) or opened.st_mode != stat.S_IFDIR | 0o700
-                or opened.st_uid != scratch.fixture.uid
-                or scratch.fixture.mount_id(fd) != scratch.fixture.mount_id(scratch.fd)):
-            raise Held("b3_postgres_endpoint_unproved")
-        self.selection_fd = fd
-        return scratch.path / ARCHIVE_SELECTION
+        with ExitStack() as checked:
+            fd = self._call("selection")
+            checked.callback(release)
+            self._joined_child(self.anchor, (*SELECTION_SCOPE, ARCHIVE_SELECTION), fd, checked)
+            self.selection_fd = fd
+            self._stack.enter_context(checked.pop_all())
+        return expected
 
     def require_healthy(self):
         self._call("health")
@@ -738,6 +759,7 @@ class LaunchHelper:
             for target in sorted({allocation(role) for role in roles}):
                 locks.enter_context(acquire(fixture, scope="use", target=target, actor="S", mode="shared"))
             self.require_healthy()
+            self.source._check_tmp()
             yield
 
     def start_parser(self, endpoint, *, after=False):
@@ -789,12 +811,13 @@ def start_public_helper(*, fixture, expected, parent, endpoint, instance, source
         raise Held("b3_postgres_endpoint_unproved")
     if verification.purpose != "verify":
         raise Held("b3_postgres_endpoint_unproved")
-    pins = (parent.pin, source.data.live, source.data, source.scratch, source.source_tmp,
-            source.socket_parent, verification.verification_data)
+    targets = (source, verification) if anchor is None else (source, verification, anchor)
+    data_pins = () if verification.verification_data is None else (verification.verification_data,)
+    pins = (parent.pin, source.data.live, source.data, source.scratch, *data_pins,
+            *(pin for target in targets for pin in target.scopes.values()))
     for pin in pins:
         pin.check()
-    for target in (source, verification):
-        target.recheck("pg_controldata")
+    source.recheck("pg_controldata")
     empty_parent(parent)
     endpoint = endpoint_key(endpoint)
     _started_pid = os.getpid()
@@ -818,8 +841,7 @@ def start_public_helper(*, fixture, expected, parent, endpoint, instance, source
                 cutover = Cutover(fixture, expected)
                 cutover.stage(lambda probe: not probe.switch_open, lambda probe: probe.switch_open)
                 supervisor = DraftSupervisor(fixture, cutover, parent, endpoint, instance)
-                for target in (source, verification):
-                    target.recheck("pg_controldata")
+                source.recheck("pg_controldata")
                 producer = _Producer(supervisor, source, verification, anchor, workload, boot, attempt,
                                      authorize, backend, view)
                 _serve(server, key_holder, holder, producer)

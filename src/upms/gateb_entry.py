@@ -535,6 +535,10 @@ class _Entry:
                 chain = observe_chain(self.lock, name, fd)
                 if chains.setdefault(name, chain) != chain:
                     raise model.Refused("target_allocation_unproved")
+            elif role in model.PROFILE_SCRATCH and chains[name].scratch_scopes is not None:
+                scopes = self.stack.enter_context(host.storage_scope_fds(fd, chains[name], self.paths))
+                for scope, scope_fd in scopes.items():
+                    pins[role, scope.name] = path / scope.name, scope_fd
 
         if full_identity:
             live_path, live_fd = pins["live"]
@@ -546,6 +550,11 @@ class _Entry:
         def verify(acquisition, role, fd):
             if role == LIVE_PG:
                 return self._verify_live_pg(pins["live"][1], fd, chains["instance"].mount_id)
+            if isinstance(role, tuple):
+                # The role recheck verified the current rows and visible scope
+                # objects. The session also compares each visible scope to fd.
+                name = role[0].removeprefix("scratch:")
+                return host._mount_id(fd, self.paths) == chains[name].mount_id
             name = role.removeprefix("scratch:") if role in model.PROFILE_SCRATCH else "instance"
             current = (observe_chain(acquisition, name, fd) if without_marker else _readiness(acquisition)[name])
             info = host._descriptor_stat(fd)
@@ -797,7 +806,10 @@ class _Entry:
         def open_scopes(role, fd, held):
             chain = self.chains.get(role.removeprefix("scratch:"))
             if role in model.PROFILE_SCRATCH and chain is not None and chain.scratch_scopes is not None:
-                return held.enter_context(host.storage_scope_fds(fd, chain, self.paths))
+                from .gateb_scratch import SCOPES
+
+                return {scope: self.session.pins[role, scope.name][1]
+                        for scope in SCOPES[chain.protection.allocation]}
             return {}
 
         return observe_inventory(acquisition, measured, self.cfg.socket, *self.endpoint_locks,

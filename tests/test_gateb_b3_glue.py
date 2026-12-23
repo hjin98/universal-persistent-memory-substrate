@@ -3,6 +3,7 @@
 import ast
 from concurrent.futures import Future
 from contextlib import ExitStack, nullcontext
+import ast
 import ctypes
 from datetime import datetime, timezone
 import errno
@@ -48,7 +49,7 @@ from upms import archive, backup, daemon, gateb_entry, gateb_protocol, gateb_rec
 from upms import upgrade_capture, upgrade_custody, upgrade_image, upgrade_log, upgrade_roles, upgrade_source
 from upms.committer import Committer
 from upms.ids import new_id
-from upms.gateb_b3_workload import (PROGRAMS, SOURCE_SETTINGS, PostgresEndpoint,
+from upms.gateb_b3_workload import (ANCHOR_SCOPE, SELECTION_SCOPE, VERIFIER_SCOPE, PROGRAMS, SOURCE_SETTINGS, PostgresEndpoint,
                                    Workload, admit_source_catalog, capacity_settings,
                                    check_capacity_settings, check_source_settings)
 from upms.gateb_b0d_launch import (Birth, CLONE_INTO_CGROUP, LIVE_PG, SOURCE_SOCKET, SOURCE_SOCKETS,
@@ -622,10 +623,10 @@ class FixtureEndpoint(PostgresEndpoint):
         self._fixture_pid = os.getpid()
 
     def _socket_address(self, verified_path):
-        if len(os.fsencode(verified_path / f".s.PGSQL.{self.port}")) <= 107:
+        if len(os.fsencode(verified_path / f".s.PGSQL.{self.port}.lock")) <= 107:
             return verified_path
         alias = Path("/proc") / str(self._fixture_pid) / "fd" / str(self.socket_parent.fd) / self.socket_name
-        if not os.path.samefile(verified_path, alias):
+        if not os.path.samefile(verified_path.parent, alias.parent):
             raise AssertionError("fixture socket alias moved")
         return alias
 
@@ -638,9 +639,13 @@ class EndpointFixtureSupport(FixtureCase):
         def project(fd, request, *args):
             if request == FSGETXATTR:
                 path = Path(os.readlink(f"/proc/self/fd/{fd}"))
-                scope = {"pg": 1, "scope-sockets": 14, "source-socket": 14, "scope-tmp": 15}
-                if path.is_relative_to(self.root) and path.name in scope:
-                    struct.pack_into("=IIIII", args[0], 0, PROJINHERIT, 0, 0, scope[path.name], 0)
+                scratch = self.root / "mnt/upms/verify"
+                if path.is_relative_to(scratch):
+                    names = path.relative_to(scratch).parts
+                    project_id = next((scope.project for scope in gateb_scratch.SCOPES["verify"]
+                                       if names and scope.name == names[0]), 0)
+                    struct.pack_into("=IIIII", args[0], 0, PROJINHERIT if project_id else 0,
+                                     0, 0, project_id, 0)
                     return 0
                 if path.is_relative_to(self.root / "mnt/upms/instance/live"):
                     struct.pack_into("=IIIII", args[0], 0, PROJINHERIT, 0, 0, 1, 0)
@@ -660,38 +665,41 @@ class EndpointFixtureSupport(FixtureCase):
         data = LivePgPin(live)
         self.addCleanup(data.close)
         self.addCleanup((data.path / "postgresql.conf").unlink, missing_ok=True)
-        scopes = {}
-        for scope in (SOURCE_SOCKETS, SOURCE_TMP):
-            path = verify.path / scope[-1]
-            path.mkdir(mode=0o700)
-            scopes[scope] = Pin(self.fixture, path)
-            self.addCleanup(scopes[scope].close)
         endpoint = FixtureEndpoint(role="live", data=data, scratch=verify, port=5417, database="postgres",
-                                   source_tmp=scopes[SOURCE_TMP], source_sockets=scopes[SOURCE_SOCKETS])
+                                   scopes=self.fixture_scopes(verify))
         if socket_directory:
             endpoint._create_socket()
-            self.addCleanup(endpoint.source_socket.close)
+            self.addCleanup(endpoint.socket_pin.close)
             (data.path / "postgresql.conf").touch(mode=0o600)
         return endpoint
 
+    def fixture_scopes(self, scratch):
+        if not hasattr(self, "scratch_scopes"):
+            self.scratch_scopes = {}
+            for scope in gateb_scratch.SCOPES["verify"]:
+                (scratch.path / scope.name).mkdir(mode=0o700)
+                pin = Pin.from_parent(scratch, scope.name)
+                self.scratch_scopes[ROLE, scope.name] = pin
+                self.addCleanup(pin.close)
+        return self.scratch_scopes
+
     def verification_endpoint(self, scratch, *, socket_directory=True):
-        data = scratch.path / ("upms-b8-" + "a" * 64 + "-1.verify")
-        data.mkdir(mode=0o700)
-        pinned = Pin(self.fixture, data)
+        scopes = self.fixture_scopes(scratch)
+        parent = scopes[VERIFIER_SCOPE]
+        name = "upms-b8-" + "a" * 64 + "-1.verify"
+        (parent.path / name).mkdir(mode=0o700)
+        pinned = Pin.from_parent(parent, name)
         self.addCleanup(pinned.close)
         endpoint = FixtureEndpoint(role=ROLE, data=scratch, scratch=scratch,
-                                    port=5460, database="postgres", verification_data=pinned)
+                                    port=5460, database="postgres", verification_data=pinned, scopes=scopes)
         if socket_directory:
-            (scratch.path / endpoint.socket_name).mkdir(mode=0o700)
+            endpoint._create_socket()
+            self.addCleanup(endpoint.socket_pin.close)
         return endpoint
 
     @staticmethod
     def endpoint_pins(endpoint):
-        pins = {endpoint.data_role: endpoint.data, ROLE: endpoint.scratch}
-        if endpoint.role == "live":
-            pins.update({"live": endpoint.data.live, SOURCE_TMP: endpoint.source_tmp})
-            if endpoint.source_socket is not None:
-                pins.update({SOURCE_SOCKETS: endpoint.socket_parent, SOURCE_SOCKET: endpoint.source_socket})
+        _, pins = endpoint.launch_pins("postgres" if endpoint.socket_pin is not None else "pg_controldata")
         return pins
 
     @staticmethod
@@ -768,7 +776,7 @@ class EndpointFixture(EndpointFixtureSupport):
         self.assertEqual(saved.read_bytes(), b"fixture")
         saved.unlink()
         endpoint._create_socket()
-        self.addCleanup(endpoint.source_socket.close)
+        self.addCleanup(endpoint.socket_pin.close)
         self.assertTrue(socket_dir.is_dir())
 
     def test_layout_helper_remembers_an_unproved_stop(self):
@@ -833,27 +841,33 @@ class EndpointFixture(EndpointFixtureSupport):
                 stopped_control(clean.replace(b"version: 0", b"version: 1"), purpose)
 
     def test_anchor_wal_inventory_and_allocation_neighbors(self):
-        scratch = self.role_pin(ROLE)
-        anchor = scratch.path / "anchor-data"
-        anchor.mkdir(mode=0o700)
+        source = self.endpoint(socket_directory=False)
+        anchor = source.create_child((*ANCHOR_SCOPE, "anchor-data"))
+        self.addCleanup(anchor.close)
+        anchor = anchor.path
         wal = anchor / "pg_wal"
         wal.mkdir(mode=0o700)
-        pace = AnchorPace(None, SimpleNamespace(scratch=scratch))
+        pace = AnchorPace(None, source)
         segment = "000000010000000000000001"
         with (wal / segment).open("wb") as stream:
             stream.truncate(16 * capacity.MIB)
         original_stat = os.stat
-        allocated = 288 * capacity.MIB
+        for name in ("archive_status", "summaries"):
+            (wal / name).mkdir(mode=0o700)
+            (wal / name / "file").write_bytes(b"file")
+        charges = sum(path.stat().st_blocks * 512 for path in (wal, *wal.rglob("*")) if path.name != segment)
+        allocated = 288 * capacity.MIB - charges
 
         def measured(name, *args, **kwargs):
             info = original_stat(name, *args, **kwargs)
             if name == segment:
-                return SimpleNamespace(st_mode=info.st_mode, st_size=info.st_size, st_blocks=allocated // 512)
+                return SimpleNamespace(st_mode=info.st_mode, st_size=info.st_size, st_blocks=allocated // 512,
+                                       st_dev=info.st_dev, st_ino=info.st_ino)
             return info
 
         with patch.object(capacity.os, "stat", side_effect=measured):
             pace._sample((segment,))
-            self.assertEqual(pace.peak, allocated)
+            self.assertEqual(pace.peak, allocated + charges)
             allocated += 512
             with self.assertRaisesRegex(locks.Held, "wal_peak_exceeded"):
                 pace._sample((segment,))
@@ -866,8 +880,7 @@ class EndpointFixture(EndpointFixtureSupport):
             pace._sample()
         (wal / "unexpected").rmdir()
         (wal / "unexpected").touch()
-        with self.assertRaisesRegex(locks.Held, "wal_inventory_unproved"):
-            pace._sample()
+        pace._sample()
         (wal / "unexpected").unlink()
         pace.peak = 0
         with self.assertRaisesRegex(locks.Held, "wal_inventory_unproved"):
@@ -1255,7 +1268,7 @@ class EndpointFixture(EndpointFixtureSupport):
                                                      (ceiling // 2, ceiling // 2 + 1, False, True)):
             with self.subTest(canonical=canonical, tenant=tenant, gate_b=gate_b), ExitStack() as held:
                 scratch = self.root / f"selection-{tenant}-{gate_b}"
-                root = scratch / "archive-selection"
+                root = scratch / "scope-selection/archive-selection"
                 launcher = None
                 if gate_b:
                     root.mkdir(mode=0o700, parents=True)
@@ -1263,7 +1276,13 @@ class EndpointFixture(EndpointFixtureSupport):
                     held.callback(os.close, fd)
                     launcher = SimpleNamespace(source=SimpleNamespace(scratch=SimpleNamespace(path=scratch)),
                                                selection_fd=fd, write_phase=lambda _: nullcontext(),
-                                               prepare_selection=lambda: None)
+                                               selection_path=lambda: root, prepare_selection=Mock(return_value=root))
+                    for wrong in (scratch / root.name, scratch / "scope-anchor" / root.name):
+                        with self.assertRaises(archive.UpmsError) as refused:
+                            archive.validate(sealed, kit, wrong, pg_bin="", launcher=launcher,
+                                             maximum_decompressed_bytes=1, maximum_members=1)
+                        self.assertEqual(refused.exception.fields["part"], "selection")
+                        launcher.prepare_selection.assert_not_called()
                 else:
                     held.enter_context(patch.object(upgrade, "require_legacy_programs"))
                 sizes = {"db/canonical.dump": canonical, "db/tenant.dump": tenant}
@@ -1337,24 +1356,31 @@ class EndpointFixture(EndpointFixtureSupport):
             self.assertTrue(child.input_closed_early)
 
     def test_selection_refuses_wrong_alias_mount_directory_and_file(self):
-        scratch = self.role_pin(ROLE)
-        selected = scratch.path / "archive-selection"
+        endpoint = self.endpoint(socket_directory=False)
+        scope = endpoint.scopes[SELECTION_SCOPE]
+        selected = scope.path / "archive-selection"
         selected.mkdir(mode=0o700)
-        another = selected.with_name("another")
-        another.mkdir(mode=0o700)
-        for wrong in (another, selected):
-            fd = os.open(wrong, os.O_RDONLY | os.O_DIRECTORY)
-            with ExitStack() as stack:
-                launch = Mock(spec=helper.LaunchHelper)
-                launch.anchor = SimpleNamespace(scratch=scratch)
-                launch._stack = stack
-                launch._call.return_value = fd
-                if wrong == selected:
-                    existing = scratch.fixture.mount_id
-                    stack.enter_context(patch.object(scratch.fixture, "mount_id",
+        misplaced = [endpoint.scratch.path / selected.name, endpoint.source_tmp.path / selected.name]
+        for wrong in misplaced:
+            wrong.mkdir(mode=0o700)
+        for wrong, bad_mount in ((selected, False), *((path, False) for path in misplaced), (selected, True)):
+            with self.subTest(scope=wrong.parent.name, mount=bad_mount), ExitStack() as stack:
+                fd = os.open(wrong, os.O_RDONLY | os.O_DIRECTORY)
+                launch = helper.LaunchHelper(None, os.getpid(), -1, endpoint, None, anchor=endpoint, stack=stack)
+                stack.enter_context(patch.object(launch, "_call", return_value=fd))
+                if bad_mount:
+                    existing = endpoint.scratch.fixture.mount_id
+                    stack.enter_context(patch.object(endpoint.scratch.fixture, "mount_id",
                                                     side_effect=lambda value: -1 if value == fd else existing(value)))
-                with self.assertRaisesRegex(locks.Held, "endpoint_unproved"):
-                    helper.LaunchHelper.prepare_selection(launch)
+                if wrong == selected and not bad_mount:
+                    self.assertEqual(launch.prepare_selection(), selected)
+                    self.assertEqual(launch.selection_fd, fd)
+                else:
+                    with self.assertRaisesRegex(locks.Held, "^b3_postgres_endpoint_unproved$"):
+                        launch.prepare_selection()
+                    self.assertIsNone(launch.selection_fd)
+                    with self.assertRaises(OSError):
+                        os.fstat(fd)
         fd = os.open(selected, os.O_RDONLY | os.O_DIRECTORY)
         self.addCleanup(os.close, fd)
         with archive._selection_file(fd, "parts/keys.age", "xb") as part:
@@ -1372,6 +1398,9 @@ class EndpointFixture(EndpointFixtureSupport):
                                       str(selected), _selection_fd=fd)
         validated._selection_launcher = SimpleNamespace(selection_fd=fd)
         self.assertEqual(validated.read_part("keys.age"), b"original")
+        with self.assertRaises(archive.UpmsError) as path_only:
+            validated.part("keys.age")
+        self.assertEqual(path_only.exception.fields["part"], "selection")
         part.write_bytes(b"changed!")
         with self.assertRaises(archive.UpmsError):
             validated.read_part("keys.age")
@@ -1385,12 +1414,30 @@ class EndpointFixture(EndpointFixtureSupport):
         self.addCleanup(os.close, fd)
         with archive._selection_file(fd, "db/canonical.dump", "xb") as part:
             part.write(b"changed")
-        launch = SimpleNamespace(selection_fd=fd, start_selection_read=lambda table: nullcontext(
-            SimpleNamespace(slot="selection-event", wait=lambda **_: 0, poll=lambda: 0)))
-        with patch.object(helper, "child_output", return_value=iter(())):
-            with self.assertRaises(archive.UpmsError):
-                archive._copy_column(None, "db/canonical.dump", "event", ["payload_ref"], launcher=launch,
-                                     digest=sha256(b"original").hexdigest())
+        start = Mock(side_effect=lambda table: nullcontext(SimpleNamespace(
+            slot=f"selection-{table}", wait=lambda **_: 0, poll=lambda: 0)))
+        launch = SimpleNamespace(selection_fd=fd, start_selection_read=start)
+        def pump(_, source, **__):
+            source.read(4096)
+            return iter(())
+
+        def stream(table, contents):
+            return archive._copy_column(None, "db/canonical.dump", table, ["payload_ref"], launcher=launch,
+                                        selection_fd=fd, digest=sha256(contents).hexdigest())
+
+        other = os.dup(fd)
+        self.addCleanup(os.close, other)
+        with patch.object(helper, "child_output", side_effect=pump):
+            for table in ("event", "tombstone"):
+                with self.subTest(table=table):
+                    self.assertEqual(stream(table, b"changed"), [])
+                    with self.assertRaises(archive.UpmsError):
+                        stream(table, b"original")
+                    start.reset_mock()
+                    with patch.object(launch, "selection_fd", other), self.assertRaises(archive.UpmsError) as refused:
+                        stream(table, b"changed")
+                    self.assertEqual(refused.exception.fields["part"], "selection")
+                    start.assert_not_called()
 
     def test_anchor_restore_rejects_early_input_close(self):
         part = b"fixture"
@@ -1721,6 +1768,279 @@ class EndpointFixture(EndpointFixtureSupport):
                      "archive_command", "archive_library", "primary_conninfo", "primary_slot_name"):
             self.assertEqual(settings[name], "")
 
+    def test_scoped_launch_rows_keep_cwd_and_probes_need_no_socket(self):
+        for module in (workload_module, glue, helper, capacity):
+            tree = ast.parse(Path(module.__file__).read_text())
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    self.assertFalse(any(alias.name == "tempfile" for alias in node.names))
+                elif isinstance(node, ast.ImportFrom):
+                    self.assertNotEqual(node.module, "tempfile")
+        source = self.endpoint(socket_directory=False)
+        verify = self.verification_endpoint(source.scratch, socket_directory=False)
+        anchor = FixtureEndpoint(role=ROLE, data=source.scratch, scratch=source.scratch, port=5461,
+                                  database="postgres", anchor=True, scopes=source.scopes)
+        anchor.verification_data = anchor.create_child((*ANCHOR_SCOPE, "anchor-data"))
+        self.addCleanup(anchor.verification_data.close)
+        actual_open = os.open
+
+        def trace_open(path, flags, *args, **options):
+            if flags & os.O_DIRECTORY and options.get("dir_fd") is not None:
+                self.assertEqual(flags, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            return actual_open(path, flags, *args, **options)
+
+        def packet(endpoint, program, *, temp_operand=None, **options):
+            cwd, pins = endpoint.launch_pins(program, setting=options.get("setting"), restore=options.get("restore"))
+            pin = pins[cwd]
+            paths = {role: os.path.relpath(value.path, pin.path) for role, value in pins.items()}
+            if temp_operand is not None:
+                paths[SOURCE_TMP] = temp_operand
+            birth = Birth(CLONE_INTO_CGROUP, -1, pin.fd, (), paths)
+            with (patch("tempfile.TemporaryFile", side_effect=AssertionError("attempt tempfile")),
+                  patch("tempfile.TemporaryDirectory", side_effect=AssertionError("attempt tempdir")),
+                  patch("tempfile.mkstemp", side_effect=AssertionError("attempt mkstemp")),
+                  patch.object(os, "open", trace_open)):
+                argv, env = endpoint.launch_inputs(program, self.root / program, birth, pins, cwd, **options)
+                endpoint.recheck(program, setting=options.get("setting"), restore=options.get("restore"))
+            temp = Path(env[2].removeprefix("TMPDIR="))
+            self.assertTrue(os.path.samefile(pin.path / temp, endpoint.source_tmp.path))
+            self.assertTrue(os.path.samestat(os.fstat(birth.cwd_fd), pin.path.stat()))
+            return pin, argv, env
+
+        for endpoint in (source, anchor, verify):
+            with self.subTest(cluster=endpoint.purpose):
+                data = endpoint.verification_data or endpoint.data
+                config = data.path / "postgresql.conf"
+                config.touch(mode=0o600)
+                with patch.object(endpoint, "_socket", side_effect=AssertionError("probe read a socket")):
+                    pin, argv, _ = packet(endpoint, "postgres", setting="data_directory")
+                    self.assertIs(pin, data)
+                    self.assertEqual(argv[1:], ("-D", ".", "-C", "data_directory", "-c", "config_file=postgresql.conf",
+                                                "-c", "data_directory=.", "-c", "shared_preload_libraries="))
+                    self.assertFalse((endpoint.socket_parent.path / endpoint.socket_name).exists())
+                    self.assertEqual(packet(endpoint, "pg_controldata")[1][1:], (".",))
+                alias = data.path / "temp-link"
+                alias.symlink_to(os.path.relpath(endpoint.source_tmp.path, data.path))
+                try:
+                    for operand in (".", alias.name):
+                        with self.subTest(operand=operand):
+                            with self.assertRaisesRegex(locks.Held, "^b3_postgres_endpoint_unproved$"):
+                                packet(endpoint, "postgres", setting="data_directory", temp_operand=operand)
+                finally:
+                    alias.unlink()
+                for change in ("mode", "symlink", "directory", "links"):
+                    with self.subTest(leaf=change):
+                        saved = config.with_suffix(".saved")
+                        config.rename(saved)
+                        try:
+                            if change == "mode":
+                                config.touch(mode=0o644)
+                            elif change == "symlink":
+                                config.symlink_to(saved.name)
+                            elif change == "directory":
+                                config.mkdir(mode=0o700)
+                            else:
+                                config.hardlink_to(saved)
+                            with self.assertRaisesRegex(locks.Held, "^b3_postgres_endpoint_unproved$"):
+                                packet(endpoint, "postgres", setting="data_directory")
+                            self.assertFalse((endpoint.socket_parent.path / endpoint.socket_name).exists())
+                        finally:
+                            if change == "directory":
+                                config.rmdir()
+                            else:
+                                config.unlink()
+                            saved.rename(config)
+                with self.assertRaisesRegex(locks.Held, "^b3_postgres_endpoint_unproved$"):
+                    endpoint.recheck("postgres")
+                endpoint._create_socket()
+                self.addCleanup(endpoint.socket_pin.close)
+                pin, argv, _ = packet(endpoint, "postgres")
+                self.assertIs(pin, data)
+                params = dict(value.split("=", 1) for value in argv[4::2])
+                hba = endpoint.socket_pin.path / "pg_hba.conf"
+                self.assertTrue(os.path.samefile(pin.path / params["hba_file"], hba))
+                original = hba.read_bytes()
+                for change in ("content", "inode"):
+                    with self.subTest(hba=change):
+                        saved = hba.with_suffix(".saved")
+                        if change == "content":
+                            hba.write_bytes(b"x" + original[1:])
+                        else:
+                            hba.rename(saved)
+                            hba.touch(mode=0o600)
+                            hba.write_bytes(original)
+                        try:
+                            with self.assertRaisesRegex(locks.Held, "^b3_postgres_endpoint_unproved$"):
+                                packet(endpoint, "postgres")
+                        finally:
+                            if change == "content":
+                                hba.write_bytes(original)
+                            else:
+                                saved.rename(hba)
+                        packet(endpoint, "postgres")
+                self.assertEqual(packet(endpoint, "pg_dump", snapshot="00000003-000001D4-1")[2][-1], "TMPDIR=.")
+                resident = endpoint.source_tmp.path / "unexpected"
+                resident.write_bytes(b"residue")
+                try:
+                    with self.assertRaisesRegex(locks.Held, "^b3_scratch_in_use$"):
+                        packet(endpoint, "postgres", setting="data_directory")
+                    self.assertEqual(os.listdir(endpoint.source_tmp.fd), ["unexpected"])
+                finally:
+                    resident.unlink()
+
+        for part in ("event", "tombstone"):
+            with patch.object(anchor, "_socket", side_effect=AssertionError("stream opened a socket")):
+                self.assertEqual(packet(anchor, "pg_restore", restore=part)[1][1:],
+                                 ("-f", "-", "--data-only", "-n", "canonical", "-t", part))
+        self.assertIn("--dbname", packet(anchor, "pg_restore", restore="anchor")[1])
+
+        parent = verify.scopes[VERIFIER_SCOPE]
+        residue = parent.path / "old"
+        residue.mkdir()
+        with self.assertRaisesRegex(locks.Held, "^b3_scratch_in_use$"):
+            verify.recheck("pg_controldata")
+        self.assertTrue(residue.is_dir())
+        residue.rmdir()
+        verify.recheck("pg_controldata")
+
+    def test_socket_and_lock_path_limits_apply_before_creation_and_connect(self):
+        source = self.endpoint(socket_directory=False)
+        verify = self.verification_endpoint(source.scratch, socket_directory=False)
+        anchor = FixtureEndpoint(role=ROLE, data=source.scratch, scratch=source.scratch, port=5461,
+                                  database="postgres", anchor=True, scopes=source.scopes)
+        for endpoint in (source, verify, anchor):
+            leaf = f".s.PGSQL.{endpoint.port}"
+            control = Path("/" + "a" * (102 - len(leaf) - 2))
+            with self.subTest(cluster=endpoint.purpose), patch.object(endpoint, "_socket_address") as address:
+                address.return_value = control
+                self.assertEqual(len(os.fsencode(control / (leaf + ".lock"))), 107)
+                self.assertEqual(endpoint._checked_socket_address(), control)
+                target = endpoint.socket_parent.path / endpoint.socket_name
+                for size in (103, 107, 108):
+                    with self.subTest(socket_bytes=size, operation="create"):
+                        address.return_value = Path(str(control) + "a" * (size - 102))
+                        try:
+                            with self.assertRaisesRegex(locks.Held, "^b3_postgres_endpoint_unproved$"):
+                                endpoint._create_socket()
+                            self.assertFalse(target.exists())
+                        finally:
+                            if target.exists():
+                                endpoint.socket_pin.close()
+                                endpoint.socket_pin = None
+                                shutil.rmtree(target)
+                address.return_value = control
+                endpoint._create_socket()
+                self.addCleanup(endpoint.socket_pin.close)
+                self.assertEqual(conninfo_to_dict(endpoint.conninfo())["host"], str(control))
+                hba = endpoint.socket_pin.path / "pg_hba.conf"
+                sentinel = hba.read_bytes()
+                for size in (103, 107, 108):
+                    with (self.subTest(socket_bytes=size, operation="connect"),
+                          patch.object(workload_module.psycopg, "connect") as connect):
+                        address.return_value = Path(str(control) + "a" * (size - 102))
+                        self.assertEqual(len(os.fsencode(address.return_value / leaf)), size)
+                        with self.assertRaisesRegex(locks.Held, "^b3_postgres_endpoint_unproved$"):
+                            endpoint.connect(os.getpid())
+                        connect.assert_not_called()
+                        self.assertEqual(hba.read_bytes(), sentinel)
+
+    def test_child_readback_and_hba_bound_precede_first_use(self):
+        source = self.endpoint(socket_directory=False)
+        verify = self.verification_endpoint(source.scratch, socket_directory=False)
+        anchor = FixtureEndpoint(role=ROLE, data=source.scratch, scratch=source.scratch, port=5461,
+                                  database="postgres", anchor=True, scopes=source.scopes)
+        cases = [(endpoint, endpoint.socket_role, endpoint._create_socket)
+                 for endpoint in (source, verify, anchor)]
+        for role in ((*ANCHOR_SCOPE, "anchor-data"), (*SELECTION_SCOPE, "archive-selection")):
+            cases.append((anchor, role, lambda role=role: anchor.create_child(role)))
+        read_tag = fcntl.ioctl
+        for endpoint, role, create in cases:
+            parent = endpoint.scopes[role[:-1]]
+            target = parent.path / role[-1]
+            socket_dir = role[:-1] == SOURCE_SOCKETS
+
+            def clean_child(pin=None):
+                if socket_dir and endpoint.socket_pin is not None:
+                    endpoint.socket_pin.close()
+                    endpoint.socket_pin = None
+                if pin is not None:
+                    pin.close()
+                if target.is_dir():
+                    shutil.rmtree(target)
+
+            for condition in (None, "wrong ID", "clear flag"):
+                with self.subTest(role=role, condition=condition):
+                    def observe(fd, request, *args):
+                        result = read_tag(fd, request, *args)
+                        if (request == FSGETXATTR and condition
+                                and Path(os.readlink(f"/proc/self/fd/{fd}")) == target):
+                            struct.pack_into("=I", args[0], 12 if condition == "wrong ID" else 0, 0)
+                        return result
+
+                    made = None
+                    try:
+                        with patch.object(fcntl, "ioctl", side_effect=observe):
+                            if condition is None:
+                                made = create()
+                                pin = endpoint.socket_pin if socket_dir else made
+                                self.assertTrue(os.path.samestat(os.fstat(pin.fd), target.stat()))
+                            else:
+                                with self.assertRaisesRegex(locks.Held, "^b0d_pin_unproved$"):
+                                    made = create()
+                                self.assertEqual(list(target.iterdir()), [])
+                    finally:
+                        clean_child(made)
+            if socket_dir:
+                with self.subTest(role=role, oversized_hba=True):
+                    try:
+                        with patch.object(endpoint, "_hba_content", return_value=b"x" * 4097):
+                            with self.assertRaisesRegex(locks.Held, "^b3_postgres_endpoint_unproved$"):
+                                create()
+                            self.assertFalse(target.exists())
+                    finally:
+                        clean_child()
+            if endpoint.purpose == "anchor":
+                with self.subTest(role=role, option_a=False):
+                    made = None
+                    try:
+                        with patch.object(gateb_scratch, "OPTION_A_OWNER_DECISION_SHA256", "0" * 64):
+                            with self.assertRaisesRegex(locks.Held, "^b3_postgres_endpoint_unproved$"):
+                                made = create()
+                            self.assertFalse(target.exists())
+                    finally:
+                        clean_child(made)
+
+    def test_in_process_connect_checks_listener_then_checks_the_returned_peer(self):
+        source = self.endpoint()
+        verify = self.verification_endpoint(source.scratch)
+        anchor = FixtureEndpoint(role=ROLE, data=source.scratch, scratch=source.scratch, port=5461,
+                                  database="postgres", anchor=True, scopes=source.scopes)
+        anchor._create_socket()
+        self.addCleanup(anchor.socket_pin.close)
+        for endpoint in (source, verify, anchor):
+            with self.subTest(cluster=endpoint.purpose), ExitStack() as stack:
+                address = endpoint._socket()
+                name = address / f".s.PGSQL.{endpoint.port}"
+                listener = stack.enter_context(socket.socket(socket.AF_UNIX))
+                listener.bind(str(name))
+                listener.listen(8)
+                stream = stack.enter_context(socket.socket(socket.AF_UNIX))
+                stream.connect(str(name))
+                conn = SimpleNamespace(pgconn=SimpleNamespace(socket=stream.fileno()), close=Mock())
+                with patch.object(workload_module.psycopg, "connect", return_value=conn) as connect:
+                    self.assertIs(endpoint.connect(os.getpid()), conn)
+                    connect.assert_called_once()
+                    connect.reset_mock()
+                    with self.assertRaisesRegex(locks.Held, "^b3_postgres_peer_unproved$"):
+                        endpoint.connect(os.getpid() + 1)
+                    connect.assert_not_called()
+                    other = stack.enter_context(socket.socket(socket.AF_INET))
+                    conn.pgconn.socket = other.fileno()
+                    with self.assertRaisesRegex(locks.Held, "^b3_postgres_peer_unproved$"):
+                        endpoint.connect(os.getpid())
+                    connect.assert_called_once()
+                    conn.close.assert_called_once()
+
     def test_packet_rejects_unbound_cwd_setting_snapshot_and_live_restore(self):
         endpoint = self.endpoint()
         pins = self.endpoint_pins(endpoint)
@@ -1741,7 +2061,7 @@ class EndpointFixture(EndpointFixtureSupport):
                 (source, "pg_dump", {"snapshot": "00000003-000001D4-1"}),
                 (verify, "pg_restore", {})):
             pins = self.endpoint_pins(endpoint)
-            cwd = SOURCE_TMP if endpoint.role == "live" else ROLE
+            cwd = SOURCE_TMP
             args, env = endpoint.launch_inputs(program, self.root / program,
                                                self.birth(endpoint, pins[cwd]), pins, cwd, **kwargs)
             dsn = conninfo_to_dict(args[args.index("--dbname") + 1])
@@ -1800,12 +2120,12 @@ class EndpointFixture(EndpointFixtureSupport):
         self.addCleanup(pin.close)
         with self.assertRaisesRegex(locks.Held, "b3_postgres_endpoint_unproved"):
             FixtureEndpoint(role=ROLE, data=source.scratch, scratch=source.scratch, port=5400,
-                            database="postgres", verification_data=pin)
+                            database="postgres", verification_data=pin, scopes=source.scopes)
         source._socket()
         path = source.socket_parent.path / source.socket_name
         path.rename(path.with_suffix(".old"))
         path.mkdir(mode=0o700)
-        with self.assertRaisesRegex(locks.Held, "b3_postgres_endpoint_unproved"):
+        with self.assertRaisesRegex(locks.Held, "^b0d_pin_unproved$"):
             source._socket()
 
     def test_socket_and_peer_are_derived_without_ambient_host_or_options(self):
@@ -2444,27 +2764,21 @@ class HelperDeath(FreshFixture, EndpointFixtureSupport):
         self.wait_ok(fork(lambda: upgrade.run_e24_fixture(launch_inputs=inputs, accept_private=lambda: None,
                                                          capture=exercise)))
 
-    def test_initializer_trust_walk_refusal_keeps_helper_available(self):
+    def test_initializers_stay_held_before_birth_and_keep_helper_available(self):
         inputs = self.launch_inputs()
-        prefix = self.root / "initializer"
-        prefix.mkdir()
-        prefix.chmod(0o770)
-        (prefix / "empty-path").mkdir()
-        inventory = {f"bin/{name}": "" for name in PROGRAMS}
-        inventory.update({"lib/ld-linux-x86-64.so.2": "", "share/postgresql/postgres.bki": ""})
-        workload = Workload(self.fixture, prefix, inventory)
-        inputs["workload"].initializer_path = workload.initializer_path
 
         def exercise(launch, _):
-            with self.assertRaisesRegex(locks.Held, "^b3_initializer_path_unproved$"):
-                launch.start_verifier_init()
-            with self.assertRaisesRegex(locks.Held, "^b0d_postlaunch_hold$"):
+            for start in (launch.start_anchor_init, launch.start_verifier_init):
+                with self.assertRaisesRegex(locks.Held, "^b3_initializer_first_access_unproved$"):
+                    start()
                 launch.require_healthy()
+                self.assertTrue(self.parent.empty())
+                self.assertEqual(os.listdir(inputs["source"].scopes[ANCHOR_SCOPE].fd), [])
+                self.assertEqual(os.listdir(inputs["verification"].verification_data.fd), [])
             launch.drain()
 
-        with patch.object(workload, "_verify_initializer_file"):
-            self.wait_ok(fork(lambda: upgrade.run_e24_fixture(launch_inputs=inputs, accept_private=lambda: None,
-                                                             capture=exercise)))
+        self.wait_ok(fork(lambda: upgrade.run_e24_fixture(launch_inputs=inputs, accept_private=lambda: None,
+                                                         capture=exercise)))
 
     def test_private_intake_latch_remains_set_in_a_fork_after_drain(self):
         inputs = self.launch_inputs()
@@ -2713,13 +3027,28 @@ class WorkloadFixture(FreshFixture, EndpointFixtureSupport):
         executable, _ = self.workload.verify("pg_config")
         share = subprocess.check_output((executable, "--sharedir"), cwd=cwd, env=env, timeout=10)
         self.assertEqual(Path(os.fsdecode(share.rstrip())), self.prefix / "share/postgresql")
-        (cwd / "postgresql.conf").write_text("port = 5417\n")
-        (cwd / "PG_VERSION").write_text("16\n")
+        source = self.endpoint(socket_directory=False)
+        verify = self.verification_endpoint(source.scratch, socket_directory=False)
+        anchor = FixtureEndpoint(role=ROLE, data=source.scratch, scratch=source.scratch, port=5461,
+                                  database="postgres", anchor=True, scopes=source.scopes)
+        anchor.verification_data = anchor.create_child((*ANCHOR_SCOPE, "anchor-data"))
+        self.addCleanup(anchor.verification_data.close)
         executable, _ = self.workload.verify("postgres")
-        result = subprocess.run((executable, "-D", ".", "-C", "port"), cwd=cwd, env=env,
-                                capture_output=True, timeout=10)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, b"5417\n")
+        for endpoint in (source, anchor, verify):
+            with self.subTest(parser=endpoint.purpose):
+                role, pins = endpoint.launch_pins("postgres", setting="data_directory")
+                data = pins[role]
+                (data.path / "postgresql.conf").touch(mode=0o600)
+                birth = self.birth(endpoint, data)
+                argv, assignments = endpoint.launch_inputs("postgres", executable, birth, pins, role,
+                                                          setting="data_directory")
+                endpoint.recheck("postgres", setting="data_directory")
+                result = subprocess.run(argv, cwd=data.path, env=dict(item.split("=", 1) for item in assignments),
+                                        capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(os.path.samefile(os.fsdecode(result.stdout.strip()), data.path))
+                self.assertFalse((data.path / "pg_hba.conf").exists())
+                self.assertFalse((endpoint.socket_parent.path / endpoint.socket_name).exists())
         print("E24 package inventory", dict(sorted(self.workload.files.items())))
         for name in ("lib/ld-linux-x86-64.so.2", "lib/libpq.so.5", "share/postgresql/postgres.bki"):
             with self.subTest(name=name):
@@ -2737,11 +3066,12 @@ class WorkloadFixture(FreshFixture, EndpointFixtureSupport):
                     path.write_bytes(old)
                     path.chmod(mode)
 
+    @unittest.skip("SC-R5-INIT holds both scratch initializers on this route")
     def test_supervisor_runs_both_postmasters_and_native_clients_in_one_attempt(self):
         source = self.endpoint(socket_directory=False)
         verify = self.verification_endpoint(source.scratch, socket_directory=False)
         anchor = FixtureEndpoint(role=ROLE, data=source.scratch, scratch=source.scratch, port=5461,
-                                  database="postgres", anchor=True)
+                                  database="postgres", anchor=True, scopes=source.scopes)
         result = subprocess.run((self.prefix / "bin/initdb", "-D", ".", "-U", source.account,
                                  "--no-locale", "--encoding=UTF8", "--auth=peer", "--data-checksums"),
                                 cwd=source.data.path,

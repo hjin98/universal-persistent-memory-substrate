@@ -730,13 +730,14 @@ class Validated:
     _selection_fd: int | None = field(default=None, repr=False)
 
     def part(self, name: str) -> str:
+        if self._selection_fd is not None:
+            raise UpmsError("archive_failed", reason="verification_failed", part="selection")
         return os.path.join(self.root, name)
 
     def open_part(self, name: str):
         if self._selection_fd is None:
             return open(self.part(name), "rb")
-        if self._selection_launcher.selection_fd != self._selection_fd:
-            raise UpmsError("archive_failed", reason="verification_failed", part="selection")
+        _require_selection(self._selection_launcher, self._selection_fd)
         return _selection_file(self._selection_fd, "parts/" + name, "rb")
 
     def keys(self) -> dict:
@@ -940,7 +941,7 @@ def _copy_rows(lines, table, columns):
 
 
 def _copy_column(pg_bin: str, dump: str, table: str, columns: list[str], *,
-                 launcher=None, digest=None) -> list[tuple[str, ...]]:
+                 launcher=None, selection_fd=None, digest=None) -> list[tuple[str, ...]]:
     """The named columns of one table's rows in a data-only custom-format dump."""
     if launcher is None:
         from .upgrade import require_legacy_programs
@@ -954,7 +955,8 @@ def _copy_column(pg_bin: str, dump: str, table: str, columns: list[str], *,
 
     from .gateb_b3_helper import child_output, stream_timeout
 
-    with _selection_file(launcher.selection_fd, dump, "rb") as source, launcher.start_selection_read(table) as child:
+    _require_selection(launcher, selection_fd)
+    with _selection_file(selection_fd, dump, "rb") as source, launcher.start_selection_read(table) as child:
         try:
             checked = _PartStream(source, digest, dump)
             chunks = child_output(child, checked, timeout=stream_timeout(child.slot))
@@ -969,12 +971,13 @@ def _copy_column(pg_bin: str, dump: str, table: str, columns: list[str], *,
                 child.kill()
 
 
-def snapshot_payload_units(pg_bin: str, dump: str, *, launcher=None, digest=None) -> list[str]:
+def snapshot_payload_units(pg_bin: str, dump: str, *, launcher=None, selection_fd=None, digest=None) -> list[str]:
     """The payload units the database part references: every event's unit not tombstoned."""
     tomb = {r[0] for r in _copy_column(pg_bin, dump, "tombstone", ["logical_or_revision_id"],
-                                      launcher=launcher, digest=digest)}
+                                      launcher=launcher, selection_fd=selection_fd, digest=digest)}
     units = []
-    for (ref,) in _copy_column(pg_bin, dump, "event", ["payload_ref"], launcher=launcher, digest=digest):
+    for (ref,) in _copy_column(pg_bin, dump, "event", ["payload_ref"],
+                               launcher=launcher, selection_fd=selection_fd, digest=digest):
         unit = parse_payload_ref(ref)[0]
         if unit not in tomb:
             units.append(unit)
@@ -1053,6 +1056,11 @@ class _PartStream:
             raise UpmsError("archive_failed", reason="verification_failed", part=self.name)
 
 
+def _require_selection(launcher, fd):
+    if fd is None or launcher.selection_fd != fd:
+        raise UpmsError("archive_failed", reason="verification_failed", part="selection")
+
+
 def validate(path: str, kit: Kit, workdir: str, *, pg_bin: str, bind_file: bool = False,
              maximum_decompressed_bytes: int | None = None, maximum_members: int | None = None,
              launcher=None) -> Validated:
@@ -1065,17 +1073,18 @@ def validate(path: str, kit: Kit, workdir: str, *, pg_bin: str, bind_file: bool 
 
         require_legacy_programs()
         return _validate(path, kit, workdir, pg_bin, bind_file, maximum_decompressed_bytes, maximum_members, None)
-    from .gateb_b3_workload import ARCHIVE_SELECTION
-
     if (maximum_decompressed_bytes is None or maximum_members is None
-            or os.fspath(workdir) != os.fspath(launcher.source.scratch.path / ARCHIVE_SELECTION)):
+            or os.fspath(workdir) != os.fspath(launcher.selection_path())):
         raise UpmsError("archive_failed", reason="verification_failed", part="selection")
     with launcher.write_phase("scratch:verify"):
-        launcher.prepare_selection()
-        return _validate(path, kit, workdir, pg_bin, bind_file, maximum_decompressed_bytes, maximum_members, launcher)
+        if os.fspath(launcher.prepare_selection()) != os.fspath(workdir):
+            raise UpmsError("archive_failed", reason="verification_failed", part="selection")
+        return _validate(path, kit, workdir, pg_bin, bind_file, maximum_decompressed_bytes, maximum_members,
+                         launcher, launcher.selection_fd)
 
 
-def _validate(path, kit, workdir, pg_bin, bind_file, maximum_decompressed_bytes, maximum_members, launcher):
+def _validate(path, kit, workdir, pg_bin, bind_file, maximum_decompressed_bytes, maximum_members, launcher,
+              selection=None):
     """The complete validation of §14.4 step 1, decrypting into ``workdir`` (a new directory).
 
     Beyond the signature, decryption, identities and digests, it checks the manifest's schema
@@ -1085,16 +1094,18 @@ def _validate(path, kit, workdir, pg_bin, bind_file, maximum_decompressed_bytes,
 
     # Image selection binds the exact protected ordinary archive bytes as
     # well as their signed contents. Its caller excludes archive writers.
+    if launcher is not None:
+        _require_selection(launcher, selection)
     if bind_file:
         binding = FileBinding.measure(path)
     archive_id = verify_signature(path, kit)
-    selection = None if launcher is None else launcher.selection_fd
     if selection is None:
         os.makedirs(workdir, mode=0o700, exist_ok=False)
 
     def work_file(name, mode):
         if selection is None:
             return open(os.path.join(workdir, name), mode)
+        _require_selection(launcher, selection)
         return _selection_file(selection, name, mode)
 
     plain = "archive.tar.zst"
@@ -1174,7 +1185,8 @@ def _validate(path, kit, workdir, pg_bin, bind_file, maximum_decompressed_bytes,
         raise UpmsError("archive_failed", reason="verification_failed", part="payloads")
     canonical = "parts/db/canonical.dump"
     if snapshot_payload_units(pg_bin, canonical if selection is not None else os.path.join(workdir, canonical),
-                              launcher=launcher, digest=listed["db/canonical.dump"]) != sorted(units):
+                              launcher=launcher, selection_fd=selection,
+                              digest=listed["db/canonical.dump"]) != sorted(units):
         raise UpmsError("archive_failed", reason="verification_failed", part="payloads")
     v = Validated(archive_id, manifest, root, present, kit.signing_public_key, kit.recovery_identity,
                   _selection_fd=selection)
@@ -1202,6 +1214,7 @@ def test_restore(v: Validated, *, scratch_conninfo: str, pg_bin: str, launcher=N
     if launcher is not None:
         if getattr(v, "_selection_launcher", None) is not launcher or scratch_conninfo != launcher.anchor.conninfo():
             raise UpmsError("archive_failed", reason="verification_failed", part="selection")
+        _require_selection(launcher, v._selection_fd)
         with launcher.write_phase("scratch:verify"):
             return _test_restore(v, scratch_conninfo, pg_bin, launcher)
     from .upgrade import require_legacy_programs

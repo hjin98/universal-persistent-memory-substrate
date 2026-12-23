@@ -1064,5 +1064,6 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_D4_0_85_Evidence_1_88_Independent_7_Sol_Review.md` | Review record (GPT-6.2 Sol, cross-family) | D4 0.85 **PASS**; evidence 1.88 **PASS with repairs**: F-088-01, one row of Appendix B. |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_89.md` | Evidence specification candidate | 1.89: the repair of F-088-01, bound with D4 0.85; for the owner to ratify |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_89_Change_History.md` | Change map | From its predecessor candidate |
+| `UPMS_Gate_B_R13_r12_Implementation_Report_PB1_2026-12-22.md` | Implementation report (GPT-6.2 Sol) | R13 part B, round 1: scope pins, launch placement, connections, archive selection. Fixture candidate, unbound; Claude review requested. |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.

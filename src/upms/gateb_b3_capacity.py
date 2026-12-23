@@ -9,8 +9,9 @@ from concurrent.futures import Future
 
 import psycopg
 
+from .gateb_b0d_launch import Pin, check_scratch_pin
 from .gateb_b0d_lock import Held
-from .gateb_b3_workload import ANCHOR_DATA
+from .gateb_b3_workload import ANCHOR_DATA, ANCHOR_SCOPE
 
 MIB = 1024 * 1024
 ORDINARY_DUMP_CEILING = 192 * MIB
@@ -96,40 +97,58 @@ class AnchorPace:
             self.worker.join()
 
     def _sample(self, required=()):
-        # Use the stopped-role sink's held parent to avoid measuring an
-        # unrelated WAL directory. This is a sample of allocated blocks.
-        self.endpoint.scratch.check()
-        anchor = os.open(ANCHOR_DATA, _DIR, dir_fd=self.endpoint.scratch.fd)
-        try:
-            info = os.fstat(anchor)
-            if (info.st_uid != os.fstat(self.endpoint.scratch.fd).st_uid
-                    or stat.S_IMODE(info.st_mode) != 0o700
-                    or self.endpoint.scratch.fixture.mount_id(anchor)
-                    != self.endpoint.scratch.fixture.mount_id(self.endpoint.scratch.fd)):
+        charged = {}
+
+        def count(info):
+            if info.st_dev != device:
                 raise Held("b3_anchor_wal_inventory_unproved")
-            wal = os.open("pg_wal", _DIR, dir_fd=anchor)
+            charged[info.st_dev, info.st_ino] = info.st_blocks * 512
+
+        try:
+            parent = self.endpoint.scope_pin(ANCHOR_SCOPE)
+            anchor = Pin.from_parent(parent, ANCHOR_DATA)
             try:
-                allocated = 0
-                inodes = 0
-                segments = set()
-                for name in os.listdir(wal):
-                    info = os.stat(name, dir_fd=wal, follow_symlinks=False)
-                    if stat.S_ISREG(info.st_mode) and (
-                        re.fullmatch(r"[0-9A-F]{24}", name) or re.fullmatch(r"xlogtemp\.[0-9]+", name)
-                    ):
-                        allocated += info.st_blocks * 512
-                        inodes += 1
-                        if re.fullmatch(r"[0-9A-F]{24}", name) and info.st_size == 16 * MIB:
-                            segments.add(name)
-                    elif name not in {"archive_status", "summaries"} or not stat.S_ISDIR(info.st_mode):
+                check_scratch_pin((*ANCHOR_SCOPE, ANCHOR_DATA), anchor, parent)
+                device = os.fstat(anchor.fd).st_dev
+                mount = anchor.fixture.mount_id(anchor.fd)
+                wal = os.open("pg_wal", _DIR, dir_fd=anchor.fd)
+                try:
+                    if anchor.fixture.mount_id(wal) != mount:
                         raise Held("b3_anchor_wal_inventory_unproved")
-                if not set(required) <= segments:
-                    raise Held("b3_anchor_wal_inventory_unproved")
+                    count(os.fstat(wal))
+                    segments = set()
+                    for name in os.listdir(wal):
+                        info = os.stat(name, dir_fd=wal, follow_symlinks=False)
+                        if stat.S_ISREG(info.st_mode):
+                            count(info)
+                            if re.fullmatch(r"[0-9A-F]{24}", name) and info.st_size == 16 * MIB:
+                                segments.add(name)
+                        elif name in {"archive_status", "summaries"} and stat.S_ISDIR(info.st_mode):
+                            directory = os.open(name, _DIR, dir_fd=wal)
+                            try:
+                                opened = os.fstat(directory)
+                                if (not os.path.samestat(info, opened)
+                                        or anchor.fixture.mount_id(directory) != mount):
+                                    raise Held("b3_anchor_wal_inventory_unproved")
+                                count(opened)
+                                for entry in os.listdir(directory):
+                                    leaf = os.stat(entry, dir_fd=directory, follow_symlinks=False)
+                                    if not stat.S_ISREG(leaf.st_mode):
+                                        raise Held("b3_anchor_wal_inventory_unproved")
+                                    count(leaf)
+                            finally:
+                                os.close(directory)
+                        else:
+                            raise Held("b3_anchor_wal_inventory_unproved")
+                    if not set(required) <= segments:
+                        raise Held("b3_anchor_wal_inventory_unproved")
+                finally:
+                    os.close(wal)
             finally:
-                os.close(wal)
-        finally:
-            os.close(anchor)
-        self.check_wal_charge(allocated, inodes)
+                anchor.close()
+        except (OSError, ValueError) as error:
+            raise Held("b3_anchor_wal_inventory_unproved") from error
+        self.check_wal_charge(sum(charged.values()), len(charged))
 
     def check_wal_charge(self, allocated, inodes):
         self.peak = max(self.peak, allocated)

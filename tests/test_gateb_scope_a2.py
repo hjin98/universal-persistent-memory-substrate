@@ -1,6 +1,6 @@
 """R13 r12 scope witnesses, using the owner STUB and fixture quota kernel."""
 
-from contextlib import contextmanager, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stdout
 import fcntl
 import hashlib
 from io import StringIO
@@ -11,11 +11,13 @@ import socket
 import stat
 import struct
 import sys
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from upms import gateb_host, gateb_project_quota, gateb_protocol, gateb_scratch, gateb_storage
+from upms import upgrade
 
 from . import test_gateb_owner as fixture
 
@@ -1181,6 +1183,7 @@ class ScopeA2(unittest.TestCase):
             self.assert_status(owner, "current")
 
     def test_T4_prepare_requires_current_v2_on_the_actual_entry(self):
+        from .gateb_quota_stub import Kernel
         from .test_gateb_integration import EnrolledHost
 
         host = EnrolledHost()
@@ -1200,6 +1203,36 @@ class ScopeA2(unittest.TestCase):
             )
         before = host.preparation_stores()
         self.assertEqual(len(gateb_host.check_readiness(host.paths)), 4)
+        expected = {("scratch:" + role, scope.name) for role, scope in SCOPE_PAIRS}
+        scope_names = {name for _, name in expected}
+        opened, observed = set(), set()
+        actual_open, actual_control = os.open, Kernel.control
+
+        def trace_open(path, flags, *args, **kwargs):
+            if path in scope_names:
+                self.assertIsInstance(kwargs.get("dir_fd"), int)
+                self.assertEqual(flags, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                opened.add(path)
+            return actual_open(path, flags, *args, **kwargs)
+
+        def trace_control(kernel, fd, command, project, data):
+            self.assertEqual(command, gateb_project_quota.Q_XGETQSTATV)
+            observed.add(Path(os.readlink(f"/proc/self/fd/{fd}")).name)
+            return actual_control(kernel, fd, command, project, data)
+
+        with (patch.object(os, "open", trace_open), patch.object(Kernel, "control", trace_control),
+              patch.object(tempfile, "TemporaryFile", side_effect=AssertionError("scope tempfile")),
+              ExitStack() as held):
+            entry = upgrade._gate_b_upgrade(host.cfg, held)
+            self.assertEqual({role for role in entry.session.pins if role in expected}, expected)
+            for role, name in expected:
+                path, fd = entry.session.pins[role, name]
+                self.assertEqual(path, Path("mnt/upms") / role.removeprefix("scratch:") / name)
+                self.assertTrue(os.path.samestat(os.fstat(fd), (host.root / path).stat()))
+            entry.session.revalidate(entry.lock)
+        self.assertEqual(opened, scope_names)
+        self.assertEqual(observed, set(gateb_scratch.SCOPES))
+        self.assertEqual(host.preparation_stores(), before)
         for name in ("diag", "verify"):
             with self.subTest(role=name):
                 scope = host.paths.mounts / name / gateb_scratch.SCOPES[name][0].name
@@ -1219,6 +1252,13 @@ class ScopeA2(unittest.TestCase):
             host.command(status=3, reason="readiness_unproved")
             self.assertEqual(host.preparation_stores(), before)
         record.write_bytes(raw)
+        for role in gateb_scratch.SCOPES:
+            counters = host.capacity_counters[host.paths.mounts / role]
+            for charge, free in (("open-deleted", "f_favail"), ("delayed-allocation", "f_bavail")):
+                with self.subTest(role=role, charge=charge), patch.object(counters, free, 0):
+                    host.command(status=3, reason="prepare_capacity_unproved")
+                    self.assertEqual(host.preparation_stores(), before)
+                    self.assertEqual(record.read_bytes(), raw)
         host.command()
         self.assertEqual(host.read().ledger.records[-1].kind, "prepared")
 
@@ -1254,6 +1294,26 @@ class ScopeA2(unittest.TestCase):
                     changed[field] = value
                 with self.assertRaisesRegex(ValueError, "^held: scratch project view unproved$"):
                     gateb_project_quota.scope_view(SimpleNamespace(**changed), geometry, row)
+        for role, scope in SCOPE_PAIRS:
+            project = {"hard_kib": scope.hard_kib, "hard_inodes": scope.hard_inodes}
+            blocks = scope.hard_kib // 4
+            geometry = (blocks + 1, scope.hard_inodes + 1, 4096)
+            demand = gateb_host.CapacityDemand(1, 1, 4096)
+            for charged in (None, "open-deleted", "delayed-allocation"):
+                with self.subTest(role=role, scope=scope.name, charge=charged):
+                    free_blocks = int(charged != "delayed-allocation")
+                    free_inodes = int(charged != "open-deleted")
+                    view = SimpleNamespace(f_blocks=blocks, f_files=scope.hard_inodes, f_frsize=4096,
+                                           f_bfree=free_blocks, f_bavail=free_blocks,
+                                           f_ffree=free_inodes, f_favail=free_inodes)
+                    used_bytes, used_inodes = gateb_project_quota.scope_view(view, geometry, project)
+                    availability = gateb_host.Availability(blocks - used_bytes // 4096,
+                                                           scope.hard_inodes - used_inodes, 4096)
+                    if charged is None:
+                        self.assertEqual(gateb_host.require_capacity(availability, demand), availability)
+                    else:
+                        with self.assertRaises(gateb_host.CapacityBoundExceeded):
+                            gateb_host.require_capacity(availability, demand)
 
     def test_T6_scope_root_charge_is_a_deduction(self):
         with self.owner("C1") as owner:

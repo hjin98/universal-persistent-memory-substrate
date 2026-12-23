@@ -152,7 +152,7 @@ class DraftSupervisor(Supervisor):
 
     def start(self, *, boot, attempt, reachable, cwd_role, pipes, executable, digest,
               argv, env, authorize, key_absent, backend, view, receipt_seconds,
-              launch_inputs=None, observed_cwd=None, observe_child=None):
+               launch_inputs=None, observe_child=None):
         """Draft producer entry. Its caller must own exact model and sink admission."""
         if view.fixture is not self.fixture or backend.fixture is not self.fixture:
             raise Held("b3_fixture_binding_required")
@@ -197,9 +197,6 @@ class DraftSupervisor(Supervisor):
                 if not ready or os.read(read_fd, 1) != b"1":
                     return False
                 while (remaining := deadline - time.monotonic()) > 0:
-                    if observed_cwd is not None:
-                        observed_cwd.check()
-                        cwd = observed_cwd
                     if view.child_matches(child, cwd, pins, expected, group):
                         return True
                     time.sleep(min(remaining, 0.01))
@@ -234,19 +231,14 @@ class DraftSupervisor(Supervisor):
             if program == "initdb":
                 argv, env = args
                 args = argv, (*env, f"PATH={workload.initializer_path()}")
+            endpoint.recheck(program, setting=setting, restore=restore)
+            # Keep the listener proof last, immediately before native birth.
             if program == "pg_dump" or program == "pg_restore" and restore not in {"event", "tombstone"}:
                 endpoint.check_peer(peer_pid)
-            # This is the last observation before the native create call.
-            if setting is None:
-                endpoint.recheck(program)
-            else:
-                endpoint.recheck(program, setting=setting)
             return args
 
         return self.start(executable=executable, digest=digest, argv=(str(executable),), env=(),
-                          launch_inputs=launch_inputs,
-                          observed_cwd=endpoint.verification_data if program == "postgres" and setting is None else None,
-                          **inputs)
+                          launch_inputs=launch_inputs, **inputs)
 
 
 @contextmanager

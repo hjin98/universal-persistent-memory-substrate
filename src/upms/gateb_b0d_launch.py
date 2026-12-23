@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import fcntl
 import os
 from pathlib import Path
+import re
 import stat
 from threading import RLock
 from types import MappingProxyType
@@ -12,7 +13,8 @@ from typing import Mapping
 
 from .gateb_b0d_lock import Held, acquire, allocation, component, identity, require, require_no_pending_close
 from .gateb_lock import trusted_directory
-from .gateb_project_quota import ProjectQuota
+from .gateb_project_quota import PROJINHERIT, ProjectQuota
+from .gateb_scratch import COPY_STEM_PATTERN, SCOPES, option_a_enabled
 from .gateb_storage import INSTANCE_PROJECTS
 
 CLONE_INTO_CGROUP = 1 << 33
@@ -20,8 +22,23 @@ LIVE_PG = ("live", "pg")
 SOURCE_TMP = ("scratch:verify", "scope-tmp")
 SOURCE_SOCKETS = ("scratch:verify", "scope-sockets")
 SOURCE_SOCKET = (*SOURCE_SOCKETS, "source-socket")
-_DESCENDANTS = frozenset((LIVE_PG, SOURCE_TMP, SOURCE_SOCKETS, SOURCE_SOCKET))
+_SCOPES = MappingProxyType({("scratch:" + allocation, scope.name): scope
+                           for allocation, scopes in SCOPES.items() for scope in scopes})
 _SUPERVISORS = {}
+
+
+def scratch_scope(role):
+    if not isinstance(role, tuple) or len(role) not in (2, 3):
+        return None
+    scope = _SCOPES.get(role[:2])
+    if scope is None or len(role) == 2:
+        return scope
+    name = role[-1]
+    if (name in scope.directories or name in scope.option_a_directories and option_a_enabled()
+            or scope.copy_suffix == ".verify"
+            and re.fullmatch(COPY_STEM_PATTERN + re.escape(scope.copy_suffix), name)):
+        return scope
+    return None
 
 
 class Pin:
@@ -34,10 +51,29 @@ class Pin:
         owners = (fixture.owner_uid, fixture.uid)
         try:
             with trusted_directory(fixture.root, self.path, owners) as opened:
-                self._identity = identity(os.fstat(opened)), fixture.mount_id(opened)
+                self._identity = self._stamp(opened)
                 self.fd = os.dup(opened)
         except (OSError, RuntimeError, ValueError) as error:
             raise Held("b0d_pin_unproved") from error
+
+    @classmethod
+    def from_parent(cls, parent, name):
+        component(name)
+        pin = cls.__new__(cls)
+        pin.fixture, pin.path = parent.fixture, parent.path / name
+        pin.fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         dir_fd=parent.fd)
+        try:
+            pin._identity = pin._stamp(pin.fd)
+            pin.check()
+        except BaseException:
+            pin.close()
+            raise
+        return pin
+
+    def _stamp(self, fd):
+        info = os.fstat(fd)
+        return identity(info), self.fixture.mount_id(fd), info.st_uid, info.st_gid, info.st_mode
 
     def check(self):
         if self.fd is None:
@@ -45,8 +81,7 @@ class Pin:
         try:
             owners = (self.fixture.owner_uid, self.fixture.uid)
             with trusted_directory(self.fixture.root, self.path, owners) as opened:
-                if any((identity(os.fstat(fd)), self.fixture.mount_id(fd)) != self._identity
-                       for fd in (opened, self.fd)):
+                if any(self._stamp(fd) != self._identity for fd in (opened, self.fd)):
                     raise Held("b0d_pin_unproved")
         except (OSError, RuntimeError, ValueError) as error:
             raise Held("b0d_pin_unproved") from error
@@ -71,7 +106,7 @@ class LivePgPin(Pin):
             live.check()
             self.fd = os.open("pg", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
                               dir_fd=live.fd)
-            self._identity = identity(os.fstat(self.fd)), self.fixture.mount_id(self.fd)
+            self._identity = self._stamp(self.fd)
             self.check()
         except (OSError, ValueError):
             self.close()
@@ -155,11 +190,36 @@ class Birth:
 
 def role_path(root, role):
     """The allocation paths provisioned by O and pinned by the installed entry."""
-    if role in _DESCENDANTS:
+    if role == LIVE_PG or scratch_scope(role) is not None:
         return role_path(root, role[0]).joinpath(*role[1:])
+    if isinstance(role, tuple):
+        raise Held("b0d_pin_unproved")
     name = allocation(role)
     mount = root / "mnt/upms" / name.removeprefix("scratch:")
     return mount / role if name == "instance" else mount
+
+
+def check_scratch_pin(role, pin, parent):
+    scope = scratch_scope(role)
+    if (scope is None or parent is None or pin.fixture is not parent.fixture
+            or pin.path != parent.path / role[-1]):
+        raise Held("b0d_pin_unproved")
+    pin.check()
+    fixture = pin.fixture
+    try:
+        info = os.fstat(pin.fd)
+        if ((info.st_uid, info.st_gid, info.st_mode) != (fixture.uid, fixture.gid, stat.S_IFDIR | 0o700)
+                or fixture.mount_id(pin.fd) != fixture.mount_id(parent.fd)
+                or not os.path.samestat(info, os.stat(role[-1], dir_fd=parent.fd, follow_symlinks=False))):
+            raise Held("b0d_pin_unproved")
+        quota = ProjectQuota(parent.fd, ioctl=fcntl.ioctl)
+        if len(role) == 2:
+            flags, _, _, project, _, _ = quota.attributes(parent.fd)
+            if project or flags & PROJINHERIT:
+                raise Held("b0d_pin_unproved")
+        quota.check_tag(pin.fd, scope.project)
+    except (OSError, ValueError) as error:
+        raise Held("b0d_pin_unproved") from error
 
 
 class Supervisor:
@@ -209,7 +269,7 @@ class Supervisor:
                 group = self.parent.attempt(boot, attempt)
                 stack.callback(group.close)
                 reachable = MappingProxyType(dict(reachable))
-                for target in sorted({allocation(role[0] if role in _DESCENDANTS else role)
+                for target in sorted({allocation(role[0] if isinstance(role, tuple) else role)
                                       for role in reachable}):
                     stack.enter_context(acquire(self.fixture, scope="use", target=target, actor="S", mode="shared"))
                 for role, pin in reachable.items():
@@ -217,7 +277,10 @@ class Supervisor:
                         raise Held("b0d_pin_unproved")
                     if role == LIVE_PG and (not isinstance(pin, LivePgPin) or pin.live is not reachable.get("live")):
                         raise Held("b0d_pin_unproved")
-                    pin.check()
+                    if scratch_scope(role) is not None:
+                        check_scratch_pin(role, pin, reachable.get(role[0] if len(role) == 2 else role[:-1]))
+                    else:
+                        pin.check()
                 if cwd_role not in reachable:
                     raise Held("b0d_pin_unproved")
                 cwd = reachable[cwd_role]
