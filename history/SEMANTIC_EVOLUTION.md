@@ -524,3 +524,11 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** SC-CH-01. Five drafts that relied on how the tokenizer treats white space each failed on a further input, so the rule no longer depends on it.
 - **Affected:** D4 0.85 §§9.7 and 10.1; evidence 1.89 CH-1 to CH-3, Q2-1 and row C-9.7-9. Version 1 is unchanged.
 - **Disposition:** ratified by the owner on 23 December 2026 (`UPMS_Owner_Ratification_D4_0_85_Amendment_1_2026-12-23.md`). The code does not follow it yet.
+
+## A checkpoint larger than its share of the page is served first and whole (23 December 2026)
+
+- **Previous:** D4 0.85 §10.8 gave the hub and the task's checkpoint 25% of a `get_context` page and the search hits 75%, with reuse. It did not say what happens when the checkpoint alone is larger than 25% and the hits could fill the rest.
+- **Replacement (D-211):** the checkpoint comes first on page one, whole in its projected form; hits get the rest of that page, and other hub lines wait while a hit waits.
+- **Trigger:** F-CTF-03. A test had fixed the product's behavior without support in the contract.
+- **Affected:** D4 0.85 §10.8; evidence 1.89 X21, CM-6 and C-10.8-1. No change of the product is intended.
+- **Disposition:** ratified by the owner on 23 December 2026 (`UPMS_Owner_Ratification_D4_0_85_Amendment_2_2026-12-23.md`). F-A2-12 (§10.10) stays open for the next revision of D4.
