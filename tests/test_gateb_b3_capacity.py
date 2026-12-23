@@ -1,6 +1,7 @@
 """Isolated schema-44 load and heavyweight lock controls for B-3."""
 
 from contextlib import ExitStack
+import errno
 import os
 from pathlib import Path
 import shlex
@@ -12,7 +13,7 @@ from unittest.mock import Mock, patch
 
 import psycopg
 
-from upms import gateb_b3_capacity as capacity, gateb_b3_workload as workload
+from upms import gateb_b3_capacity as capacity, gateb_b3_helper as helper, gateb_b3_workload as workload
 from upms.db import migrate
 from upms.gateb_b0d_lock import Held
 from upms.gateb_b3_capacity import AnchorPace
@@ -125,6 +126,60 @@ class LockCapacity(unittest.TestCase):
                 pace.check_wal_charge(blocks, inodes)
                 with self.assertRaisesRegex(Held, "^b3_anchor_wal_stop_exceeded$"):
                     pace.check_wal_charge(*charge)
+
+    def test_T14_restore_uses_only_its_first_framed_error(self):
+        quota = (b'pg_restore: error: COPY failed for table "a": ERROR:  '
+                 b'could not extend file "base/5/42": Disk quota exceeded\n')
+        unrelated = b"pg_restore: error: unrelated failure\n"
+        for first, split, expected in ((quota, True, (errno.EDQUOT, False)), (unrelated, True, None),
+                                       (quota, False, (errno.EDQUOT, False)), (unrelated, False, None)):
+            with self.subTest(split=split, expected=expected), ExitStack() as opened:
+                stdin, supply = os.pipe()
+                output, stdout = os.pipe()
+                notices, stderr = os.pipe()
+                for fd in (stdin, supply, output, notices):
+                    opened.callback(os.close, fd)
+                child = opened.enter_context(helper.Child(None, "anchor-tenant", 1, (supply, output, notices)))
+                with os.fdopen(stdout, "wb"), os.fdopen(stderr, "wb") as sink:
+                    sink.write(first + quota)
+                # Drain in two deliveries so a rearmed prefix also sees the next line.
+                real_read = os.read
+                sizes = iter((len(first), len(quota)) if split else ())
+
+                def read(fd, size):
+                    if fd == child.stderr.fileno():
+                        size = next(sizes, size)
+                    return real_read(fd, size)
+
+                with patch.object(helper.os, "read", read):
+                    self.assertEqual(list(helper.child_output(child, timeout=2)), [])
+                self.assertEqual(child.restore_space, expected)
+
+    def test_T14_pinned_backend_reports_temp_limit_and_excludes_function_sql_text(self):
+        cluster = self.cluster("anchor")
+        wire = helper.LaunchHelper(None, os.getpid(), -1, None, None)
+        query = "SELECT count(*) FROM (SELECT i FROM generate_series(1, 400000) i ORDER BY md5(i::text)) q"
+        message = "temporary file size exceeds temp_file_limit (8192kB)"
+        with psycopg.connect(cluster.conninfo(), autocommit=True) as conn:
+            conn.execute("SET work_mem = '64kB'")
+            self.assertEqual(conn.execute(query).fetchone(), (400000,))
+            conn.execute("SET temp_file_limit = '8MB'")
+            with self.assertRaises(psycopg.errors.ConfigurationLimitExceeded) as caught:
+                conn.execute(query)
+            error = caught.exception
+            self.assertEqual((error.sqlstate, error.diag.message_primary), ("53400", message))
+            self.assertEqual(wire._writer_space(None, error), ("53400", False))
+            log = (Path(cluster.root) / "log").read_text()
+            self.assertIn(f" 53400 ERROR:  {message}", log)
+            print(f"E24 T14 pinned server {conn.info.server_version} {error.sqlstate} {message}", flush=True)
+
+            text = 'could not extend file "base/5/42": Disk quota exceeded'
+            conn.execute("DO $$ BEGIN NULL; END $$")
+            with self.assertRaises(psycopg.errors.RaiseException) as raised:
+                conn.execute("DO $$ BEGIN RAISE EXCEPTION '" + text + "'; END $$")
+            error = raised.exception
+            self.assertEqual((error.diag.source_file, error.diag.message_primary), ("pl_exec.c", text))
+            self.assertIsNone(wire._writer_space(None, error))
 
     def test_verifier_refuses_wrong_startup_pin_before_load(self):
         for role, setting, wrong in (("verify", "max_locks_per_transaction", "128"),

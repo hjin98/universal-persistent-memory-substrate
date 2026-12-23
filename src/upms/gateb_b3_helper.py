@@ -71,6 +71,9 @@ _BIRTH_TIMEOUT = 120
 VERIFIER_RESTORE_HELD = "b3_verifier_restore_operation_deadlines_unproved"
 _STAGE_SECONDS = 30
 _STAGE_TEMPLATE_BYTES = 32 * MIB
+# Charge the larger cluster's entire 2,816 MiB at 8 MiB/s, with 60 seconds
+# for cancellation, checkpoint setup and sync. Round 412 seconds up to 420.
+_STOP_TIMEOUT = 420
 _FAULT_CLASSES = {
     PREFLIGHT_UNPROVED: "preflight_unproved",
     BOUNDARY_MISMATCH: "verified_mismatch",
@@ -81,6 +84,8 @@ _FAULT_SCOPES = {scope[-1]: scope for scope in
                  (SOURCE_SOCKETS, SOURCE_TMP, ANCHOR_SCOPE, VERIFIER_SCOPE, SELECTION_SCOPE)}
 _FAULT_SCOPES[""] = None
 _CLUSTER_LINES = {ANCHOR_SCOPE: (106, 107, 108), VERIFIER_SCOPE: (109, 110, 111)}
+_TEMP_LINES = {ANCHOR_SCOPE: 108, VERIFIER_SCOPE: 111}
+_TEMP_LIMIT = "53400"
 _WAL_OVERRUNS = {"b3_anchor_wal_peak_exceeded", "b3_anchor_wal_stop_exceeded"}
 _FAILED_STOP = "b3_scratch_failed_stop"
 _FAULT_CLASSES.update(dict.fromkeys(_WAL_OVERRUNS | {_FAILED_STOP}, "qualification_failure"))
@@ -129,7 +134,9 @@ def _request(operation, value):
         valid = (separator and reason in _FAULT_CLASSES and scope in _FAULT_SCOPES
                  and (scope or reason == PREFLIGHT_UNPROVED)
                  and (not line or (reason in _WAL_OVERRUNS | {WRITER_QUOTA}
-                                   and (scope, line) == ("scope-anchor", "107"))))
+                                   and (scope, line) == ("scope-anchor", "107"))
+                      or (reason == WRITER_QUOTA and scope
+                          and line == str(_TEMP_LINES.get(_FAULT_SCOPES[scope], "")))))
     else:
         valid = (operation in _LAUNCHES or operation in {"health", "drain", "selection"}) and value == ""
     if not valid:
@@ -198,16 +205,23 @@ _SPACE_TEXT = re.compile(rb": (Disk quota exceeded|No space left on device)\.?$"
 _SHORT_WRITE = re.compile(rb": wrote (?:only [0-9]+ of [0-9]+ bytes(?: at (?:block|offset) [0-9]+)?|too few bytes\.)$")
 _STATUS = re.compile(rb"could not access status of transaction [0-9]+")
 _SOCKET = re.compile(rb'"[^"\n]*\.s\.PGSQL\.[0-9]+(?:\.lock)?"')
-_SERVER_LINE = re.compile(rb"([0-9-]+ [0-9:.]+ [A-Z]+ \[[0-9]+\] )(ERROR|PANIC|FATAL|LOG|DETAIL): +(.+)")
+_SERVER_LINE = re.compile(rb"([0-9-]+ [0-9:.]+ UTC \[[0-9]+\] )([0-9A-Z]{5}) "
+                          rb"(ERROR|PANIC|FATAL|LOG|WARNING|DETAIL): +(.+)")
 _RESTORE_LINE = re.compile(rb'pg_restore: error: (?:COPY failed for table "[^"]+": |could not execute query: )'
                            rb'(?:ERROR|PANIC|FATAL): +(.+)')
+_SHARED_MEMORY = re.compile(rb"could not [a-z]+ (?:shared memory segment\b|anonymous shared memory:)")
+_TEMP_MESSAGE = re.compile(rb"temporary file size exceeds temp_file_limit \([0-9]+kB\)")
 
 
 def _socket_space(message):
     return bool(_SOCKET.search(message) or b"Unix-domain socket" in message)
 
 
-def _message_space(message):
+def _message_space(message, sqlstate=None):
+    if sqlstate == _TEMP_LIMIT and _TEMP_MESSAGE.fullmatch(message):
+        return _TEMP_LIMIT, False
+    if _SHARED_MEMORY.match(message):
+        return None
     if b"\n" not in message and message.lower().startswith((b"could not ", b"cannot ")):
         if match := _SPACE_TEXT.search(message):
             code = errno.EDQUOT if match[1] == b"Disk quota exceeded" else errno.ENOSPC
@@ -220,12 +234,14 @@ def _message_space(message):
 def _postgres_space(primary, detail, sqlstate):
     # The status error is PostgreSQL's own DETAIL. Other details can quote
     # arbitrary values from the archive.
-    signal = _message_space(detail if _STATUS.fullmatch(primary) else primary)
+    if _SHARED_MEMORY.match(primary):
+        return None
+    signal = _message_space(detail if _STATUS.fullmatch(primary) else primary, sqlstate)
     return signal if signal is not None or sqlstate != "53100" else (errno.ENOSPC, _socket_space(primary))
 
 
 def _prefer_space(first, second):
-    if first is None or (first[0] != errno.EDQUOT and second is not None and second[0] == errno.EDQUOT):
+    if first is None or (first[0] == errno.ENOSPC and second is not None and second[0] == errno.EDQUOT):
         return second
     return first
 
@@ -547,9 +563,15 @@ def _serve(channel, peer, holder, producer):
                         scope = ANCHOR_SCOPE if operation.startswith("anchor-") else VERIFIER_SCOPE
                     else:
                         scope = SOURCE_SOCKETS
+                    scope = _fault_scope(error, scope)
+                    if operation in {"anchor-clean-after", "verify-clean-after"}:
+                        # The holder has the primary fault and the stop sample.
+                        result = f"~{reason}/{scope[-1] if scope else ''}".encode("ascii")
+                        _send(channel, result)
+                        continue
                     if producer.fault is None:
                         try:
-                            producer.record_fault(reason, _fault_scope(error, scope))
+                            producer.record_fault(reason, scope)
                         except (OSError, ValueError, RuntimeError):
                             prefix = b"?"
                 else:
@@ -689,11 +711,12 @@ class Child:
                     for line in lines:
                         match = _SERVER_LINE.fullmatch(line)
                         if match:
-                            prefix, level, message = match.groups()
+                            prefix, code, level, message = match.groups()
                             # True fields carry the server prefix. PostgreSQL
                             # indents newlines embedded in their values.
                             if level != b"DETAIL" or prefix == status_prefix:
-                                self.postgres_space = _prefer_space(self.postgres_space, _message_space(message))
+                                self.postgres_space = _prefer_space(
+                                    self.postgres_space, _message_space(message, code.decode("ascii")))
                             status_prefix = prefix if level != b"DETAIL" and _STATUS.fullmatch(message) else None
                         else:
                             status_prefix = None
@@ -747,6 +770,7 @@ class LaunchHelper:
         self.source, self.verification, self.anchor = source, verification, anchor
         self._postmasters = {}
         self._postmaster_children = {}
+        self._stopped_postmasters = set()
         self._source_session = None
         self.checksums = {}
         self.stopped_ids = {}
@@ -761,6 +785,7 @@ class LaunchHelper:
         if ((os.getpid(), threading.get_ident()) != self._owner
                 or self._channel.fileno() < 0 or not _alive(self._pidfd)):
             raise Held("b3_helper_lost")
+        deferred = False
         try:
             launch = operation in _LAUNCHES
             self._channel.settimeout(_CONTROL_TIMEOUT)
@@ -775,7 +800,13 @@ class LaunchHelper:
                 data, fds = _receive(self._channel, self._peer, count, received)
                 if operation != "drain" and not _alive(self._pidfd):
                     raise Held("b3_helper_lost")
-                if not fds and data[:1] in {b"!", b"?"} and data[1:].decode("ascii") in _REFUSALS:
+                if not fds and data.startswith(b"~") and operation in {"anchor-clean-after", "verify-clean-after"}:
+                    target = data[1:].decode("ascii")
+                    refusal, separator, scope = target.partition("/")
+                    if not separator or refusal not in _FAULT_CLASSES or scope not in _FAULT_SCOPES:
+                        raise Held("b3_helper_channel_unproved")
+                    deferred = True
+                elif not fds and data[:1] in {b"!", b"?"} and data[1:].decode("ascii") in _REFUSALS:
                     refusal = data[1:].decode("ascii")
                     record_failed = data.startswith(b"?")
                 elif launch:
@@ -794,6 +825,7 @@ class LaunchHelper:
                                         self.stop_cluster(endpoint, error)
                                     finally:
                                         del self._postmaster_children[endpoint]
+                                self.record_fault(error, SOURCE_SOCKETS)
                                 raise
                             self._stack.enter_context(checked.pop_all())
                     return Child(self, operation, int(data), fds[:3])
@@ -807,14 +839,15 @@ class LaunchHelper:
                     return data
                 else:
                     raise Held("b3_helper_channel_unproved")
-        except ScratchMismatch as error:
-            self.record_fault(error, SOURCE_SOCKETS)
+        except ScratchMismatch:
             raise
         except (EOFError, OSError, ValueError):
             self._channel.close()
             raise Held("b3_helper_lost") from None
         error = ScratchMismatch(refusal) if refusal == BOUNDARY_MISMATCH else Held(refusal)
-        if refusal in _FAULT_CLASSES:
+        if deferred:
+            error.scratch_scope = _FAULT_SCOPES[scope]
+        elif refusal in _FAULT_CLASSES:
             error.scratch_fault_recorded = True
             if self._fault is None:
                 self._fault = refusal
@@ -824,7 +857,7 @@ class LaunchHelper:
                 error.add_note("b3_scratch_fault_record_unproved")
         raise error
 
-    def record_fault(self, error, scope, *, reason=None):
+    def record_fault(self, error, scope, *, reason=None, line=None):
         reason = _fault_reason(error) if reason is None else reason
         if reason not in _FAULT_CLASSES or getattr(error, "scratch_fault_recorded", False):
             return
@@ -837,7 +870,9 @@ class LaunchHelper:
         error.add_note(reason)
         target = f"{reason}/{scope[-1] if scope else ''}"
         if reason in _WAL_OVERRUNS:
-            target += "/107"
+            line = 107
+        if line is not None:
+            target += f"/{line}"
         try:
             self._call("fault", target)
         except (OSError, ValueError, RuntimeError):
@@ -858,16 +893,23 @@ class LaunchHelper:
 
     def record_cluster_fault(self, endpoint, error, *, restore_space=None, stop_faults=()):
         reason = _fault_reason(error)
-        if signal := self._writer_space(endpoint, error, restore_space):
+        line = None
+        signal = self._writer_space(endpoint, error, restore_space)
+        if signal is not None and (signal[0] != _TEMP_LIMIT or endpoint is not self.source):
             # A named boundary or pacing failure was already observed. The
             # drain can reveal another fault without changing that first row.
             if reason is None:
                 reason = WRITER_QUOTA
                 if signal[1]:
                     error.scratch_scope = SOURCE_SOCKETS
+                elif signal[0] == _TEMP_LIMIT:
+                    line = _TEMP_LINES[endpoint.data_scope]
             elif reason != WRITER_QUOTA:
                 error.add_note(f"later scratch fault: {WRITER_QUOTA}")
-        self.record_fault(error, endpoint.data_scope, reason=reason)
+        if (reason == WRITER_QUOTA and line is None and _fault_scope(error, endpoint.data_scope) == ANCHOR_SCOPE
+                and any(_fault_reason(fault) == "b3_anchor_wal_stop_exceeded" for fault in stop_faults)):
+            line = 107
+        self.record_fault(error, endpoint.data_scope, reason=reason, line=line)
         for fault in stop_faults:
             self.record_fault(fault, endpoint.data_scope)
             for note in getattr(fault, "__notes__", ()) or (str(fault),):
@@ -1014,6 +1056,8 @@ class LaunchHelper:
                 or any(other != role and value == identifier for other, value in self.stopped_ids.items())):
             raise Held("b3_postgres_stopped_state_unproved")
         self.stopped_ids[role] = identifier
+        if after and endpoint in self._postmaster_children:
+            self._stopped_postmasters.add(endpoint)
         return identifier
 
     def start_anchor_restore(self, part):
@@ -1022,10 +1066,16 @@ class LaunchHelper:
         return self._call(f"anchor-{part}")
 
     def stop_cluster(self, endpoint, error):
+        if endpoint not in self._postmasters and endpoint not in self._postmaster_children:
+            return False, None
+        if endpoint in self._stopped_postmasters:
+            return True, None
         try:
             drained = self._stop_failed_postmaster(endpoint)
         except Exception as stop_error:
             error.add_note("b3_postgres_stopped_state_unproved")
+            if _fault_reason(stop_error) is not None:
+                return False, stop_error
             fault = Held(_FAILED_STOP)
             fault.__cause__ = stop_error
             return False, fault
@@ -1036,11 +1086,14 @@ class LaunchHelper:
 
     def _stop_failed_postmaster(self, endpoint):
         role = self._role(endpoint)
+        deadline = time.monotonic() + _STOP_TIMEOUT
         self._call("stop", role)
-        deadline = time.monotonic() + 10
-        while self._call("poll", role) == b"live":
+        while True:
+            status = self._call("poll", role)
             if time.monotonic() >= deadline:
                 raise Held("b3_postgres_stopped_state_unproved")
+            if status != b"live":
+                break
             time.sleep(0.02)
         child = self._postmaster_children.get(endpoint)
         drained = child is None or child.output_drained()

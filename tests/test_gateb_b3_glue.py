@@ -1274,6 +1274,21 @@ class EndpointFixture(EndpointFixtureSupport):
               self.assertRaises(launch_module.ScratchMismatch) as caught):
             verify.require_scope_fit(VERIFIER_SCOPE)
         self.assertEqual(caught.exception.scratch_scope, VERIFIER_SCOPE)
+
+        def exhausted(quota, fd):
+            info = real_view(quota, fd)
+            if fd == verify.scopes[VERIFIER_SCOPE].fd:
+                info.f_bavail = info.f_bfree = 0
+            return info
+
+        with patch.object(gateb_host, "_scope_statvfs", side_effect=exhausted):
+            self.assertEqual(str(helper._space_refusal(verify, VERIFIER_SCOPE, error, demand)),
+                             workload_module.WRITER_QUOTA)
+        later = OSError(errno.ENOSPC, "fixture write")
+        later.__context__ = OSError(errno.EDQUOT, "fixture quota")
+        self.assertEqual(str(helper._space_refusal(verify, VERIFIER_SCOPE, later, demand)),
+                         workload_module.WRITER_QUOTA)
+
         physical = gateb_host.physical_availability(verify.scratch.fd)
         with patch.object(gateb_host, "physical_availability", return_value=replace(physical, blocks=0)):
             self.assertEqual(str(helper._space_refusal(verify, VERIFIER_SCOPE, error, demand)),
@@ -1663,6 +1678,7 @@ class EndpointFixture(EndpointFixtureSupport):
                                      anchor=Mock(conninfo=Mock(return_value="")))
         launcher.connect = lambda endpoint: nullcontext()
         launcher.postmaster_pid = lambda _: 42
+        launcher._postmasters[launcher.anchor] = 42
         launcher._stop_failed_postmaster = Mock()
         launcher.write_phase = lambda _: nullcontext()
         launcher.record_cluster_fault = Mock()
@@ -1735,10 +1751,41 @@ class EndpointFixture(EndpointFixtureSupport):
         wire.read_stopped.assert_called_once_with(wire.anchor, after=True)
         wire._call = Mock(side_effect=(b"live", b"live", AssertionError("extra stop poll")))
         wire.read_stopped.reset_mock()
-        with (patch.object(helper.time, "monotonic", side_effect=(0, 10)),
+        with (patch.object(helper.time, "monotonic", side_effect=(0, 420)),
               self.assertRaisesRegex(locks.Held, "^b3_postgres_stopped_state_unproved$")):
             wire._stop_failed_postmaster(wire.anchor)
         wire.read_stopped.assert_not_called()
+
+    def test_T14_stop_waits_for_a_checkpoint_and_skips_an_unstarted_or_proved_stop(self):
+        endpoint = Mock(data_scope=ANCHOR_SCOPE)
+        wire = helper.LaunchHelper(None, os.getpid(), -1, None, None, anchor=endpoint)
+        wire._call = Mock()
+        error = locks.Held("fixture")
+        self.assertEqual(wire.stop_cluster(endpoint, error), (False, None))
+        wire._call.assert_not_called()
+        wire._postmaster_children[endpoint] = Mock()
+        wire._postmaster_children[endpoint].output_drained.return_value = True
+        wire.stopped_ids["anchor"] = "77"
+        control = Mock()
+        control.wait.return_value = control.poll.return_value = 0
+        for completion, drained in ((11, True), (420, True), (11, False)):
+            with self.subTest(completion=completion, drained=drained):
+                wire._stopped_postmasters.clear()
+                wire._postmaster_children[endpoint].output_drained.return_value = drained
+                wire._call.side_effect = (b"live", b"0", nullcontext(control))
+                wire._call.reset_mock()
+                with (patch.object(helper.time, "monotonic", side_effect=(0, completion)),
+                      patch.object(helper, "child_output", return_value=()),
+                      patch.object(helper, "stopped_control", return_value="77")):
+                    stopped, fault = wire.stop_cluster(endpoint, locks.Held("fixture"))
+                self.assertEqual(stopped, completion < 420)
+                if completion == 11 and drained:
+                    self.assertIsNone(fault)
+                    wire._call.reset_mock()
+                    self.assertEqual(wire.stop_cluster(endpoint, error), (True, None))
+                    wire._call.assert_not_called()
+                else:
+                    self.assertEqual(str(fault), helper._FAILED_STOP)
 
     def test_anchor_over_deadline_refuses_even_completed_checkpoint(self):
         pace = AnchorPace(Mock(), None)
@@ -1963,7 +2010,7 @@ class EndpointFixture(EndpointFixtureSupport):
             channel.assert_called_with("fault", f"{workload_module.BOUNDARY_MISMATCH}/scope-sockets")
 
     def test_T14_postmaster_drains_pinned_server_diagnostics_before_classification(self):
-        prefix = b"2026-12-23 17:09:34.488 UTC [126] "
+        prefix = b"2026-12-23 17:09:34.488 UTC [126] XX000 "
         status = prefix + b"ERROR:  could not access status of transaction 0\n"
         detail = prefix + b'DETAIL:  Could not write to file "pg_xact/0000" at offset 0: '
         short = prefix + b'ERROR:  could not extend file "base/16384/2619": wrote only 4096 of 8192 bytes at block 18\n'
@@ -1977,8 +2024,16 @@ class EndpointFixture(EndpointFixtureSupport):
             (short, (errno.ENOSPC, False)),
             (short + status + detail + b"Disk quota exceeded.\n", (errno.EDQUOT, False)),
             (stats + b"Disk quota exceeded\n", (errno.EDQUOT, False)),
+            (stats.replace(b"LOG:", b"WARNING:") + b"Disk quota exceeded\n", (errno.EDQUOT, False)),
             (lock + b"Disk quota exceeded\n", (errno.EDQUOT, True)),
             (prefix + b"DETAIL:  Failing row contains (1, x\n\t" + lock + b"Disk quota exceeded\n", None),
+            (prefix + b'ERROR:  blocked file "base/5/42": Disk quota exceeded\n', None),
+            (prefix.replace(b"XX000", b"53100") + b'ERROR:  could not resize shared memory segment '
+             b'"/PostgreSQL.123" to 1048576 bytes: No space left on device\n', None),
+            (prefix.replace(b"XX000", b"53400") + b"ERROR:  temporary file size exceeds temp_file_limit (8192kB)\n",
+             ("53400", False)),
+            (prefix.replace(b"XX000", b"P0001") + b"ERROR:  temporary file size exceeds temp_file_limit (8192kB)\n",
+             None),
         )
         for output, expected in cases:
             with self.subTest(expected=expected, output=output), ExitStack() as opened:
@@ -2000,10 +2055,25 @@ class EndpointFixture(EndpointFixtureSupport):
                 wire.record_cluster_fault(endpoint, error)
                 if expected:
                     scope = SOURCE_SOCKETS if expected[1] else ANCHOR_SCOPE
-                    wire._call.assert_called_with("fault", f"{workload_module.WRITER_QUOTA}/{scope[-1]}")
+                    line = "/108" if expected[0] == "53400" else ""
+                    wire._call.assert_called_with("fault", f"{workload_module.WRITER_QUOTA}/{scope[-1]}{line}")
                 else:
                     self.assertFalse(any(item.args[0] == "fault" for item in wire._call.call_args_list))
                 wire.read_stopped.assert_called_with(endpoint, after=True)
+
+    def test_T14_log_discards_the_tail_of_a_truncated_line(self):
+        line = b'2026-12-23 17:09:34.488 UTC [126] XX000 ERROR:  could not fsync file "a": Disk quota exceeded\n'
+        for lead, expected in ((b"x\n", (errno.EDQUOT, False)), (b"x" * 17000, None)):
+            with self.subTest(expected=expected):
+                out = Mock()
+                err = Mock()
+                reader = SimpleNamespace(stdout=out, stderr=err, notices=b"", postgres_space=None,
+                                         _close_output=threading.Event())
+                with (patch.object(helper, "_ready", side_effect=({err}, {err}, {err}, {out})),
+                      patch.object(helper.os, "read", side_effect=(lead, line, b"", b""))):
+                    helper.Child._postmaster_output(reader)
+                self.assertEqual(reader.postgres_space, expected)
+                self.assertTrue(reader._output_eof)
 
     def test_T14_verifier_uses_the_server_code_and_records_after_stop(self):
         quota = workload_module.WRITER_QUOTA
@@ -2013,6 +2083,9 @@ class EndpointFixture(EndpointFixtureSupport):
             (b"53100", b'could not extend file "base/16384/2619": No space left on device'),
             (b"53100", b'could not extend file "base/16384/2619": wrote only 4096 of 8192 bytes at block 18'),
             (b"53100", b"fixture code without a file message"),
+            (b"53400", b"temporary file size exceeds temp_file_limit (8192kB)"),
+            (b"53100", b'could not resize shared memory segment "/PostgreSQL.123" to 1048576 bytes: '
+             b"No space left on device"),
         )
         for code, message in cases:
             with self.subTest(code=code, message=message):
@@ -2030,6 +2103,7 @@ class EndpointFixture(EndpointFixtureSupport):
                 events = Mock()
                 wire._call = events.call
                 postmaster = Mock(postgres_space=None)
+                postmaster.poll.return_value = None
                 wire._postmaster_children[endpoint] = postmaster
                 old_view = gateb_host.Availability(0, 5, 4096)
                 endpoint.require_scope_fit.return_value = old_view
@@ -2047,8 +2121,12 @@ class EndpointFixture(EndpointFixtureSupport):
                     else:
                         with self.assertRaisesRegex(locks.Held, "^b3_verifier_stage_completion_unproved$"):
                             wire.create_verifier_stage()
-                        self.assertEqual(events.mock_calls, [call.stop(endpoint),
-                                                             call.call("fault", f"{quota}/scope-verifier")])
+                        if b"shared memory segment" in message:
+                            self.assertEqual(events.mock_calls, [])
+                        else:
+                            line = "/111" if code == b"53400" else ""
+                            self.assertEqual(events.mock_calls, [call.stop(endpoint),
+                                                                 call.call("fault", f"{quota}/scope-verifier{line}")])
                     endpoint.require_scope_fit.assert_not_called()
                 conn.pgconn.send_query.assert_called_once()
 
@@ -2979,6 +3057,9 @@ class EndpointFixture(EndpointFixtureSupport):
                 pin, argv, _ = packet(endpoint, "postgres")
                 self.assertIs(pin, data)
                 params = dict(value.split("=", 1) for value in argv[4::2])
+                self.assertEqual(params["log_line_prefix"], "%m [%p] %e ")
+                self.assertEqual(params["log_error_verbosity"], "default")
+                self.assertEqual(params["log_timezone"], "UTC")
                 hba = endpoint.socket_pin.path / "pg_hba.conf"
                 self.assertTrue(os.path.samefile(pin.path / params["hba_file"], hba))
                 original = hba.read_bytes()
@@ -5356,14 +5437,17 @@ class ScratchFaultHost(FreshFixture, unittest.TestCase):
                         self.assertTrue(archive.test_restore(selected, scratch_conninfo=dsn, pg_bin="", launcher=wire)["ok"])
                         self.assertFalse(stopped.exists())
                     else:
+                        if fault == "wrong-address":
+                            dsn += " port=1"
                         if fault in {"scope-address", "child-address"}:
                             (socket_scope if fault == "scope-address" else socket_path).chmod(0o750)
-                        error = locks.Held if fault in {"timeout", "sample"} else launch_module.ScratchMismatch
+                        error = (archive.UpmsError if fault == "wrong-address" else
+                                 locks.Held if fault in {"timeout", "sample"} else launch_module.ScratchMismatch)
                         with self.assertRaises(error):
                             archive.test_restore(selected, scratch_conninfo=dsn, pg_bin="", launcher=wire)
                         self.assertTrue(stopped.exists())
                 self.assertIsNone(wire._cluster_phase)
-                if fault in {None, "timeout"}:
+                if fault in {None, "timeout", "wrong-address"}:
                     self.assertEqual(self.host.read(), self.before)
                 else:
                     self.check_row("verified_mismatch", ANCHOR_SCOPE if fault == "sample" else SOURCE_SOCKETS)
@@ -5379,11 +5463,11 @@ class ScratchFaultHost(FreshFixture, unittest.TestCase):
             wire.drain()
 
         with patch.object(LedgerStore, "compare_and_append", append):
-            for fault in (None, "scope-address", "child-address", "connect", "timeout", "sample"):
+            for fault in (None, "wrong-address", "scope-address", "child-address", "connect", "timeout", "sample"):
                 with self.subTest(fault=fault):
                     self.run_helper(lambda wire: exercise(wire, fault))
 
-    def test_T14_first_wal_or_stop_failure_records_and_later_failure_only_notes(self):
+    def test_T14_wal_attribution_uses_the_full_stopped_limit(self):
         anchor = self.inputs["anchor"]
         primary = "fixture_anchor_timeout"
 
@@ -5397,11 +5481,12 @@ class ScratchFaultHost(FreshFixture, unittest.TestCase):
                     raise locks.Held(first)
                 return nullcontext(Mock())
 
-            def sample(pace):
+            def sample(pace, *, stopped=False):
                 if pace.stop_tail:
                     ordered.append("sample")
                     blocks, inodes = capacity.ANCHOR_STOP_WAL
-                    pace.check_wal_charge(blocks + int(later == "wal"), inodes)
+                    over = later == ("wal-after" if stopped else "wal")
+                    pace.check_wal_charge(blocks + 4096 * int(over), inodes)
 
             def stop(_):
                 ordered.append("stop")
@@ -5428,27 +5513,110 @@ class ScratchFaultHost(FreshFixture, unittest.TestCase):
                         archive._restore_anchor(selected, "fixture", wire)
                     phase_error = caught.exception
                     self.assertEqual(ordered[:2], ["sample", "stop"])
-            reason = {"wal": "b3_anchor_wal_stop_exceeded", "stop": helper._FAILED_STOP,
+            reason = {"wal": "b3_anchor_wal_stop_exceeded", "wal-after": "b3_anchor_wal_stop_exceeded",
+                      "stop": helper._FAILED_STOP,
                       "quota": workload_module.WRITER_QUOTA}.get(later)
             if first == workload_module.PREFLIGHT_UNPROVED:
                 self.check_row("preflight_unproved", ANCHOR_SCOPE)
                 if reason is not None:
                     self.assertIn(f"later scratch fault: {reason}", phase_error.__notes__)
+            elif first == workload_module.WRITER_QUOTA:
+                self.check_row("qualification_failure", ANCHOR_SCOPE, (107,) if reason else (106, 107, 108))
+                self.check_hold(wire, first)
             elif reason is None:
                 self.assertEqual(self.host.read(), self.before)
             else:
-                lines = (107,) if later == "wal" else (106, 107, 108)
+                lines = (107,) if later in {"wal", "wal-after"} else (106, 107, 108)
                 self.check_row("qualification_failure", ANCHOR_SCOPE, lines)
                 self.assertIn(reason, phase_error.__notes__)
             wire.drain()
 
-        for first, later in ((None, None), (primary, None), (primary, "wal"), (primary, "stop"),
+        for first, later in ((None, None), (primary, None), (primary, "wal"), (primary, "wal-after"),
+                             (primary, "stop"), (workload_module.WRITER_QUOTA, None),
+                             (workload_module.WRITER_QUOTA, "wal"), (workload_module.WRITER_QUOTA, "wal-after"),
                              (workload_module.PREFLIGHT_UNPROVED, None),
                              (workload_module.PREFLIGHT_UNPROVED, "wal"),
                              (workload_module.PREFLIGHT_UNPROVED, "stop"),
                              (workload_module.PREFLIGHT_UNPROVED, "quota")):
             with self.subTest(first=first, later=later):
                 self.run_helper(lambda wire: exercise(wire, first, later))
+
+    def test_T14_stopped_control_refuses_without_displacing_the_first_ledger_row(self):
+        anchor = self.inputs["anchor"]
+        tmp = anchor.scopes[SOURCE_TMP].path
+        launch = helper._Producer.launch
+        record = helper._Producer.record_fault
+        mismatch = workload_module.BOUNDARY_MISMATCH
+        quota = workload_module.WRITER_QUOTA
+        control = (b"Database cluster state: shut down\nDatabase system identifier: 77\n"
+                   b"Database block size: 8192\nBytes per WAL segment: 16777216\nData page checksum version: 0\n")
+
+        def checked(producer, operation, value, channel):
+            if operation not in {"anchor-clean-after", "source-clean-before"}:
+                return launch(producer, operation, value, channel)
+            producer.endpoints["source"].scope_pin(SOURCE_TMP)
+            with ExitStack() as pipes:
+                def pipe():
+                    pair = os.pipe()
+                    for fd in pair:
+                        pipes.callback(os.close, fd)
+                    return pair
+                stdin, supply = pipe()
+                output, stdout = pipe()
+                notices, stderr = pipe()
+                os.write(stdout, control)
+                helper._send(channel, b"1", (supply, output, notices))
+            producer.children[operation] = (1, 0)
+
+        def first_only(producer, *args):
+            self.assertIsNone(producer.fault, "helper tried to record a later fault")
+            return record(producer, *args)
+
+        def exercise(wire, changed, first):
+            wire.stopped_ids["anchor"] = "77"
+            wire._postmasters[anchor] = os.getpid()
+            error = locks.Held(first)
+
+            def stop(_):
+                if changed:
+                    tmp.chmod(0o750)
+                try:
+                    self.assertEqual(wire.read_stopped(anchor, after=True), "77")
+                except launch_module.ScratchMismatch as refusal:
+                    self.assertEqual(refusal.scratch_scope, SOURCE_TMP)
+                    self.assertEqual(self.host.read(), self.before)
+                    raise
+                return True
+
+            try:
+                with (patch.object(anchor, "conninfo", return_value="fixture"),
+                      patch.object(archive, "_restore_migrations", return_value=()),
+                      patch.object(capacity.AnchorPace, "_sample"),
+                      patch.object(wire, "_stop_failed_postmaster", side_effect=stop),
+                      patch.object(wire, "connect", side_effect=error),
+                      self.assertRaisesRegex(locks.Held, f"^{first}$") as caught):
+                    archive._restore_anchor(None, "fixture", wire)
+                self.assertIs(caught.exception, error)
+                if first == quota:
+                    self.check_row("qualification_failure", ANCHOR_SCOPE, (106, 107, 108))
+                    if changed:
+                        self.assertIn(f"later scratch fault: {mismatch}", error.__notes__)
+                        with self.assertRaisesRegex(launch_module.ScratchMismatch, f"^{mismatch}$") as later:
+                            wire._call("source-clean-before")
+                        self.assertIn(f"later scratch fault: {mismatch}", later.exception.__notes__)
+                        self.assertNotIn("b3_scratch_fault_record_unproved", later.exception.__notes__)
+                    self.assertEqual(wire._fault, quota)
+                else:
+                    self.check_row("verified_mismatch", SOURCE_TMP)
+            finally:
+                tmp.chmod(0o700)
+            wire.drain()
+
+        with (patch.object(helper._Producer, "launch", checked),
+              patch.object(helper._Producer, "record_fault", first_only)):
+            for changed, first in ((False, quota), (True, quota), (True, "fixture")):
+                with self.subTest(changed=changed, first=first):
+                    self.run_helper(lambda wire: exercise(wire, changed, first))
 
     def test_T14_producer_records_the_scope_named_by_its_preflight(self):
         tmp = self.inputs["source"].scopes[SOURCE_TMP].path
@@ -5489,6 +5657,32 @@ class ScratchFaultHost(FreshFixture, unittest.TestCase):
             wire.drain()
 
         self.run_helper(exercise)
+
+    def test_T14_temp_limit_is_recorded_only_for_scratch_clusters(self):
+        quota = workload_module.WRITER_QUOTA
+
+        def exercise(wire, name, code):
+            endpoint = getattr(wire, name)
+            result = Mock()
+            fields = psycopg.pq.DiagnosticField
+            result.error_field.side_effect = {
+                fields.SQLSTATE: code,
+                fields.MESSAGE_PRIMARY: b"temporary file size exceeds temp_file_limit (8192kB)",
+            }.get
+            error = psycopg.errors.error_from_result(result)
+            wire.record_cluster_fault(endpoint, error)
+            line = {"anchor": 108, "verification": 111}.get(name)
+            if line and code == b"53400":
+                self.check_row("qualification_failure", endpoint.data_scope, (line,))
+                self.check_hold(wire, quota)
+            else:
+                self.assertEqual(self.host.read(), self.before)
+            wire.drain()
+
+        for name in ("source", "anchor", "verification"):
+            for code in (b"P0001", b"53400"):
+                with self.subTest(endpoint=name, code=code):
+                    self.run_helper(lambda wire: exercise(wire, name, code))
 
     def test_T14_fault_binding_requires_the_head_and_external_filesystem(self):
         from upms import gateb_adapter, gateb_owner_records
@@ -5542,6 +5736,7 @@ class ScratchFaultHost(FreshFixture, unittest.TestCase):
             return original_append(store, expected, row, lease, **options)
 
         def observe(wire):
+            wire._postmasters[wire.verification] = os.getpid()
             stopped = Mock(side_effect=lambda _: stop.touch())
             stage = Mock()
             with (patch.object(wire, "_create_verifier_stage", stage),

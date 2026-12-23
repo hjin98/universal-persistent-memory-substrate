@@ -67,6 +67,8 @@ COMMON_CAPACITY_SETTINGS = MappingProxyType({
     "autovacuum_max_workers": "1", "temp_tablespaces": "", "work_mem": "4MB",
     "hash_mem_multiplier": "1", "fsync": "on", "synchronous_commit": "local",
     "synchronous_standby_names": "",
+    "log_line_prefix": "%m [%p] %e ", "log_error_verbosity": "default",
+    "log_timezone": "UTC", "lc_messages": "C",
 })
 _CLUSTER_SETTINGS = MappingProxyType({
     "source": MappingProxyType({"wal_level": "replica", "max_wal_size": "4GB",
