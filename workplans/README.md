@@ -1026,5 +1026,10 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Migration_Contract_0_31_Gate_B_Sol_Review_2026-12-17.md` | Review record (GPT-6.2 Sol, cross-family) | NO-PASS: SC-1 closed; last use for a child using several allocations; owner effects blocked by the unknown-write hold; §B7.4, bindings. |
 | `UPMS_Migration_Contract_0_31_Gate_B_Disposition_2026-12-17.md` | Disposition (Claude) | Attempt-wide use cgroup (0.32 §B3.2); model round 11d for owner effects under unknown; text items to 0.32. |
 | `UPMS_Increment_16c_Peer_And_Private_Migration_Evidence_2026-12-16.md` | Bounded qualification evidence | Actual peer reads across the exact predecessor and image load, followed by isolated migration 45, backend interruption, rollback and retry. |
+| `UPMS_Owner_Direction_SC_16C8C_01_Waiting_Spans_2026-12-22.md` | Owner direction: "Short list plus totals" | Settles the direction of SC-16C8C-01 for `search`; ratifies no text and permits no code. |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_80.md` | D4 specification candidate | 0.80: exact totals of waiting spans, at most 10 named per reason (reading R-46); builds on the unratified 0.79; proposed, review requested |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_80_Change_History.md` | Change map | From its predecessor candidate |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_82.md` | Evidence specification candidate | 1.82: case Q4-7 for the waiting spans; builds on the unratified 1.81; proposed, review requested |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_82_Change_History.md` | Change map | From its predecessor candidate |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
