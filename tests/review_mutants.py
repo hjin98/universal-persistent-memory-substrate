@@ -10181,6 +10181,21 @@ MUTANTS += [
      [('        if hub_size <= hub_quota or hit_end >= len(hits):\n            grow_hub(room - retrieval_size)',
        '        grow_hub(room - retrieval_size)')],
      ["test_X21_oversized_checkpoint_first_and_whole"]),
+    ("a2_cm6_index_hit_loses_metadata", "CM-6 Amendment 2: compact hits keep citations and qualifications",
+     "upms/overview.py",
+     [('        def minimum_row(index):\n            return hits[index][0]',
+       '        def minimum_row(index):\n'
+       '            return {key: value for key, value in hits[index][0].items()\n'
+       '                    if key not in ("selected_span", "support")}')],
+     ["test_CM6_context_serves_whole_index_hit_at_excerpt"]),
+    ("a2_cm6_fallback_relabels_page", "CM-6 Amendment 2: per-hit fallback keeps the page layer",
+     "upms/overview.py",
+     [('    return Content(text, refs, "cut" if token or partial else "complete", detail, counts, calls, result=result,',
+       '    if operation == "get_context" and detail == "excerpt" and any(\n'
+       '            projected_hits[i] == hits[i][0] != hits[i][1] for i in range(hit_start, hit_end)):\n'
+       '        detail = "index"\n'
+       '    return Content(text, refs, "cut" if token or partial else "complete", detail, counts, calls, result=result,')],
+     ["test_CM6_context_serves_whole_index_hit_at_excerpt"]),
 ]
 
 if __name__ == "__main__":

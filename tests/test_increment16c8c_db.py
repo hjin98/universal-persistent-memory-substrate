@@ -11,12 +11,13 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from threading import Barrier, Lock
 from unittest.mock import Mock, patch
 
 import psycopg
 
-from upms import archive, authz, delivery, overview, search
+from upms import archive, authz, delivery, overview, release, search
 from upms.errors import UpmsError
 from upms.ids import new_id
 
@@ -661,8 +662,8 @@ class ContextShares(test_increment11e_db.RetrievalFixture):
         self.assertLess(hub, room // 4)
         self.assertGreater(hits, room * 3 // 4)
 
-    def test_X21_oversized_checkpoint_first_and_whole(self):
-        """Amendment 2: pack a checkpoint, one other hub line and two hits with fixed identities."""
+    @staticmethod
+    def fixed_context_rows():
         headings = ["objective", "confirmed_work", "decision_refs", "open_questions",
                     "obligation_refs", "blockers", "artifact_refs", "next_steps"]
         doc = {**{field: [] for field in headings[1:]}, "task_state": "open",
@@ -677,7 +678,11 @@ class ContextShares(test_increment11e_db.RetrievalFixture):
                     "attribution": {"channel": "direct_entry", "witness": "owner"},
                     "excerpt": "Synthetic result" + " detail" * 28}
             hits.append((item, {**item, "excerpt": item["excerpt"] + " in its section"}, []))
+        return headings, doc, checkpoint, change, hits
 
+    def test_X21_oversized_checkpoint_first_and_whole(self):
+        """Amendment 2: pack a checkpoint, one other hub line and two hits with fixed identities."""
+        headings, doc, checkpoint, change, hits = self.fixed_context_rows()
         continuations = {}
 
         def opaque(kind, position, extra=None):
@@ -716,6 +721,41 @@ class ContextShares(test_increment11e_db.RetrievalFixture):
                 self.assertEqual([row["handle"] for row in second["lines"]], ["change"])
                 self.assertEqual([row["revision_ref"] for row in second["retrieval"]["items"]], ["second-hit"])
                 self.assertIsNone(second["continuation_token"])
+
+    def test_CM6_context_serves_whole_index_hit_at_excerpt(self):
+        _, _, checkpoint, _, hits = self.fixed_context_rows()
+        # The checkpoint is a synthetic packer row, with no record to release.
+        checkpoint = replace(checkpoint, sources=())
+        index = {**hits[0][0], "support": "unassessed"}
+        shortest_excerpt = {**index, "excerpt": "Synthetic result" + " detail" * 38}
+        excerpt = {**shortest_excerpt, "excerpt": shortest_excerpt["excerpt"] + " detail" * 39}
+
+        def page(bound, candidate):
+            return overview.pack(
+                [checkpoint], None, 1, 1, False, 0, None, "excerpt", "L0", "get_context",
+                "selection", lambda kind, *_: kind, "release", bound, self.sizer,
+                retrieval=([(index, candidate, [])], {"status": "complete"}, None), retrieval_position=1)
+
+        def size(result):
+            return self.sizer.count(result.result) + self.sizer.count(result.text)
+
+        bound = size(page(1500, index))
+        self.assertEqual(self.sizer.count(shortest_excerpt["excerpt"]), 40)
+        self.assertGreater(size(page(1500, shortest_excerpt)), bound)
+
+        conn = self.connection("mcp")
+        scope = self.ids["scope"]
+        out = self.inst.delivery.read(
+            caller=authz.Caller(self.ids["owner"], conn.session_id), connection_id=conn.connection_id,
+            process_id=str(conn.peer.pid), operation="get_context", class_limit=1500, max_content=bound,
+            task_ref=None, scopes=[scope], home_scope=scope,
+            build=lambda limit, _: page(limit, excerpt))
+        if out.right_id is not None:
+            self.addCleanup(release.cancel, self.inst.committer, out.right_id)
+        self.assertEqual(json.loads(out.result)["retrieval"]["items"], [index])
+        self.assertIn("[record first-hit span 0; exact match; source classes A; "
+                      "direct_entry by owner; support unassessed] " + index["excerpt"], out.content)
+        self.assertEqual(json.loads(out.envelope)["detail"], "excerpt")
 
 
 # Core 6.34 §10.3's budget fields; the other lists are test_skeleton's, written from core §10.3 and R4.
