@@ -801,8 +801,8 @@ class DeliveryAndCoverage(SearchCase):
         evaluation, = self.sql("SELECT clock_timestamp()")[0]
         waiting = search._waiting_scope
 
-        def same_time(conn, tenant, scope, spans, version, at, deadline):
-            return waiting(conn, tenant, scope, spans, version, evaluation, deadline)
+        def same_time(conn, tenant, scope, spans, version, at, deadline, **kwargs):
+            return waiting(conn, tenant, scope, spans, version, evaluation, deadline, **kwargs)
 
         with patch.object(search, "_query_vector", return_value=none), patch.object(search, "_waiting_scope", same_time):
             observed_start = perf_counter_ns()

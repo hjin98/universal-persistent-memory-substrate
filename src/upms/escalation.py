@@ -135,15 +135,12 @@ def consume(delivery, caller, operation, task_ref, ref, *, self_service=False):
         budget = state["budget"]
         if self_service and (engine_remaining(delivery, caller, allowance, conn=txn.conn) < budget["engine_ms"]
                              or delivery.remaining(caller, allowance) < budget["content_ref"]):
-            return state, False
+            # Search re-estimates under its checked release before stating a refusal.
+            return None
         _advance(txn, ref, USED)
-        return {**state, "ref": ref}, True
+        return {**state, "ref": ref}
 
-    state, used = delivery.committer.internal(write)
-    if not used:
-        required = offer(delivery, caller, state["scope"], operation, task_ref, state["budget"], state["arguments"])
-        raise UpmsError("escalation_required", estimate=state["budget"], approval_ref=required)
-    return state
+    return delivery.committer.internal(write)
 
 
 def end_at_restore(txn):

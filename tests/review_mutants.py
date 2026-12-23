@@ -7174,8 +7174,8 @@ MUTANTS += [
     ('c16c8b_task_content_budget_ignored',
      'X31(m) contents alone can require escalation',
      'upms/search.py',
-     [('if deep_budget["engine_ms"] > engine_left or deep_budget["content_ref"] > bound_tokens.whole:',
-       'if deep_budget["engine_ms"] > engine_left:')],
+     [('if reserve_failed or deep_budget["engine_ms"] > engine_left or deep_budget["content_ref"] > bound_tokens.whole:',
+       'if reserve_failed or deep_budget["engine_ms"] > engine_left:')],
      ['test_X31_m_content_alone_exhausts_the_task_budget_before_engine_time']),
     ("c16c8b_correction_claims_erasure", "X31(s) corrected history retains its old text", "upms/history.py",
      [('item["text"] = content.text',
@@ -7615,11 +7615,12 @@ MUTANTS += [
 
 # D4 0.85, evidence 1.89. The intended method exercises the named part on PostgreSQL.
 MUTANTS += [('d209_7a_name_every_span',
-  'Q4-7(a) name every span',
-  'upms/search.py',
-  [('w.revision_id, w.span_no LIMIT %s', 'w.revision_id, w.span_no LIMIT (%s * 2000)'),
-   ('for position, revision, number in newest))[:WAITING_NAMES]', 'for position, revision, number in newest))')],
-  ['test_Q4_7a']),
+ 'Q4-7(a) name every span',
+ 'upms/search.py',
+ [('nsmallest(WAITING_NAMES, ((-s.position, *s.ref) for s in spans))',
+   'sorted((-s.position, *s.ref) for s in spans)'),
+  ('for position, revision, number in newest))[:WAITING_NAMES]', 'for position, revision, number in newest))')],
+ ['test_Q4_7a']),
  ('d209_7a_drop_cut_total',
   'Q4-7(a) drop cut total',
   'upms/search.py',
@@ -7636,11 +7637,12 @@ MUTANTS += [('d209_7a_name_every_span',
   [('sum(count for count, _, _ in known),', 'len(names),')],
   ['test_Q4_7a']),
  ('d209_7a_oldest_first',
-  'Q4-7(a) oldest first',
-  'upms/search.py',
-  [('w.commit_position DESC', 'w.commit_position ASC'),
-   ('((-position, revision, number)', '((position, revision, number)')],
-  ['test_Q4_7a']),
+ 'Q4-7(a) oldest first',
+ 'upms/search.py',
+ [('nsmallest(WAITING_NAMES, ((-s.position, *s.ref) for s in spans))',
+   'nsmallest(WAITING_NAMES, ((s.position, *s.ref) for s in spans))'),
+  ('((-position, revision, number)', '((position, revision, number)')],
+ ['test_Q4_7a']),
  ('d209_7b_one_list',
   'Q4-7(b) one list',
   'upms/search.py',
@@ -7648,10 +7650,10 @@ MUTANTS += [('d209_7a_name_every_span',
     '    result["embedding"]["spans"] = result["indexing"]["spans"]\n    return result\n\n\ndef _largest')],
   ['test_Q4_7b']),
  ('d209_7b_original_vectors_only',
-  'Q4-7(b) original vectors only',
-  'upms/search.py',
-  [('ELSE NOT s.rendering OR %s END', 'ELSE NOT s.rendering OR (%s AND false) END')],
-  ['test_Q4_7b']),
+ 'Q4-7(b) original vectors only',
+ 'upms/search.py',
+ [('(version.renderings or s.original_revision is None)', '(s.original_revision is None)')],
+ ['test_Q4_7b']),
  ('d209_7b_line_only_with_absence',
   'Q4-7(b) line only with absence',
   'upms/search.py',
@@ -7684,31 +7686,37 @@ MUTANTS += [('d209_7a_name_every_span',
   [("{embedded['named']} of {lower}{embedded['total']}", "{embedded['named']}")],
   ['test_Q4_7c']),
  ('d209_7d_include_filtered',
-  'Q4-7(d) include filtered',
-  'upms/search.py',
-  [('        population = _population(conn, tenant, snapshot, request.filters)',
-    '        snapshot.before_filters = snapshot.spans\n'
-    '        population = _population(conn, tenant, snapshot, request.filters)'),
-   ('scope, snapshot.spans, version, evaluated_at, deadline)',
-    'scope, snapshot.before_filters, version, evaluated_at, deadline)\n'
-    '                admitted = {span.ref for span in snapshot.spans}\n'
-    '                counts = {kind: (count, age, [name for name in names or () if tuple(name[1:]) in admitted])\n'
-    '                          for kind, (count, age, names) in counts.items()}')],
-  ['test_Q4_7d']),
+ 'Q4-7(d) include filtered',
+ 'upms/search.py',
+ [('                catalog, indexing, embedding_delta = layouts[scope]',
+   '                catalog, indexing, embedding_delta = layouts[scope]\n'
+   '                admitted = {s.ref for s in snapshot.spans}\n'
+   '                outside = [s for s in unfiltered[scope] if s.ref not in admitted]\n'
+   '                indexing = [*indexing, *outside]'),
+  ('                    unfiltered=unfiltered[scope], indexing=indexing, embedding_delta=embedding_delta, '
+   'catalog=catalog)',
+   '                    unfiltered=unfiltered[scope], indexing=indexing, embedding_delta=embedding_delta, '
+   'catalog=catalog)\n'
+   '                n, age, names = counts["indexing"]\n'
+   '                counts["indexing"] = n, age, [row for row in names if tuple(row[1:]) in admitted]')],
+ ['test_Q4_7d']),
  ('d209_7d_include_unreadable',
-  'Q4-7(d) include unreadable',
-  'upms/search.py',
-  [('        population = _population(conn, tenant, snapshot, request.filters)',
-    '        snapshot.unreadable = tuple(s for s in lexical.spans(\n'
-    '            conn, tenant, scope, 1, current, confidence=True) if s.ref not in {p.ref for p in '
-    'snapshot.spans})\n'
-    '        population = _population(conn, tenant, snapshot, request.filters)'),
-   ('scope, snapshot.spans, version, evaluated_at, deadline)',
-    'scope, (*snapshot.spans, *snapshot.unreadable), version, evaluated_at, deadline)\n'
-    '                admitted = {span.ref for span in snapshot.spans}\n'
-    '                counts = {kind: (count, age, [name for name in names or () if tuple(name[1:]) in admitted])\n'
-    '                          for kind, (count, age, names) in counts.items()}')],
-  ['test_Q4_7d']),
+ 'Q4-7(d) include unreadable',
+ 'upms/search.py',
+ [('                catalog, indexing, embedding_delta = layouts[scope]',
+   '                catalog, indexing, embedding_delta = layouts[scope]\n'
+   '                admitted = {s.ref for s in snapshot.spans}\n'
+   '                authorized = {s.ref for s in unfiltered[scope]}\n'
+   '                outside = [s for s in lexical.spans(conn, tenant, scope, 1, snapshot.position, '
+   'confidence=True) if s.ref not in authorized]\n'
+   '                indexing = [*indexing, *outside]'),
+  ('                    unfiltered=unfiltered[scope], indexing=indexing, embedding_delta=embedding_delta, '
+   'catalog=catalog)',
+   '                    unfiltered=unfiltered[scope], indexing=indexing, embedding_delta=embedding_delta, '
+   'catalog=catalog)\n'
+   '                n, age, names = counts["indexing"]\n'
+   '                counts["indexing"] = n, age, [row for row in names if tuple(row[1:]) in admitted]')],
+ ['test_Q4_7d']),
  ('d209_7e_unknown_zero',
   'Q4-7(e) unknown zero',
   'upms/search.py',
@@ -7730,15 +7738,13 @@ MUTANTS += [('d209_7a_name_every_span',
     'span.number)])')],
   ['test_Q4_7e']),
  ('d209_7e_later_stop_erases_counts',
-  'Q4-7(e) later stop erases counts',
-  'upms/search.py',
-  [('        if reason == "work_budget":\n            # The deadline cut the query\'s embedding:',
-    '        if reason == "work_budget":\n'
-    '            for entry in out.waiting["scopes"]:\n'
-    '                for kind in ("embedding", "indexing"):\n'
-    '                    entry[kind] = {"spans": None, "oldest_seconds": None, "status": "unknown"}\n'
-    "            # The deadline cut the query's embedding:")],
-  ['test_Q4_7e']),
+ 'Q4-7(e) later stop erases counts',
+ 'upms/search.py',
+ [('                _metadata_cut(outcome, "capture")',
+   '                _metadata_cut(outcome, "capture")\n'
+   '                for kind in ("indexing", "embedding"):\n'
+   '                    outcome.waiting[kind]["status"] = "unknown"')],
+ ['test_Q4_7e']),
  ('d209_7f_omit_processor_reason',
   'Q4-7(f) omit processor reason',
   'upms/search.py',
@@ -7856,47 +7862,38 @@ MUTANTS += [('d209_7a_name_every_span',
     '                        prepare(txn)')],
   ['test_Q4_8d']),
  ('d209_8e_stale_index_count',
-  'Q4-8(e) stale index count',
-  'upms/search.py',
-  [('    if waiting_coverage:\n        out.waiting = _waiting',
-    '    if waiting_coverage:\n'
-    '        if bound is not None:\n'
-    '            conn.execute("SELECT set_config(\'upms.waiting_cut\', %s, true)", (str(bound),))\n'
-    '        out.waiting = _waiting'),
-   ("WHERE tenant_id = %s AND scope_id = %s AND state = 'published'",
-    "WHERE tenant_id = %s AND scope_id = %s AND state = 'published'\n"
-    "                  AND (tier <> 'E1' OR commit_position <= "
-    "coalesce(nullif(current_setting('upms.waiting_cut', true), '')::bigint, 9223372036854775807))")],
-  ['test_Q4_8e']),
+ 'Q4-8(e) stale index count',
+ 'upms/search.py',
+ [('            waiting_layout[scope] = covered, indexing, embedding_delta',
+   '            if bound is not None:\n'
+   '                before = {sid for sid, in conn.execute(\n'
+   '                    "SELECT segment_id FROM canonical.segment WHERE tenant_id=%s AND commit_position <= %s", '
+   '(tenant, bound))}\n'
+   '                _, indexing = index.coverage(snapshot.spans, [p for p in snapshot.segments if p.identity in '
+   'before], analyzer.VERSION)\n'
+   '            waiting_layout[scope] = covered, indexing, embedding_delta')],
+ ['test_Q4_8e']),
  ('d209_8e_stale_embedding_count',
-  'Q4-8(e) stale embedding count',
-  'upms/search.py',
-  [('    if waiting_coverage:\n        out.waiting = _waiting',
-    '    if waiting_coverage:\n'
-    '        if bound is not None:\n'
-    '            conn.execute("SELECT set_config(\'upms.waiting_cut\', %s, true)", (str(bound),))\n'
-    '        out.waiting = _waiting'),
-   ("WHERE tenant_id = %s AND scope_id = %s AND state = 'published'",
-    "WHERE tenant_id = %s AND scope_id = %s AND state = 'published'\n"
-    "                  AND (tier <> 'A' OR commit_position <= coalesce(nullif(current_setting('upms.waiting_cut', "
-    "true), '')::bigint, 9223372036854775807))")],
-  ['test_Q4_8e']),
+ 'Q4-8(e) stale embedding count',
+ 'upms/search.py',
+ [('            waiting_layout[scope] = covered, indexing, embedding_delta',
+   '            if bound is not None:\n'
+   '                before = {sid for sid, in conn.execute(\n'
+   '                    "SELECT segment_id FROM canonical.segment WHERE tenant_id=%s AND commit_position <= %s", '
+   '(tenant, bound))}\n'
+   '                _, embedding_delta = index.coverage(snapshot.spans, [p for p in covered if p.identity in '
+   'before], version.identity)\n'
+   '            waiting_layout[scope] = covered, indexing, embedding_delta')],
+ ['test_Q4_8e']),
  ('d209_8e_count_after_cursor_only',
-  'Q4-8(e) count after cursor only',
-  'upms/search.py',
-  [('    if waiting_coverage:\n        out.waiting = _waiting',
-    '    if waiting_coverage:\n'
-    '        if after is not None:\n'
-    '            from types import SimpleNamespace\n'
-    '            snapshots_for_counts = {scope: SimpleNamespace(stopped=snap.stopped,\n'
-    '                spans=tuple(s for s in snap.spans if s.position > after[0])) for scope, snap in '
-    'snapshots.items()}\n'
-    '        else:\n'
-    '            snapshots_for_counts = snapshots\n'
-    '        out.waiting = _waiting'),
-   ('out.waiting = _waiting(conn, tenant, scopes, snapshots,',
-    'out.waiting = _waiting(conn, tenant, scopes, snapshots_for_counts,')],
-  ['test_Q4_8e']),
+ 'Q4-8(e) count after cursor only',
+ 'upms/search.py',
+ [('            waiting_layout[scope] = covered, indexing, embedding_delta',
+   '            if after is not None:\n'
+   '                indexing = [s for s in indexing if keyed(s) > after]\n'
+   '                embedding_delta = [s for s in embedding_delta if keyed(s) > after]\n'
+   '            waiting_layout[scope] = covered, indexing, embedding_delta')],
+ ['test_Q4_8e']),
  ('d209_8f_shorten_names_to_fit',
   'Q4-8(f) shorten names to fit',
   'upms/search.py',
@@ -7943,6 +7940,113 @@ MUTANTS += [('d209_7a_name_every_span',
     '                    if content.status != "refused" and _release_access(txn.conn, tenant, caller, readable) '
     '!= access:')],
   ['test_Q4_8h'])]
+
+# Search waiting-spans repair review.
+MUTANTS += [('sws_r1_r01',
+  'Analysis generation ignored',
+  'upms/index.py',
+  [('return (segment.analysis_generations or {}).get(span.revision, {}).get(str(span.number), 0) == '
+    'span.generation',
+    'return True')],
+  ['test_waiting_uses_current_analysis_generation']),
+ ('sws_r1_r02',
+  'Pre-windowed rendering treated as covered',
+  'upms/index.py',
+  [('return span.original_revision is None or segment.windowed_renderings', 'return True')],
+  ['test_pre_window_rendering_waits']),
+ ('sws_r1_r03',
+  'Published exclusion marker ignored',
+  'upms/search.py',
+  [('AND scope_id = %s AND embedding_version = %s",', 'AND scope_id = %s AND embedding_version = %s AND false",')],
+  ['test_excluded_embedding_record_waits_with_catalog_coverage']),
+ ('sws_r1_r05_inverse',
+  'Completed continuation still makes A unknown',
+  'upms/search.py',
+  [('            pending = {s.ref for s in embedding_delta}',
+    '            if not embedding_delta and any(p.continuation for p in catalog):\n'
+    '                raise MetadataBudget()\n'
+    '            pending = {s.ref for s in embedding_delta}')],
+  ['test_two_default_embedding_batches_finish_the_scope']),
+ ('sws_r1_r10',
+  'A fence before commit refuses without rebuilding',
+  'upms/release.py',
+  [('    if search_home_scope is not None and state == "fenced":\n        raise Reassemble()\n', '')],
+  ['test_barrier_before_commit_rebuilds']),
+ ('sws_r1_r11',
+  'Suppressing search holds a non-proactive right',
+  'upms/search.py',
+  [('proactive=request.intent in SUPPRESSING_INTENTS,', 'proactive=False,')],
+  ['test_suppressing_search_right_is_fenced']),
+ ('sws_r1_r12',
+  'Proposal span citations omitted from the release',
+  'upms/search.py',
+  [('            for _, lo, hi in hit.locator.spans:\n                cite(hit.locator.revision, lo, hi)\n', '')],
+  ['test_proposal_records_chunk_spans_outside_excerpt']),
+ ('sws_r1_r13',
+  'Other matched spans omitted from the release',
+  'upms/search.py',
+  [('                        cite(span.revision, span.start, span.end)\n        else:',
+    '                        pass\n        else:')],
+  ['test_additional_matched_spans_are_recorded']),
+ ('sws_r1_r14',
+  'Age clock shifted by one day',
+  'upms/search.py',
+  [('SELECT last_position, statement_timestamp()"',
+    'SELECT last_position, statement_timestamp() + interval \'1 day\'"')],
+  ['test_waiting_age_uses_database_clock']),
+ ('sws_r1_r15',
+  'Waiting deltas include arrivals after the plan bound',
+  'upms/search.py',
+  [('            waiting_layout[scope] = covered, indexing, embedding_delta',
+    '            if bound is not None:\n'
+    '                late = [s for s in unfiltered[scope] if s.position > bound]\n'
+    '                out.spans.update((s.ref, s) for s in late)\n'
+    '                indexing = [*indexing, *late]\n'
+    '                embedding_delta = [*embedding_delta, *late]\n'
+    '            waiting_layout[scope] = covered, indexing, embedding_delta')],
+  ['test_waiting_count_keeps_original_position_on_next_page']),
+ ('sws_r1_r18',
+  'Position changed refusal leaves without a checked release',
+  'upms/search.py',
+  [('                error = UpmsError("position_unsatisfied", reason="search_projection_changed")\n'
+    '                return checked(envelope(error=error.to_dict()), effective_plan)',
+    '                raise UpmsError("position_unsatisfied", reason="search_projection_changed")')],
+  ['test_Q4_8e']),
+ ('sws_r1_r19',
+  'Approval reused for a different budget',
+  'upms/escalation.py',
+  [('    if operation == "search":\n        subject.append(budget)\n', '')],
+  ['test_approval_binding_distinguishes_search_budgets']),
+ ('sws_r1_r21',
+  'Refusal structure limit omits the additional scope',
+  'upms/search.py',
+  [('limit = structure_limit(request.consequence_class, readable, caller.session_id is not None)\n'
+    '\n'
+    '            def envelope',
+    'limit = structure_limit(request.consequence_class, (), caller.session_id is not None)\n'
+    '\n'
+    '            def envelope')],
+  ['test_refusal_states_the_two_scope_structure_limit']),
+ ('sws_r1_r22',
+  'Filtered sibling spans ignored',
+  'upms/search.py',
+  [('if s.ref not in selected and s.revision in originals]', 'if False]')],
+  ['test_filtered_neighbour_and_failed_owner_need_stored_locators']),
+ ('sws_r1_f03',
+  'An unaffordable self-service offer returns its stored estimate before the checked build',
+  'upms/escalation.py',
+  [('            # Search re-estimates under its checked release before stating a refusal.\n'
+    '            return None',
+    '            raise UpmsError("escalation_required", estimate=budget, approval_ref=ref)')],
+  ['test_spent_escalation_is_reestimated_and_reservation_refusal_survives_rebuild']),
+ ('sws_r1_f04',
+  'A rebuilt answer forgets that reservation was refused',
+  'upms/search.py',
+  [('nonlocal reserved_once, reserve_failed, metadata_seconds',
+    'nonlocal reserved_once, reserve_failed, metadata_seconds\n'
+    '        if reserved_once:\n'
+    '            reserve_failed = False')],
+  ['test_spent_escalation_is_reestimated_and_reservation_refusal_survives_rebuild'])]
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check-anchors"]:

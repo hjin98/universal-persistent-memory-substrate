@@ -12,6 +12,7 @@ before candidates are read, under the foreground lane and the disk reserve.
 from __future__ import annotations
 
 import hashlib
+from heapq import nsmallest
 import bisect
 from contextlib import contextmanager
 import json
@@ -740,80 +741,107 @@ def _population(conn, tenant, snapshot, filters):
     return tuple(s for s in spans if keep(s))
 
 
-def _waiting_scope(conn, tenant, scope, spans, version, evaluated_at, deadline):
-    """Count authorized E0 spans against the published coverage catalog."""
-    with _metadata_window(conn, deadline):
-        processor = embedding.policy(conn, tenant, scope)
-        revisions, numbers = map(list, zip(*(span.ref for span in spans))) if spans else ([], [])
+def _waiting_stats(spans, evaluated_at):
+    earliest = min((span.committed_at for span in spans), default=None)
+    age = math.floor((evaluated_at - earliest).total_seconds()) if earliest is not None else None
+    newest = nsmallest(WAITING_NAMES, ((-s.position, *s.ref) for s in spans))
+    return len(spans), age, [(-position, revision, number) for position, revision, number in newest]
+
+
+def _missing_chunks(conn, jobs, records, catalog, version, deadline):
+    """A missing owner can affect its neighbours, including through overlapping windows."""
+    from . import chunks
+
+    model = getattr(jobs.committer, "label_model", None)
+    if model is None:
+        raise MetadataBudget()
+    present = set()
+    positions = sorted(spans[0].position for spans in records.values())
+    for part in catalog:
+        if part.version != version.identity:
+            continue
+        if part.span_ranges is None:
+            start = bisect.bisect_left(positions, part.first)
+            if start == len(positions) or positions[start] > part.last:
+                continue
+        elif not (any(ref in records for ref in part.span_ranges)
+                  or part.continuation and part.continuation[0] in records):
+            continue
         _metadata_check(conn, deadline)
-        rows = conn.execute("""
-            WITH eligible AS (
-                SELECT s.*, r.revision_id IS NOT NULL AS rendering
-                FROM unnest(%s::text[], %s::int[]) refs(revision_id, span_no)
-                JOIN canonical.span s USING (revision_id, span_no)
-                LEFT JOIN canonical.rendering r USING (tenant_id, revision_id)
-                WHERE s.tenant_id = %s
-            ), inputs AS (
-                SELECT e.*, true AS selected FROM eligible e
-                UNION ALL
-                SELECT s.*, false, false FROM canonical.span s
-                JOIN (SELECT DISTINCT revision_id FROM eligible WHERE NOT rendering) r USING (revision_id)
-                WHERE %s AND s.tenant_id = %s AND NOT EXISTS (
-                    SELECT 1 FROM eligible e WHERE (e.revision_id, e.span_no) = (s.revision_id, s.span_no)
-                )
-            ), parts AS (
-                SELECT * FROM canonical.segment
-                WHERE tenant_id = %s AND scope_id = %s AND state = 'published'
-                  AND ((tier = 'E1' AND analyzer_version = %s) OR (tier = 'A' AND embedding_version = %s))
-            ), assessed AS (
-                SELECT kind, s.revision_id, s.span_no, s.commit_position, s.committed_at, s.selected,
-                       s.rendering, NOT EXISTS (
-                    SELECT 1 FROM parts p WHERE p.tier = k.tier
-                      AND s.commit_position BETWEEN p.first_position AND p.covered_watermark
-                      AND (p.span_ranges IS NULL OR EXISTS (
-                        SELECT 1 FROM jsonb_array_elements(coalesce(p.span_ranges->s.revision_id, '[]')) run
-                        WHERE s.span_no >= (run->>0)::int AND s.span_no < (run->>1)::int))
-                      AND CASE WHEN k.tier = 'E1' THEN s.analysis_generation =
-                               coalesce((p.analysis_generations->s.revision_id->>s.span_no::text)::int, 0)
-                               ELSE NOT s.rendering OR p.windowed_renderings END
-                  ) OR (k.tier = 'A' AND EXISTS (
-                    SELECT 1 FROM serving.a_unprocessed u
-                    WHERE u.tenant_id = s.tenant_id AND u.scope_id = %s
-                      AND u.embedding_version = %s AND u.revision_id = s.revision_id
-                  )) AS pending
-                FROM inputs s CROSS JOIN (VALUES ('indexing', 'E1'), ('embedding', 'A')) k(kind, tier)
-                WHERE CASE WHEN k.tier = 'E1' THEN s.selected ELSE NOT s.rendering OR %s END
-            ), ambiguous AS (
-                SELECT 1 FROM assessed a WHERE %s AND kind = 'embedding' AND NOT rendering
-                GROUP BY a.revision_id HAVING count(*) > 1 AND (
-                    bool_or(pending) <> bool_and(pending) OR EXISTS (
-                        SELECT 1 FROM parts p WHERE p.tier = 'A' AND p.continuation->>0 = a.revision_id
-                    )
-                ) LIMIT 1
-            ), waiting AS (
-                SELECT * FROM assessed WHERE selected AND pending
-            ), counts AS (
-                SELECT kind, count(*) AS spans,
-                       floor(extract(epoch FROM (%s::timestamptz - min(committed_at))))::bigint AS age
-                FROM waiting GROUP BY kind
-            )
-            SELECT kind, spans, age, ARRAY(
-                SELECT jsonb_build_array(w.commit_position, w.revision_id, w.span_no) FROM waiting w
-                WHERE w.kind = counts.kind ORDER BY w.commit_position DESC, w.revision_id, w.span_no LIMIT %s
-            ) FROM counts
-            UNION ALL SELECT 'embedding_ambiguous', NULL, NULL, NULL FROM ambiguous
-            """, (revisions, numbers, tenant, version.renderings, tenant, tenant, scope, analyzer.VERSION,
-                  version.identity, scope, version.identity, version.renderings, version.renderings,
-                  evaluated_at, WAITING_NAMES)).fetchall()
-    counts = {kind: (count, age, names) for kind, count, age, names in rows}
-    if "embedding_ambiguous" in counts:
-        # A's public catalog counts vector owners. A v2 chunk may cross an adjacent span;
-        # for partly published records, it cannot establish the affected spans without locators.
-        counts["embedding"] = (None, None, [])
-    return processor, counts
+        body = similarity.segment_body(conn, jobs.tenant, part)
+        if body is None:
+            raise MetadataBudget()
+        lease = jobs.segment_key(conn, part)
+        for i, (locator, _) in enumerate(similarity.vectors(jobs.tenant, part, body, lease, jobs.clock)):
+            if i % 256 == 0 and deadline is not None and accounting_clock() >= deadline:
+                raise MetadataBudget()
+            if locator.rendering is None and locator.revision in records:
+                present.add((locator.revision, locator.chunk))
+    pending = set()
+    for revision, spans in records.items():
+        _metadata_check(conn, deadline)
+        raw = jobs.read(conn, spans[0])
+        ranges = [(s.number, s.start, s.end) for s in spans]
+        for chunk in chunks.split(model.get(), raw, ranges, version):
+            if (revision, chunk.number) not in present:
+                pending.update((revision, number) for number, _, _ in chunk.spans)
+    return pending
 
 
-def _waiting(conn, tenant, scopes, snapshots, version, evaluated_at, deadline):
+def _waiting_scope(conn, tenant, scope, population, version, evaluated_at, deadline, *, jobs,
+                   unfiltered, indexing, embedding_delta, catalog):
+    """Use the search's coverage deltas. Only ambiguous records need chunk locators."""
+    counts = {}
+    ineligible = False
+    try:
+        with _metadata_window(conn, deadline):
+            counts["indexing"] = _waiting_stats(indexing, evaluated_at)
+            _metadata_check(conn, deadline)
+            ineligible = embedding.policy(conn, tenant, scope) is None
+            excluded = dict(conn.execute(
+                "SELECT revision_id, reason FROM serving.a_unprocessed"
+                " WHERE tenant_id = %s AND scope_id = %s AND embedding_version = %s",
+                (tenant, scope, version.identity)).fetchall())
+            pending = {s.ref for s in embedding_delta}
+            if version.renderings and (pending or excluded or population is not unfiltered):
+                originals = {}
+                for span in population:
+                    if span.original_revision is None:
+                        originals.setdefault(span.revision, []).append(span)
+                if population is not unfiltered:
+                    selected = {s.ref for s in population}
+                    siblings = [s for s in unfiltered if s.ref not in selected and s.revision in originals]
+                    if siblings:
+                        _, delta = index.coverage(siblings, catalog, version.identity)
+                        pending.update(s.ref for s in delta)
+                        for span in siblings:
+                            originals[span.revision].append(span)
+                continued = {tuple(part.continuation[:2]) for part in catalog
+                             if part.version == version.identity and part.continuation}
+                mixed = {}
+                for revision, spans in originals.items():
+                    missing = sum(s.ref in pending for s in spans)
+                    if excluded.get(revision) == "embedding_input_too_long" or (
+                            len(spans) > 1 and revision not in excluded and (
+                                0 < missing < len(spans)
+                                or any(s.ref in continued and s.ref in pending for s in spans))):
+                        mixed[revision] = sorted(spans, key=lambda s: s.number)
+                if mixed:
+                    exact = _missing_chunks(conn, jobs, mixed, catalog, version, deadline)
+                    pending = {ref for ref in pending if ref[0] not in mixed} | exact
+                    excluded = excluded.keys() - mixed.keys()
+            stats = _waiting_stats(
+                [s for s in population if (version.renderings or s.original_revision is None)
+                 and (s.ref in pending or s.revision in excluded)], evaluated_at)
+            _metadata_check(conn, deadline)
+            counts["embedding"] = stats
+    except (MetadataBudget, UpmsError):
+        counts.setdefault("indexing", (None, None, []))
+        counts.setdefault("embedding", (None, None, []))
+    return ineligible, counts
+
+
+def _waiting(conn, jobs, tenant, scopes, snapshots, layouts, unfiltered, version, evaluated_at, deadline):
     by_scope, totals = [], {"indexing": [], "embedding": []}
     for scope in scopes:
         entry = {"scope": scope}
@@ -821,8 +849,11 @@ def _waiting(conn, tenant, scopes, snapshots, version, evaluated_at, deadline):
         counts = None
         try:
             if snapshot is not None and snapshot.stopped is None:
-                processor, counts = _waiting_scope(conn, tenant, scope, snapshot.spans, version, evaluated_at, deadline)
-                if processor is None:
+                catalog, indexing, embedding_delta = layouts[scope]
+                ineligible, counts = _waiting_scope(
+                    conn, tenant, scope, snapshot.spans, version, evaluated_at, deadline, jobs=jobs,
+                    unfiltered=unfiltered[scope], indexing=indexing, embedding_delta=embedding_delta, catalog=catalog)
+                if ineligible:
                     entry["reason"] = "processor_ineligible"
         except MetadataBudget:
             pass
@@ -1123,7 +1154,7 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
         if reason in ("work_budget", "candidate_cap") and reason not in out.events:
             out.events.append(reason)
 
-    snapshots = {}
+    snapshots, unfiltered = {}, {}
     for scope in scopes:
         if budget_only() is not None:
             # The population itself was not fixed for this scope: nothing of it is evaluated.
@@ -1139,6 +1170,8 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
             out.skipped.append({"route": "population", "scope": scope, "part": "eligibility", "spans": None,
                                 "reason": snapshot.stopped})
             note(snapshot.stopped)
+        if waiting_coverage:
+            unfiltered[scope] = snapshot.spans
         population = _population(conn, tenant, snapshot, request.filters)
         if bound is not None:
             population = tuple(s for s in population if s.position <= bound)
@@ -1149,9 +1182,6 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
         out.degraded += sum(analyzer.rule(s.language, s.script) == "fallback" for s in snapshot.spans)
         out.watermarks[scope] = {}
     full = {scope: snapshot.spans for scope, snapshot in snapshots.items()}
-    if waiting_coverage:
-        out.waiting = _waiting(conn, tenant, scopes, snapshots, embedding.VERSIONS[conf.embedding],
-                               evaluated_at, metadata_deadline)
     if out.population:
         out.und_share = sum(s.language.lower() == "und" for s in out.spans.values()) / out.population
     confidence = [float(s.confidence) for s in out.spans.values() if s.confidence is not None]
@@ -1432,13 +1462,16 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                              and bool(hit.spans) for hit in out.hits.values())
 
     # Published layouts for watermarks and the similarity route.
-    a_layout = {}
+    a_layout, waiting_layout = {}, {}
+    version = embedding.VERSIONS[conf.embedding]
     for scope, snapshot in snapshots.items():
         covered = index.published(conn, tenant, scope, tier="A")
-        assigned, _ = index.coverage(snapshot.spans, covered, embedding.VERSIONS[conf.embedding].identity,
-                                     include_incompatible=True)
+        assigned, embedding_delta = index.coverage(snapshot.spans, covered, version.identity,
+                                                   include_incompatible=True)
         a_layout[scope] = covered, assigned
-        e1_assigned, _ = index.coverage(snapshot.spans, snapshot.segments, analyzer.VERSION)
+        e1_assigned, indexing = index.coverage(snapshot.spans, snapshot.segments, analyzer.VERSION)
+        if waiting_coverage:
+            waiting_layout[scope] = covered, indexing, embedding_delta
         e2_assigned, _ = index.coverage(snapshot.spans, index.published(conn, tenant, scope, tier="E2"), eq.VERSION)
         for tier, entries in (("E1", e1_assigned), ("E2", e2_assigned), ("A", assigned)):
             out.watermarks[scope][tier] = max((s.position for rows in entries.values() for s in rows), default=None)
@@ -1623,6 +1656,9 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
         part.setdefault("candidates", None)
     if out.similarity is not None:
         out.similarity.setdefault("withheld_as_exact_elsewhere", None)
+    if waiting_coverage:
+        out.waiting = _waiting(conn, jobs, tenant, scopes, snapshots, waiting_layout, unfiltered,
+                               version, evaluated_at, metadata_deadline)
     out.elapsed = clock() - started
     return out
 
@@ -1890,6 +1926,7 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
     start, cursor, answered, expected, bound, unknown = (0, 0), None, 0, None, None, False
     floor, first_block, owed, unserved, partial, replay = None, None, False, False, False, None
     approved = escalation.grant.get()
+    reserve_failed = False
     compile_seconds, compile_cut = 0.0, False
     if minimum is not None:
         floor = tokens.verify(server_key, minimum, kind="snapshot", tenant=tenant, principal=caller.principal)
@@ -1939,6 +1976,7 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
             if set(args) - {"plan_ref", "task_ref", "escalate", "request_id"}:
                 raise _invalid("escalate")
             approved = escalation.consume(delivery, caller, "search", task_ref, reissue, self_service=True)
+            reserve_failed = approved is None
         with read_snapshot(committer.conninfo) as conn:
             scopes = readable_scopes(conn, tenant, caller)
             authz.require_record_scope(conn, caller, home_scope)
@@ -1989,9 +2027,9 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
                              embedding.VERSIONS[conf.embedding], remaining=remaining)
 
     def build(bound_tokens, release_id, readable):
-        nonlocal reserved_once, metadata_seconds
+        nonlocal reserved_once, reserve_failed, metadata_seconds
         spent_compiling, metadata_seconds = metadata_seconds, 0.0
-        if approved is None:
+        if approved is None or reserve_failed:
             return assemble(bound_tokens, release_id, build_budget / 1000, spent_compiling, readable)
         reserved = 0
         if not reserved_once:
@@ -2000,8 +2038,8 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
             reserved_once = True
             if reserved < build_budget:
                 escalation.settle_engine(delivery, caller, allowance, reserved, 0.0)
-                return assemble(bound_tokens, release_id, build_budget / 1000, spent_compiling, readable,
-                                reserve_failed=True)
+                reserve_failed = True
+                return assemble(bound_tokens, release_id, build_budget / 1000, spent_compiling, readable)
         started = accounting_clock()
         try:
             return assemble(bound_tokens, release_id, build_budget / 1000, spent_compiling, readable)
@@ -2009,7 +2047,7 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
             elapsed = spent_compiling + accounting_clock() - started
             escalation.settle_engine(delivery, caller, allowance, reserved, min(build_budget / 1000, elapsed))
 
-    def assemble(bound_tokens, release_id, budget, spent_compiling, readable, *, reserve_failed=False):
+    def assemble(bound_tokens, release_id, budget, spent_compiling, readable):
         with read_snapshot(committer.conninfo) as conn:
             access = _release_access(conn, tenant, caller, readable)
             if list(access) != readable:
@@ -2064,11 +2102,6 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
                                                   approval_ref=approval).to_dict()
                 return prepare
 
-            if reserve_failed:
-                content = envelope()
-                content.status = "refused"
-                return checked(content, plan, prepare=attach_offer(content, approved["budget"], approved["arguments"]))
-
             deadline = accounting_clock() + max(0.0, budget - spent_compiling)
             declared = {capture.mention_words(r["mention"]): r["resolved_to"]
                         for r in plan.compiled.resolved if r["basis"] == "declaration"}
@@ -2100,13 +2133,15 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
                     estimate["engine_ms"] > engine_cap or estimate["internal_tokens"] > caps[1]
                     or estimate["content_ref"] > min(class_limit, bound_tokens.whole)))
             deep_budget = None
-            if needs_deep and request.consequence_class == "decision_basis":
+            if reserve_failed and estimate is None and estimated_t <= caps[1]:
+                return checked(envelope(reason="coverage_unavailable"), effective_plan)
+            if reserve_failed or needs_deep and request.consequence_class == "decision_basis":
                 deep_budget = estimate or {"engine_ms": engine_cap, "internal_tokens": estimated_t, "content_ref": 0}
                 engine_left = escalation.engine_remaining(delivery, caller, allowance)
-                if deep_budget["engine_ms"] > engine_left or deep_budget["content_ref"] > bound_tokens.whole:
+                if reserve_failed or deep_budget["engine_ms"] > engine_left or deep_budget["content_ref"] > bound_tokens.whole:
                     content = envelope()
                     content.status = "refused"
-                    return checked(content, effective_plan, prepare=attach_offer(
+                    return checked(content, effective_plan, _release_epochs(conn, tenant, readable), prepare=attach_offer(
                         content, deep_budget, {"plan_ref": plan.plan_id}, ref=plan.plan_id))
             outcome = execute(conn, committer, jobs, caller, request, effective_plan.compiled, query, conf=conf,
                               bound=bound, cursor=cursor, answered=answered, unknown=unknown,

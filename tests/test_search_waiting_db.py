@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from upms import bootstrap, capture, delivery, embedding, escalation, lang, lexical, release, rendering, search, sessions
 from upms.ids import new_id
-from upms.index_jobs import APPEND
+from upms.index_jobs import APPEND, REBUILD
 
 from .test_increment11e_db import RetrievalFixture
 from . import test_increment16c6a_db
@@ -39,15 +39,19 @@ class WaitingFixture(RetrievalFixture):
         patcher = patch.object(self.inst, "cfg", replace(self.inst.cfg, retrieval_configuration=2))
         patcher.start()
         self.addCleanup(patcher.stop)
-        native = search._waiting_scope
-
-        def fixed_clock(conn, tenant, scope, spans, version, evaluated_at, deadline):
-            return native(conn, tenant, scope, spans, version, self.now, deadline)
-
-        patcher = patch.object(search, "_waiting_scope", fixed_clock)
+        self.grant(True)
+        self.native_clock = search._waiting_scope
+        patcher = self.fixed_clock()
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.grant(True)
+
+    def fixed_clock(self):
+        native = search._waiting_scope
+
+        def fixed(conn, tenant, scope, spans, version, evaluated_at, deadline, **kwargs):
+            return native(conn, tenant, scope, spans, version, self.now, deadline, **kwargs)
+
+        return patch.object(search, "_waiting_scope", fixed)
 
     def grant(self, read, conn=None):
         session = (conn or self.mcp).session_id
@@ -203,6 +207,12 @@ class WaitingFixture(RetrievalFixture):
         return {"engine_ms": 90_000 + 1_000 * len(scopes), "internal_tokens": 37, "content_ref": 80}
 
 
+    def embedding_entry(self, **options):
+        with patch.object(search, "_query_vector", return_value=NO_VECTOR):
+            _, page, _ = self.answer(**options)
+        return next(row["embedding"] for row in self.summary(page)["scopes"] if row["scope"] == self.b)
+
+
 class WaitingSizes(WaitingFixture):
     def test_Q4_7a(self):
         self.grant(False)
@@ -231,12 +241,19 @@ class WaitingSizes(WaitingFixture):
                             self.assertEqual(after[kind], {**before[kind], "total": size})
 
 
-class WaitingCases(WaitingFixture):
-    def test_partial_multispan_vector_catalog_cannot_establish_embedding_count(self):
+class WaitingPublication(WaitingFixture):
+    def test_partial_multispan_vector_catalog_needs_locators(self):
         from upms import index, reads, similarity
+        from upms.errors import UpmsError
 
+        self.grant(False)
+        try:
+            self.builder().build(self.b, APPEND, tier="A", embedding_version=2)
+        except UpmsError as error:
+            self.assertEqual(error.fields.get("reason"), "index_not_due")
         ref = self.put_spans(self.b, 2, 20)
-        self.publish(self.b, "A", [ref], ordinals={0})
+        with patch.object(self.jobs, "batch_spans", 1):
+            self.builder().build(self.b, APPEND, tier="A", embedding_version=2)
         with reads.read_snapshot(self.core_dsn) as conn:
             segment = next(part for part in index.published(conn, self.tenant, self.b, tier="A")
                            if ref in (part.span_ranges or {}))
@@ -249,8 +266,212 @@ class WaitingCases(WaitingFixture):
         self.assertEqual([number for number, *_ in locator.spans], [0, 1])
         _, result, _ = self.answer()
         entry, = [row for row in self.summary(result)["scopes"] if row["scope"] == self.b]
-        self.assertEqual(entry["embedding"], {"oldest_seconds": None, "spans": None, "status": "unknown"})
+        self.assertEqual(entry["embedding"], {"oldest_seconds": None, "spans": 0, "status": "exact"})
         self.assertEqual(entry["indexing"]["spans"], 2)
+        self.builder().build(self.b, APPEND, tier="A", embedding_version=2)
+        self.assertIn([[1, 2]], [s.span_ranges.get(ref) for s in self.descriptors() if s.span_ranges])
+        _, final, _ = self.answer()
+        self.assertEqual(self.summary(final)["embedding"]["total"], 0)
+
+
+    def test_two_default_embedding_batches_finish_the_scope(self):
+        from upms import chunks, reads, similarity
+        from upms.errors import UpmsError
+
+        self.grant(False)
+        version = embedding.VERSIONS[2]
+        text = "".join(f"# Section {i}\nOrdinary material about gardens and bread.\n" for i in range(200))
+        text += "".join(f"# 제목 {i}\n정원과 빵에 관한 평범한 내용입니다.\n" for i in range(200))
+        ref = self.stamp(self.b, self.capture_text(text), 30)
+        with reads.read_snapshot(self.core_dsn) as conn:
+            spans = lexical.spans(conn, self.tenant, self.b, 1, 2**63 - 1, revision=ref)
+        self.assertEqual(len(spans), 3)
+        expected = {c.number for c in chunks.split(self.model_binding.get(), text.encode(),
+                    [(s.number, s.start, s.end) for s in spans], version)}
+        self.assertEqual(len(expected), 400)
+        first = self.builder().build(self.b, APPEND, tier="A", embedding_version=2)
+        first = next(part for part in self.descriptors() if part.identity == first.identity)
+        self.assertEqual(first.continuation[0], ref)
+        self.assertGreater(self.embedding_entry()["spans"], 0)
+        self.builder().build(self.b, APPEND, tier="A", embedding_version=2)
+        self.assertIn(first, self.descriptors())
+        self.assertEqual({loc.chunk for loc, _ in self.rows(version, physical=True)
+                          if loc.revision == ref}, expected)
+        with self.assertRaises(UpmsError) as exhausted:
+            self.builder().build(self.b, APPEND, tier="A", embedding_version=2)
+        self.assertEqual(exhausted.exception.fields.get("reason"), "index_not_due")
+        with patch.object(search, "WORK_BUDGET", 2.0), patch.dict(search.CLASS_CAPS, recall=(1.0, 6_000, 4_000)):
+            self.assertEqual(self.embedding_entry(), {"spans": 0, "oldest_seconds": None, "status": "exact"})
+
+
+    def test_filtered_neighbour_and_failed_owner_need_stored_locators(self):
+        from upms import chunks
+        from upms.errors import UpmsError
+
+        self.grant(False)
+        # One chunk crosses the first boundary. Only the second chunk, owned by span 1,
+        # fails. The unseen owner must not make the selected first span wait.
+        left = b"# First\nOrdinary material. "
+        middle = b"Content that crosses the boundary.\n"
+        right = b"# Retry\nSeparate material.\n"
+        raw = left + middle + right
+        cut = len(left)
+        tags = [(0, cut, "A", lang.TaggedSpan(0, cut, "en", "Latn", .9)),
+                (cut, len(raw), "A", lang.TaggedSpan(cut, len(raw), "fr", "Latn", .9))]
+        with patch.object(capture, "spans_for", return_value=tags):
+            ref = self.stamp(self.b, self.capture_text(raw.decode()), 30)
+        model = self.model_binding.get()
+        version = embedding.VERSIONS[2]
+        first, second = chunks.split(model, raw, [(0, 0, cut), (1, cut, len(raw))], version)
+        self.assertEqual([[x[0] for x in c.spans] for c in (first, second)], [[0, 1], [1]])
+        native = model.passage
+
+        def fail_second(text, *args):
+            if text.startswith("# Retry"):
+                raise UpmsError("payload_unavailable", reason="embedding_inference")
+            return native(text, *args)
+
+        with patch.object(model, "passage", side_effect=fail_second):
+            self.builder().build(self.b, APPEND, tier="A", embedding_version=2)
+            self.sql("UPDATE serving.index_retry SET retry_at=statement_timestamp() WHERE revision_id=%s", (ref,))
+            self.assertIsNone(self.builder().build(self.b, APPEND, tier="A", embedding_version=2))
+        self.assertEqual(self.sql("SELECT span_no, attempts FROM serving.index_retry WHERE revision_id=%s", (ref,)),
+                         [(1, 2)])
+        self.assertEqual(self.embedding_entry()["spans"], 1)
+        # Filtering out the published owner still requires its locator to prove which
+        # chunks of span 1 are missing. Key loss makes only embedding unknown.
+        with patch.object(self.jobs, "segment_key", side_effect=UpmsError("payload_unavailable", reason="key")):
+            self.assertEqual(self.embedding_entry(filters={**self.window, "languages": ["fr"]})["status"], "unknown")
+        self.assertEqual(self.embedding_entry(filters={**self.window, "languages": ["en"]})["spans"], 0)
+        self.sql("UPDATE serving.index_retry SET retry_at=statement_timestamp() WHERE revision_id=%s", (ref,))
+        with patch.object(model, "passage", side_effect=fail_second):
+            rebuilt = self.builder().build(self.b, REBUILD, tier="A", embedding_version=2)
+        self.assertIn(rebuilt.identity, {part.identity for part in self.descriptors()})
+        self.assertEqual(self.embedding_entry()["spans"], 1)
+        self.sql("UPDATE serving.index_retry SET retry_at=statement_timestamp() WHERE revision_id=%s", (ref,))
+        self.builder().build(self.b, APPEND, tier="A", embedding_version=2)
+        self.assertEqual(self.embedding_entry()["spans"], 0)
+
+
+    def test_embedding_body_boundary_without_continuation_finishes(self):
+        from upms.errors import UpmsError
+
+        self.grant(False)
+        try:
+            self.builder().build(self.b, APPEND, tier="A", embedding_version=2)
+        except UpmsError as error:
+            self.assertEqual(error.fields.get("reason"), "index_not_due")
+        ref = self.put_spans(self.b, 2, 20, "# Independent section\nOrdinary material.\n")
+        original = self.jobs.body_cap
+        self.jobs.body_cap = 3_000
+        try:
+            first = self.builder().build(self.b, APPEND, tier="A", embedding_version=2)
+            first = next(part for part in self.descriptors() if part.identity == first.identity)
+            self.assertIsNone(first.continuation)
+            self.assertEqual(first.span_ranges[ref], [[0, 1]])
+            self.assertEqual(self.embedding_entry()["spans"], 1)
+            self.builder().build(self.b, APPEND, tier="A", embedding_version=2)
+            self.assertEqual(self.embedding_entry()["spans"], 0)
+        finally:
+            self.jobs.body_cap = original
+
+
+    def test_missing_overlapping_window_keeps_both_spans_waiting(self):
+        from upms import chunks
+        from upms.errors import UpmsError
+
+        self.grant(False)
+        try:
+            self.builder().build(self.b, APPEND, tier="A", embedding_version=2)
+        except UpmsError as error:
+            self.assertEqual(error.fields.get("reason"), "index_not_due")
+        raw = b"garden " * 270
+        version = embedding.VERSIONS[2]
+        first, second = chunks.split(self.model_binding.get(), raw, [(0, 0, len(raw))], version)
+        cut = second.start + 14
+        self.assertLess(cut, first.end)
+        tags = [(lo, hi, "A", lang.TaggedSpan(lo, hi, "en", "Latn", .9))
+                for lo, hi in [(0, cut), (cut, len(raw))]]
+        with patch.object(capture, "spans_for", return_value=tags):
+            ref = self.stamp(self.b, self.capture_text(raw.decode()), 20)
+        with patch.object(self.jobs, "body_cap", 3_000):
+            part = self.builder().build(self.b, APPEND, tier="A", embedding_version=2)
+        part = next(s for s in self.descriptors() if s.identity == part.identity)
+        self.assertEqual(part.continuation, [ref, 0, second.number])
+        self.assertEqual(self.embedding_entry()["spans"], 2)
+        self.builder().build(self.b, APPEND, tier="A", embedding_version=2)
+        self.assertEqual(self.embedding_entry()["spans"], 0)
+
+
+    def test_partial_rendering_publishes_its_remaining_vectors(self):
+        self.grant(False)
+        ref = self.stamp(self.b, self.capture_text("He fixed it yesterday. " +
+                                                  "The deployment continued as planned. " * 100), 20)
+        self.builder().build(self.b, APPEND, tier="A", embedding_version=2)
+        rendered = self.stamp(self.b, self.applied_rendering(ref), 30)
+        with patch.object(self.jobs, "body_cap", 3_000):
+            part = self.builder().build(self.b, APPEND, tier="A", embedding_version=2)
+        part = next(s for s in self.descriptors() if s.identity == part.identity)
+        self.assertEqual(part.continuation[:2], [rendered, 0])
+        self.assertNotIn(rendered, part.span_ranges)
+        self.assertEqual(self.embedding_entry()["spans"], 1)
+        self.builder().build(self.b, APPEND, tier="A", embedding_version=2)
+        self.assertIn(rendered, self.published(self.b, "A"))
+        self.assertEqual(self.embedding_entry()["spans"], 0)
+
+
+
+class WaitingCases(WaitingFixture):
+    def test_waiting_uses_current_analysis_generation(self):
+        _, target = self.base()
+        self.sql("UPDATE canonical.span SET analysis_generation = analysis_generation + 1 WHERE revision_id=%s",
+                 (target,))
+        with patch.object(search, "_query_vector", return_value=NO_VECTOR):
+            _, body, _ = self.answer()
+        self.assertIn([target, 0], self.summary(body)["indexing"]["spans"])
+
+    def test_pre_window_rendering_waits(self):
+        cases, _ = self.base()
+        rendered = cases[self.b][2]
+        self.publish(self.b, "A", [rendered])
+        self.assertEqual(self.embedding_entry()["spans"], 12)
+        self.sql("UPDATE canonical.segment SET windowed_renderings=false WHERE tier='A' AND span_ranges ? %s",
+                 (rendered,))
+        self.assertEqual(self.embedding_entry()["spans"], 13)
+
+    def test_excluded_embedding_record_waits_with_catalog_coverage(self):
+        _, target = self.base()
+        self.sql("INSERT INTO serving.a_unprocessed VALUES (%s,%s,%s,%s,'processor_ineligible')",
+                 (self.tenant, self.b, embedding.VERSIONS[2].identity, target))
+        self.assertEqual(self.embedding_entry()["spans"], 14)
+
+    def test_waiting_age_uses_database_clock(self):
+        ref = self.put_spans(self.b, 1, 20)
+        self.sql("UPDATE canonical.span SET committed_at=statement_timestamp() - interval '30 s'"
+                 " WHERE revision_id=%s", (ref,))
+        at, = self.sql("SELECT committed_at FROM canonical.span WHERE revision_id=%s", (ref,))[0]
+        query = ("SELECT floor(extract(epoch FROM (statement_timestamp() - committed_at)))"
+                 " FROM canonical.span WHERE revision_id=%s")
+        low, = self.sql(query, (ref,))[0]
+        with patch.object(search, "_waiting_scope", self.native_clock), patch.object(
+                search, "_query_vector", return_value=NO_VECTOR):
+            _, page, _ = self.answer(filters={"time": dict.fromkeys(("from", "to"), at.isoformat())})
+        high, = self.sql(query, (ref,))[0]
+        row = next(r for r in self.summary(page)["scopes"] if r["scope"] == self.b)
+        self.assertIn([ref, 0], self.summary(page)["embedding"]["spans"])
+        self.assertGreaterEqual(row["embedding"]["oldest_seconds"], low)
+        self.assertLessEqual(row["embedding"]["oldest_seconds"], high)
+
+    def test_waiting_count_keeps_original_position_on_next_page(self):
+        self.grant(False)
+        for _ in range(3):
+            self.put_spans(self.b, 1, 20, "Cobalt fixture match.")
+        with patch.object(search, "_query_vector", return_value=NO_VECTOR):
+            _, first, _ = self.answer()
+            later = self.put_spans(self.b, 1, 30)
+            _, next_page, _ = self.answer(continuation_token=first["continuation_token"])
+        self.assertEqual(self.summary(first), self.summary(next_page))
+        self.assertNotIn([later, 0], self.summary(next_page)["embedding"]["spans"])
 
     def test_Q4_7b(self):
         _, target = self.base()
@@ -303,9 +524,6 @@ class WaitingCases(WaitingFixture):
         self.assertEqual(self.summary(before), self.summary(after))
 
     def test_Q4_7e(self):
-        from types import SimpleNamespace
-        from time import monotonic
-
         self.base()
         self.put_spans(self.a, 1, 0)
         self.put_spans(self.a, 1, 500)
@@ -316,18 +534,25 @@ class WaitingCases(WaitingFixture):
                 touched = []
                 cut = False
 
-                def stop(conn, tenant, scope, *args):
+                def stop(conn, tenant, scope, *args, **kwargs):
                     nonlocal cut
                     touched.append(scope)
                     if scope in unknown:
                         raise search.MetadataBudget()
-                    counted = native(conn, tenant, scope, *args)
+                    counted = native(conn, tenant, scope, *args, **kwargs)
                     if not unknown and len(touched) == 2:
                         cut = True
                     return counted
 
-                clock = SimpleNamespace(monotonic=lambda: monotonic() + (120 if cut else 0))
-                with patch.object(search, "_waiting_scope", stop), patch.object(search, "time", clock):
+                gaps = search._capture_gaps
+
+                def stop_after_counts(*args, **kwargs):
+                    if cut:
+                        raise search.MetadataBudget()
+                    return gaps(*args, **kwargs)
+
+                with patch.object(search, "_waiting_scope", stop), patch.object(
+                        search, "_capture_gaps", stop_after_counts):
                     _, result, out = self.answer()
                 self.assertCountEqual(touched, [self.a, self.b])
                 if not unknown:
@@ -390,11 +615,11 @@ class WaitingCases(WaitingFixture):
                 self.grant(True)
                 observed = []
 
-                def stop(conn, tenant, scope, *args):
+                def stop(conn, tenant, scope, *args, **kwargs):
                     observed.append(scope)
                     if scope == self.a and unknown:
                         raise search.MetadataBudget()
-                    return native(conn, tenant, scope, *args)
+                    return native(conn, tenant, scope, *args, **kwargs)
 
                 point, context = self.crossing(AFTER_ASSEMBLY, lambda: self.grant(False))
                 with context, patch.object(search, "_waiting_scope", stop), patch.object(
@@ -413,6 +638,20 @@ class WaitingCases(WaitingFixture):
         fixture = patch.object(search, "STRUCTURE_PER_SCOPE", 0)
         fixture.start()
         self.addCleanup(fixture.stop)
+        import re
+
+        native_count = self.sizer.count
+
+        def fixed_id_sizes(text):
+            text = re.sub(r'("(?:plan_ref|query_id|release_record_ref)"):"[a-z2-7]{26}"',
+                          r':"fixed-token"', text)
+            text = re.sub(r"\[search plan [a-z2-7]{26};", "[search plan fixed-token;", text)
+            return native_count(text)
+
+        for patcher in (patch.object(search.tokens, "issue", return_value="fixed-token"),
+                        patch.object(self.sizer, "count", side_effect=fixed_id_sizes)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.base()
         self.put_spans(self.a, 1, 0)
         with patch.dict(search.STRUCTURE_LIMITS, orientation=500), patch.object(
@@ -423,9 +662,8 @@ class WaitingCases(WaitingFixture):
             self.grant(True)
         both_size = both["next_calls"][0]["estimated_structure_ref"]
         single_size = single["next_calls"][0]["estimated_structure_ref"]
-        # Keep room for freshly issued opaque identities on both sides of the boundary.
-        recall = single_size + search.reissue_margin(single_size) + 24
-        self.assertLess(recall, both_size + search.reissue_margin(both_size) - 24)
+        recall = single_size + search.reissue_margin(single_size)
+        self.assertLess(recall, both_size + search.reissue_margin(both_size))
         real_limits = {"orientation": 500, "recall": recall, "explanation": recall, "decision_basis": 12000}
         with patch.dict(search.STRUCTURE_LIMITS, real_limits), patch.object(
                 search, "_query_vector", return_value=NO_VECTOR):
@@ -443,7 +681,7 @@ class WaitingCases(WaitingFixture):
         self.assertEqual((actual_call["tool"], actual_call["args"]["page_size"]),
                          (fresh_call["tool"], fresh_call["args"]["page_size"]))
         self.assertEqual(actual_call["estimated_content_ref"], fresh_call["estimated_content_ref"])
-        self.assertLessEqual(abs(actual_call["estimated_structure_ref"] - fresh_call["estimated_structure_ref"]), 32)
+        self.assertEqual(actual_call["estimated_structure_ref"], fresh_call["estimated_structure_ref"])
         self.assertEqual(self.released(actual)[:3], ("content", [], []))
 
     def test_Q4_8h(self):
@@ -461,6 +699,128 @@ class WaitingCases(WaitingFixture):
         self.assertEqual(actual["error"]["estimate"]["engine_ms"], 91_000)
         self.assertEqual(self.released(actual)[:3], ("content", [], []))
 
+    def test_spent_escalation_is_reestimated_and_reservation_refusal_survives_rebuild(self):
+        from upms import authz
+
+        self.base()
+        caller = authz.Caller(self.ids["owner"], self.mcp.session_id)
+
+        def estimate(conn, tenant, caller, scopes, request, compiled, sizer):
+            return {"engine_ms": 5_000 + 1_000 * len(scopes), "internal_tokens": 37, "content_ref": 80}
+
+        native = escalation.consume
+        for race in (False, True):
+            with self.subTest(reservation_race=race), patch.object(escalation, "estimate", side_effect=estimate), patch.object(
+                    search, "_query_vector", return_value=NO_VECTOR), patch.object(search, "WORK_BUDGET", 2):
+                self.grant(True)
+                task = new_id()[:12]
+                allowance = self.inst.delivery.allowance(caller, task)
+
+                def spend():
+                    escalation.reserve_engine(self.inst.delivery, caller, allowance, 29_000)
+
+                def spend_after_consume(*args, **kwargs):
+                    state = native(*args, **kwargs)
+                    self.assertIsNotNone(state)
+                    spend()
+                    return state
+
+                initial, _, _ = self.answer(consequence_class="decision_basis", task_ref=task)
+                offer = next(c for c in initial["next_calls"] if c["args"].get("escalate"))
+                point, crossing = self.crossing(AFTER_ASSEMBLY, lambda: self.grant(False))
+                if not race:
+                    spend()
+                with crossing, patch.object(escalation, "consume", spend_after_consume if race else native):
+                    raw = self.ok(self.mcp, "search", **offer["args"])
+                envelope = self.envelope(raw)
+                self.assertEqual(point.fired, [AFTER_ASSEMBLY] * 2)
+                self.assertIsNone(raw["result"])
+                self.assertEqual(envelope["error"]["error"], "escalation_required")
+                self.assertEqual(envelope["error"]["estimate"], estimate(None, None, None, [self.b], None, None, None))
+                self.assertEqual(self.released(envelope)[:3], ("content", [], []))
+                self.assertEqual(self.sql("SELECT release_scope_set FROM canonical.release_right WHERE right_id=%s",
+                                          (raw["right_id"],)), [([self.b],)])
+                self.assertEqual(self.engine_used(self.mcp, task), 29_000)
+
+    def test_barrier_before_commit_rebuilds(self):
+        self.base()
+        victim = self.put_spans(self.a, 1, 0)
+
+        def drop():
+            with patch.object(self.inst.delivery, "failpoints", delivery.Failpoints()):
+                self.barrier_delete(victim)
+            self.refs.pop(victim)
+
+        point, crossing = self.crossing(AFTER_ASSEMBLY, drop)
+        with crossing, patch.object(search, "_query_vector", return_value=NO_VECTOR):
+            envelope, body, _ = self.answer()
+        self.assertEqual(point.fired, [AFTER_ASSEMBLY] * 2)
+        self.assertIsNone(envelope["error"])
+        self.check_reference(body)
+
+    def test_suppressing_search_right_is_fenced(self):
+        _, target = self.base()
+        with patch.object(search, "_query_vector", return_value=NO_VECTOR):
+            envelope, page, raw = self.answer(raw=True, intent="current_state")
+        self.assertIn(target, page["groups"]["exact"])
+        self.applied("suppress", target, conn=self.owner)
+        self.assertEqual(self.sql("SELECT state FROM canonical.release_right WHERE right_id=%s",
+                                  (raw["right_id"],)), [("fenced",)])
+        self.assertEqual(self.sql("SELECT state FROM canonical.control WHERE control_kind='release_revocation'"
+                                  " AND target_refs ? %s", (envelope["release_record_ref"],)), [("revoked",)])
+
+    def test_additional_matched_spans_are_recorded(self):
+        self.grant(False)
+        ref = self.put_spans(self.b, 2, 20, "Cobalt fixture match. " + "garden " * 100)
+        for tier in ("E1", "A"):
+            self.publish(self.b, tier, [ref])
+        with patch.object(search, "_query_vector", return_value=NO_VECTOR):
+            env, page, _ = self.answer()
+        self.assertEqual(page["groups"]["exact"], [ref])
+        start, end = self.sql("SELECT byte_start,byte_end FROM canonical.span WHERE revision_id=%s AND span_no=1",
+                              (ref,))[0]
+        self.assertIn([start, end], [item["bytes"] for item in self.released(env)[2]
+                                     if item["revision_id"] == ref])
+
+    def test_proposal_records_chunk_spans_outside_excerpt(self):
+        self.grant(False)
+        ref = self.put_spans(self.b, 2, 20, "Ordinary garden bread. " + "garden " * 64)
+        for tier in ("E1", "A"):
+            self.publish(self.b, tier, [ref])
+        (locator, vector), = [(loc, vec) for loc, vec in self.rows(embedding.VERSIONS[2]) if loc.revision == ref]
+        self.assertEqual([number for number, *_ in locator.spans], [0, 1])
+        with patch.object(search, "_query_vector", return_value=(vector, None, 1)):
+            env, page, _ = self.answer(query_text="quasar")
+        self.assertTrue(page["groups"]["similarity_only"])
+        self.assertIn(ref, [item["revision_id"] for item in self.released(env)[2]])
+        _, start, end = locator.spans[1]
+        self.assertIn([start, end], [item["bytes"] for item in self.released(env)[2]
+                                     if item["revision_id"] == ref])
+
+    def test_approval_binding_distinguishes_search_budgets(self):
+        from upms import authz
+
+        with patch.object(search, "_query_vector", return_value=NO_VECTOR):
+            _, page, _ = self.answer()
+        caller = authz.Caller(self.ids["owner"], self.mcp.session_id)
+        args = {"plan_ref": page["plan_ref"]}
+        task = new_id()[:12]
+        first = self.four_seconds()
+        second = {**first, "engine_ms": first["engine_ms"] + 1}
+        refs = [escalation.offer(self.inst.delivery, caller, self.b, "search", task, budget, args)
+                for budget in (first, second, first)]
+        self.assertNotEqual(refs[0], refs[1])
+        self.assertEqual(refs[0], refs[2])
+        self.assertEqual([self.grant_state(ref)[1]["budget"] for ref in refs[:2]], [first, second])
+
+    def test_refusal_states_the_two_scope_structure_limit(self):
+        self.base()
+        with patch.object(escalation, "estimate", side_effect=self.estimate):
+            envelope, _, _ = self.answer(consequence_class="decision_basis")
+        self.assertEqual(envelope["error"]["error"], "escalation_required")
+        self.assertEqual(envelope["bounds"]["structure_limit"],
+                         search.STRUCTURE_LIMITS["decision_basis"] + search.STRUCTURE_PER_SCOPE)
+
     def test_Q4_8d(self):
         import io
         from upms import mcp
@@ -470,10 +830,10 @@ class WaitingCases(WaitingFixture):
         reader = self.mcp
         native = search._waiting_scope
 
-        def unknown_a(conn, tenant, scope, *args):
+        def unknown_a(conn, tenant, scope, *args, **kwargs):
             if scope == self.a:
                 raise search.MetadataBudget()
-            return native(conn, tenant, scope, *args)
+            return native(conn, tenant, scope, *args, **kwargs)
 
         for mode in ("body", "recovery", "over_limits", "no_names", "estimate", "unknown"):
             with self.subTest(mode=mode):
@@ -601,6 +961,7 @@ class WaitingCases(WaitingFixture):
             env, content, _ = self.answer(continuation_token=first["continuation_token"])
             self.assertIsNone(content)
             self.assertEqual(env["error"], {"error": "position_unsatisfied", "reason": "search_projection_changed"})
+            self.assertEqual(self.released(env)[:3], ("content", [], []))
 
     def test_Q4_8f(self):
         self.base()
