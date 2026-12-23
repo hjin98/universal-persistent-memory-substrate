@@ -75,6 +75,7 @@ whole of it to every candidate.
 from __future__ import annotations
 
 import datetime as _dt
+import errno
 import hashlib
 import json
 import os
@@ -1122,6 +1123,7 @@ def _validate(path, kit, workdir, pg_bin, bind_file, maximum_decompressed_bytes,
     os.mkdir(root if selection is None else "parts", 0o700, dir_fd=selection)
     files: list[str] = []
     dump_bytes = 0
+    keep_residue = False
     try:
         with work_file(plain, "rb") as raw, zstandard.ZstdDecompressor().stream_reader(raw) as decoded:
             stream = (_ExpansionLimit(decoded, maximum_decompressed_bytes)
@@ -1153,8 +1155,13 @@ def _validate(path, kit, workdir, pg_bin, bind_file, maximum_decompressed_bytes,
                     pass
     except (tarfile.TarError, zstandard.ZstdError, FileExistsError):
         raise UpmsError("archive_failed", reason="verification_failed", part="layout") from None
+    except OSError as error:
+        # A failed direct write must be measured before cleanup frees space.
+        keep_residue = selection is not None and error.errno in {errno.EDQUOT, errno.ENOSPC}
+        raise
     finally:
-        os.unlink(os.path.join(workdir, plain) if selection is None else plain, dir_fd=selection)
+        if not keep_residue:
+            os.unlink(os.path.join(workdir, plain) if selection is None else plain, dir_fd=selection)
     try:
         with work_file("parts/manifest.json", "rb") as f:
             manifest = json.loads(f.read())
@@ -1214,9 +1221,9 @@ def test_restore(v: Validated, *, scratch_conninfo: str, pg_bin: str, launcher=N
     unresolved-copy entry. Replaying the log (§14.4 step 3) comes with restore.
     """
     if launcher is not None:
-        if getattr(v, "_selection_launcher", None) is not launcher or scratch_conninfo != launcher.anchor.conninfo():
+        if getattr(v, "_selection_launcher", None) is not launcher:
             raise UpmsError("archive_failed", reason="verification_failed", part="selection")
-        _require_selection(launcher, v._selection_fd)
+        _require_selection(launcher, getattr(v, "_selection_fd", None))
         return _test_restore(v, scratch_conninfo, pg_bin, launcher)
     from .upgrade import require_legacy_programs
 
@@ -1252,12 +1259,14 @@ def _restore_migrations(v):
 def _restore_anchor(v, scratch_conninfo, launcher):
     from .gateb_b3_capacity import AnchorPace
     from .gateb_b3_helper import child_output
-    from .gateb_b3_workload import ANCHOR_SCOPE, WRITER_QUOTA
+    from .gateb_b3_workload import ANCHOR_SCOPE
 
     pace = child = None
     with ExitStack() as phase, ExitStack() as stream:
         try:
             phase.enter_context(launcher.write_phase(ANCHOR_SCOPE))
+            if scratch_conninfo != launcher.anchor.conninfo():
+                raise UpmsError("archive_failed", reason="verification_failed", part="selection")
             migrations = _restore_migrations(v)
             with launcher.connect(launcher.anchor) as anchor:
                 migrate.migrate_connection(anchor, migrations)
@@ -1286,14 +1295,14 @@ def _restore_anchor(v, scratch_conninfo, launcher):
                 raise UpmsError("archive_failed", reason="verification_failed", part="loaded_cut")
             return report
         except BaseException as error:
-            notices = getattr(child, "notices", b"")
+            stop_faults = []
             try:
                 if pace is None:
                     pace = AnchorPace(None, launcher.anchor,
                                       postmaster_pid=launcher.postmaster_pid(launcher.anchor))
                 pace.begin_stop()
             except Exception as stop_error:
-                error.add_note(str(stop_error))
+                stop_faults.append(stop_error)
             if child is not None:
                 try:
                     if child.poll() is None:
@@ -1307,26 +1316,23 @@ def _restore_anchor(v, scratch_conninfo, launcher):
                 if pace is not None:
                     pace.stop_boundary()
             except Exception as stop_error:
-                error.add_note(str(stop_error))
+                stop_faults.append(stop_error)
             try:
                 stream.close()
             except Exception:
                 error.add_note("b3_anchor_restore_drain_unproved")
+            stopped, stop_fault = launcher.stop_cluster(launcher.anchor, error)
+            if stop_fault is not None:
+                stop_faults.append(stop_fault)
+            if stopped and pace is not None:
+                try:
+                    pace.stopped_boundary()
+                except Exception as stop_error:
+                    stop_faults.append(stop_error)
             try:
-                if launcher.stop_failed_anchor() is False:
-                    error.add_note("b3_postgres_output_drain_unproved")
-            except Exception:
-                error.add_note("b3_postgres_stopped_state_unproved")
-            else:
-                if pace is not None:
-                    try:
-                        pace.stopped_boundary()
-                    except Exception as stop_error:
-                        error.add_note(str(stop_error))
-            try:
-                reason = launcher.writer_fault(launcher.anchor, error, notices + getattr(child, "notices", b""))
-                line = pace.quota_wal_line() if pace is not None and reason == WRITER_QUOTA else None
-                launcher.record_fault(error, ANCHOR_SCOPE, reason=reason, line=line)
+                launcher.record_cluster_fault(launcher.anchor, error,
+                                              restore_space=getattr(child, "restore_space", None),
+                                              stop_faults=stop_faults)
             except Exception:
                 error.add_note("b3_scratch_fault_record_unproved")
             raise

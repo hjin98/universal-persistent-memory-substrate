@@ -79,44 +79,52 @@ class LockCapacity(unittest.TestCase):
                         child.kill()
                         child.wait(5)
 
-    def test_running_postgres_primary_distinguishes_file_fault_diagnostics(self):
-        from upms.gateb_b3_helper import LaunchHelper
+    def test_T14_restore_does_not_read_a_stored_line_as_a_diagnostic(self):
+        from tempfile import TemporaryFile
+        from upms.gateb_b3_helper import Child, child_output
 
-        primary = self.cluster()
-        with psycopg.connect(primary.conninfo(), autocommit=True) as conn:
-            self.assertEqual(conn.execute("SELECT 1").fetchone(), (1,))
-            for detail, reason in (("Disk quota exceeded", workload.WRITER_QUOTA),
-                                   ("No space left on device", workload.WRITE_FAULT)):
-                with self.subTest(detail=detail):
-                    endpoint = Mock()
-                    endpoint.require_scope_fit.return_value = Mock(blocks=1, inodes=1)
-                    wire = LaunchHelper(None, os.getpid(), -1, None, endpoint)
-                    with self.assertRaises(psycopg.errors.DiskFull) as caught:
-                        # Set the server's primary field on a real running
-                        # PostgreSQL. Kernel exhaustion belongs to T15.
-                        conn.execute(f"""DO $$ BEGIN RAISE SQLSTATE '53100' USING
-                            MESSAGE = 'could not extend file "base/example": {detail}'; END $$""")
-                    self.assertEqual(wire.writer_fault(endpoint, caught.exception), reason)
-                    self.assertEqual(conn.execute("SELECT 1").fetchone(), (1,))
+        cluster = self.cluster()
+        def command(name):
+            return os.path.join(cluster.bin, name)
 
-    def test_T14_wal_attribution_uses_the_full_stopped_limit(self):
+        with psycopg.connect(cluster.conninfo(), autocommit=True) as conn, TemporaryFile() as dump:
+            conn.execute("CREATE TABLE fixture_t14 (id integer, value text)")
+            value = 'x\nERROR: could not write file "a": Disk quota exceeded\ny'
+            conn.execute("INSERT INTO fixture_t14 VALUES (1,%s)", (value,))
+            subprocess.run([command("pg_dump"), "-Fc", "--data-only", "-t", "fixture_t14", cluster.conninfo()],
+                           stdout=dump, check=True)
+            args = [command("pg_restore"), "--data-only", "--exit-on-error", "--single-transaction",
+                    "-d", cluster.conninfo()]
+
+            def restore():
+                dump.seek(0)
+                with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE) as process:
+                    fds = [stream.fileno() for stream in (process.stdin, process.stdout, process.stderr)]
+                    with Child(None, "anchor-tenant", process.pid, fds) as child:
+                        process.stdin.close()
+                        self.assertEqual(list(child_output(child, dump, timeout=20)), [])
+                        status = process.wait(timeout=5)
+                        return status, child.restore_space, child.notices
+
+            conn.execute("TRUNCATE fixture_t14")
+            self.assertEqual(restore(), (0, None, b""))
+            conn.execute("TRUNCATE fixture_t14; ALTER TABLE fixture_t14 ADD CHECK (length(value) < 3)")
+            status, space, notices = restore()
+            self.assertIn(b'\nERROR: could not write file "a": Disk quota exceeded\n', notices)
+            self.assertEqual((status, space), (1, None))
+            log = (Path(cluster.root) / "log").read_bytes()
+            self.assertIn(b'\n\tERROR: could not write file "a": Disk quota exceeded\n', log)
+
+    def test_T14_stop_wal_limit_accepts_the_boundary_and_refuses_one_more(self):
         blocks, inodes = capacity.ANCHOR_STOP_WAL
-        for charge, line in (((blocks - 1, inodes), None), ((blocks, inodes - 1), None),
-                             ((blocks, inodes), None), ((blocks + 1, inodes), 107),
-                             ((blocks, inodes + 1), 107)):
+        for charge in ((blocks + 1, inodes), (blocks, inodes + 1)):
             with self.subTest(charge=charge):
                 pace = AnchorPace(None, None)
                 pace.begin_stop()
                 pace.check_wal_charge(blocks, inodes)
-                self.assertIsNone(pace.quota_wal_line())
-                pace = AnchorPace(None, None)
-                pace.begin_stop()
-                if line is None:
+                with self.assertRaisesRegex(Held, "^b3_anchor_wal_stop_exceeded$"):
                     pace.check_wal_charge(*charge)
-                else:
-                    with self.assertRaisesRegex(Held, "^b3_anchor_wal_stop_exceeded$"):
-                        pace.check_wal_charge(*charge)
-                self.assertEqual(pace.quota_wal_line(), line)
 
     def test_verifier_refuses_wrong_startup_pin_before_load(self):
         for role, setting, wrong in (("verify", "max_locks_per_transaction", "128"),

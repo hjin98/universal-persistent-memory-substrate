@@ -81,7 +81,9 @@ _FAULT_SCOPES = {scope[-1]: scope for scope in
                  (SOURCE_SOCKETS, SOURCE_TMP, ANCHOR_SCOPE, VERIFIER_SCOPE, SELECTION_SCOPE)}
 _FAULT_SCOPES[""] = None
 _CLUSTER_LINES = {ANCHOR_SCOPE: (106, 107, 108), VERIFIER_SCOPE: (109, 110, 111)}
-_SHORT_WRITE = object()
+_WAL_OVERRUNS = {"b3_anchor_wal_peak_exceeded", "b3_anchor_wal_stop_exceeded"}
+_FAILED_STOP = "b3_scratch_failed_stop"
+_FAULT_CLASSES.update(dict.fromkeys(_WAL_OVERRUNS | {_FAILED_STOP}, "qualification_failure"))
 
 
 def stream_timeout(operation):
@@ -126,7 +128,8 @@ def _request(operation, value):
         scope, _, line = target.partition("/")
         valid = (separator and reason in _FAULT_CLASSES and scope in _FAULT_SCOPES
                  and (scope or reason == PREFLIGHT_UNPROVED)
-                 and (not line or (reason, scope, line) == (WRITER_QUOTA, "scope-anchor", "107")))
+                 and (not line or (reason in _WAL_OVERRUNS | {WRITER_QUOTA}
+                                   and (scope, line) == ("scope-anchor", "107"))))
     else:
         valid = (operation in _LAUNCHES or operation in {"health", "drain", "selection"}) and value == ""
     if not valid:
@@ -191,82 +194,82 @@ def _open_pidfd(pid):
     return fd
 
 
-_FILE = rb'"[^"\r\n]+"'
-_POSTGRES_WRITE = re.compile(
-    rb'(?:could not (?:'
-    rb'write to WAL segment [0-9A-F]{24} at offset [0-9]+, length [0-9]+|'
-    rb'close WAL segment [0-9A-F]{24}|write to log file|'
-    rb'write to data file for XID [0-9]+|'
-    rb'(?:close|fsync|write) bootstrap write-ahead log file|flush dirty data|write to COPY file|'
-    rb'write to log file \S+ at offset [0-9]+, length [0-9]+|'
-    rb'(?:write (?:to |block [0-9]+ in |archive status |lock |server |temporary statistics )?|'
-    rb'create (?:archive status |lock |relation-cache initialization |server |temporary )?|'
-    rb'create (?:missing )?directory (?=")|create symbolic link (?=")|'
-    rb'(?:re)?open (?:lock |log |server |temporary (?:statistics )?)?|close (?:temporary statistics )?|'
-    rb'fsync |fdatasync |extend |recreate |synchronize file system for |truncate )'
-    rb'(?:file )?' + _FILE +
-    rb'(?: for writing| as std(?:err|out)| but retrying| with FileFallocate\(\)| \(target block [0-9]+\)|'
-    rb', wrote [0-9]+ of [0-9]+| to [0-9]+(?: blocks)?| from BufFile ' + _FILE + rb')?|'
-    rb'rename (?:temporary statistics )?file ' + _FILE + rb' to ' + _FILE +
-    rb')|cannot create temporary (?:sub)?directory ' + _FILE +
-    rb'|Could not (?:close file|fsync file|open file|write to file) ' + _FILE +
-    rb'(?: at offset [0-9]+)?|Could not rename file ' + _FILE + rb' to ' + _FILE + rb')'
-    rb': (Disk quota exceeded|No space left on device)(?:; continuing anyway|\.)?')
-_POSTGRES_SHORT_WRITE = re.compile(
-    rb'(?:could not (?:extend file|write block [0-9]+ in file|write file) ' + _FILE +
-    rb': wrote only [0-9]+ of [0-9]+ bytes(?: at (?:block|offset) [0-9]+)?'
-    rb'|Could not write to file ' + _FILE + rb' at offset [0-9]+: wrote too few bytes\.)')
+_SPACE_TEXT = re.compile(rb": (Disk quota exceeded|No space left on device)\.?$")
+_SHORT_WRITE = re.compile(rb": wrote (?:only [0-9]+ of [0-9]+ bytes(?: at (?:block|offset) [0-9]+)?|too few bytes\.)$")
+_STATUS = re.compile(rb"could not access status of transaction [0-9]+")
+_SOCKET = re.compile(rb'"[^"\n]*\.s\.PGSQL\.[0-9]+(?:\.lock)?"')
+_SERVER_LINE = re.compile(rb"([0-9-]+ [0-9:.]+ [A-Z]+ \[[0-9]+\] )(ERROR|PANIC|FATAL|LOG|DETAIL): +(.+)")
+_RESTORE_LINE = re.compile(rb'pg_restore: error: (?:COPY failed for table "[^"]+": |could not execute query: )'
+                           rb'(?:ERROR|PANIC|FATAL): +(.+)')
 
 
-def _postgres_errno(primary):
-    # Match the C-locale primary diagnostic, without query text or hints.
-    if match := _POSTGRES_WRITE.fullmatch(primary):
-        return errno.EDQUOT if match[1] == b"Disk quota exceeded" else errno.ENOSPC
-    if _POSTGRES_SHORT_WRITE.fullmatch(primary):
-        return _SHORT_WRITE
+def _socket_space(message):
+    return bool(_SOCKET.search(message) or b"Unix-domain socket" in message)
+
+
+def _message_space(message):
+    if b"\n" not in message and message.lower().startswith((b"could not ", b"cannot ")):
+        if match := _SPACE_TEXT.search(message):
+            code = errno.EDQUOT if match[1] == b"Disk quota exceeded" else errno.ENOSPC
+            return code, _socket_space(message)
+        if _SHORT_WRITE.search(message):
+            return errno.ENOSPC, _socket_space(message)
     return None
 
 
-def _diagnostic_errno(notices):
-    for line in notices.splitlines():
-        match = re.match(rb'^(?:[0-9-]+ [0-9:.]+ [A-Z]+ \[[0-9]+\] )?'
-                         rb'(?:pg_restore: error: (?:COPY failed for table "[^"]+": |could not execute query: )?)?'
-                         rb'(?:ERROR|PANIC|FATAL): +(.+)$', line)
-        if match and (code := _postgres_errno(match[1])) is not None:
-            return code
-    return None
+def _postgres_space(primary, detail, sqlstate):
+    # The status error is PostgreSQL's own DETAIL. Other details can quote
+    # arbitrary values from the archive.
+    signal = _message_space(detail if _STATUS.fullmatch(primary) else primary)
+    return signal if signal is not None or sqlstate != "53100" else (errno.ENOSPC, _socket_space(primary))
+
+
+def _prefer_space(first, second):
+    if first is None or (first[0] != errno.EDQUOT and second is not None and second[0] == errno.EDQUOT):
+        return second
+    return first
+
+
+def _causes(error, *, implicit=False):
+    while error is not None:
+        yield error
+        if implicit and error.__cause__ is None and not error.__suppress_context__:
+            error = error.__context__
+        else:
+            error = error.__cause__
 
 
 def _fault_reason(error):
-    while error is not None:
-        if isinstance(error, ScratchMismatch):
+    for cause in _causes(error):
+        if isinstance(cause, ScratchMismatch):
             return BOUNDARY_MISMATCH
-        if isinstance(error, Held) and (reason := str(error)) in _FAULT_CLASSES:
+        if isinstance(cause, Held) and (reason := str(cause)) in _FAULT_CLASSES:
             return reason
-        error = error.__cause__
     return None
 
 
 def _fault_scope(error, default):
-    while error is not None:
-        if hasattr(error, "scratch_scope"):
-            return error.scratch_scope
-        error = error.__cause__
+    for cause in _causes(error):
+        if hasattr(cause, "scratch_scope"):
+            return cause.scratch_scope
     return default
 
 
-def _proved_space_fault(endpoint, scope, failure, *, short=False):
-    try:
-        available = endpoint.require_scope_fit(scope)
-    except Held as error:
-        observed = getattr(error, "scratch_available", None)
-        if short and observed is not None and (observed.blocks == 0 or observed.inodes == 0):
-            return WRITER_QUOTA
-        failure.scratch_scope = _fault_scope(error, scope)
-        return _fault_reason(error)
-    if available.blocks == 0 or available.inodes == 0:
-        return WRITER_QUOTA if short else PREFLIGHT_UNPROVED
-    return WRITE_FAULT
+def _space_refusal(endpoint, scope, error, demand):
+    # These are synchronous writes under the scope's existing exclusion.
+    # Observe the failed operation's residue before any cleanup can free space.
+    scope = _fault_scope(error, scope) or scope
+    reason = WRITER_QUOTA
+    if not any(isinstance(cause, OSError) and cause.errno == errno.EDQUOT for cause in _causes(error, implicit=True)):
+        try:
+            endpoint.require_scope_fit(scope, **demand)
+        except Held as fit_error:
+            error.add_note(str(fit_error))
+        else:
+            reason = WRITE_FAULT
+    refusal = Held(reason)
+    refusal.scratch_scope = scope
+    return refusal
 
 
 def _record_fault(lifecycle, instance, instance_fd, attempt, reason, scope, line):
@@ -287,7 +290,7 @@ def _record_fault(lifecycle, instance, instance_fd, attempt, reason, scope, line
         require(head is not None and head.attempt == int(attempt)
                 and head.kind in (model.Phase.PREPARED, model.Phase.STARTED), "scratch_fault_binding_unproved")
         lines = ()
-        if reason == WRITER_QUOTA:
+        if _FAULT_CLASSES[reason] == "qualification_failure":
             lines = (line,) if line else _CLUSTER_LINES.get(scope, ())
         row = model._record("scratch_fault", head.attempt,
                             (_FAULT_CLASSES[reason], *(scope or ()), lines), chains.ledger.tail)
@@ -343,13 +346,8 @@ class _Producer:
             except FileExistsError:
                 raise Held("b3_scratch_in_use") from None
             except OSError as error:
-                if error.errno == errno.EDQUOT:
-                    raise Held(WRITER_QUOTA) from error
-                if error.errno == errno.ENOSPC:
-                    # Preserve the residue. A named write fault needs a
-                    # second, passing capacity observation after the failure.
-                    endpoint.require_scope_fit(scope, **demand)
-                    raise Held(WRITE_FAULT) from error
+                if error.errno in {errno.EDQUOT, errno.ENOSPC}:
+                    raise _space_refusal(endpoint, scope, error, demand) from error
                 raise
             if operation == "anchor-init":
                 endpoint.verification_data = pin
@@ -549,10 +547,11 @@ def _serve(channel, peer, holder, producer):
                         scope = ANCHOR_SCOPE if operation.startswith("anchor-") else VERIFIER_SCOPE
                     else:
                         scope = SOURCE_SOCKETS
-                    try:
-                        producer.record_fault(reason, _fault_scope(error, scope))
-                    except (OSError, ValueError, RuntimeError):
-                        prefix = b"?"
+                    if producer.fault is None:
+                        try:
+                            producer.record_fault(reason, _fault_scope(error, scope))
+                        except (OSError, ValueError, RuntimeError):
+                            prefix = b"?"
                 else:
                     reason = str(error)
                 result = prefix + (reason if reason in _REFUSALS else "b3_helper_operation_held").encode("ascii")
@@ -641,6 +640,15 @@ def child_output(process, source=None, *, timeout=None, pace=None):
                 else:
                     notices.extend(data)
                     del notices[:-16384]
+                    if getattr(process, "_restore_prefix", None) is not None:
+                        first, newline, _ = (process._restore_prefix + data).partition(b"\n")
+                        if newline or len(first) > 16384:
+                            match = _RESTORE_LINE.fullmatch(first) if len(first) <= 16384 else None
+                            if match:
+                                process.restore_space = _message_space(match[1])
+                            process._restore_prefix = None
+                        else:
+                            process._restore_prefix = first
     finally:
         # stderr can contain protected values. Keep only a bounded private tail.
         process.notices = bytes(notices)
@@ -656,7 +664,8 @@ class Child:
             ]
             opened.pop_all()
         self.notices = b""
-        self.postgres_errno = None
+        self.postgres_space = self.restore_space = None
+        self._restore_prefix = b"" if slot in {"anchor-tenant", "anchor-canonical"} else None
         self._reader = None
         self._close_output = threading.Event()
         self._output_eof = False
@@ -667,6 +676,8 @@ class Child:
 
     def _postmaster_output(self):
         streams = {self.stdout, self.stderr}
+        pending = b""
+        status_prefix = None
         while streams and not self._close_output.is_set():
             for stream in _ready(streams, 0.2):
                 data = os.read(stream.fileno(), 65536)
@@ -674,8 +685,21 @@ class Child:
                     streams.remove(stream)
                 elif stream is self.stderr:
                     self.notices = (self.notices + data)[-16384:]
-                    if self.postgres_errno is None:
-                        self.postgres_errno = _diagnostic_errno(self.notices)
+                    *lines, tail = (pending + data).split(b"\n")
+                    for line in lines:
+                        match = _SERVER_LINE.fullmatch(line)
+                        if match:
+                            prefix, level, message = match.groups()
+                            # True fields carry the server prefix. PostgreSQL
+                            # indents newlines embedded in their values.
+                            if level != b"DETAIL" or prefix == status_prefix:
+                                self.postgres_space = _prefer_space(self.postgres_space, _message_space(message))
+                            status_prefix = prefix if level != b"DETAIL" and _STATUS.fullmatch(message) else None
+                        else:
+                            status_prefix = None
+                    # A truncated record cannot turn a continuation into a
+                    # diagnostic. Keep its leading tab until the next newline.
+                    pending = tail if len(tail) <= 16384 else b"\t"
         self._output_eof = not streams
 
     def __enter__(self):
@@ -767,7 +791,7 @@ class LaunchHelper:
                                 with Child(self, operation, int(data), fds[:3]) as child:
                                     self._postmaster_children[endpoint] = child
                                     try:
-                                        self._stop_postmaster_fault(endpoint, error)
+                                        self.stop_cluster(endpoint, error)
                                     finally:
                                         del self._postmaster_children[endpoint]
                                 raise
@@ -792,50 +816,62 @@ class LaunchHelper:
         error = ScratchMismatch(refusal) if refusal == BOUNDARY_MISMATCH else Held(refusal)
         if refusal in _FAULT_CLASSES:
             error.scratch_fault_recorded = True
-            self._fault = refusal
+            if self._fault is None:
+                self._fault = refusal
+            else:
+                error.add_note(f"later scratch fault: {refusal}")
             if record_failed:
                 error.add_note("b3_scratch_fault_record_unproved")
         raise error
 
-    def record_fault(self, error, scope, *, reason=None, line=None):
+    def record_fault(self, error, scope, *, reason=None):
         reason = _fault_reason(error) if reason is None else reason
         if reason not in _FAULT_CLASSES or getattr(error, "scratch_fault_recorded", False):
+            return
+        error.scratch_fault_recorded = True
+        if self._fault is not None:
+            error.add_note(f"later scratch fault: {reason}")
             return
         scope = _fault_scope(error, scope)
         self._fault = reason
         error.add_note(reason)
+        target = f"{reason}/{scope[-1] if scope else ''}"
+        if reason in _WAL_OVERRUNS:
+            target += "/107"
         try:
-            target = f"{reason}/{scope[-1] if scope else ''}"
-            self._call("fault", target if line is None else f"{target}/{line}")
+            self._call("fault", target)
         except (OSError, ValueError, RuntimeError):
             error.add_note("b3_scratch_fault_record_unproved")
-        error.scratch_fault_recorded = True
 
-    def _writer_code(self, endpoint, error, notices):
-        cause = error
-        diagnostic = None
-        while cause is not None:
-            if isinstance(cause, OSError) and cause.errno in {errno.EDQUOT, errno.ENOSPC}:
-                return cause.errno
-            if isinstance(cause, psycopg.Error):
-                message = cause.diag.message_primary
-                diagnostic = diagnostic or _postgres_errno(message.encode() if message else b"")
-            diagnostic = diagnostic or _postgres_errno(getattr(cause, "postgres_primary", None) or b"")
-            cause = cause.__cause__
+    def _writer_space(self, endpoint, error, restore_space=None):
         postmaster = self._postmaster_children.get(endpoint)
-        return (diagnostic
-                or (postmaster.postgres_errno if postmaster is not None else None)
-                or _diagnostic_errno(notices))
+        diagnostic = None
+        for cause in _causes(error, implicit=True):
+            if isinstance(cause, OSError) and cause.errno in {errno.EDQUOT, errno.ENOSPC}:
+                diagnostic = _prefer_space(diagnostic, (cause.errno, False))
+            if isinstance(cause, psycopg.Error) and cause.diag.source_file != "pl_exec.c":
+                primary = (cause.diag.message_primary or "").encode()
+                detail = (cause.diag.message_detail or "").encode()
+                diagnostic = _prefer_space(diagnostic, _postgres_space(primary, detail, cause.sqlstate))
+        diagnostic = _prefer_space(diagnostic, restore_space)
+        return _prefer_space(diagnostic, postmaster.postgres_space if postmaster is not None else None)
 
-    def writer_fault(self, endpoint, error, notices=b""):
-        if (reason := _fault_reason(error)) is not None:
-            return reason
-        code = self._writer_code(endpoint, error, notices)
-        if code == errno.EDQUOT:
-            return WRITER_QUOTA
-        if code in {errno.ENOSPC, _SHORT_WRITE}:
-            return _proved_space_fault(endpoint, endpoint.data_scope, error, short=code is _SHORT_WRITE)
-        return None
+    def record_cluster_fault(self, endpoint, error, *, restore_space=None, stop_faults=()):
+        reason = _fault_reason(error)
+        if signal := self._writer_space(endpoint, error, restore_space):
+            # A named boundary or pacing failure was already observed. The
+            # drain can reveal another fault without changing that first row.
+            if reason is None:
+                reason = WRITER_QUOTA
+                if signal[1]:
+                    error.scratch_scope = SOURCE_SOCKETS
+            elif reason != WRITER_QUOTA:
+                error.add_note(f"later scratch fault: {WRITER_QUOTA}")
+        self.record_fault(error, endpoint.data_scope, reason=reason)
+        for fault in stop_faults:
+            self.record_fault(fault, endpoint.data_scope)
+            for note in getattr(fault, "__notes__", ()) or (str(fault),):
+                error.add_note(note)
 
     def _role(self, endpoint):
         if endpoint is self.source:
@@ -911,15 +947,15 @@ class LaunchHelper:
                 self._create_verifier_stage(endpoint)
         except Exception as error:
             postmaster = self._postmaster_children.get(endpoint)
-            failed = _fault_reason(error) is not None or self._writer_code(endpoint, error, b"") is not None
+            failed = _fault_reason(error) is not None or self._writer_space(endpoint, error) is not None
             if not failed and postmaster is not None:
                 try:
                     failed = postmaster.poll() is not None
                 except Held:
                     error.add_note("b3_postgres_stopped_state_unproved")
             if failed:
-                self._stop_postmaster_fault(endpoint, error)
-                self.record_fault(error, VERIFIER_SCOPE, reason=self.writer_fault(endpoint, error))
+                _, stop_fault = self.stop_cluster(endpoint, error)
+                self.record_cluster_fault(endpoint, error, stop_faults=(stop_fault,) if stop_fault else ())
             raise
 
     def _create_verifier_stage(self, endpoint):
@@ -941,9 +977,7 @@ class LaunchHelper:
                 if (results[0].error_field(psycopg.pq.DiagnosticField.SQLSTATE) == b"57014"):
                     raise Held("b3_verifier_stage_deadline_unproved")
                 if results[0].status != ExecStatus.COMMAND_OK or results[0].command_status != b"CREATE DATABASE":
-                    error = Held("b3_verifier_stage_completion_unproved")
-                    error.postgres_primary = results[0].error_field(psycopg.pq.DiagnosticField.MESSAGE_PRIMARY)
-                    raise error
+                    raise Held("b3_verifier_stage_completion_unproved") from psycopg.errors.error_from_result(results[0])
             except (OSError, psycopg.Error) as error:
                 # Completion is uncertain. Keep the fence and all stage
                 # residue; the containing attempt must still prove drain.
@@ -987,15 +1021,18 @@ class LaunchHelper:
             raise Held("b3_helper_request_unproved")
         return self._call(f"anchor-{part}")
 
-    def stop_failed_anchor(self):
-        return self._stop_failed_postmaster(self.anchor)
-
-    def _stop_postmaster_fault(self, endpoint, error):
+    def stop_cluster(self, endpoint, error):
         try:
-            if self._stop_failed_postmaster(endpoint) is False:
-                error.add_note("b3_postgres_output_drain_unproved")
-        except Exception:
+            drained = self._stop_failed_postmaster(endpoint)
+        except Exception as stop_error:
             error.add_note("b3_postgres_stopped_state_unproved")
+            fault = Held(_FAILED_STOP)
+            fault.__cause__ = stop_error
+            return False, fault
+        if drained is False:
+            error.add_note("b3_postgres_output_drain_unproved")
+            return True, Held(_FAILED_STOP)
+        return True, None
 
     def _stop_failed_postmaster(self, endpoint):
         role = self._role(endpoint)
@@ -1083,17 +1120,12 @@ class LaunchHelper:
                     self.record_fault(error, scope)
                 raise
             except OSError as error:
-                if scope == SELECTION_SCOPE:
-                    code = error.errno
-                    if code in {errno.EDQUOT, errno.ENOSPC}:
-                        reason = WRITER_QUOTA if code == errno.EDQUOT else WRITE_FAULT
-                        if code == errno.ENOSPC:
-                            reason = _proved_space_fault(self.source, scope, error)
-                            if reason is None:
-                                raise
-                        refusal = Held(reason)
-                        self.record_fault(refusal, _fault_scope(error, scope))
-                        raise refusal from error
+                if scope == SELECTION_SCOPE and error.errno in {errno.EDQUOT, errno.ENOSPC}:
+                    # Selection writes at most one extraction chunk per call.
+                    demand = dict(payload=MIB, directories=1, inodes=1)
+                    refusal = _space_refusal(self.source, scope, error, demand)
+                    self.record_fault(refusal, scope)
+                    raise refusal from error
                 raise
             finally:
                 self._cluster_phase = previous

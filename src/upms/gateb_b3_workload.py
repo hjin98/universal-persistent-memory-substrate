@@ -472,8 +472,6 @@ class PostgresEndpoint:
                 raise
             fault = Held(PREFLIGHT_UNPROVED)
             fault.scratch_scope = scope_role
-            if scope_role is None:
-                fault.scratch_available = target
             raise fault from error
 
     def _hba_content(self):

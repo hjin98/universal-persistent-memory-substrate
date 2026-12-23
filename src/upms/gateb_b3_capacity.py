@@ -246,11 +246,6 @@ class AnchorPace:
     def stopped_boundary(self):
         self._sample(stopped=True)
 
-    def quota_wal_line(self):
-        if self.peak > ANCHOR_STOP_WAL[0] or self.peak_inodes > ANCHOR_STOP_WAL[1]:
-            return 107
-        return None
-
     def _positions(self):
         redo, inserted, checkpoint = self.conn.execute(
             "SELECT redo_lsn - '0/0'::pg_lsn, pg_catalog.pg_current_wal_insert_lsn() - '0/0'::pg_lsn,"
