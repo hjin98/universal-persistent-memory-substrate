@@ -225,6 +225,9 @@ class RetrievalCases(test_increment11e_db.RetrievalFixture):
             self.assertIn(f"{attribution['channel']} by {attribution['witness']}", line)
 
     def test_CM_6_every_read_reports_its_layer_and_index_history_omits_text(self):
+        from upms import overview
+        from .test_overview import SCAN_CLOCK
+
         revision = self.put("Synthetic context layer fixture. " * 12)
         self.build()
         logical = self.logical(revision)
@@ -241,7 +244,8 @@ class RetrievalCases(test_increment11e_db.RetrievalFixture):
         )
         for operation, args, default, layers in values:
             for requested, expected in zip((None, "index", "excerpt", "full"), (default, *layers), strict=True):
-                with self.subTest(operation=operation, requested=requested):
+                # A slow host must not expire the hub scan, whose partial page is always an index page.
+                with self.subTest(operation=operation, requested=requested), patch.object(overview, "time", SCAN_CLOCK):
                     options = {} if requested is None else {"detail": requested}
                     envelope, payload, rendering = self.tool(server, out, operation, **args, **options)
                     self.assertIsNone(envelope["error"])

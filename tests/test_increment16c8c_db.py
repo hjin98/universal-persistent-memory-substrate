@@ -438,9 +438,10 @@ class ContextShares(test_increment11e_db.RetrievalFixture):
                 self.assertGreater(body["retrieval"]["omitted"], 0)
                 self.assertIsNotNone(body["continuation_token"])
                 self.assertLessEqual(sum(hub) + sum(hits), room)
-                # Retrieval has its 75% to within one hit; the hub, beyond an indivisible checkpoint,
-                # only its 25% or what retrieval could not use.
-                self.assertGreater(sum(hits), room * 3 // 4 - max(hits))
+                # Retrieval has its 75%, or what an indivisible checkpoint larger than the hub's 25%
+                # leaves of it, to within one hit; the hub, beyond that checkpoint, only its 25% or
+                # what retrieval could not use.
+                self.assertGreater(sum(hits), min(room * 3 // 4, room - hub[0]) - max(hits))
                 self.assertTrue(sum(hub) <= max(room // 4, hub[0]) or sum(hub) + sum(hits) + min(hits) > room)
             with self.subTest(case="large hub, no hits", layer=layer):
                 body, hub, hits, room = self.context(server, out, idle, layer)
