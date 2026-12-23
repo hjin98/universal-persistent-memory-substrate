@@ -2896,11 +2896,13 @@ raise SystemExit(daemon.main(sys.argv[2:]))
         self.start()
         (scope,), = self.sql_target("SELECT home_scope FROM canonical.record WHERE revision_id=%s", (replacement,))
         # The redaction's purge takes priority over index builds (``purge_priority``) and may still be
-        # running after the restart under load: wait, bounded, until the scope has none purging.
+        # queued (``serving_blocked``) or running after the restart: wait, bounded, until the scope has
+        # none unfinished. Waiting for ``purging`` alone let a queued purge start during the build.
         import time
         deadline = time.monotonic() + 120
-        while self.sql_target("SELECT 1 FROM canonical.deletion WHERE state = 'purging' AND barrier_cutoff ? %s",
-                              (scope,)):
+        while self.sql_target("SELECT 1 FROM canonical.deletion WHERE state IN"
+                              " ('requested', 'serving_blocked', 'purging', 'purge_failed')"
+                              " AND barrier_cutoff ? %s", (scope,)):
             self.assertLess(time.monotonic(), deadline, "the redaction's purge did not finish")
             time.sleep(0.5)
         cfg = self.product_cfg
