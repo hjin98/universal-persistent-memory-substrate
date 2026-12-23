@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack
 from dataclasses import replace
+import errno
 import os
 from pathlib import Path
 import tempfile
@@ -398,6 +399,56 @@ class RecoveryFixture(unittest.TestCase):
                     self.assertTrue(extra.exists())
                 finally:
                     extra.unlink()
+
+    def test_T14_deep_inventory_retries_only_within_mutable_trees(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tree = root / "tree"
+            tree.mkdir()
+            leaf = tree / "leaf"
+            leaf.mkdir()
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            self.addCleanup(os.close, fd)
+            expected = tree.stat()
+            real_open = os.open
+
+            def observe(changing):
+                r._check_nested_names("scratch:verify", fd, "tree", expected, changing=changing)
+
+            for changing in (False, True):
+                observe(changing)
+                for fault in ("replaced", "now-file"):
+                    with self.subTest(changing=changing, fault=fault):
+                        opens = 0
+                        replacement = tree / "replacement"
+
+                        def open_leaf(name, *args, **kwargs):
+                            nonlocal opens
+                            if name == "leaf":
+                                opens += 1
+                                if opens == 1:
+                                    if fault == "replaced":
+                                        return real_open(replacement, *args)
+                                    raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR))
+                            return real_open(name, *args, **kwargs)
+
+                        replacement.mkdir()
+                        try:
+                            with patch.object(os, "open", side_effect=open_leaf):
+                                if changing:
+                                    observe(True)
+                                    self.assertEqual(opens, 2)
+                                elif fault == "replaced":
+                                    with self.assertRaisesRegex(p.Refused, "^recovery_copy_inventory_changed$"):
+                                        observe(False)
+                                    self.assertEqual(opens, 1)
+                                else:
+                                    with self.assertRaises(NotADirectoryError):
+                                        observe(False)
+                                    self.assertEqual(opens, 1)
+                        finally:
+                            replacement.rmdir()
+                observe(changing)
 
     def test_live_postgres_inventory_tolerates_ddl_and_still_sees_deep_copy_names(self):
         from .pgcluster import Cluster

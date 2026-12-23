@@ -10,7 +10,7 @@ from concurrent.futures import Future
 
 import psycopg
 
-from .gateb_b0d_launch import Pin, check_scratch_pin
+from .gateb_b0d_launch import Pin, ScratchMismatch, check_scratch_pin
 from .gateb_b0d_lock import Held
 from .gateb_b3_workload import ANCHOR_DATA, ANCHOR_SCOPE
 
@@ -219,6 +219,8 @@ class AnchorPace:
                     os.close(wal)
             finally:
                 anchor.close()
+        except ScratchMismatch as error:
+            raise ScratchMismatch("b3_anchor_wal_inventory_unproved", error.scratch_scope) from error
         except (OSError, ValueError) as error:
             raise Held("b3_anchor_wal_inventory_unproved") from error
         self.check_wal_charge(sum(charged.values()), len(charged))

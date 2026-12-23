@@ -1238,6 +1238,55 @@ class EndpointFixture(EndpointFixtureSupport):
                         finally:
                             os.removexattr(source.scratch.fd, "user.stub_quota_flags")
 
+    def test_T6_unscoped_phase_still_checks_each_scope(self):
+        source = self.endpoint(socket_directory=False)
+        original = gateb_host._scope_statvfs
+        source.require_scope_fit()
+
+        def short(quota, fd):
+            info = original(quota, fd)
+            if fd == source.scopes[SELECTION_SCOPE].fd:
+                info.f_favail -= 1
+            return info
+
+        with (patch.object(gateb_host, "_scope_statvfs", side_effect=short),
+              self.assertRaisesRegex(locks.Held, "^b3_scratch_capacity_unproved$") as caught):
+            source.require_scope_fit()
+        self.assertEqual(caught.exception.scratch_scope, SELECTION_SCOPE)
+        self.assertTrue(self.parent.empty())
+
+    def test_T14_scope_fit_keeps_the_limit_mismatch_and_rechecks_space(self):
+        source = self.endpoint(socket_directory=False)
+        verify = self.verification_endpoint(source.scratch, socket_directory=False)
+        wire = helper.LaunchHelper(None, os.getpid(), -1, source, verify)
+        diagnostic = b'FATAL:  could not extend file "base/5/42": wrote only 4096 of 8192 bytes at block 7'
+        error = OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        self.assertEqual(wire.writer_fault(verify, error), workload_module.WRITE_FAULT)
+        self.assertEqual(wire.writer_fault(verify, locks.Held("fixture"), diagnostic), workload_module.WRITE_FAULT)
+        real_view = gateb_host._scope_statvfs
+        defect = "limit"
+
+        def counters(quota, fd):
+            info = real_view(quota, fd)
+            if fd == verify.scopes[VERIFIER_SCOPE].fd:
+                if defect == "limit":
+                    info.f_blocks += 1
+                else:
+                    info.f_bavail = info.f_bfree = 0
+            return info
+
+        with patch.object(gateb_host, "_scope_statvfs", side_effect=counters):
+            with self.assertRaises(launch_module.ScratchMismatch) as mismatch:
+                verify.require_scope_fit(VERIFIER_SCOPE)
+            self.assertEqual(mismatch.exception.scratch_scope, VERIFIER_SCOPE)
+            defect = "full"
+            self.assertEqual(wire.writer_fault(verify, error), workload_module.PREFLIGHT_UNPROVED)
+            self.assertEqual(wire.writer_fault(verify, locks.Held("fixture"), diagnostic), workload_module.WRITER_QUOTA)
+            physical = gateb_host.physical_availability(verify.scratch.fd)
+            with patch.object(gateb_host, "physical_availability", return_value=replace(physical, blocks=0)):
+                self.assertEqual(wire.writer_fault(verify, locks.Held("fixture"), diagnostic),
+                                 workload_module.WRITER_QUOTA)
+
     def test_T6_final_birth_fit_checks_each_writer(self):
         source = self.endpoint()
         verify = self.verification_endpoint(source.scratch)
@@ -1413,7 +1462,7 @@ class EndpointFixture(EndpointFixtureSupport):
             return result
 
         with patch.object(fcntl, "ioctl", wrong_anchor_tag):
-            with self.assertRaisesRegex(locks.Held, "^b3_anchor_wal_inventory_unproved$"):
+            with self.assertRaisesRegex(launch_module.ScratchMismatch, "^b3_anchor_wal_inventory_unproved$"):
                 pace._sample()
         (wal / "one-too-many").touch()
         with self.assertRaisesRegex(locks.Held, "^b3_anchor_wal_peak_exceeded$"):
@@ -1832,6 +1881,10 @@ class EndpointFixture(EndpointFixtureSupport):
                                    (b"No space left on device", workload_module.WRITE_FAULT)):
             with self.subTest(diagnostic=diagnostic), patch.object(wire, "_call") as send:
                 self.assertEqual(wire.writer_fault(verify, original, pattern + diagnostic), reason)
+                for other in (errno.EACCES, errno.ENOENT):
+                    masked = locks.Held(str(original))
+                    masked.__cause__ = OSError(other, os.strerror(other))
+                    self.assertEqual(wire.writer_fault(verify, masked, pattern + diagnostic), reason)
                 with patch.object(gateb_host, "physical_availability",
                                   return_value=replace(root(source.scratch.fd), blocks=0)):
                     expected = (reason if reason == workload_module.WRITER_QUOTA
@@ -1844,6 +1897,37 @@ class EndpointFixture(EndpointFixtureSupport):
                 self.assertEqual(refused.__notes__, [reason, "b3_scratch_fault_record_unproved"])
                 send.assert_called_once_with("fault", f"{reason}/scope-verifier")
         self.assertIsNone(wire.writer_fault(verify, original, b"STATEMENT: " + pattern + b"Disk quota exceeded"))
+
+    def test_T14_mismatch_type_survives_wal_sample_connect_and_temp_check(self):
+        source = self.endpoint(socket_directory=False)
+        anchor = FixtureEndpoint(role=ROLE, data=source.scratch, scratch=source.scratch, port=5461,
+                                 database="postgres", anchor=True, scopes=source.scopes)
+        anchor_data = anchor.create_child((*ANCHOR_SCOPE, workload_module.ANCHOR_DATA))
+        self.addCleanup(anchor_data.close)
+        (anchor_data.path / "pg_wal").mkdir(mode=0o700)
+        pace = AnchorPace(None, anchor)
+        self.activate()
+        wire = helper.LaunchHelper(None, os.getpid(), -1, source, None, anchor=anchor)
+        wire._postmasters[anchor] = os.getpid()
+        conn = Mock()
+
+        with (patch.object(anchor, "check_peer", return_value=Path("fixture")),
+              patch.object(anchor, "require_session"), patch.object(psycopg, "connect", return_value=conn),
+              patch.object(helper, "check_capacity_settings"), patch.object(wire, "_call") as channel):
+            for observe, role in ((pace.stopped_boundary, ANCHOR_SCOPE),
+                                  (source._check_tmp, SOURCE_TMP), (lambda: wire.connect(anchor), SOURCE_TMP)):
+                with self.subTest(role=role, observe=observe):
+                    observe()
+                    path = source.scopes[role].path
+                    path.chmod(0o750)
+                    try:
+                        with self.assertRaises(launch_module.ScratchMismatch) as caught:
+                            observe()
+                        self.assertEqual(caught.exception.scratch_scope, role)
+                    finally:
+                        path.chmod(0o700)
+            channel.assert_has_calls([call("health"), call("health"),
+                                      call("fault", f"{workload_module.BOUNDARY_MISMATCH}/scope-tmp")])
 
     def test_T14_postmaster_drains_pinned_server_diagnostics_before_classification(self):
         formats = (
@@ -1880,16 +1964,32 @@ class EndpointFixture(EndpointFixtureSupport):
                         wire.read_stopped.assert_called_with(endpoint, after=True)
 
     def test_T14_verifier_writer_fault_stops_before_its_record(self):
-        for defect in (None, workload_module.PREFLIGHT_UNPROVED, workload_module.BOUNDARY_MISMATCH,
-                       workload_module.WRITER_QUOTA, workload_module.WRITE_FAULT):
-            with self.subTest(defect=defect):
+        quota, space = workload_module.WRITER_QUOTA, workload_module.WRITE_FAULT
+        forms = (
+            (b'could not write to file "base/example": Disk quota exceeded', quota, 5),
+            (b'could not create directory "base/16384": Disk quota exceeded', quota, 5),
+            (b'could not create archive status file "pg_wal/archive_status/example.ready": Disk quota exceeded', quota, 5),
+            (b'could not write archive status file "pg_wal/archive_status/example.ready": No space left on device', space, 5),
+            (b'could not extend file "base/example": wrote only 4096 of 8192 bytes at block 7', quota, 0),
+            (b'could not extend file "base/example": wrote only 4096 of 8192 bytes at block 7', space, 5),
+            (b'could not write block 7 in file "base/example": wrote only 4096 of 8192 bytes', quota, 0),
+            (b'could not write block 7 in file "base/example": wrote only 4096 of 8192 bytes', space, 5),
+            (b'could not write file "base/example": wrote only 4096 of 8192 bytes at offset 8192', quota, 0),
+            (b'could not write file "base/example": wrote only 4096 of 8192 bytes at offset 8192', space, 5),
+            (b'Could not write to file "base/example" at offset 8192: wrote too few bytes.', quota, 0),
+            (b'could not close WAL segment 00000001000000000000000E: Disk quota exceeded', quota, 5),
+        )
+        for message, defect, blocks in ((None, None, 5),
+                                         (None, workload_module.PREFLIGHT_UNPROVED, 5),
+                                         (None, workload_module.BOUNDARY_MISMATCH, 5), *forms):
+            with self.subTest(message=message, defect=defect):
                 conn = Mock()
                 conn.execute.return_value.fetchone.return_value = (True,)
                 result = Mock(status=helper.ExecStatus.COMMAND_OK, command_status=b"CREATE DATABASE",
                               error_field=Mock(return_value=None))
                 conn.wait.return_value = [result]
                 endpoint = Mock(data_scope=VERIFIER_SCOPE)
-                endpoint.require_scope_fit.return_value = gateb_host.Availability(5, 5, 4096)
+                endpoint.require_scope_fit.return_value = gateb_host.Availability(blocks, 5, 4096)
                 wire = helper.LaunchHelper(None, os.getpid(), -1, None, endpoint)
                 wire.connect = Mock(return_value=conn)
                 wire.write_phase = Mock(return_value=nullcontext())
@@ -1901,11 +2001,8 @@ class EndpointFixture(EndpointFixtureSupport):
                     wire.write_phase.side_effect = locks.Held(defect)
                 elif defect is not None:
                     result.status = helper.ExecStatus.FATAL_ERROR
-                    message = (b"Disk quota exceeded" if defect == workload_module.WRITER_QUOTA
-                               else b"No space left on device")
                     result.error_field.side_effect = lambda field: (
-                        b'could not write to file "base/example": ' + message
-                        if field == helper.psycopg.pq.DiagnosticField.MESSAGE_PRIMARY else b"53100")
+                        message if field == helper.psycopg.pq.DiagnosticField.MESSAGE_PRIMARY else b"53100")
                 with (patch.object(helper, "verifier_inventory_empty", return_value=True),
                       patch.object(helper, "receive_results")):
                     if defect is None:
@@ -2286,7 +2383,7 @@ class EndpointFixture(EndpointFixtureSupport):
                     launch._call.assert_not_called()
                 else:
                     reason = "b0d_pin_unproved" if defect == "tag" else "b3_postgres_endpoint_unproved"
-                    with self.assertRaisesRegex(locks.Held, f"^{reason}$"):
+                    with self.assertRaisesRegex(launch_module.ScratchMismatch, f"^{reason}$"):
                         launch.prepare_selection()
                     self.assertIsNone(launch.selection_fd)
                     with self.assertRaises(OSError):
@@ -4125,7 +4222,7 @@ class WorkloadFixture(FreshFixture, EndpointFixtureSupport):
                     path.write_bytes(old)
                     path.chmod(mode)
 
-    def test_supervisor_runs_both_postmasters_and_native_clients_in_one_attempt(self):
+    def fixture_initializer_ownership(self):
         # This sandbox can map host root to overflowuid. Translate only the
         # native initializer runtime's ownership observation in that namespace.
         host_root = Path("/").stat().st_uid
@@ -4146,6 +4243,8 @@ class WorkloadFixture(FreshFixture, EndpointFixtureSupport):
 
             self.enterContext(patch.object(workload_module, "trusted_directory", side_effect=walk))
             self.enterContext(patch.object(workload_module, "os", SimpleNamespace(**{**vars(os), "fstat": observed})))
+    def test_supervisor_runs_both_postmasters_and_native_clients_in_one_attempt(self):
+        self.fixture_initializer_ownership()
         source = self.endpoint(socket_directory=False)
         verify = self.verification_endpoint(source.scratch, socket_directory=False)
         anchor = FixtureEndpoint(role=ROLE, data=source.scratch, scratch=source.scratch, port=5461,
@@ -4697,3 +4796,476 @@ class WorkloadFixture(FreshFixture, EndpointFixtureSupport):
                 finally:
                     admin.execute(cleanup)
         admin.execute("SET default_transaction_read_only = on")
+
+
+class ScratchFaultHost(FreshFixture, unittest.TestCase):
+    """Run successor fault recording against a genuinely enrolled STUB ledger."""
+
+    def setUp(self):
+        from . import test_gateb_integration as integration
+
+        host = self.host = integration.EnrolledHost()
+        self.addCleanup(host.doCleanups)
+        pg_bin = Path(sys.executable).parent
+        fixture_parent = sys._upms_fixture_bound / "run"
+
+        original_command = host.command
+
+        def command(*options, **expectation):
+            result = host.root / "fixture-command"
+
+            def invoke():
+                result.write_text(json.dumps(original_command(*options, **expectation)))
+
+            self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(fork(invoke), 0)[1]), 0)
+            try:
+                return json.loads(result.read_text())
+            finally:
+                result.unlink()
+
+        host.command = command
+        with (patch.object(integration.owner_fixture, "FIXTURE_PARENT", fixture_parent),
+              patch.dict(os.environ, {"UPMS_PG_BIN": str(pg_bin), "TMPDIR": str(fixture_parent)})):
+            host.build_host()
+            host.simulate_kernel()
+            host.enroll()
+            host.command()
+        host.require_ordinary_hold()
+        self.root = host.root
+        self.before = host.read()
+        self.owner_before = host.owner.snapshot_files()
+        self.fixture = locks.Namespace(self.root, owner_uid=os.getuid(), owner_gid=os.getgid(),
+                                       service_uid=os.getuid(), service_gid=os.getgid())
+        self.fixture.mount_id = lambda _: 1
+        self.fixture.provision()
+        group = self.root / "upms-alloc"
+        group.mkdir(mode=0o700)
+        (group / "cgroup.events").write_text("populated 0\nfrozen 0\n")
+        self.parent = launch_module.Parent(self.fixture)
+        self.addCleanup(self.parent.close)
+        scope_root = host.paths.mounts / "verify"
+        host.capacity_counters.pop(scope_root)
+        original_ioctl = fcntl.ioctl
+        project_view = gateb_host._scope_statvfs
+        self.enterContext(patch.object(gateb_host, "_scope_statvfs", side_effect=lambda quota, fd:
+            os.fstatvfs(fd) if fd == quota.mount_fd else project_view(quota, fd)))
+
+        def project(fd, request, *args):
+            path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+            if request == FSGETXATTR and path.is_relative_to(scope_root):
+                names = path.relative_to(scope_root).parts
+                project_id = next((scope.project for scope in gateb_scratch.SCOPES["verify"]
+                                   if names and scope.name == names[0]), 0)
+                struct.pack_into("=IIIII", args[0], 0, PROJINHERIT if project_id else 0,
+                                 0, 0, project_id, 0)
+                return 0
+            return original_ioctl(fd, request, *args)
+
+        self.enterContext(patch.object(fcntl, "ioctl", side_effect=project))
+        live = Pin(self.fixture, host.live)
+        scratch_pin = Pin(self.fixture, scope_root)
+        data = LivePgPin(live)
+        for pin in (live, scratch_pin, data):
+            self.addCleanup(pin.close)
+        scopes = {}
+        for scope in gateb_scratch.SCOPES["verify"]:
+            pin = Pin.from_parent(scratch_pin, scope.name)
+            self.addCleanup(pin.close)
+            scopes[ROLE, scope.name] = pin
+        source = FixtureEndpoint(role="live", data=data, scratch=scratch_pin, port=5417,
+                                 database="postgres", scopes=scopes)
+        anchor = FixtureEndpoint(role=ROLE, data=scratch_pin, scratch=scratch_pin, port=5461,
+                                 database="postgres", anchor=True, scopes=scopes)
+        verify = FixtureEndpoint(role=ROLE, data=scratch_pin, scratch=scratch_pin, port=5460,
+                                 database="postgres", scopes=scopes)
+        artifact = self.root / "artifact"
+        artifact.write_bytes(b"\x7fELF fixture")
+        artifact.chmod(0o555)
+        digest = sha256(artifact.read_bytes()).hexdigest()
+        children = set()
+
+        def create(birth, _, pins, argv, env, receipt):
+            def execute():
+                os.fchdir(birth.cwd_fd)
+                os.write(receipt, b"1")
+                os.write(birth.pipes[1], b"fixture config\n")
+
+            pid = fork(execute)
+            children.add(pid)
+            return pid
+
+        self.inputs = dict(fixture=self.fixture, expected={artifact.name: digest}, parent=self.parent,
+                           endpoint=self.root / "runtime.sock", instance=host.owner.read().enrollment[0],
+                           source=source, verification=verify, anchor=anchor, boot="boot", attempt="1",
+                           workload=SimpleNamespace(namespace=self.fixture, verify=lambda _: (artifact, digest)),
+                           authorize=lambda _: True, backend=SimpleNamespace(fixture=self.fixture, create=create),
+                           view=SimpleNamespace(fixture=self.fixture, child_matches=lambda pid, *_: pid in children))
+
+    def run_helper(self, exercise, **overrides):
+        inputs = {**self.inputs, **overrides}
+        pid = fork(lambda: upgrade.run_e24_fixture(launch_inputs=inputs, accept_private=lambda: None,
+                                                  capture=lambda wire, _: exercise(wire)))
+        try:
+            self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 0)
+            self.assertTrue(self.parent.empty())
+            self.assertEqual(self.host.owner.snapshot_files(), self.owner_before)
+            self.assertEqual(stat.S_IMODE(self.fixture.legacy.stat().st_mode), 0)
+        finally:
+            self.host.ledger.write_bytes(self.before.encode())
+
+    def check_row(self, classification, scope, lines=()):
+        rows = self.host.read()
+        self.assertEqual(rows.policy, self.before.policy)
+        self.assertEqual(rows.ledger.records[:-1], self.before.ledger.records)
+        row = rows.ledger.records[-1]
+        self.assertEqual((row.kind, row.attempt, row.previous, row.data),
+                         ("scratch_fault", 1, self.before.ledger.tail, (classification, *scope, lines)))
+
+    def check_hold(self, wire, reason):
+        for operation in (lambda: wire.start_parser(wire.source), wire.require_healthy):
+            with self.assertRaisesRegex(locks.Held, "^b3_helper_operation_held$"):
+                operation()
+        with self.assertRaisesRegex(locks.Held, f"^{reason}$") as repeated:
+            with wire.write_phase(SELECTION_SCOPE):
+                self.fail("write phase reached")
+        self.assertTrue(repeated.exception.scratch_fault_recorded)
+        with self.assertRaisesRegex(locks.Held, f"^{reason}$"):
+            archive._restore_anchor(None, "", wire)
+        with self.assertRaisesRegex(locks.Held, "b0d_lock_busy"):
+            with locks.acquire(self.fixture, scope="lifecycle", actor="O", mode="exclusive"):
+                self.fail("owner acquired the held lifecycle")
+
+    def test_T14_enrolled_faults_reach_the_ledger_and_keep_the_fence(self):
+        from upms.gateb_ledger import LedgerStore
+
+        def observe(wire, defect):
+            reason, classification, subject, refusal = defect
+            scope = wire.source.scopes[SELECTION_SCOPE]
+            create = os.mkdir
+            root = gateb_host.physical_availability
+            phase = "custody" if classification == "preflight_unproved" else SELECTION_SCOPE
+            effect = (self.host.custody if phase == "custody" else scope.path) / "fixture-started"
+            with wire.write_phase(phase):
+                os.mkdir(effect, mode=0o700)
+            effect.rmdir()
+            wire.require_healthy()
+            with ExitStack() as changed:
+                if classification == "preflight_unproved":
+                    changed.enter_context(patch.object(gateb_host, "physical_availability",
+                        return_value=replace(root(wire.source.scratch.fd), blocks=0)))
+                elif classification == "verified_mismatch":
+                    tmp = wire.source.scopes[SOURCE_TMP].path
+                    tmp.chmod(0o750)
+                    changed.callback(tmp.chmod, 0o700)
+                else:
+                    code = errno.EDQUOT if classification == "qualification_failure" else errno.ENOSPC
+
+                    def fail(path, *args, **kwargs):
+                        if path == effect:
+                            raise OSError(code, os.strerror(code))
+                        return create(path, *args, **kwargs)
+
+                    changed.enter_context(patch.object(os, "mkdir", side_effect=fail))
+                with self.assertRaisesRegex(locks.Held, f"^{refusal}$") as caught:
+                    with wire.write_phase(phase):
+                        os.mkdir(effect, mode=0o700)
+                self.assertFalse(effect.exists())
+                self.assertTrue(caught.exception.scratch_fault_recorded)
+                if classification == "verified_mismatch":
+                    self.assertIsInstance(caught.exception, launch_module.ScratchMismatch)
+            self.check_row(classification, subject)
+            self.check_hold(wire, reason)
+            self.check_row(classification, subject)
+            wire.drain()
+
+        preflight = workload_module.PREFLIGHT_UNPROVED
+        mismatch = workload_module.BOUNDARY_MISMATCH
+        quota, write_fault = workload_module.WRITER_QUOTA, workload_module.WRITE_FAULT
+        for defect in ((preflight, "preflight_unproved", (), preflight),
+                       (mismatch, "verified_mismatch", SOURCE_TMP, "b0d_pin_unproved"),
+                       (quota, "qualification_failure", SELECTION_SCOPE, quota),
+                       (write_fault, "write_fault", SELECTION_SCOPE, write_fault)):
+            with self.subTest(classification=defect[1]):
+                self.run_helper(lambda wire: observe(wire, defect))
+
+        original_append = LedgerStore.compare_and_append
+
+        def provision(wire, fail):
+            wire.require_healthy()
+            path = wire.source.scopes[SELECTION_SCOPE].path
+            path.chmod(0o750)
+            try:
+                with self.assertRaisesRegex(launch_module.ScratchMismatch, f"^{mismatch}$") as caught:
+                    wire._call("selection")
+            finally:
+                path.chmod(0o700)
+            self.assertEqual(getattr(caught.exception, "__notes__", []),
+                             ["b3_scratch_fault_record_unproved"] if fail else [])
+            self.assertEqual(list(path.iterdir()), [])
+            self.check_hold(wire, mismatch)
+            if fail:
+                self.assertEqual(self.host.read(), self.before)
+            else:
+                self.check_row("verified_mismatch", SELECTION_SCOPE)
+            wire.drain()
+
+        def append(store, expected, row, lease, **options):
+            if row.kind == "scratch_fault":
+                raise OSError(errno.ENOSPC, "fixture ledger append")
+            return original_append(store, expected, row, lease, **options)
+
+        self.run_helper(lambda wire: provision(wire, False))
+        with patch.object(LedgerStore, "compare_and_append", append):
+            self.run_helper(lambda wire: provision(wire, True))
+
+    @unittest.skipUnless(os.environ.get("UPMS_B3_RELOCATABLE_PG") and os.environ.get("UPMS_B3_PATCHELF"),
+                         "relocatable E24 build and patchelf not supplied")
+    def test_T14_anchor_restore_records_after_real_stop_and_post_stop_sample(self):
+        from upms.gateb_ledger import LedgerStore
+
+        source, anchor = self.inputs["source"], self.inputs["anchor"]
+        self.prefix = self.root / "postgres"
+        self.source = Path(os.environ["UPMS_B3_RELOCATABLE_PG"])
+        self.patch_elf = os.environ["UPMS_B3_PATCHELF"]
+        WorkloadFixture.fixture_initializer_ownership(self)
+        workload = WorkloadFixture.install_postgres(self)
+        data = source.scopes[ANCHOR_SCOPE].path / workload_module.ANCHOR_DATA
+        wal = data / "pg_wal"
+        counter = capacity._unlinked_wal
+        post_stop = capacity.AnchorPace.stopped_boundary
+        original_append = LedgerStore.compare_and_append
+        original_output = helper.child_output
+        inject = self.root / "fixture-fault"
+        sampled = self.root / "fixture-sampled"
+        children = set()
+
+        def create(birth, executable, pins, argv, assignments, receipt):
+            def execute():
+                os.fchdir(birth.cwd_fd)
+                for fd, pipe in enumerate(birth.pipes):
+                    os.dup2(pipe, fd)
+                os.write(receipt, b"1")
+                os.closerange(3, resource.getrlimit(resource.RLIMIT_NOFILE)[0])
+                if executable.name == "pg_restore" and inject.exists():
+                    while os.read(0, 65536):
+                        pass
+                    os.write(2, b'pg_restore: error: COPY failed for table "fixture": ERROR:  '
+                                b'could not write block 7 in file "base/5/42": Disk quota exceeded\n')
+                    os._exit(1)
+                os.execve(executable, argv, dict(item.split("=", 1) for item in assignments))
+
+            pid = fork(execute)
+            children.add(pid)
+            return pid
+
+        def inspect_sample(pace):
+            self.assertFalse((data / "postmaster.pid").exists())
+            try:
+                post_stop(pace)
+            finally:
+                sampled.touch()
+
+        def live_only(pid, path):
+            self.assertTrue((data / "postmaster.pid").exists(), "stopped sample consulted a live process")
+            return counter(pid, path)
+
+        def append(store, expected, row, lease, **options):
+            if row.kind == "scratch_fault":
+                self.assertFalse((data / "postmaster.pid").exists())
+                if row.data[0] == "qualification_failure":
+                    self.assertTrue(sampled.exists())
+            return original_append(store, expected, row, lease, **options)
+
+        def output(child, source=None, **options):
+            yield from original_output(child, source, **options)
+            if source is not None and inject.exists() and inject.read_text() == "wal":
+                for index in range(capacity.ANCHOR_STOP_WAL[1]):
+                    (wal / f"fixture-charge-{index}").touch(mode=0o600)
+
+        def exercise(wire, fault):
+            with wire.start_anchor_init() as init:
+                self.assertIn(b"Success", upgrade_capture._probe_output(init))
+            with wire.start_postmaster(anchor) as server:
+                try:
+                    pid_file = data / "postmaster.pid"
+
+                    def ready():
+                        return pid_file.exists() and pid_file.read_bytes().splitlines()[-1].strip() == b"ready"
+
+                    until(ready)
+                    with wire.connect(anchor) as conn:
+                        image = subprocess.check_output(
+                            (self.prefix / "bin/pg_dump", "--data-only", "--schema=public", "-Fc",
+                             "--dbname", conn.info.dsn), timeout=20)
+                    migration = migrate.MIGRATIONS[0]
+                    selected = SimpleNamespace(
+                        manifest={"schema": [(migration.version, migration.digest())],
+                                  "parts": dict.fromkeys(("db/tenant.dump", "db/canonical.dump"),
+                                                         sha256(image).hexdigest())},
+                        open_part=lambda _: BytesIO(image))
+                    with (patch.object(migrate, "migrate_connection"),
+                          patch.object(archive, "check_test_restore", return_value={"ok": True}),
+                          patch.object(helper, "child_output", output),
+                          patch.object(capacity, "_unlinked_wal", live_only),
+                          patch.object(capacity.AnchorPace, "stopped_boundary", inspect_sample)):
+                        if fault:
+                            inject.write_text(fault)
+                            with self.assertRaises(archive.UpmsError) as caught:
+                                archive._restore_anchor(selected, "", wire)
+                            self.assertEqual(caught.exception.fields["part"], "db/tenant.dump")
+                            self.assertEqual(caught.exception.__notes__, (
+                                ["b3_anchor_wal_stop_exceeded"] * 2 if fault == "wal" else []
+                            ) + [workload_module.WRITER_QUOTA])
+                        else:
+                            self.assertTrue(archive._restore_anchor(selected, "", wire)["ok"])
+                    if fault:
+                        self.assertEqual(server.poll(), 0)
+                        self.assertFalse(pid_file.exists())
+                        self.assertEqual((wal / "fixture-charge-0").is_file(), fault == "wal")
+                        lines = (107,) if fault == "wal" else (106, 107, 108)
+                        self.check_row("qualification_failure", ANCHOR_SCOPE, lines)
+                        self.check_hold(wire, workload_module.WRITER_QUOTA)
+                        self.check_row("qualification_failure", ANCHOR_SCOPE, lines)
+                    else:
+                        self.assertEqual(self.host.read(), self.before)
+                finally:
+                    if server.poll() is None:
+                        server.stop()
+                        server.wait(10)
+            wire.drain()
+
+        def received_socket(wire):
+            with wire.start_anchor_init() as init:
+                self.assertIn(b"Success", upgrade_capture._probe_output(init))
+            join = wire._joined_child
+            path = source.scopes[SOURCE_SOCKETS].path / anchor.socket_name
+
+            def changed(endpoint, role, fd, stack):
+                pid_file = data / "postmaster.pid"
+                until(lambda: pid_file.exists() and pid_file.read_bytes().splitlines()[-1].strip() == b"ready")
+                path.chmod(0o750)
+                return join(endpoint, role, fd, stack)
+
+            with patch.object(wire, "_joined_child", side_effect=changed):
+                with self.assertRaisesRegex(launch_module.ScratchMismatch, "^b0d_pin_unproved$") as caught:
+                    wire.start_postmaster(anchor)
+            self.assertEqual(caught.exception.__notes__, [workload_module.BOUNDARY_MISMATCH])
+            self.assertIsNone(anchor.socket_pin)
+            self.check_row("verified_mismatch", SOURCE_SOCKETS)
+            path.chmod(0o700)
+            wire.drain()
+
+        launch_inputs = dict(workload=workload, backend=SimpleNamespace(fixture=self.fixture, create=create),
+                             view=SimpleNamespace(fixture=self.fixture, child_matches=lambda pid, *_: pid in children))
+        with patch.object(LedgerStore, "compare_and_append", append):
+            self.run_helper(lambda wire: exercise(wire, False), **launch_inputs)
+            shutil.rmtree(data)
+            shutil.rmtree(source.scopes[SOURCE_SOCKETS].path / anchor.socket_name)
+            self.run_helper(received_socket, **launch_inputs)
+            shutil.rmtree(data)
+            shutil.rmtree(source.scopes[SOURCE_SOCKETS].path / anchor.socket_name)
+            self.run_helper(lambda wire: exercise(wire, "quota"), **launch_inputs)
+            self.assertTrue(sampled.is_file())
+            sampled.unlink()
+            shutil.rmtree(data)
+            shutil.rmtree(source.scopes[SOURCE_SOCKETS].path / anchor.socket_name)
+            self.run_helper(lambda wire: exercise(wire, "wal"), **launch_inputs)
+
+    def test_T14_selection_boundary_and_received_folder_record_the_mismatch(self):
+        path = self.inputs["source"].scopes[SELECTION_SCOPE].path
+        selection = path / workload_module.ARCHIVE_SELECTION
+        original_join = helper.LaunchHelper._joined_child
+
+        def validate(wire):
+            return archive.validate("fixture", None, selection, pg_bin="", maximum_decompressed_bytes=1,
+                                    maximum_members=1, launcher=wire)
+
+        def control(wire):
+            self.assertEqual(validate(wire), "validated")
+            self.assertEqual(self.host.read(), self.before)
+            wire.drain()
+
+        def observe(wire, when):
+            if when == "validate":
+                path.chmod(0o750)
+            try:
+                with (patch.object(archive, "_validate", side_effect=AssertionError("selection writer admitted")),
+                      self.assertRaisesRegex(launch_module.ScratchMismatch, "^b0d_pin_unproved$")):
+                    validate(wire)
+                self.assertIsNone(wire.selection_fd)
+                self.assertEqual(selection.exists(), when == "received")
+                self.check_row("verified_mismatch", SELECTION_SCOPE)
+            finally:
+                path.chmod(0o700)
+                if selection.exists():
+                    selection.chmod(0o700)
+            wire.drain()
+
+        def substitute(endpoint, role, fd, stack):
+            # A valid folder was sent. Change one attribute before its adoption.
+            selection.chmod(0o750)
+            return original_join(endpoint, role, fd, stack)
+
+        with patch.object(archive, "_validate", return_value="validated"):
+            self.run_helper(control)
+            selection.rmdir()
+            self.run_helper(lambda wire: observe(wire, "validate"))
+            with patch.object(helper.LaunchHelper, "_joined_child", staticmethod(substitute)):
+                self.run_helper(lambda wire: observe(wire, "received"))
+
+    def test_T14_fault_binding_requires_the_head_and_external_filesystem(self):
+        from upms import gateb_adapter
+
+        def observe(wire, expected):
+            with wire.write_phase(SELECTION_SCOPE):
+                pass
+            with self.assertRaisesRegex(locks.Held, f"^{workload_module.WRITER_QUOTA}$") as caught:
+                with wire.write_phase(SELECTION_SCOPE):
+                    raise OSError(errno.EDQUOT, "fixture write")
+            self.assertEqual(caught.exception.__notes__,
+                             [workload_module.WRITER_QUOTA] +
+                             ([] if expected else ["b3_scratch_fault_record_unproved"]))
+            if expected:
+                self.check_row("qualification_failure", SELECTION_SCOPE)
+            else:
+                self.assertEqual(self.host.read(), self.before)
+            wire.drain()
+
+        self.run_helper(lambda wire: observe(wire, True))
+        self.run_helper(lambda wire: observe(wire, False), attempt="2")
+        with patch.object(gateb_adapter, "_different_filesystems", return_value=False):
+            self.run_helper(lambda wire: observe(wire, False))
+        prepared = self.before
+        selected = gateb_protocol._record("selected", 1, (), prepared.ledger.tail)
+        self.before = replace(prepared, ledger=gateb_protocol.Ledger(
+            (*prepared.ledger.records, selected), selected.digest))
+        self.host.ledger.write_bytes(self.before.encode())
+        self.run_helper(lambda wire: observe(wire, False))
+
+    def test_T14_verifier_phase_defers_the_record_to_its_stop_handler(self):
+        from upms.gateb_ledger import LedgerStore
+
+        stop = self.root / "fixture-stop"
+        original_append = LedgerStore.compare_and_append
+
+        def append(store, expected, row, lease, **options):
+            self.assertTrue(stop.exists(), "verifier record preceded stop")
+            return original_append(store, expected, row, lease, **options)
+
+        def observe(wire):
+            stopped = Mock(side_effect=lambda _: stop.touch())
+            stage = Mock()
+            with (patch.object(wire, "_create_verifier_stage", stage),
+                  patch.object(wire, "_stop_failed_postmaster", stopped)):
+                wire.create_verifier_stage()
+                self.assertEqual(self.host.read(), self.before)
+                stopped.assert_not_called()
+                stage.side_effect = locks.Held(workload_module.PREFLIGHT_UNPROVED)
+                with self.assertRaisesRegex(locks.Held, "^b3_scratch_capacity_unproved$"):
+                    wire.create_verifier_stage()
+                stopped.assert_called_once_with(wire.verification)
+            self.check_row("preflight_unproved", VERIFIER_SCOPE)
+            wire.drain()
+
+        with patch.object(LedgerStore, "compare_and_append", append):
+            self.run_helper(observe)

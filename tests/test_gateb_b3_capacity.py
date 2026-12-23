@@ -89,6 +89,7 @@ class LockCapacity(unittest.TestCase):
                                    ("No space left on device", workload.WRITE_FAULT)):
                 with self.subTest(detail=detail):
                     endpoint = Mock()
+                    endpoint.require_scope_fit.return_value = Mock(blocks=1, inodes=1)
                     wire = LaunchHelper(None, os.getpid(), -1, None, endpoint)
                     with self.assertRaises(psycopg.errors.DiskFull) as caught:
                         # Set the server's primary field on a real running
@@ -97,6 +98,25 @@ class LockCapacity(unittest.TestCase):
                             MESSAGE = 'could not extend file "base/example": {detail}'; END $$""")
                     self.assertEqual(wire.writer_fault(endpoint, caught.exception), reason)
                     self.assertEqual(conn.execute("SELECT 1").fetchone(), (1,))
+
+    def test_T14_wal_attribution_uses_the_full_stopped_limit(self):
+        blocks, inodes = capacity.ANCHOR_STOP_WAL
+        for charge, line in (((blocks - 1, inodes), None), ((blocks, inodes - 1), None),
+                             ((blocks, inodes), None), ((blocks + 1, inodes), 107),
+                             ((blocks, inodes + 1), 107)):
+            with self.subTest(charge=charge):
+                pace = AnchorPace(None, None)
+                pace.begin_stop()
+                pace.check_wal_charge(blocks, inodes)
+                self.assertIsNone(pace.quota_wal_line())
+                pace = AnchorPace(None, None)
+                pace.begin_stop()
+                if line is None:
+                    pace.check_wal_charge(*charge)
+                else:
+                    with self.assertRaisesRegex(Held, "^b3_anchor_wal_stop_exceeded$"):
+                        pace.check_wal_charge(*charge)
+                self.assertEqual(pace.quota_wal_line(), line)
 
     def test_verifier_refuses_wrong_startup_pin_before_load(self):
         for role, setting, wrong in (("verify", "max_locks_per_transaction", "128"),

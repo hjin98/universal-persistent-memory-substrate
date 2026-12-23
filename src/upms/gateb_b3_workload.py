@@ -443,7 +443,7 @@ class PostgresEndpoint:
                 used_bytes, used_inodes = scope_view(
                     info, physical, {"hard_kib": hard_kib, "hard_inodes": info.f_files})
                 if (hard_kib, info.f_files) != (scope.hard_kib, scope.hard_inodes):
-                    raise ScratchMismatch(BOUNDARY_MISMATCH)
+                    raise ScratchMismatch("b0d_pin_unproved", scope_role)
                 remaining_bytes = scope.hard_kib * 1024 - used_bytes
                 remaining_inodes = scope.hard_inodes - used_inodes
                 physical_bytes += remaining_bytes
@@ -458,22 +458,22 @@ class PostgresEndpoint:
                     host.require_capacity(available, demand)
                     if scope_role == role:
                         target = available
-            scope_role = role
+            scope_role = None
             root_free = host.physical_availability(self.scratch.fd,
                                                   geometry=host.MountedGeometry(*physical))
             host.require_capacity(root_free, host.CapacityDemand(
                 (physical_bytes + root_free.block_size - 1) // root_free.block_size,
                 physical_inodes, root_free.block_size))
             return target
-        except ScratchMismatch as error:
-            fault = Held(BOUNDARY_MISMATCH)
-            fault.scratch_scope = scope_role
-            raise fault from error
+        except ScratchMismatch:
+            raise
         except (Held, OSError, ValueError, host.HostUnknown, host.CapacityBoundExceeded) as error:
             if isinstance(error, Held) and str(error) == "b3_scratch_in_use":
                 raise
             fault = Held(PREFLIGHT_UNPROVED)
             fault.scratch_scope = scope_role
+            if scope_role is None:
+                fault.scratch_available = target
             raise fault from error
 
     def _hba_content(self):

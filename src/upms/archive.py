@@ -1073,13 +1073,13 @@ def validate(path: str, kit: Kit, workdir: str, *, pg_bin: str, bind_file: bool 
 
         require_legacy_programs()
         return _validate(path, kit, workdir, pg_bin, bind_file, maximum_decompressed_bytes, maximum_members, None)
-    if (maximum_decompressed_bytes is None or maximum_members is None
-            or os.fspath(workdir) != os.fspath(launcher.selection_path())):
+    if maximum_decompressed_bytes is None or maximum_members is None:
         raise UpmsError("archive_failed", reason="verification_failed", part="selection")
     from .gateb_b3_workload import SELECTION_SCOPE
 
     with launcher.write_phase(SELECTION_SCOPE):
-        if os.fspath(launcher.prepare_selection()) != os.fspath(workdir):
+        if (os.fspath(workdir) != os.fspath(launcher.selection_path())
+                or os.fspath(launcher.prepare_selection()) != os.fspath(workdir)):
             raise UpmsError("archive_failed", reason="verification_failed", part="selection")
         return _validate(path, kit, workdir, pg_bin, bind_file, maximum_decompressed_bytes, maximum_members,
                          launcher, launcher.selection_fd)
