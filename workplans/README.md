@@ -1088,6 +1088,8 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_D4_0_85_Amendment_1_Reviews_Disposition_2026-12-23.md` | Disposition (Claude, author) | What the twelve reviews changed, and what is left. |
 | `UPMS_Owner_Ratification_D4_0_85_Amendment_1_2026-12-23.md` | Owner ratification record | D-210: Amendment 1 of D4 0.85 and evidence 1.89 accepted-current; no code accepted |
 | `UPMS_Slice_1a_Core_Chunker_Implementation_Report_R2_2026-12-23.md` | Implementation report (GPT-6.2 Sol) | Chunker R2: the rules of Amendment 1; answers F-CHR1-01 to -04. Reports a counting gap in index and search files that it did not own. Not accepted; Claude recheck required. |
+| `UPMS_Slice_1a_Core_Chunker_Claude_Recheck_R2_2026-12-23.md` | Review record (Claude, cross-family) | **PASS** for the chunker at `6e48d69`, with F-CHR2-01 to -03, none of which blocks. |
+| `UPMS_Slice_1a_Core_Chunker_Recheck_R2_Disposition_2026-12-23.md` | Disposition (Claude, integrator) | Accepts all three; one small round repairs them before the owner is asked. |
 | `UPMS_Gate_B_R13_r12_Implementation_Report_PB1_2026-12-22.md` | Implementation report (GPT-6.2 Sol) | R13 part B, round 1: scope pins, launch placement, connections, archive selection. Fixture candidate, unbound; Claude review requested. |
 | `UPMS_Gate_B_R13_r12_PB1_Claude_Review_2026-12-22.md` | Review record (Claude, cross-family) | **NO-PASS** for part B, round 1 at `a7e889b`: F-PB1-01 to -06, small repairs. |
 | `UPMS_Gate_B_R13_r12_PB1_Review_Disposition_2026-12-22.md` | Disposition (Claude, integrator) | Accepts all six; the lock-name bound; the initializer hold covers the installed path, not the fixture. |
