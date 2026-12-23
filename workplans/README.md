@@ -1102,6 +1102,8 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_D4_0_85_Amendment_2_Draft_3_2026-12-23.md` | Proposed amendment (Claude, with Codex's wording) | Draft 3; replaces drafts 1 and 2. **PROPOSED, not ratified.** |
 | `UPMS_D4_0_85_Amendment_2_Sol_Review_3_2026-12-23.md` | Review record (GPT-6.2 Sol) | Review of draft 3: **NO-PASS** on two sentences (F-A2-10, -11), with exact wording. Adds the CM-6 case. |
 | `UPMS_D4_0_85_Amendment_2_Draft_4_2026-12-23.md` | Proposed amendment (Claude, with Codex's wording) | Draft 4; replaces drafts 1 to 3. **PROPOSED, not ratified.** |
+| `UPMS_D4_0_85_Amendment_2_Sol_Review_4_2026-12-23.md` | Review record (GPT-6.2 Sol) | Review of draft 4: F-A2-10 and -11 closed; **NO-PASS** on an inherited point of section 10.10 (F-A2-12). |
+| `UPMS_D4_0_85_Amendment_2_Reviews_Disposition_2026-12-23.md` | Disposition (Claude) | Answers all four reviews; F-A2-12 is outside the amendment and is kept for the next D4 revision. |
 | `UPMS_Slice_1a_Core_Chunker_Implementation_Report_R2_2026-12-23.md` | Implementation report (GPT-6.2 Sol) | Chunker R2: the rules of Amendment 1; answers F-CHR1-01 to -04. Reports a counting gap in index and search files that it did not own. Not accepted; Claude recheck required. |
 | `UPMS_Slice_1a_Core_Chunker_Claude_Recheck_R2_2026-12-23.md` | Review record (Claude, cross-family) | **PASS** for the chunker at `6e48d69`, with F-CHR2-01 to -03, none of which blocks. |
 | `UPMS_Slice_1a_Core_Chunker_Recheck_R2_Disposition_2026-12-23.md` | Disposition (Claude, integrator) | Accepts all three; one small round repairs them before the owner is asked. |
