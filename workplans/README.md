@@ -1058,5 +1058,8 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_85_Change_History.md` | Change map | From its predecessor candidate |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_87.md` | Evidence specification candidate | 1.87: Q4-8 extended to charge, fence, control and estimate; proposed, review requested |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_87_Change_History.md` | Change map | From its predecessor candidate |
+| `UPMS_D4_0_85_Evidence_1_87_Independent_6_Sol_Review.md` | Review record (GPT-6.2 Sol, cross-family) | **PASS** for D4 0.85; **NO-PASS** for evidence 1.87: F-085-01 to -05, all in the evidence. |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_88.md` | Evidence specification candidate | 1.88: Q4-8 and CM-8 repaired, bound with D4 0.85; proposed, review requested |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_88_Change_History.md` | Change map | From its predecessor candidate |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
