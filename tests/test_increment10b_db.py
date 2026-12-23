@@ -393,6 +393,42 @@ class SkippedPassageAppend(SkippedPassageCase):
         self.assert_waiting((revision, 0))
 
 
+class SkippedRenderingWaiting(ChunkAmendment):
+    def test_staged_skipped_rendering_waits_without_a_published_part(self):
+        source = self.capture_text("He fixed it yesterday, kept.")
+        rendering = self.rendering(source)
+        self.capture_text("kept later")
+        self.build()
+        model = self.model_binding.get()
+        normal = model.passage_input
+        with patch.object(model, "passage_input", side_effect=lambda text, *args:
+                          "one " * 511 if "[Bob Lee]" in text else normal(text, *args)), \
+                patch.object(self.jobs, "batch_spans", 2):
+            self.build(tier="A", embedding_version=2)
+        self.assertFalse(self.descriptors())
+        self.assertEqual(self.sql("SELECT reason FROM serving.a_unprocessed WHERE revision_id=%s",
+                                  (rendering,)), [("embedding_input_too_long",)])
+        error, answer = self.answer(query_text="kept", page_size=1)
+        self.assertIsNone(error)
+        waiting = answer["coverage"]["processing"]["unprocessed"]["embedding"]
+        self.assertEqual(waiting["total"], 3)
+        self.assertIn([rendering, 0], waiting["spans"])
+
+
+class EarlierIdentityWaiting(SkippedPassageCase):
+    def test_an_earlier_embedding_identity_does_not_cover_a_skipped_passage(self):
+        version = embedding.VERSIONS[2]
+        prior = replace(version, text_basis="source")
+        revision = self.three_spans()
+        with patch.dict(embedding.VERSIONS, {2: prior}):
+            self.build(tier="A", embedding_version=2)
+        self.build()
+        with self.force_length():
+            self.build(tier="A", embedding_version=2)
+        self.assertEqual({p.version for p in self.descriptors()}, {prior.identity, version.identity})
+        self.assert_waiting((revision, 1))
+
+
 class CaptureFenceChunk(EmbeddingCase):
     def test_unclosed_list_fence_indexes_with_the_capture_span_division(self):
         phrase = ("the index rebuild query token memory plan holds and we keep every record "

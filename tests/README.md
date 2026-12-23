@@ -24,6 +24,10 @@ UPMS_PG_BIN=ENV/bin PYTHONPATH=src:. ENV/bin/python -m tests
 
 The cluster listens on a Unix-domain socket. In a sandbox that forbids creating Unix sockets, add `UPMS_PG_TCP=1` to listen on 127.0.0.1 at a free port instead. The claims these tests make do not depend on the transport; the profile's socket-only setting is exercised by `probes/gate0/p1_migrations.py`.
 
+`python -B tests/review_mutants.py --check-anchors` checks the full registry.
+Each mutant applies its edits in order, and each anchor must match exactly once.
+A named test must pass on the control and fail on the edit to show that the mutant is caught.
+
 ## What maps to the evidence specification
 
 | Test | Evidence 1.40 case or D4 0.38 clause | Part realized |

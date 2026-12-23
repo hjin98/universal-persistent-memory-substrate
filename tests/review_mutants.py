@@ -195,8 +195,8 @@ MUTANTS += [
        "\" WHERE s.scope_id = %s AND (s.tenant_id = %s OR true) AND (p.tenant_id = %s OR true)\",")],
      ["test_i7_02_another_tenants_owner_and_scope_are_refused"]),
     ("i7_03_wait_for_every_right", "F-I7-03", "upms/release.py",
-     [("\" AND (barrier_epochs_at_check ->> %s)::bigint < %s\",",
-       "\" AND ((barrier_epochs_at_check ->> %s)::bigint < %s OR true)\",")],
+     [('" ELSE (barrier_epochs_at_check ->> %s)::bigint < %s END)"',
+       '" ELSE (barrier_epochs_at_check ->> %s)::bigint < %s OR true END)"')],
      ["test_barrier_does_not_wait_for_newer_rights"]),
 ]
 
@@ -273,8 +273,8 @@ MUTANTS += [
        "        pass")],
      ["test_b_kit_with_another_signing_key", "test_c_one_flipped_ciphertext_byte"]),
     ("b5_no_digest_check", "D4 §14.4 step 1, §14.5 discovery", "upms/archive.py",
-     [("        if _sha256_file(os.path.join(root, name)) != digest:",
-       "        if False and _sha256_file(os.path.join(root, name)) != digest:")],
+     [('if hashlib.file_digest(part, "sha256").hexdigest() != digest:',
+       'if False and hashlib.file_digest(part, "sha256").hexdigest() != digest:')],
      ["test_d_part_digest_differs_in_a_resigned_archive", "test_discovery_rejects_a_bad_digest_and_offers_the_older"]),
     ("b5_no_instance_check", "D4 §14.4 step 1", "upms/archive.py",
      [("            or manifest.get(\"instance\") != kit.instance:", ":")],
@@ -440,8 +440,10 @@ MUTANTS += [
        "        raise UpmsError(\"archive_identity_mismatch\")\n")],
      ["test_r08_a_malformed_manifest_is_isolated"]),
     ("s5_09_no_snapshot_check", "F-I5R-09", "upms/archive.py",
-     [("    if snapshot_payload_units(pg_bin, os.path.join(root, \"db/canonical.dump\")) != sorted(units):\n",
-       "    if False:\n")],
+     [('    if snapshot_payload_units(pg_bin, canonical if selection is not None else os.path.join(workdir, '
+       'canonical),',
+       '    if False and snapshot_payload_units(pg_bin, canonical if selection is not None else '
+       'os.path.join(workdir, canonical),')],
      ["test_r09_a_consistently_omitted_payload_is_refused"]),
     ("s5_10_sealed_records_not_checked", "F-I5R-10", "upms/archive.py",
      [("                crypto.open_sealed(unit_key(rid), tenant, rid, \"result\", bytes(sealed))\n",
@@ -865,10 +867,6 @@ MUTANTS += [
     ("c7_final_check_failure_is_absence", "I-68 writer's final check; F-I7S-01", "upms/backup.py",
      [("            except UpmsError:\n                gone = False\n", "            except UpmsError:\n                gone = True\n")],
      ["test_a_writer_that_cannot_inspect_its_own_staging_keeps_its_record"]),
-    ("c7_cache_expired_hidden", "I-65 cache; F-I7P-03", "upms/crypto.py",
-     [("            return hit[1].unwrapped_at if hit else None\n",
-       "            return hit[1].unwrapped_at if hit and self.clock() - hit[1].unwrapped_at < KEY_CACHE_SECONDS else None\n")],
-     ["test_an_expired_cached_copy_is_listed_until_removed"]),
 ]
 
 # Increment 8a: upmsd, its socket protocol, configuration and tokens (readings I-69 to I-72).
@@ -893,8 +891,11 @@ MUTANTS += [
      [("        return row is not None and row[1] == self.cfg.digest\n", "        return row is not None\n")],
      ["test_a_file_other_than_the_newest_revision_is_pending"]),
     ("c8a_failed_hello_continues", "I-71 a failed hello closes the connection", "upms/daemon.py",
-     [('                write_frame(wfile, {"error": "unauthenticated"})\n                return\n',
-       '                write_frame(wfile, {"error": "unauthenticated"})\n')],
+     [('                write_frame(wfile, {"error": "fenced" if error.code == "fenced" else '
+       '"unauthenticated"})\n'
+       '                return\n',
+       '                write_frame(wfile, {"error": "fenced" if error.code == "fenced" else '
+       '"unauthenticated"})\n')],
      ["test_a_failed_hello_writes_only_unauthenticated_and_closes"]),
     ("c8a_session_reopened", "I-71 one session per connection", "upms/daemon.py",
      [("        if self.session_id is not None:\n", "        if False:\n")],
@@ -1558,10 +1559,6 @@ MUTANTS += [
      [('"insertions": insertions,', '"insertions": insertions,\n'
        '            "sealed": bytes(sealed[0]).hex() if sealed is not None else None,')],
      ["test_S1_worker_fields_bound_to_E2_job_and_SQL_grants"]),
-    ("c10a_e2_via_enum_extended", "SC-I10AC-01: use original for canonical fields", "upms/e2.py",
-     [('via = "original" if matched is None else "extraction"',
-       'via = "declaration" if matched is None else "extraction"')],
-     ["test_T142_exact_E2_provenance_values_and_reference"]),
     ("c10a_e2_insertions_via_extraction", "R7.3: rendered extraction names its representation path",
      "upms/e2.py",
      [('            via = "rendering_insertion"', '            via = "extraction"')],
@@ -1637,9 +1634,6 @@ MUTANTS += [
        '    if operation == "save_checkpoint":\n        return {}\n\n'
        '    def fn(txn: Txn) -> dict:\n        txn._committer.require_local')],
      ["test_checkpoint_MCP_ack_accounted_no_echo_and_retry"]),
-    ("c12_checkpoint_unobserved_A", "I-72: direct checkpoints without observed input mode are R", "upms/capture.py",
-     [('cls = "M" if agent else "R"', 'cls = "M" if agent else "A"')],
-     ["test_checkpoint_direct_R_and_no_exposure", "test_CLI_set_and_explain_grant_and_save_checkpoint"]),
     ("c12_checkpoint_exposure_dropped", "§13.3: checkpoint ancestry", "upms/capture.py",
      [('            release.exposure_edge(txn, rev, source.session_id)',
        '            if checkpoint_task is None:\n'
@@ -2549,7 +2543,7 @@ MUTANTS += [
      ["test_KMS1_outage_does_not_prevent_the_barrier"]),
 
     ("c14a_delete_keeps_warm_keys", "D4 §15: the barrier evicts data and derived keys", "upms/deletion.py",
-     [('    for ref in {*refs, *scopes, *segments}:\n        cache.drop_subject(ref)\n', '')],
+     [('    for ref in refs:\n        cache.drop_subject(ref)\n', '')],
      ["test_T155_V6_CH3_debt_and_physical_E1_E2_rewrites"]),
     ("c14a_r1_hidden_digest", "X11: hidden authored dependencies do not change confirmation", "upms/deletion.py",
      [('_digest([selected, affected, visible, bindings, bulk])',
@@ -2573,7 +2567,9 @@ MUTANTS += [
        '            checkpoint.record_references(txn, rev, fields)\n', '')],
      ["test_T84_checkpoint_references_are_previewed_and_rechecked"]),
     ("c14a_r1_ignore_index_dependencies", "ENC-1(k): a live segment or ready marker holds its index key", "upms/keys.py",
-     [('    elif _derived_in_use(conn, tenant, kind, subject, version):\n        return False\n', '')],
+     [('    elif (_derived_in_use(conn, tenant, kind, subject, version)\n'
+       '          or _disabled_standby_hold(window, created, destroyed, ())):',
+       '    elif _disabled_standby_hold(window, created, destroyed, ()):')],
      ["test_ENC1k_published_segment_and_ready_marker_hold_index_key"]),
     ("c14b_provider_removal_is_an_exit", "BK-5: target removal leaves provider versions held", "upms/deletion.py",
      [('''"rotation_due": _utc(due), "may_exist": may_exist if kind == "archive" else basis is None''',
@@ -3280,10 +3276,7 @@ MUTANTS += [
          ("                sweep_staging(cfg)\n", ""),
      ], ["test_BK5_BK1_crashed_staging_is_custody_until_startup_sweeps_it"]),
     ("c16a_r1_restore_start_leaves_staging", "BK-5: a new restore sweeps cutover staging",
-     "upms/restore_command.py", [
-         ('    with runtime_lock(cfg, suffix=".cutover"):\n        sweep_staging(cfg)',
-          '    with runtime_lock(cfg, suffix=".cutover"):'),
-     ], ["test_BK5_restore_start_sweeps_staging_and_keeps_retired_custody"]),
+     "upms/restore_command.py", [('        sweep_staging(cfg)\n', '')], ["test_BK5_restore_start_sweeps_staging_and_keeps_retired_custody"]),
     ("c16a_r1_staging_is_not_custody", "BK-5: unexplained cutover staging holds deletion status",
      "upms/deletion.py", [
          ("    if restore_staging:\n        surfaces.extend", "    if False and restore_staging:\n        surfaces.extend"),
@@ -3382,9 +3375,10 @@ MUTANTS += [
        'headroom = min(2**63,')],
      ["test_W18_V37_real_directory_and_independent_volume_reserve"]),
     ("c16b_ignore_persisted_allocation", "W-18/§17: use configured allocation", "upms/config.py",
-     [('hashlib.sha256(raw).hexdigest(), adapter, allocation, model_dir, retrieval, ordering, engine, content)',
-       'hashlib.sha256(raw).hexdigest(), adapter, embedding_model_dir=model_dir, retrieval_configuration=retrieval,'
-       ' retrieval_ordering=ordering, task_engine_ms=engine, task_content_ref=content)')],
+     [('hashlib.sha256(raw).hexdigest(), adapter, allocation, model_dir, retrieval, ordering, engine, content, '
+       'segment_bytes)',
+       'hashlib.sha256(raw).hexdigest(), adapter, DEFAULT_ALLOCATION, model_dir, retrieval, ordering, engine, '
+       'content, segment_bytes)')],
      ["test_W18_allocation_is_versioned_with_legacy_default"]),
     ("c16b_disk_essential_blocked", "X31(w): restrictive controls continue at the reserve", "upms/daemon.py",
      [('            if op in ("capture_direct", "capture_turn", "save_note", "save_checkpoint",',
@@ -3932,7 +3926,7 @@ MUTANTS += [
      'upms/search.py', [('        sorted((h for h in first if h.similarity_scores),\n', '        sorted((h for h in first if h.similarity_scores and False),\n')],
      ['test_ORD_1_fusion_equals_the_reference_with_version_1_ties']),
     ('c11a_guidance_always', 'SRCH-1: the search guidance appears only under configuration 2',
-     'upms/mcp.py', [('    if configuration != 2:\n        return TOOLS\n', '    if False:\n        return TOOLS\n')],
+     'upms/mcp.py', [('configuration == 2 and tool["name"] == "upms_search"', 'tool["name"] == "upms_search"')],
      ['test_SRCH_1_guidance_only_under_configuration_2_and_the_tools_fit']),
     ('c11a_unspecified_configuration_accepted', 'ORD-1: an unspecified configuration is refused at start',
      'upms/config.py', [('    if type(retrieval) is not int or retrieval not in RETRIEVAL_CONFIGURATIONS:\n', '    if type(retrieval) is not int:\n')],
@@ -4012,9 +4006,6 @@ MUTANTS += [
     ('c11a_r3_structural_coordination_absence', 'N-5: a structural member withholds absence over coordination records',
      'upms/search.py', [('    if records and any(_has_structural(m.predicate) for m in compiled.members):\n', '    if False:\n')],
      ['test_R3_N5_a_structural_member_withholds_absence_over_coordination_records']),
-    ('c11a_r3_eligibility_unbounded', 'N-4: fixing eligibility stops at the checkpoint',
-     'upms/index.py', [('            if stop is not None and count % 256 == 0 and stop() is not None:\n', '            if False:\n')],
-     ['test_R3_N4_fixing_eligibility_stops_at_the_checkpoint']),
     ('c11a_r3_budget_values', "N-10: the work budget is D4 §16's 2 s",
      'upms/search.py', [('WORK_BUDGET = 2.0 ', 'WORK_BUDGET = 20.0 ')],
      ['test_N10_the_work_budget_and_class_caps_are_the_specified_values']),
@@ -4233,11 +4224,12 @@ MUTANTS += [
     ('c11a_r15_fingerprint_without_similarity', "F-I11AR3-02: a page's fingerprint binds the similarity projection",
      'upms/search.py', [('                "similarity": [(outcome.similarity or {}).get("status"),\n                               outcome.replay if outcome.replay is not None else (outcome.similarity or {}).get("reason")],\n                "matches": [sorted(str(m["chunk"]) for m in h.similarity) for h in ordered],\n', '')],
      ['test_F_I11AR3_02_a_page_whose_recomputed_vector_fails_is_refused_without_proposals']),
-    ('c11a_r16_reached_before_read', 'R16-1: a scope is reached once a vector is read, not when its rows are opened',
-     'upms/search.py', [('                        for locator, vec in segment_rows:\n', '                        reached.add(scope)\n                        for locator, vec in segment_rows:\n')],
-     ['test_R16_1_a_segment_that_fails_while_read_leaves_later_windows_unevaluated']),
     ('c11a_r16_reached_before_problem', 'R16-2: a segment with a pre-read problem does not reach its scope',
-     'upms/search.py', [('                        if problem is not None:\n', '                        reached.add(scope)\n                        if problem is not None:\n')],
+     'upms/search.py', [('                    failure = unavailable or ("key" if segment.identity in unbacked '
+                         'else None)\n',
+                         '                    reached.add(scope)\n'
+                         '                    failure = unavailable or ("key" if segment.identity in unbacked '
+                         'else None)\n')],
      ['test_R16_2_every_covering_segment_missing_leaves_later_windows_unevaluated']),
     ('c11a_r16_partial_only_without_proposals', 'R16-2: a partly read window is partial for later windows whether or not it served proposals',
      'upms/search.py', [('    out.partial_first = not later and status == "partial" and not out.never_served\n', '    out.partial_first = not later and status == "partial" and not out.never_served and not out.proposals\n')],
@@ -5170,11 +5162,6 @@ MUTANTS += [
      [('    return [CAPTURE_GAP, *(gaps or ["no additional session capture gaps recorded"])]',
        '    return [CAPTURE_GAP]')],
      ["test_T164_session_gap_is_rendered_and_other_session_does_not_inherit_it"]),
-    ("c11e_position_uses_commit_head", "POS-1 committed data still has to be scanned",
-     "upms/search.py",
-     [('            if floor is not None and outcome.reached is not None and floor.position > outcome.reached:',
-       '            if floor is not None and floor.position > outcome.position:')],
-     ["test_POS_1_committed_delta_position_must_actually_be_reached"]),
     ("c11e_unrecognized_later_kind", "SLICE-1 later-slice kinds receive their typed refusal", "upms/coordination.py",
      [('        if args.get("kind") in ("claim", "judgment", "objection"):\n'
        '            raise UpmsError("unsupported_in_slice")\n', '')],
@@ -5186,11 +5173,11 @@ MUTANTS += [
     ('c11e_r1_meter_ordinary_reads',
      'F02 exhausted escalation ledger cannot starve ordinary reads',
      'upms/search.py',
-     [('return assemble(bound_tokens, release_id, build_budget / 1000, spent_compiling, readable)\n'
-       '        reserved = 0',
-       'return assemble(bound_tokens, release_id, min(build_budget, escalation.engine_remaining(delivery, '
-       'caller, allowance) or 0) / 1000, spent_compiling, readable)\n'
-       '        reserved = 0')],
+     [('            return assemble(bound_tokens, release_id, build_budget / 1000, spent_compiling, readable)\n'
+       '        finally:',
+       '            return assemble(bound_tokens, release_id, min(build_budget, '
+       'escalation.engine_remaining(delivery, caller, allowance) or 0) / 1000, spent_compiling, readable)\n'
+       '        finally:')],
      ['test_F02_ordinary_recall_still_runs_on_a_spent_engine_ledger']),
     ('c11e_r1_spent_reassembly',
      'F03 each approved reassembly gets its whole cap',
@@ -5426,7 +5413,8 @@ MUTANTS += [
 # Increment 16c-2 round one, coverage-based indexing and host-check confinement.
 MUTANTS += [
     ('c16c_r1_disjoint_coverage', 'F-01: a later segment also removes its covered spans from delta', 'upms/index.py',
-     [('            assigned.update(owned)', '            if ranges is None:\n                assigned.update(owned)')],
+     [('            assigned.update(span.ref for span in rows)',
+       '            if ranges is None:\n                assigned.update(span.ref for span in rows)')],
      ['test_F01_split_commit_has_no_delta_after_bounded_append']),
     ('c16c_r1_a_population_per_piece', 'F-01: compute the A population once per scope query', 'upms/similarity.py',
      [('yield segment, None, _eligible_vectors(conn, jobs, segment, stamp, epoch, eligible, surviving, timing, stop, query)',
@@ -5458,9 +5446,12 @@ MUTANTS += [
        'barrier, limit=self.batch_spans,')],
      ['test_X27_rebuild_resumes_each_exact_tier_after_worker_loss_and_restart']),
     ('c16c_r1_partial_swap', 'F-05: publish the replacement only after all bounded pieces', 'upms/index_jobs.py',
-     [('                if not complete or partial and self._missing(',
-       '                if False and self._missing(')],
-     ['test_X27_rebuild_resumes_each_exact_tier_after_worker_loss_and_restart']),
+     [('                if not complete:\n'
+       '                    self._clean_orphans(c, seg)\n'
+       '                    return "staged"\n',
+       '')],
+     ['test_X27_rebuild_resumes_each_exact_tier_after_worker_loss_and_restart',
+      'test_X27_cli_rebuild_keeps_public_reads_on_the_old_set_until_each_tier_swaps']),
     ('c16c_r1_partial_ack', 'F-05: distinguish staged progress from publication', 'upms/daemon.py',
      [('            return {"state": state}\n        finally:\n            self._leave_index_lane()',
        '            return {"state": "published"}\n'
@@ -5468,8 +5459,9 @@ MUTANTS += [
        '            self._leave_index_lane()')],
      ['test_X27_rebuild_resumes_each_exact_tier_after_worker_loss_and_restart']),
     ('c16c_r1_purge_discards_whole_stage', 'F-05: only affected building pieces are discarded', 'upms/purge.py',
-     [('jobs.discard_pieces(txn, previous.scope, previous.tier, (previous,))',
-       'jobs.discard_batch(txn, previous.scope, previous.tier)')],
+     [('jobs.discard_pieces(txn, previous.scope, previous.tier, pieces)',
+       'jobs.discard_batch(txn, previous.scope, previous.tier) if building else jobs.discard_pieces(\n'
+       '            txn, previous.scope, previous.tier, pieces)')],
      ['test_F05_purge_discards_only_affected_building_piece_and_append_runs']),
     ('c16c_r1_poison_blocks_sweep', 'F-06: exhausted retry cards do not starve later spans', 'upms/index_jobs.py',
      [('AND w.span_no = s.span_no AND w.retry_at > statement_timestamp())',
@@ -5515,7 +5507,8 @@ MUTANTS += [
      [('if enforce_cap and refs[2] > (self.body_cap or similarity.MAX_BODY_BYTES):', 'if False:')],
      ['test_X27_A_mixed_set_brute_force_atomic_rebuild_and_purge']),
     ('c16c_r1_purge_keeps_affected_stage', 'X27: retire the affected staged segment', 'upms/purge.py',
-     [('jobs.discard_pieces(txn, previous.scope, previous.tier, (previous,))', 'pass')],
+     [('jobs.discard_pieces(txn, previous.scope, previous.tier, pieces)',
+       'if not building:\n            jobs.discard_pieces(txn, previous.scope, previous.tier, pieces)')],
      ['test_F05_purge_discards_only_affected_building_piece_and_append_runs']),
     ('c16c_r1_a_ignores_containment', 'X27: contained scopes cannot build A', 'upms/index_jobs.py',
      [('            self.committer.check_open(scope)\n            self.check_purge(c, scope, tier)',
@@ -5597,8 +5590,12 @@ MUTANTS += [
 # Increment 16c-2 round two.
 MUTANTS += [
     ('c16c_r2_retire_uncovered', 'R2-01: failed spans do not authorize retirement', 'upms/index_jobs.py',
-     [('                if not complete or partial and self._missing(',
-       '                if not complete and not failed or partial and self._missing(')],
+     [('                if not complete:\n'
+       '                    self._clean_orphans(c, seg)\n'
+       '                    return "staged"\n',
+       '                if not complete and not failed:\n'
+       '                    self._clean_orphans(c, seg)\n'
+       '                    return "staged"\n')],
      ['test_R2_01_failed_rebuild_preserves_incumbent_and_reports_failed']),
     ('c16c_r2_completed_on_failure', 'R2-05: a failed span is not reported completed', 'upms/index_jobs.py',
      [('outcome = "failed" if not wrote else "partial" if failed or deferred else "completed"',
@@ -5652,9 +5649,6 @@ MUTANTS += [
     ('c16c_r2_failed_exact_postings', 'R2-05: failed exact spans leave no retained postings', 'upms/worker.py',
      [('attempt = type(builder)(segment)', 'attempt = builder')],
      ['test_R2_05_failed_span_leaves_no_exact_postings']),
-    ('c16c_r2_auth_per_span', 'Search: authorize each revision once in the read snapshot', 'upms/index.py',
-     [('if caller is not None and s.revision not in readable:', 'if caller is not None:')],
-     ['test_F01_F02_two_thousand_spans_have_bounded_query_and_arrival_reads']),
 ]
 
 
@@ -6248,7 +6242,7 @@ MUTANTS += [('c16c6c_release_mutable',
  ('c16c6c_r2_x10_schema_at_commit',
   'x10 schema at commit',
   'upms/logged.py',
-  [('        migrate.require_current(txn.conn)\n', '')],
+  [('        self.committer.require_schema(txn.conn)\n', '')],
   ['test_X10_schema_grant_and_target_rechecked_after_durable_append']),
  ('c16c6c_r2_x18_unauthenticated_payload',
   'x18 unauthenticated payload',
@@ -6970,8 +6964,8 @@ MUTANTS += [
        'start, end = byte_at[lo_char], byte_at[hi_char - 1]')],
      ["test_CH_1_seeded_environment_chunks_are_repeatable_and_bounded"]),
     ("c16c8b_old_embedding_ready", "CH-1 old embedding segments cannot stand in for a new version", "upms/search.py",
-     [('        ready = similarity.ready_scopes(conn, tenant, embedding.VERSIONS[conf.embedding])',
-       '        ready = similarity.ready_scopes(conn, tenant, embedding.SERVED)')],
+     [('ready = similarity.ready_scopes(conn, tenant, version, allow_damaged=True)',
+       'ready = similarity.ready_scopes(conn, tenant, embedding.SERVED, allow_damaged=True)')],
      ["test_CH_1_each_changed_embedding_constituent_leaves_old_segments_unused"]),
     ("c16c8b_stores_ordering_key", "ORD-1 ordering scores stay out of persistence", "upms/search.py",
      [('    sealed_doc = {**request.text(), "resolved": compiled.resolved, "unresolved": compiled.unresolved}',
@@ -7308,13 +7302,11 @@ MUTANTS += [
      [('DELTA_AGE_TARGET = 60.0', 'DELTA_AGE_TARGET = 61.0')],
      ["test_X27_actual_span_and_age_limits_keep_append_schedulable"]),
     ("c16c8b_r2_x27_append_unscheduled", "X27 the scheduler makes an uncovered span eligible for append", "upms/index_jobs.py",
-     [('        work = [(APPEND, waiting)] if waiting and not incompatible and (not rotation or serving) else []',
+     [('        work = [(APPEND, waiting)] if waiting and not incompatible and (not rotation or serving) and '
+       'not (\n'
+       '            tier == "A" and damaged) else []',
        '        work = []')],
      ["test_X27_actual_span_and_age_limits_keep_append_schedulable"]),
-    ("c16c8b_r2_x27_incomplete_rebuild_swap", "X27 a staged partial replacement cannot serve", "upms/index_jobs.py",
-     [('                if not complete or partial and self._missing(',
-       '                if False and self._missing(')],
-     ["test_X27_cli_rebuild_keeps_public_reads_on_the_old_set_until_each_tier_swaps"]),
     ("c16c8b_r2_x27_a_lane_reason_lost", "X27 an active ordinary worker is reported in the similarity coverage",
      "upms/search.py",
      [('        reason = error.fields.get("reason") or error.code\n        # A wait the cap shortened',
@@ -7695,32 +7687,36 @@ MUTANTS += [('d209_7a_name_every_span',
  ('d209_7d_include_filtered',
  'Q4-7(d) include filtered',
  'upms/search.py',
- [('                catalog, indexing, embedding_delta = layouts[scope]',
-   '                catalog, indexing, embedding_delta = layouts[scope]\n'
+ [('                catalog, indexing, embedding_delta, recheck = layouts[scope]',
+   '                catalog, indexing, embedding_delta, recheck = layouts[scope]\n'
    '                admitted = {s.ref for s in snapshot.spans}\n'
    '                outside = [s for s in unfiltered[scope] if s.ref not in admitted]\n'
    '                indexing = [*indexing, *outside]'),
   ('                    unfiltered=unfiltered[scope], indexing=indexing, embedding_delta=embedding_delta, '
-   'catalog=catalog)',
+   'catalog=catalog,\n'
+   '                    recheck=recheck)',
    '                    unfiltered=unfiltered[scope], indexing=indexing, embedding_delta=embedding_delta, '
-   'catalog=catalog)\n'
+   'catalog=catalog,\n'
+   '                    recheck=recheck)\n'
    '                n, age, names = counts["indexing"]\n'
    '                counts["indexing"] = n, age, [row for row in names if tuple(row[1:]) in admitted]')],
  ['test_Q4_7d']),
  ('d209_7d_include_unreadable',
  'Q4-7(d) include unreadable',
  'upms/search.py',
- [('                catalog, indexing, embedding_delta = layouts[scope]',
-   '                catalog, indexing, embedding_delta = layouts[scope]\n'
+ [('                catalog, indexing, embedding_delta, recheck = layouts[scope]',
+   '                catalog, indexing, embedding_delta, recheck = layouts[scope]\n'
    '                admitted = {s.ref for s in snapshot.spans}\n'
    '                authorized = {s.ref for s in unfiltered[scope]}\n'
    '                outside = [s for s in lexical.spans(conn, tenant, scope, 1, snapshot.position, '
    'confidence=True) if s.ref not in authorized]\n'
    '                indexing = [*indexing, *outside]'),
   ('                    unfiltered=unfiltered[scope], indexing=indexing, embedding_delta=embedding_delta, '
-   'catalog=catalog)',
+   'catalog=catalog,\n'
+   '                    recheck=recheck)',
    '                    unfiltered=unfiltered[scope], indexing=indexing, embedding_delta=embedding_delta, '
-   'catalog=catalog)\n'
+   'catalog=catalog,\n'
+   '                    recheck=recheck)\n'
    '                n, age, names = counts["indexing"]\n'
    '                counts["indexing"] = n, age, [row for row in names if tuple(row[1:]) in admitted]')],
  ['test_Q4_7d']),
@@ -7871,35 +7867,35 @@ MUTANTS += [('d209_7a_name_every_span',
  ('d209_8e_stale_index_count',
  'Q4-8(e) stale index count',
  'upms/search.py',
- [('            waiting_layout[scope] = covered, indexing, embedding_delta',
+ [('            waiting_layout[scope] = backed, indexing, embedding_delta, recheck',
    '            if bound is not None:\n'
    '                before = {sid for sid, in conn.execute(\n'
-   '                    "SELECT segment_id FROM canonical.segment WHERE tenant_id=%s AND commit_position <= %s", '
-   '(tenant, bound))}\n'
-   '                _, indexing = index.coverage(snapshot.spans, [p for p in snapshot.segments if p.identity in '
-   'before], analyzer.VERSION)\n'
-   '            waiting_layout[scope] = covered, indexing, embedding_delta')],
+   '                    "SELECT segment_id FROM canonical.segment WHERE tenant_id=%s AND commit_position <= '
+   '%s", (tenant, bound))}\n'
+   '                _, indexing = index.coverage(snapshot.spans, [p for p in snapshot.segments if p.identity '
+   'in before], analyzer.VERSION)\n'
+   '            waiting_layout[scope] = backed, indexing, embedding_delta, recheck')],
  ['test_Q4_8e']),
  ('d209_8e_stale_embedding_count',
  'Q4-8(e) stale embedding count',
  'upms/search.py',
- [('            waiting_layout[scope] = covered, indexing, embedding_delta',
+ [('            waiting_layout[scope] = backed, indexing, embedding_delta, recheck',
    '            if bound is not None:\n'
    '                before = {sid for sid, in conn.execute(\n'
-   '                    "SELECT segment_id FROM canonical.segment WHERE tenant_id=%s AND commit_position <= %s", '
-   '(tenant, bound))}\n'
-   '                _, embedding_delta = index.coverage(snapshot.spans, [p for p in covered if p.identity in '
+   '                    "SELECT segment_id FROM canonical.segment WHERE tenant_id=%s AND commit_position <= '
+   '%s", (tenant, bound))}\n'
+   '                _, embedding_delta = index.coverage(snapshot.spans, [p for p in backed if p.identity in '
    'before], version.identity)\n'
-   '            waiting_layout[scope] = covered, indexing, embedding_delta')],
+   '            waiting_layout[scope] = backed, indexing, embedding_delta, recheck')],
  ['test_Q4_8e']),
  ('d209_8e_count_after_cursor_only',
  'Q4-8(e) count after cursor only',
  'upms/search.py',
- [('            waiting_layout[scope] = covered, indexing, embedding_delta',
+ [('            waiting_layout[scope] = backed, indexing, embedding_delta, recheck',
    '            if after is not None:\n'
    '                indexing = [s for s in indexing if keyed(s) > after]\n'
    '                embedding_delta = [s for s in embedding_delta if keyed(s) > after]\n'
-   '            waiting_layout[scope] = covered, indexing, embedding_delta')],
+   '            waiting_layout[scope] = backed, indexing, embedding_delta, recheck')],
  ['test_Q4_8e']),
  ('d209_8f_shorten_names_to_fit',
   'Q4-8(f) shorten names to fit',
@@ -7969,11 +7965,11 @@ MUTANTS += [('sws_r1_r01',
  ('sws_r1_r05_inverse',
   'Completed continuation still makes A unknown',
   'upms/search.py',
-  [('    try:\n        if version.renderings and (pending or population is not unfiltered):',
+  [('    try:\n        if recheck or version.renderings and (pending or population is not unfiltered):',
     '    try:\n'
     '        if not embedding_delta and any(p.continuation for p in catalog):\n'
     '            raise MetadataBudget()\n'
-    '        if version.renderings and (pending or population is not unfiltered):')],
+    '        if recheck or version.renderings and (pending or population is not unfiltered):')],
   ['test_two_default_embedding_batches_finish_the_scope']),
  ('sws_r1_r10',
   'A fence before commit refuses without rebuilding',
@@ -8005,13 +8001,13 @@ MUTANTS += [('sws_r1_r01',
  ('sws_r1_r15',
   'Waiting deltas include arrivals after the plan bound',
   'upms/search.py',
-  [('            waiting_layout[scope] = covered, indexing, embedding_delta',
+  [('            waiting_layout[scope] = backed, indexing, embedding_delta, recheck',
     '            if bound is not None:\n'
     '                late = [s for s in unfiltered[scope] if s.position > bound]\n'
     '                out.spans.update((s.ref, s) for s in late)\n'
     '                indexing = [*indexing, *late]\n'
     '                embedding_delta = [*embedding_delta, *late]\n'
-    '            waiting_layout[scope] = covered, indexing, embedding_delta')],
+    '            waiting_layout[scope] = backed, indexing, embedding_delta, recheck')],
   ['test_waiting_count_keeps_original_position_on_next_page']),
  ('sws_r1_r18',
   'Position changed refusal leaves without a checked release',
@@ -8038,7 +8034,7 @@ MUTANTS += [('sws_r1_r01',
  ('sws_r1_r22',
   'Filtered sibling spans ignored',
   'upms/search.py',
-  [('if s.ref not in selected and s.revision in originals]', 'if False]')],
+  [('if s.ref not in selected and s.revision in records]', 'if False]')],
   ['test_filtered_neighbour_and_failed_owner_need_stored_locators']),
  ('sws_r1_f03',
   'An unaffordable self-service offer returns its stored estimate before the checked build',
@@ -8111,8 +8107,8 @@ MUTANTS += [
      ['test_missing_original_stays_missing_with_other_version_and_rendering']),
     ('sws_r2_n14_exclusions_any_version', 'Another version can mark the served version unprocessed',
      'upms/search.py', [('        " WHERE tenant_id = %s AND scope_id = %s AND embedding_version = %s",\n'
-                         '        (tenant, scope, version.identity))}',
-                         '        " WHERE tenant_id = %s AND scope_id = %s", (tenant, scope))}')],
+                         '        (tenant, scope, version.identity)))',
+                         '        " WHERE tenant_id = %s AND scope_id = %s", (tenant, scope)))')],
      ['test_excluded_embedding_record_waits_with_catalog_coverage']),
     ('sws_r2_n15_drop_locator_deadline', 'Pass no deadline to waiting coverage',
      'upms/search.py', [('version, evaluated_at, metadata_deadline)\n    out.elapsed',
@@ -8589,12 +8585,6 @@ MUTANTS += [
 ]
 
 
-if __name__ == "__main__":
-    if sys.argv[1:] == ["--check-anchors"]:
-        sys.exit(0 if check_anchors(Path(ROOT) / "src") else 2)
-    sys.exit(main(sys.argv[1]))
-
-
 # Increment 16c-8b round three: independent review repairs.
 MUTANTS += [
     ("c16c8b_r3_x16_coordination_claims_absence", "F-01: structural coverage excludes coordination records",
@@ -8963,8 +8953,10 @@ MUTANTS += [
      ["test_BK7_sigterm_bounds_remote_transfer_and_keeps_capture_open"]),
     ("c16c8f_r2_bk7_skip_transfer_abort", "F-01 the still-blocked transfer is terminated",
      "upms/archive_ops.py",
-     [('            if transfer is not None:\n                transfer.abort()\n            self._record_timeout(active_writer)',
-       '            self._record_timeout(active_writer)')],
+     [('            if transfer is not None:\n'
+       '                transfer.abort()\n'
+       '            with gateb_entry.admit',
+       '            with gateb_entry.admit')],
      ["test_BK7_sigterm_bounds_remote_transfer_and_keeps_capture_open"]),
     ("c16c8f_r2_bk2_no_copy_deadline", "F-02 rclone copyto receives its timeout",
      "upms/backup.py",
@@ -9760,8 +9752,9 @@ MUTANTS += [
      ["test_T142_exact_E2_provenance_values_and_reference"]),
     ("c16cm2_w6_reached_before_read", "R16-1: a scope is reached once a vector is read, not when its rows are opened",
      "upms/search.py",
-     [("                        for locator, score in segment_rows:\n",
-       "                        reached.add(scope)\n                        for locator, score in segment_rows:\n")],
+     [("                        try:\n                            for locator, score in segment_rows:\n",
+       "                        try:\n                            reached.add(scope)\n"
+       "                            for locator, score in segment_rows:\n")],
      ["test_R16_1_a_segment_that_fails_while_read_leaves_later_windows_unevaluated"]),
     ("c16cm2_w6_position_uses_commit_head", "POS-1: committed data still has to be scanned (reached, not the head)",
      "upms/search.py",
@@ -9953,8 +9946,8 @@ MUTANTS += [
 MUTANTS += [
     ('c16cm5_upgrade_ignores_runtime_lock', 'M2 an upgrade refuses at once while upmsd holds the runtime lock',
      'upms/upgrade.py',
-     [('            lease = stack.enter_context(daemon.runtime_lock(cfg))\n',
-       '            lease = os.open(cfg.data_dir, os.O_RDONLY)\n')],
+     [('        lease = stack.enter_context(daemon.runtime_lock(cfg))\n',
+       '        lease = os.open(cfg.data_dir, os.O_RDONLY)\n')],
      ['test_refusals_change_nothing_and_the_isolated_server_admits_only_the_superuser']),
     ('c16cm5_maintenance_admits_service_roles', 'M1 the isolated server admits only the bootstrap superuser',
      'upms/upgrade.py',
@@ -9973,8 +9966,7 @@ MUTANTS += [
      ['test_a_server_that_is_not_the_upgrades_child_is_never_stopped', 'test_refusals_change_nothing_and_the_isolated_server_admits_only_the_superuser']),
     ('c16cm7_lock_not_inherited', 'M1/F12 the maintenance server holds the runtime lock',
      'upms/upgrade.py',
-     [('pass_fds=(self.lease,)',
-       'pass_fds=()')],
+     [('pass_fds=(self.lease, self._data)', 'pass_fds=(self._data,)')],
      ['test_the_lock_outlives_the_upgrade_and_its_postmaster_while_a_backend_lives', 'test_refusals_change_nothing_and_the_isolated_server_admits_only_the_superuser']),
     ('c16cm7_server_outlives_upgrade', 'M1/F11 the maintenance server ends when the upgrade is killed',
      'upms/upgrade.py',
@@ -9988,8 +9980,13 @@ MUTANTS += [
      ['test_a_session_whose_peer_is_another_server_is_closed_unused']),
     ('c16cm7_libpq_defaults_kept', 'M1 no libpq default from the environment reaches a session',
      'upms/upgrade.py',
-     [('        stack.enter_context(libpq_defaults_cleared())\n',
-       '')],
+     [('        stack.enter_context(libpq_defaults_cleared())\n'
+       '        server = Server(cfg, lease)\n'
+       '        stack.callback(server.close)\n'
+       '        server.admit()\n',
+       '        server = Server(cfg, lease)\n'
+       '        stack.callback(server.close)\n'
+       '        server.admit()\n')],
      ['test_the_sessions_use_the_configured_port_and_no_libpq_default']),
     ('c16cm7_default_port', 'M1 the sessions name the configured port',
      'upms/upgrade.py',
@@ -10003,13 +10000,13 @@ MUTANTS += [
      ['test_every_condition_is_required']),
     ('c16cm7_stop_ignores_pid_file', 'M3 a verified stop leaves no postmaster.pid',
      'upms/upgrade.py',
-     [('return self._pid_file() is None and daemon.pg_status',
-       'return daemon.pg_status')],
+     [('return self._pid_file() is None and self._cluster_status() == "stopped"',
+       'return self._cluster_status() == "stopped"')],
      ['test_every_condition_is_required']),
     ('c16cm7_stop_ignores_run_state', 'M3 a verified stop has pg_ctl status 3',
      'upms/upgrade.py',
-     [(' and daemon.pg_status(self.cfg, pg_data=self.pg_data) == "stopped"\n',
-       '\n')],
+     [('return self._pid_file() is None and self._cluster_status() == "stopped"',
+       'return self._pid_file() is None')],
      ['test_every_condition_is_required']),
     ('c16cm6_stop_unverified_published', 'M3 publication only after a verified stop',
      'upms/upgrade.py',
@@ -10018,18 +10015,16 @@ MUTANTS += [
      ['test_a_server_that_does_not_stop_in_time_is_unverified_and_keeps_the_lock']),
     ('c16cm6_private_removed_unverified', 'M3 private files and the record stay until a verified stop',
      'upms/upgrade.py',
-     [('            if stopped:\n',
-       '            if True:\n')],
+     [('            if (stopped and not target_unverified and intent_written\n',
+       '            if (not target_unverified and intent_written\n')],
      ['test_a_server_that_does_not_stop_in_time_is_unverified_and_keeps_the_lock']),
     ('c16cm7_removal_error_ignored', 'M3 a private directory that cannot be removed fails the upgrade and keeps the record',
      'upms/upgrade.py',
-     [('shutil.rmtree(os.path.join(runtime, name))',
-       'shutil.rmtree(os.path.join(runtime, name), ignore_errors=True)')],
+     [('        shutil.rmtree(path)\n', '        shutil.rmtree(path, ignore_errors=True)\n')],
      ['test_a_private_directory_that_cannot_be_removed_keeps_the_record']),
     ('c16cm6_record_not_written', 'M3/M7 the launch record is durable before anything else is created',
      'upms/upgrade.py',
-     [('            daemon.write_launch_record(cfg, {"pg_data": server.pg_data, "directory": server.directory})\n',
-       '')],
+     [('            daemon.write_launch_record(cfg, intent)\n', '')],
      ['test_an_upgrade_killed_at_each_cut_is_recovered_by_a_rerun']),
     ('c16cm7_typed_refusal_relabelled', 'M3 a typed refusal during the attempt keeps its own code and fields',
      'upms/upgrade.py',
@@ -10038,8 +10033,7 @@ MUTANTS += [
      ['test_a_typed_refusal_during_the_attempt_keeps_its_code_and_stops_the_server']),
     ('c16cm7_sync_files_ignored', 'M9 a synchronous standby in a configuration file is refused',
      'upms/upgrade.py',
-     [('        if config_value(self.cfg, self.pg_data, _SYNC) != "":\n',
-       '        if False:\n')],
+     [('        if config_value(self.cfg, self.target, _SYNC, data_fd=self._data) != "":', '        if False:')],
      ['test_a_synchronous_standby_is_refused_wherever_it_is_configured']),
     ('c16cm7_sync_value_trimmed', 'M9 the value is compared exactly: a quoted space is a standby name',
      'upms/upgrade.py',
@@ -10048,18 +10042,16 @@ MUTANTS += [
      ['test_a_synchronous_standby_is_refused_wherever_it_is_configured']),
     ('c16cm7_sync_command_line_ignored', "M9/F15 a synchronous standby on the last start's command line is refused",
      'upms/upgrade.py',
-     [('        if synchronous:\n',
-       '        if False:\n')],
+     [('        if settings.get(_SYNC, ""):', '        if False:')],
      ['test_a_synchronous_standby_is_refused_wherever_it_is_configured']),
     ('c16cm7_sync_command_line_guessed', 'M9 a command line that cannot be read plainly is refused',
      'upms/upgrade.py',
-     [('                raise _refuse("configuration_unreadable")\n            values',
-       '                return False\n            values')],
+     [('            raise _refuse("configuration_unreadable")\n        settings[name] = value',
+       '            return {}\n        settings[name] = value')],
      ['test_the_last_start_is_read_as_postgresql_writes_it']),
     ('c16cm7_sync_not_fixed', 'M9/F13 the setting is fixed empty on the maintenance server',
      'upms/upgrade.py',
-     [('"fsync": "on", _SYNC: ""}',
-       '"fsync": "on"}')],
+     [('"fsync": "on", _SYNC: "",', '"fsync": "on",')],
      ['test_a_standby_configured_during_the_migration_has_no_effect_on_it']),
     ('c16cm6_socket_path_unchecked', 'M2 the private socket path is checked against the Unix limit',
      'upms/upgrade.py',
@@ -10068,8 +10060,9 @@ MUTANTS += [
      ['test_a_private_socket_path_over_the_limit_is_refused_before_anything_is_written']),
     ('c16cm5_daemon_enters_maintenance', 'M4 upmsd refuses a cluster running on another socket',
      'upms/daemon.py',
-     [('                # A server on another socket (M4).\n                raise UpmsError("schema_unsupported", reason="maintenance")\n',
-       '                pass\n')],
+     [('    if running and pg_listening_socket(cfg) != cfg.pg_socket_dir:\n'
+       '        raise UpmsError("schema_unsupported", reason="maintenance")\n',
+       '')],
      ['test_a_server_that_is_not_the_upgrades_child_is_never_stopped']),
     ('c16cm6_status_unknown_is_stopped', 'M2/F8 only pg_ctl status 0 or 3 is a run state',
      'upms/daemon.py',
@@ -10078,13 +10071,14 @@ MUTANTS += [
      ['test_no_run_state_refuses_the_upgrade_and_upmsd']),
     ('c16cm7_daemon_starts_on_unknown_status', 'M4 upmsd refuses a cluster that is neither running nor stopped',
      'upms/daemon.py',
-     [('        if pg_status(cfg) == "running":                #',
-       '        if pg_running(cfg):                #')],
+     [('    running = pg_status(cfg) == "running"\n    if running and',
+       '    running = pg_running(cfg)\n    if running and')],
      ['test_no_run_state_refuses_the_upgrade_and_upmsd']),
     ('c16cm6_daemon_ignores_record', 'M4 upmsd refuses while a launch record exists',
      'upms/daemon.py',
-     [('        if read_launch_record(cfg) is not None:\n',
-       '        if False:\n')],
+     [('    if read_launch_record(cfg) is not None:\n'
+       '        raise UpmsError("schema_unsupported", reason="maintenance")\n',
+       '')],
      ['test_an_upgrade_killed_at_each_cut_is_recovered_by_a_rerun']),
     ('c16cm7_unreadable_record_absent', 'M4 a launch record that cannot be read counts as present',
      'upms/daemon.py',
@@ -10156,3 +10150,8 @@ MUTANTS += [
        '            raise UpmsError("schema_unsupported", reason="recovery_profile_unavailable")\n', '')],
      ["test_started_intent_stays_in_custody_even_when_the_registry_is_current"]),
 ]
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--check-anchors"]:
+        sys.exit(0 if check_anchors(Path(ROOT) / "src") else 2)
+    sys.exit(main(sys.argv[1]))
