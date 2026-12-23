@@ -32,9 +32,12 @@ class ChunkStructure(unittest.TestCase):
         raw = text.encode()
         return list(chunks.split(self.tokens, raw, [(0, 0, len(raw))], embedding.VERSIONS[version]))
 
-    def assert_chunks(self, parts, paths=None):
+    def assert_chunks(self, parts, paths=None, *, maximum=None):
         raw = "".join(parts).encode()
-        result = self.split(raw.decode())
+        version = embedding.VERSIONS[2]
+        if maximum is not None:
+            version = replace(version, maximum=maximum, target=maximum * 3 // 4, overlap=1)
+        result = list(chunks.split(self.tokens, raw, [(0, 0, len(raw))], version))
         self.assertEqual([raw[c.start:c.end].decode() for c in result], parts)
         if paths is not None:
             self.assertEqual([tuple(h.text for h in c.headings) for c in result], paths)
@@ -169,6 +172,9 @@ class ChunkStructure(unittest.TestCase):
                     (("- > - " + long + nl, nl), (), ()),
                     ((heading, "  " + long + nl), (), (0,)),
                     ((nl + gap + nl, gap + nl), (), ()),
+                    (("> # " + short + nl, ">" + nl, "> " + long + nl), (), (0,)),
+                    (("-" + nl, "  " + short + nl, ">" + nl, "> " + long + nl), (1,), ()),
+                    ((">" + nl, gap + nl, ">" + nl, "# After" + nl, long + nl), (), (3,)),
                 ]
                 for case, (parts, units, headings) in enumerate(cases):
                     raw = "".join(parts).encode()
@@ -187,16 +193,16 @@ class ChunkStructure(unittest.TestCase):
                             self.assertLess(edge, chunk.end)
                             part = raw[chunk.start:chunk.end].decode()
                             self.assertTrue(part.strip() or raw.decode().isspace(), "white-space chunk")
-                            self.assertLessEqual(self.tokens.count(part), maximum)
+                            self.assertLessEqual(self.tokens.count(part.strip()), maximum)
                             cuts.update((chunk.start, chunk.end))
                             prior_start, edge = chunk.start, chunk.end
                         self.assertEqual(edge, len(raw))
                         for i in units + headings:
-                            if self.tokens.count(parts[i]) <= maximum:
+                            if self.tokens.count(parts[i].strip()) <= maximum:
                                 self.assertFalse(any(bounds[i] < cut < bounds[i + 1] for cut in cuts),
                                                  "split fitting heading or unit")
 
-    def test_gap_follows_previous_unit_unless_that_would_exceed_the_maximum(self):
+    def test_gap_follows_previous_unit_at_the_maximum(self):
         first = "one " * 220 + "\n\n"
         second = "two " * 220 + "\n"
         long_sentence = "one " * 300 + "!\n\n"
@@ -213,17 +219,119 @@ class ChunkStructure(unittest.TestCase):
         gap = "\x85\n\n"
         self.assertEqual(self.tokens.count(full), 256)
         self.assertGreater(self.tokens.count(full + gap), 256)
-        self.assert_chunks([full, gap + second])
+        self.assert_chunks([full + gap, second])
         sentence = "one " * 254 + "!\n"
         self.assertEqual(self.tokens.count(sentence), 256)
-        self.assert_chunks([first.replace("\n\n", "!\n"), sentence, gap + second])
+        self.assert_chunks([first.replace("\n\n", "!\n"), sentence + gap, second])
 
     def test_trailing_gap_with_no_possible_nonwhite_chunk_sc_ch_01(self):
         heading = "# " + "one " * 254 + "\n"
         gap = "\x85\n\n"
         self.assertEqual(self.tokens.count(heading), 256)
         self.assertEqual(self.tokens.count(heading + gap), 258)
-        self.assert_chunks([heading, gap])
+        self.assert_chunks([heading + gap])
+
+    def test_two_full_neighbors_leave_no_whitespace_chunk(self):
+        first = "one " * 255 + "\n\n\x85\n\n"
+        last = "two " * 255 + "\n"
+        self.assertGreater(self.tokens.count(first), 256)
+        self.assert_chunks([first, last])
+        self.assert_chunks(["\u00a0\r\n\x85\n \t"])
+        self.assertEqual(self.split(""), [])
+
+    def test_uncovered_marker_lines_do_not_split_a_fitting_heading(self):
+        for words, markers in ((131, 1), (128, 4)):
+            heading = "> " + "one " * 120 + "\n> " + "one " * words + "\n> ---\n"
+            self.assert_chunks([heading, ">\n" * markers + "> text here\n"])
+        self.assert_chunks(["> # " + "One two three. " * 63 + "a\n", ">\n> body\n"])
+
+    def test_uncovered_marker_after_nested_list_is_its_own_unit(self):
+        self.assert_chunks(["- " + "lead " * 100 + "\n", "  - " + "one " * 210 + "\n",
+                            ">\n", "> " + "two " * 230 + "\n"])
+
+    def test_bare_list_marker_does_not_split_a_fitting_paragraph(self):
+        paragraph = "  " + "one " * 126 + "end.\n  Then " + "one " * 126 + "\n\n"
+        self.assert_chunks(["-\n", paragraph, "  " + "two " * 100 + "\n"])
+        only_child = "  " + "one " * 127 + "end.\n  Then " + "one " * 126 + "\n"
+        self.assertEqual(self.tokens.count(only_child.strip()), 256)
+        self.assert_chunks(["-\n", only_child])
+
+    def test_region_clips_its_list_item_start_before_descending(self):
+        text = "-\n  # " + "one " * 300 + "\n  text\n"
+        self.assertEqual([(c.start, c.end, c.region) for c in self.split(text)],
+                         [(0, 2, 0), (2, 1025, 1), (897, 1207, 1), (1207, 1214, 1)])
+
+    def test_nested_item_with_different_start_keeps_its_fitting_range(self):
+        self.assert_chunks(["-\n", "  - one one\n\n    two two\n"], maximum=5)
+
+    def test_list_item_with_a_single_table_splits_between_rows(self):
+        header = "- | Term |\n  | --- |\n"
+        rows = ["  | " + "Done. Next. " * 20 + "|\n"] * 5
+        raw = (header + "".join(rows)).encode()
+        ends = {len(header) + n * len(rows[0]) for n in range(6)}
+        found = self.split(raw.decode())
+        self.assertGreater(len(found), 1)
+        self.assertTrue(all(c.end in ends for c in found))
+
+    def test_own_text_after_last_nested_item_is_kept_whole(self):
+        self.assert_chunks(["- lead\n", "  - " + "one " * 210 + "\n\n",
+                            "  " + "first " * 108 + "\n\n  " + "second " * 108 + "\n"])
+        paragraph = "  " + "first " * 116 + "\n  " + "second " * 116 + "\n\n"
+        self.assert_chunks(["- lead\n", "  - " + "one " * 210 + "\n\n",
+                            paragraph, "  " + "third " * 108 + "\n"])
+
+    def test_run_ranges_leave_blank_lines_out_except_heading_and_fence_source(self):
+        from upms.chunk_markdown import Block
+
+        text = "\u00a0\n  Name\n\u00a0\n"
+        for kind, expected in (("paragraph", (2, 9)), ("heading", (0, 11)), ("fence", (0, 11))):
+            with self.subTest(kind=kind):
+                unit = Block(kind, 0, len(text))
+                self.assertEqual([(a, b) for a, b, _ in chunks._runs(
+                    text, 0, len(text), [(0, len(text), unit)])], [expected])
+
+    def test_whitespace_window_uses_its_own_section(self):
+        parts = ["# A\n\nx\n\n", "\x85\n\n", "# B\ny\n"]
+        raw = "".join(parts).encode()
+        ends = [0, len(parts[0].encode()), len("".join(parts[:2]).encode()), len(raw)]
+        spans = [(i, a, b) for i, (a, b) in enumerate(zip(ends, ends[1:]))]
+        window = list(chunks.split(self.tokens, raw, spans, embedding.SERVED))[1]
+        self.assertEqual([heading.text for heading in window.headings], ["A"])
+        self.assertEqual(reads._section(raw, window.start, window.end), (0, ends[2]))
+
+    def test_lone_pipes_are_neither_table_headers_nor_rows(self):
+        self.assert_chunks(["|\n|---|\nTitle\n===\n"], [("| |---| Title",)])
+        for tail in ("", "\v", "\f"):
+            self.assert_chunks(["| a |\n| --- |\n", "|" + tail + "\nTitle\n===\n"],
+                               [(), ("|" + tail + " Title",)])
+
+    def test_table_delimiter_accepts_gfm_vertical_tab_and_form_feed(self):
+        for space in ("\v", "\f"):
+            text = "| a | b |\n| --- | --- |" + space + "\nv | w\n---\n"
+            self.assert_chunks([text], [()])
+            blocks, _ = parse(text)
+            self.assertEqual([(b.kind, b.start, b.end) for b in blocks],
+                             [("table", 0, len(text) - 4), ("thematic", len(text) - 4, len(text))])
+
+    def test_blank_lines_before_paragraph_and_inside_heading_are_owned(self):
+        first = "one " * 220 + "\n\n"
+        second = "two " * 220 + "\n"
+        self.assert_chunks([first + "\u00a0\n", second])
+        self.assert_chunks([first, "\u00a0\nTitle\n===\n"], [(), ("\u00a0 Title",)])
+
+    def test_definitions_alone_make_one_fitting_paragraph(self):
+        definitions = "[a]: /one\n[b]: /two\n"
+        first = "one " * 220 + "\n\n"
+        self.assert_chunks([first, definitions + "\n", "two " * 220 + "\n"])
+        blocks, _ = parse(definitions)
+        self.assertEqual([(b.kind, b.start, b.end) for b in blocks], [("paragraph", 0, len(definitions))])
+
+    def test_body_windows_attach_outer_whitespace_to_first_and_last(self):
+        text = "\x85\n   " + "㌕" * 300 + " \x85\n"
+        expected = [(0, 261), (228, 483), (450, 705), (672, 910)]
+        self.assertEqual([(c.start, c.end) for c in self.split(text)], expected)
+        self.assertEqual(list(chunks.byte_windows(self.tokens, text.encode(), embedding.VERSIONS[2])), expected)
+        self.assertEqual([(c.start, c.end) for c in self.split("one " * 256 + "\n")], [(0, 1025)])
 
     def test_a_fitting_item_that_begins_with_a_heading_stays_whole(self):
         item = "- ## Step\n  " + "one " * 230 + "\n\n"
@@ -242,6 +350,8 @@ class ChunkStructure(unittest.TestCase):
             self.assertIs(roots[0].children[0], blocks[0])
         raw = b"10. >\n\n    # Title\n    Body text.\n"
         self.assertEqual(reads._section(raw, raw.index(b"Body"), len(raw)), (7, len(raw)))
+        prefix = "- Outer\n\n  10. >\n\n\n"
+        self.assert_chunks([prefix, "      # Title\n      Body.\n"], [(), ("Title",)])
 
     def test_fence_gap_stops_before_a_whitespace_setext_title_line(self):
         fence = "```\nx\n```\n\n"
@@ -252,9 +362,12 @@ class ChunkStructure(unittest.TestCase):
         self.assert_chunks(["[a]: /u\n", "-\nTitle\n===\n"], [(), ("- Title",)])
 
     def test_region_of_exactly_the_maximum_stays_whole(self):
-        text = "one " * 130 + "\n\n" + "one " * 125
+        text = "one " * 130 + "\n\n" + ("one " * 126).rstrip()
         self.assertEqual(self.tokens.count(text), 256)
         self.assert_chunks([text])
+        trailing = text + "\n\n\x85\n"
+        self.assertGreater(self.tokens.count(trailing), 256)
+        self.assert_chunks([trailing])
 
     def test_oversized_html_block_splits_by_sentences(self):
         raw = ("<div>" + "A! " * 205 + "\n").encode()
@@ -312,12 +425,12 @@ class ChunkStructure(unittest.TestCase):
         self.assertEqual(chunks._sentences(first + "乙。"), [len(first)])
 
     def test_maximum_and_heading_integrity_at_unicode_blank_conflict(self):
-        # SC-CH-01: the heading fits exactly, but owns a gap that takes it over.
+        # SC-CH-01: the heading takes the gap without adding body tokens.
         heading = "# " + "one " * 254 + "\n"
         gap = "\x85\n"
         self.assertEqual(self.tokens.count(heading), 256)
         self.assertEqual(self.tokens.count(heading + gap), 258)
-        self.assert_chunks([heading, gap + "Body.\n"], [("one " * 253 + "one",)] * 2)
+        self.assert_chunks([heading + gap, "Body.\n"], [("one " * 253 + "one",)] * 2)
 
     def test_line_count_reuse_equals_standalone_pinned_counts(self):
         rng = random.Random(431)
@@ -326,11 +439,11 @@ class ChunkStructure(unittest.TestCase):
         text = "".join("".join(rng.choices(atoms, k=60)) + rng.choice(("\n", "\r", "\r\n"))
                        for _ in range(120))
         text += "<s>" + "x1" * 100
-        count = chunks._Counts(self.tokens, text, chunks.Region(0, len(text)))
+        count = chunks._Counts(self.tokens, text, chunks.Region(0, len(text)), embedding.VERSIONS[2])
         for _ in range(50):
             a = rng.randrange(len(text) // 3)
             b = rng.randrange(2 * len(text) // 3, len(text) + 1)
-            self.assertEqual(count(a, b), self.tokens.count(text[a:b]), (a, b))
+            self.assertEqual(count(a, b), self.tokens.count(text[a:b].strip()), (a, b))
 
     def test_regions_inside_one_item_seek_past_unrelated_siblings(self):
         from upms.chunk_markdown import Block

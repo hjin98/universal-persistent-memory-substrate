@@ -2259,8 +2259,9 @@ class ChunkStorageCases(test_increment11e_db.RetrievalFixture):
                     if version == 1:
                         model_input = "query: " + source
                     else:
-                        model_input = "passage: direct_entry | " + " > ".join(chunk.heading_path) + "\n" + source
+                        model_input = "passage: direct_entry | " + " > ".join(chunk.heading_path) + "\n" + source.strip()
                     token_ids = np.array([tokenizer.encode(model_input).ids], dtype=np.int64)
+                    self.assertLessEqual(token_ids.shape[1], 512)
                     hidden = model.run(None, {"input_ids": token_ids, "attention_mask": np.ones_like(token_ids),
                                               "token_type_ids": np.zeros_like(token_ids)})[0][0]
                     pooled = hidden.astype(np.float64).mean(axis=0)

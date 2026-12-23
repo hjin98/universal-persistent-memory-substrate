@@ -36,6 +36,16 @@ class Contracts(unittest.TestCase):
                 self.assertNotEqual(replace(incumbent, **{field: value}).identity, incumbent.identity)
         self.assertNotEqual(incumbent.identity, embedding.VERSIONS[2].identity)
 
+    def test_CH1_body_rule_rekeys_only_version_two(self):
+        current = embedding.VERSIONS[2]
+        self.assertEqual(embedding.VERSIONS[1].identity,
+                         "e5-1-b184f6f723b2a0f688e94119f6174cc7abecf6054f3c80c09ab836343db35e2d")
+        self.assertEqual(replace(current, text_basis="source").identity,
+                         "e5-2-38d898cf77d3c2eeab4eda23e340723b74a4feaa771ad8830975b4c4401a0db3")
+        self.assertNotEqual(current.identity, replace(current, text_basis="source").identity)
+        self.assertEqual(current.body("\x85 \u00a0\x1ckept\x1f \u3000"), "\x1ckept\x1f")
+        self.assertEqual(embedding.SERVED.body("\x85 text\n"), "\x85 text\n")
+
     def test_CH1_A03_uax29_ignored_characters_and_paragraph_boundaries(self):
         # SB3–SB8a witnesses. The last position is always the end of the text.
         for source, expected in [
@@ -181,7 +191,7 @@ class PinnedModel(unittest.TestCase):
         self.assertEqual(actual[-1].end, len(raw))
         self.assertEqual(actual[0].start, 0)
         for chunk in actual:
-            self.assertLessEqual(self.model.count(raw[chunk.start:chunk.end].decode()), 256)
+            self.assertLessEqual(self.model.count(raw[chunk.start:chunk.end].decode().strip()), 256)
         self.assertTrue(all(a.end >= b.start for a, b in zip(actual, actual[1:])))
 
     def test_CH1_token_overlap_landing_inside_utf8_scalar_preserves_bytes(self):
@@ -256,6 +266,7 @@ class PinnedModel(unittest.TestCase):
 
         def reference(text):
             e = tokenizer.encode(text)
+            self.assertLessEqual(len(e.ids), 512)
             tokens = np.array([e.ids], dtype=np.int64)
             outputs = session.run(None, {"input_ids": tokens, "attention_mask": np.ones_like(tokens),
                                          "token_type_ids": np.zeros_like(tokens)})
@@ -263,13 +274,14 @@ class PinnedModel(unittest.TestCase):
             mean = h.mean(axis=0)
             return (mean / np.linalg.norm(mean)).astype(np.float32)
 
-        raw = b"# Recovery\nHe fixed Recovery yesterday."
+        raw = "\x85\n# Recovery\nHe fixed Recovery yesterday.\n\u00a0".encode()
         extents = [(0, 0, len(raw))]
         for version in embedding.VERSIONS.values():
             inputs = list(similarity.vector_inputs(self.model, raw, "rev", extents, CHANNEL, version))
             for locator, text, headings in inputs:
                 expected = ("query: " + text if version.number == 1 else
-                            "passage: direct_entry | Recovery\n" + text)
+                            "passage: direct_entry | Recovery\n# Recovery\nHe fixed Recovery yesterday.")
+                self.assertEqual(self.model.passage_input(text, CHANNEL, headings, version), expected)
                 actual = self.model.passage(text, CHANNEL, headings, version)
                 self.assertEqual(actual.dtype, np.float32)
                 np.testing.assert_array_equal(actual, reference(expected))
@@ -284,24 +296,48 @@ class PinnedModel(unittest.TestCase):
         self.assertEqual((locator.revision, locator.rendering, locator.representation), ("rev", "render", "rendering"))
         rendered = raw[:at].decode() + insertion + raw[at:].decode()
         self.assertEqual(text, rendered)
-        np.testing.assert_array_equal(self.model.passage(text, CHANNEL, headings, version),
-                                      reference("passage: direct_entry | Recovery\n" + rendered))
+        expected = "passage: direct_entry | Recovery\n# Recovery\nHe [Bob Lee] fixed Recovery yesterday."
+        self.assertEqual(self.model.passage_input(text, CHANNEL, headings, version), expected)
+        np.testing.assert_array_equal(self.model.passage(text, CHANNEL, headings, version), reference(expected))
         for version in embedding.VERSIONS.values():
             np.testing.assert_array_equal(self.model.query("Recovery", version), reference("query: Recovery"))
 
     def test_CH2_overlong_rendering_windows_fit_the_pinned_model(self):
-        raw = b"He fixed it yesterday."
+        raw = "\x85 He fixed it yesterday.\n\x85".encode()
         version = embedding.VERSIONS[2]
         edits = [(2, " the" * 600, len(raw))]
         windows = list(similarity.vector_inputs(self.model, raw, "rev", [(0, 0, len(raw))], CHANNEL, version,
                                                 rendering="render", rendering_span=0, edits=edits))
         self.assertEqual([locator.window for locator, _, _ in windows], [0, 1, 2])
-        for _, text, headers in windows:
-            self.assertLessEqual(self.model.count(text), version.maximum)
-            self.assertEqual(self.model.passage(text, CHANNEL, headers, version).size, embedding.DIMENSIONS)
+        for locator, text, headers in windows:
+            self.assertEqual((locator.start, locator.end), (0, len(raw)))
+            body = text.strip()
+            self.assertLessEqual(self.model.count(body), 256)
+            expected = "passage: direct_entry\n" + body
+            self.assertEqual(self.model.passage_input(text, CHANNEL, headers, version), expected)
+            self.assertLessEqual(len(self.model.tokenizer.encode(expected).ids), 512)
+            np.testing.assert_array_equal(self.model.passage(text, CHANNEL, headers, version),
+                                          self.model.embed(expected))
         with self.assertRaises(UpmsError) as refusal:
             self.model.passage(similarity.render_chunk(raw, 0, len(raw), edits).decode(), CHANNEL, (), version)
         self.assertEqual(refusal.exception.fields["reason"], "embedding_input_too_long")
+
+    def test_CH3_rendering_that_fits_by_its_body_is_not_windowed(self):
+        raw = b"He fixed it yesterday."
+        extents = [(0, 0, len(raw))]
+        edits = [(0, "\x85" * 300, len(raw)), (len(raw), "\x85" * 300, len(raw))]
+        version = embedding.VERSIONS[2]
+        with patch.object(chunks, "byte_windows", wraps=chunks.byte_windows) as windows:
+            (locator, text, headings), = similarity.vector_inputs(
+                self.model, raw, "rev", extents, CHANNEL, version,
+                rendering="render", rendering_span=0, edits=edits)
+        windows.assert_not_called()
+        self.assertGreater(self.model.count(text), version.maximum)
+        self.assertEqual((locator.start, locator.end, len(text)), (0, len(raw), len(raw) + 600))
+        expected = "passage: direct_entry\nHe fixed it yesterday."
+        self.assertEqual(self.model.passage_input(text, CHANNEL, headings, version), expected)
+        self.assertLessEqual(len(self.model.tokenizer.encode(expected).ids), 512)
+        np.testing.assert_array_equal(self.model.passage(text, CHANNEL, headings, version), self.model.embed(expected))
 
     def test_CH2_header_prunes_from_the_root_and_preserves_deep_heading(self):
         text = "# " + "root " * 100 + "\n## Detail\n"

@@ -14,7 +14,8 @@ import re
 
 import regex  # for nested parentheses
 
-BLANKS = " \t\0"  # "\0" pads a tab to its stop; one in the text is U+FFFD
+BLANKS = " \t\0"  # "\0" pads a tab to its stop
+NUL = "\udc00"  # stands for a "\0" of the text, which has no lone surrogate
 
 
 @dataclasses.dataclass
@@ -41,7 +42,7 @@ def split_lines(text: str) -> list[tuple[int, int]]:
 
 def _expand(line: str) -> str:
     out = ""
-    line = line.replace("\0", "\ufffd")
+    line = line.replace("\0", NUL)
     for part in re.split("(\t)", line):
         out += part if part != "\t" else "\0" * (3 - len(out) % 4) + "\t"
     return out
@@ -56,7 +57,7 @@ def _indent(text: str) -> int:
 
 
 def _clean(text: str) -> str:
-    return text.replace("\0", "").strip(" \t")
+    return text.replace("\0", "").strip(" \t").replace(NUL, "\0")
 
 
 _S = "[ \t\0]"
@@ -65,7 +66,8 @@ _FENCE = re.compile(r"(`{3,})[^`]*$|(~{3,})")
 _BREAK = re.compile(rf"([-*_])(?:{_S}*\1){{2,}}{_S}*$")
 _SETEXT = re.compile(rf"(=+|-+){_S}*$")
 _ITEM = re.compile(rf"([-+*]|([0-9]{{1,9}})[.)])(?={_S}|$)")
-_DELIMITERS = re.compile(rf"\|?{_S}*:?-+:?{_S}*(?:\|{_S}*:?-+:?{_S}*)*\|?{_S}*$")
+_T = "[ \t\v\f\0]"  # GFM's tables also allow these
+_DELIMITERS = re.compile(rf"\|?{_T}*:?-+:?{_T}*(?:\|{_T}*:?-+:?{_T}*)*\|?{_T}*$")
 
 _TAGS = ("address article aside base basefont blockquote body caption center col colgroup dd "
          "details dialog dir div dl dt fieldset figcaption figure footer form frame frameset h1 h2 "
@@ -83,12 +85,13 @@ _HTML = [  # the start condition, the end condition ("" is a blank line)
     (re.compile(r"<!\[CDATA\["), r"\]\]>"),
     (re.compile(rf"</?(?:{'|'.join(_TAGS)})(?:[ \t]|/?>|$)", re.I | re.A), ""),
 ]
-_HTML_7 = re.compile(rf"(?:<[a-zA-Z][a-zA-Z0-9-]*{_ATTRIBUTE}*[ \t]*/?>"
+_HTML_7 = re.compile(rf"(?!(?i:<(?:pre|script|style|textarea)(?![a-zA-Z0-9-])))"
+                     rf"(?:<[a-zA-Z][a-zA-Z0-9-]*{_ATTRIBUTE}*[ \t]*/?>"
                      r"|</[a-zA-Z][a-zA-Z0-9-]*[ \t]*>)[ \t]*$")
 
 _DEFINITION = regex.compile(
     r"[ \t]*\[(?![ \t\n]*\])(?P<label>(?:\\.|[^\\\[\]])+)\]:[ \t]*\n?[ \t]*"
-    r"(?:<(?:\\.|[^\\<>\n])*>"  # a destination: in angle brackets, or with balanced parentheses
+    r"(?:<(?:\\[^\n]|[^\\<>\n])*>"  # a destination: in angle brackets, or with balanced parentheses
     r"|(?!<)(?P<bare>(?:\\[!-~]|\\|[^\\()\x00-\x20\x7f]|\((?&bare)?\))+))"
     r"(?:(?:[ \t]+|[ \t]*\n[ \t]*)(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\)))?"
     r"[ \t]*(?:\n|$)", regex.S)
@@ -103,8 +106,9 @@ def _definitions(lines: list[str]) -> int:
 
 
 def _cells(row: str) -> int:
-    row = _clean(row).replace("\\|", "x")  # an escaped pipe is content
-    return row.removeprefix("|").removesuffix("|").count("|") + 1
+    """A row's cells; one pipe alone has none, and is no row."""
+    row = _clean(row).rstrip(" \t\v\f").replace("\\|", "x")  # an escaped pipe is content
+    return 0 if row == "|" else row.removeprefix("|").removesuffix("|").count("|") + 1
 
 
 def _html(text: str, in_paragraph: bool) -> str | None:
@@ -127,7 +131,14 @@ def parse(text: str) -> Node:
             leaf.last = number
         leaf = None
 
-    number = 0
+    def leave():
+        """Close the containers that the line does not continue."""
+        nonlocal stack
+        for node in stack[matched:]:
+            node.last = number
+        stack = stack[:matched]
+
+    number = -1
     for number, (low, high) in enumerate(split_lines(text)):
         line = _expand(text[low:high].rstrip("\r\n"))
         # 1. Which open containers does the line continue?
@@ -157,6 +168,7 @@ def parse(text: str) -> Node:
             continue
         if inside and leaf is not None and leaf.kind == "html":
             if leaf.until and re.search(leaf.until, rest) or not leaf.until and _blank(rest):
+                leaf.last = number + bool(leaf.until)
                 leaf = None
             continue
 
@@ -165,10 +177,10 @@ def parse(text: str) -> Node:
 
         def enter(node: Node):
             """Close what the line does not continue, and add the new block."""
-            nonlocal leaf, started, stack
+            nonlocal leaf, started
             if not started:
                 close()
-                stack = stack[:matched]
+                leave()
                 started = True
             stack[-1].children.append(node)
 
@@ -180,8 +192,9 @@ def parse(text: str) -> Node:
             if indent > 3:
                 if not (leaf is not None and leaf.kind == "paragraph" and not started):
                     if not (inside and leaf is not None and leaf.kind == "code" and not started):
-                        enter(leaf_node := Node("code", number))
+                        enter(leaf_node := Node("code", number, number + 1))
                         leaf = leaf_node
+                    leaf.last = number + 1 if leaf.kind == "code" else leaf.last
                 break
             if body[0] == ">":
                 enter(quote := Node("quote", number))
@@ -200,7 +213,9 @@ def parse(text: str) -> Node:
             end = _html(body, leaf is not None and leaf.kind == "paragraph" and not started)
             if end is not None:
                 enter(leaf_node := Node("html", number, until=end))
-                leaf = None if end and re.search(end, body) else leaf_node
+                leaf = leaf_node
+                if end and re.search(end, body):
+                    leaf.last, leaf = number + 1, None
                 break
             if paragraph and (found := _SETEXT.match(body)):
                 count = _definitions(paragraph.lines)
@@ -210,13 +225,14 @@ def parse(text: str) -> Node:
                     title = " ".join(map(_clean, paragraph.lines))
                     node = Node("heading", paragraph.first + paragraph.defined, number + 1,
                                 1 if found.group(1)[0] == "=" else 2, title)
+                    paragraph.last = node.first
                     if not paragraph.defined:
                         stack[-1].children.remove(paragraph)
                     stack[-1].children.append(node)
                     leaf, started = None, True
                     break
             if _BREAK.match(body):
-                enter(Node("break", number))
+                enter(Node("break", number, number + 1))
                 break
             found = _ITEM.match(body)
             if found and not (paragraph and (_blank(body[found.end():])
@@ -230,6 +246,7 @@ def parse(text: str) -> Node:
                 continue
             if paragraph and paragraph.lines and _DELIMITERS.match(body) \
                     and _cells(body) == _cells(paragraph.lines[-1]):
+                paragraph.last = number - 1
                 if len(paragraph.lines) == 1 and not paragraph.defined:
                     stack[-1].children.remove(paragraph)
                 stack[-1].children.append(leaf_node := Node("table", number - 1))
@@ -248,16 +265,18 @@ def parse(text: str) -> Node:
             # does not continue (a quotation, or an item that is still empty).
             if not inside or leaf is not None and leaf.kind != "code":
                 close()
-            stack = stack[:matched]
+            leave()
         elif leaf is not None and leaf.kind == "paragraph":
             leaf.lines.append(rest)  # also a lazy continuation line
         elif inside and leaf is not None and leaf.kind in ("table", "code") \
-                and (leaf.kind == "table" or _indent(rest) > 3):
+                and (_cells(rest) if leaf.kind == "table" else _indent(rest) > 3):
             pass
         else:
             close()
-            stack = stack[:matched]
+            leave()
             stack[-1].children.append(leaf := Node("paragraph", number, lines=[rest]))
     number += 1
     close()
+    matched = 0
+    leave()
     return document

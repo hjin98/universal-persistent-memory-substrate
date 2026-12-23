@@ -305,7 +305,7 @@ class Worker:
         selected = index.coverage(rows, (segment,))[0][segment.identity]
         units = {span.revision: span for span in selected}
         owned = {(span.revision, span.number) for span in selected}
-        failed, deferred = [], []
+        failed, deferred, skipped = [], [], set()
         continuation = None
         passages = 0
         resume = segment.scan or {}
@@ -378,6 +378,10 @@ class Worker:
                         builder.add(locator, vector, key.use(self.clock))
                         del vector
                     except Exception as error:
+                        if (version.text_basis == "body" and isinstance(error, UpmsError)
+                                and error.fields.get("reason") == "embedding_input_too_long"):
+                            skipped.add((owner, locator.chunk))
+                            continue
                         del builder.body[start:]
                         builder.count = count
                         broken[owner] = _failure_reason(error)
@@ -397,8 +401,11 @@ class Worker:
         watchdog.hold(lease)
         parts = builder.seal(lease.use(self.clock))
         lease.use(self.clock)
+        uncovered = set(map(tuple, deferred)) | {(unit, number) for unit, number, _ in failed}
+        skipped_chunks = sorted({(owner[0], number) for owner, number in skipped if owner not in uncovered})
         return parts, {field: value for field, value in
-                       (("failed", failed), ("deferred", deferred), ("continuation", continuation)) if value}
+                       (("failed", failed), ("deferred", deferred), ("continuation", continuation),
+                        ("skipped", [list(chunk) for chunk in skipped_chunks])) if value}
 
     def _embedding_inputs(self, span, model, version, watchdog, segment_key):
         unit = span.revision

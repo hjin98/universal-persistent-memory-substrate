@@ -112,7 +112,7 @@ def vector_inputs(model, raw, revision, spans, channel, version, *, rendering=No
             text = render_chunk(raw, chunk.start, chunk.end, edits)
         locator = Locator(revision, chunk.number, chunk.start, chunk.end, chunk.spans, chunk.region,
                           "rendering" if rendering else "original", version.number, rendering)
-        if rendering is not None and model.count(text.decode()) > version.maximum:
+        if rendering is not None and model.count(version.body(text.decode())) > version.maximum:
             for window, (start, end) in enumerate(chunks.byte_windows(model, text, version)):
                 yield replace(locator, window=window), text[start:end].decode(), chunk.headings
         else:

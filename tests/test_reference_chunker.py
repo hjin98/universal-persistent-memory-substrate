@@ -33,6 +33,7 @@ def _tokenizer_path() -> pathlib.Path:
 
 TOKENIZER = _tokenizer_path()
 TOKENS = reference.Tokens(Tokenizer.from_file(str(TOKENIZER)))
+TOKENS_2 = reference.BodyTokens(TOKENS._tokenizer)
 
 
 def plain(chunks):
@@ -149,7 +150,7 @@ def violations(text, spans, version, chunks) -> list[str]:
         except UnicodeDecodeError:
             found.append("a chunk cut inside a scalar")
             continue
-        if TOKENS.count(piece) > 256:
+        if (TOKENS if version == 1 else TOKENS_2).count(piece) > 256:
             found.append("a chunk above 256 tokens")
         if version == 1 and not any(a <= low and high <= b for a, b in spans):
             found.append("a window crossing spans")
@@ -244,8 +245,211 @@ class ReferenceOnBuiltDocuments(unittest.TestCase):
                     if max(a, chunk.byte_start) < min(b, chunk.byte_end)), number)
 
 
-class ReferenceOnFStruct(unittest.TestCase):
+class FixedCases:
+    """Expected chunks worked out by hand from D4 0.85 §9.7 with its Amendment 1, for
+    the reference and for production."""
+
+    def test_white_space_between_units_costs_nothing(self):
+        """So it always belongs to the chunk before, or to the first (SC-CH-01)."""
+        def cut(*pieces):
+            data = "".join(pieces).encode("utf-8")
+            return [data[c.byte_start:c.byte_end].decode("utf-8")
+                    for c in self.chunks("".join(pieces), 2)]
+
+        gap, more = "\u0085\n\n", "Next " + fstruct.words(100) + "\n"
+        for lead, count in (("# ", 255), ("", 256), ("- ", 255)):  # a heading, a paragraph, an item
+            full = lead + "one " * count + "\n"
+            self.assertEqual(TOKENS_2.count(full), 256)
+            for after in ((), (more,), (full,)):
+                self.assertEqual(cut(full, gap, *after), [full + gap, *after])
+            self.assertEqual(cut(gap, full, gap, more), [gap + full + gap, more])
+        long = "one " * 300 + "\n"  # one sentence, cut into windows
+        first, last = cut(long)
+        self.assertEqual(cut(more, gap, long, gap, more), [more + gap, first, last + gap, more])
+        self.assertEqual(cut(gap, long, gap), [gap + first, last + gap])
+        # The tokenizer reads `<mask>` as one token and gives a line end before it another.
+        for text in ("\n<mask> " + "one " * 254 + "\n=\n", "\n<mask> " + "one " * 255 + "\n"):
+            self.assertEqual(TOKENS_2.count(text), 256)
+            self.assertGreater(TOKENS.count(text), 256)
+            self.assertEqual(cut(text), [text])
+        text = "\x85\u0340\u0301x " + "one " * 100 + "Done. Next " + "one " * 149 + "\n"  # an accent after it
+        self.assertEqual(TOKENS_2.count(text), 256)
+        self.assertEqual(cut(text), [text])
+
+    def test_lines_that_belong_to_no_block(self):
+        """List markers and quotation markers alone on a line are a unit of their own."""
+        def cut(*pieces):
+            data = "".join(pieces).encode("utf-8")
+            return [data[c.byte_start:c.byte_end].decode("utf-8")
+                    for c in self.chunks("".join(pieces), 2)]
+
+        full, half = "> " + "one " * 255 + "\n", "> " + "one " * 100 + "\n"
+        self.assertEqual(TOKENS_2.count(full), 256)
+        self.assertEqual(cut(full, ">\n", half), [full, ">\n" + half])
+        self.assertEqual(cut(half, ">\n>\n", full), [half + ">\n>\n", full])
+        self.assertEqual(cut(">\n", full, ">\n"), [">\n", full, ">\n"])
+        self.assertEqual(cut("-\n", "  " + "one " * 256 + "\n", "\n  " + "two " * 256 + "\n"),
+                         ["-\n", "  " + "one " * 256 + "\n\n", "  " + "two " * 256 + "\n"])
+        self.assertEqual(cut(">\n" * 257), [">\n" * 200, ">\n" * 57])  # its lines, one token each
+
+    def test_white_space_inside_a_line_a_heading_a_fence_and_a_window(self):
+        one = "one " * 253 + "Done.\x85"
+        self.assertEqual(TOKENS_2.count(one), 256)
+        first, second = self.chunks(one + "\x85 " * 300 + "Next.\n", 2)
+        self.assertEqual((first.byte_end, second.byte_end), (1918, 1925))
+        found = self.chunks("\x85\n" + "one " * 254 + "\n===\n\nBody.\n", 2)
+        self.assertEqual([c.byte_start for c in found], [0, 1025])
+        found = self.chunks("```\n" + "one " * 256 + "\n\x85\n", 2)
+        self.assertEqual([c.byte_start for c in found], [0, 4])
+        found = self.chunks("```\n" + "one " * 300 + "\x85 " * 300 + "\n", 2)
+        self.assertEqual([(c.byte_start, c.byte_end) for c in found], [(0, 4), (4, 1027), (899, 2105)])
+        # A long line keeps its indentation: the window of 256 words begins with it.
+        found = self.chunks("```\nx\n    " + "one " * 300 + "\n```\n", 2)
+        self.assertEqual([(c.byte_start, c.byte_end) for c in found],
+                         [(0, 6), (6, 1033), (905, 1211), (1211, 1215)])
+
+    def test_lines_that_belong_to_no_block_around_white_space(self):
+        """A paragraph of white space only (U+0085) does not divide them: 213 tokens."""
+        text = "> " * 100 + "\n\x85\n" + "> " * 110 + "\n\n" + "one " * 100 + "\n"
+        self.assertEqual([c.byte_end for c in self.chunks(text, 2)], [426, 827])
+
+    def test_blank_lines_in_a_fence_are_no_units(self):
+        found = self.chunks("```\n" + "one " * 256 + "\n\nx\n```\n", 2)
+        self.assertEqual([c.byte_end for c in found], [4, 1030, 1036])
+
+    def test_structure_is_read_from_the_text_as_written(self):
+        """U+0085 is no space to Markdown, and it ends a sentence."""
+        found = self.chunks("Lead\n#\x85H\nTail\n", 2)
+        self.assertEqual([(c.byte_end, c.heading_path) for c in found], [(15, ())])
+        found = self.chunks("one " * 130 + "\x85" + "one " * 130 + "\n", 2)
+        self.assertEqual([(c.byte_start, c.byte_end) for c in found], [(0, 522), (522, 1043)])
+
+    def ends(self, text):
+        return [c.byte_end for c in self.chunks(text, 2)]
+
+    def test_a_heading_keeps_its_line_of_white_space(self):
+        found = self.chunks("Intro\r\n\r\n\u00a0\r\nName\r\n===\r\n", 2)
+        self.assertEqual([(c.byte_start, c.byte_end) for c in found], [(0, 9), (9, 24)])
+
+    def test_a_line_of_white_space_belongs_to_the_chunk_before(self):
+        words = "one " * 150 + "\n"  # CommonMark counts the line to the paragraph or code after it
+        for before in (words + "\n", "- " + words + "\n"):
+            for after in ("\u00a0\n" + words, "    \u00a0\n    " + words):
+                cut = len((before + after[:after.index("\n") + 1]).encode())
+                self.assertEqual(self.ends(before + after)[0], cut)
+
+    def test_a_sentence_of_white_space_belongs_to_the_chunk_before(self):
+        text = "one " * 150 + "Done.\n\x85" + "one " * 150 + "Stop.\n"  # U+0085 ends a sentence
+        self.assertEqual(self.ends(text), [608, 1214])
+        self.assertEqual(reference.markdown.parse("").last, 0)
+
+    def test_an_items_own_text_before_and_after_a_nested_item(self):
+        text = "- " + "one " * 110 + "\n  - " + "one " * 100 + "\n\n  After " + "one " * 70 + "\n"
+        self.assertEqual(self.ends(text), [443, 1138])
+
+    def test_white_space_stays_in_its_region(self):
+        heading = "\x85\n" + "one " * 254 + "\n===\n\n"  # 256 tokens; its first line is white space
+        self.assertEqual(self.ends("Intro\n\n" + heading + "Body.\n"), [7, 1032, 1038])
+
+    def test_definitions_alone_are_a_paragraph(self):
+        text = '[r]: /url "' + "one " * 130 + "Stop. Next " + "one " * 130 + 'Stop."\n'
+        for after in ("", "\n", "\n# Next\n"):
+            self.assertEqual(self.ends(text + after)[:2], [537, 1069 + (after != "")])
+
+    def test_where_an_item_and_a_lazy_paragraph_end(self):
+        item = "> - " + "one " * 252 + "\n>\n"  # the marker line does not close the item
+        self.assertEqual(self.ends(item + "> " + "one " * 20 + "\n"), [1015, 1098])
+        lazy = "> " + "one " * 120 + "\n" + "one " * 100 + "\n\n"
+        self.assertEqual(self.ends(lazy + "one " * 80 + "\n"), [885, 1206])
+
+    def test_the_last_paragraph_needs_no_blank_line(self):
+        found = self.chunks("one " * 129 + "Done. Next " + "one " * 130 + "Done.\n", 2)
+        self.assertEqual([(c.byte_start, c.byte_end) for c in found], [(0, 522), (522, 1053)])
+
+    def test_a_list_item_is_divided_into_its_blocks_before_sentences(self):
+        found = self.chunks("- " + "one " * 104 + "Done. Next " + "two " * 103 + "Done.\n\n  Three "
+                            + "one " * 100 + "Done.\n", 2)
+        self.assertEqual([c.byte_end for c in found], [848, 1262])
+        # With nested items: into these and the item's own text between them, here two paragraphs.
+        found = self.chunks("- " + "one " * 109 + "\n\n  " + "one " * 109 + "\n  - " + "one " * 75 + "\n", 2)
+        self.assertEqual([c.byte_end for c in found], [879, 1184])
+
+    def test_a_text_of_white_space_only_is_one_chunk(self):
+        for text in ("\n", " \x85\n\n", "\u3000"):
+            self.assertEqual([(c.byte_start, c.byte_end) for c in self.chunks(text, 2)],
+                             [(0, len(text.encode("utf-8")))])
+        self.assertEqual(self.chunks("", 2), [])
+
+    def test_white_space_before_the_first_heading_or_fence(self):
+        for text in ("\n# H\n", "\n```\nx\n```\n"):
+            self.assertEqual([(c.byte_start, c.byte_end) for c in self.chunks(text, 2)], [(0, len(text))])
+
+    def test_a_tables_second_row_may_end_with_a_vertical_tab_or_form_feed(self):
+        for end in ("", "\v", "\f"):
+            text = f"| a | b |\n| --- | --- |{end}\nv | w\n---\n"
+            found = self.chunks(text, 2)
+            self.assertEqual([(c.byte_end, c.heading_path) for c in found], [(len(text), ())])
+
+    def test_a_pipe_alone_is_no_row_of_a_table(self):
+        found = self.chunks("|\n|---|\nTitle\n===\n", 2)
+        self.assertEqual([(c.byte_end, c.heading_path) for c in found], [(18, ("| |---| Title",))])
+        found = self.chunks("| a |\n| --- |\n|\nTitle\n===\n", 2)
+        self.assertEqual([(c.byte_end, c.heading_path) for c in found], [(14, ()), (26, ("| Title",))])
+
+    def test_a_link_destination_ends_with_its_line(self):
+        found = self.chunks("[foo]: <a\\\nb>\nTitle\n===\n", 2)
+        self.assertEqual([(c.byte_end, c.heading_path) for c in found], [(24, ("[foo]: <a\\ b> Title",))])
+        found = self.chunks("[foo]: <a\\>b>\nTitle\n===\n", 2)
+        self.assertEqual([(c.byte_end, c.heading_path) for c in found], [(14, ()), (24, ("Title",))])
+
+    def test_the_count_at_the_target_and_the_maximum(self):
+        def starts(text):
+            return [c.byte_start for c in self.chunks(text, 2)]
+
+        gap = "\x85\n\n"
+        region = "# " + "one " * 98 + "\n" + "two " * 157 + "\n\n"
+        self.assertEqual(TOKENS_2.count(region + gap), 256)
+        self.assertEqual(starts(region + gap), [0])
+        more = "\n\nNext " + "three " * 100 + "\n"
+        text = "one " * 100 + "\n\n" + "two " * 100
+        self.assertEqual(TOKENS_2.count(text), 200)  # the target exactly
+        self.assertEqual(starts(text + more), [0, 804])
+        text = "one " * 98 + "\n\n" + gap + "two " * 101  # 199, and 2 for the gap between them
+        self.assertEqual(TOKENS_2.count(text), 201)
+        self.assertEqual(starts(text + more), [0, 398, 804])
+
+    def test_where_code_and_html_end(self):
+        """The marker line after indented code is not in it; an HTML block's last line is."""
+        code = ">     " + "one " * 125 + "\n>     " + "two " * 129 + "\n"
+        self.assertEqual(TOKENS_2.count(code), 256)
+        self.assertEqual([c.byte_start for c in self.chunks(code + ">\n> Next.\n", 2)], [0, len(code)])
+        html = "<script>\n" + "one " * 249 + "\n</script>\n"
+        self.assertEqual([c.byte_start for c in self.chunks(html + "Next. " + "two " * 20 + "\n", 2)],
+                         [0, len(html)])
+        html = "> <!-- " + "one " * 135 + "\n> " + "one " * 75 + "\n\n"  # it ends with its quotation
+        self.assertEqual([c.byte_start for c in self.chunks(html + "one " * 90 + "\n", 2)], [0, len(html)])
+        text = "one " * 100 + "\n\n<script>\n" + "one " * 149 + "\n" + "one " * 75 + "\n"  # or with the text
+        self.assertEqual([c.byte_end for c in self.chunks(text, 2)], [402, 1309])
+
+    def test_deep_nesting(self):
+        for marker in ("> ", "- "):
+            found = self.chunks(marker * 1100 + "# H\n", 2)
+            self.assertEqual((found[0].byte_end, found[-1].byte_end), (511, 2204))
+
+    def test_heading_path_of_a_window_of_white_space(self):
+        text = "# A\n\n\u00a0\nB\n===\n"
+        found = self.chunks(text, 1, [(0, 4), (4, 8), (8, 14)])
+        self.assertEqual([c.heading_path for c in found], [("A",), (), ("\u00a0 B",)])
+        found = self.chunks("# A\n\n# B\n", 1, [(0, 4), (4, 5), (5, 9)])
+        self.assertEqual([c.heading_path for c in found], [("A",), ("A",), ("B",)])
+
+
+class ReferenceOnFStruct(FixedCases, unittest.TestCase):
     maxDiff = None
+
+    @staticmethod
+    def chunks(text, version, spans=None):
+        return reference.reference_chunks(text, version, TOKENS, spans)
 
     def test_expected_chunks(self):
         for fixture in fstruct.FIXTURES:
@@ -265,6 +469,31 @@ class ReferenceOnFStruct(unittest.TestCase):
                              [title or f"[{label}]: foo Heading" for title in headings])
             self.assertEqual(len(found.regions), 2 if headings[0] else 1)
 
+    def test_structure_found_by_the_review_of_the_product(self):
+        """Errors of this reference that the review of the product's chunker found (23 December 2026)."""
+        def headings(text):
+            return [(start, title) for start, _, title in reference.structure(text).headings]
+
+        for tag in ("pre", "script", "style", "TEXTAREA"):  # HTML condition 7 excludes them for an open tag
+            self.assertEqual(headings(f"<{tag}/>\n# Title\n"), [(len(tag) + 4, "Title")])
+            self.assertEqual(headings(f"<{tag}/>\nTitle\n===\n"), [(0, f"<{tag}/> Title")])
+            self.assertEqual(headings(f"</{tag}>\nTitle\n===\n"), [])  # but not for a closing tag
+        self.assertEqual(headings("<prefix/>\nTitle\n===\n"), [])
+        self.assertEqual(headings("# a\0b\ufffd\n"), [(0, "a\0b\ufffd")])  # source text, as written
+        # A heading's first line of Unicode white space belongs to the heading, not to the region before.
+        for before in ("", "```\nx\n```\n"):
+            text = before + "\u00a0\nTitle\n===\n"
+            found = reference.structure(text)
+            self.assertEqual([start for start, _, _ in found.headings], [len(before)])
+            self.assertEqual([start for start, _, _ in found.regions], sorted({0, len(before)}))
+
+    def test_nested_item_below_a_bare_marker_stays_whole(self):
+        nested = "  - " + fstruct.words(250) + "\n"
+        text = "-\n" + nested + "  - " + fstruct.words(100) + "\n"
+        found = reference.reference_chunks(text, 2, TOKENS)
+        self.assertEqual([(c.byte_start, c.byte_end) for c in found],
+                         [(0, 2), (2, 2 + len(nested)), (2 + len(nested), len(text))])
+
 
 # --------------------------------------------------------------- production
 
@@ -283,7 +512,7 @@ def production(text, version, spans=None):
         before = found[number - 1] if number else None
         window = version == 1 or bool(
             before and chunk.start < before.end
-            and TOKENS.count(data[before.start:chunk.end].decode("utf-8")) > 256)
+            and TOKENS_2.count(data[before.start:chunk.end].decode("utf-8")) > 256)
         result.append(reference.Chunk(
             chunk.start, chunk.end, chunk.region if version == 2 else None,
             tuple(h.text for h in chunk.headings),
@@ -301,8 +530,12 @@ def fstruct_disagreements() -> list[tuple]:
     return found
 
 
-class ProductionOnFStruct(unittest.TestCase):
+class ProductionOnFStruct(FixedCases, unittest.TestCase):
     maxDiff = None
+
+    @staticmethod
+    def chunks(text, version, spans=None):
+        return production(text, version, spans)
 
     @classmethod
     def setUpClass(cls):

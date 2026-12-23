@@ -1,6 +1,6 @@
 """Reference chunker: an independent oracle for D4 0.79 §9.7 (evidence 1.81 §2.2).
 
-Written from the specification text alone, without reading the production
+With D4 0.85's Amendment 1. Written from the specification text alone, without reading the production
 chunker. It imports nothing from `upms`. It favours obvious correctness over
 speed. Positions are scalar (character) offsets inside this module and UTF-8
 byte offsets in its output.
@@ -14,6 +14,7 @@ from __future__ import annotations
 import bisect
 import dataclasses
 import re
+import sys
 
 import regex  # for Unicode properties only
 
@@ -25,7 +26,7 @@ OVERLAP = 32
 
 READINGS = """
 1 The empty text has no chunk. Version 1 has no regions: None.
-2 Unicode properties are those of the installed `regex` module.
+2 Unicode 18.0.0 (Amendment 1) comes from the pinned `regex` module.
 """
 
 
@@ -55,8 +56,25 @@ class Tokens:
         return self._counts[text]
 
 
+class BodyTokens(Tokens):
+    """Version 2 counts the tokens of a text's body (Amendment 1)."""
+
+    def count(self, text: str) -> int:
+        low, high = body(text)
+        return super().count(text[low:high])
+
+
 def is_space(text: str) -> bool:
     return regex.fullmatch(r"\p{White_Space}*", text) is not None
+
+
+def body(text: str) -> tuple[int, int]:
+    """The text without white space at its two ends."""
+    low = regex.match(r"\p{White_Space}*", text).end()
+    high = len(text)
+    while high > low and is_space(text[high - 1]):
+        high -= 1
+    return low, high
 
 
 # ------------------------------------------------------- regions and headings
@@ -87,8 +105,9 @@ def structure(text: str) -> Structure:
 
     visit(document)
     for line in [0, *after_fence]:  # text that no heading or fence begins
-        while line < len(starts) - 1 and is_space(text[starts[line]:starts[line + 1]]):
-            line += 1  # white space belongs to the region before it
+        while line < len(starts) - 1 and starts[line] not in cuts \
+                and is_space(text[starts[line]:starts[line + 1]]):
+            line += 1  # white space belongs to the region before it, a heading's lines do not
         if starts[line] < len(text):
             cuts.setdefault(starts[line], False)
     ordered = sorted(cuts)
@@ -116,44 +135,46 @@ def heading_path(start: int, end: int, headings, length: int) -> tuple[str, ...]
 
 @dataclasses.dataclass
 class Block:
-    """A block, or the part of it inside one region."""
+    """A block, or the part of it inside one region: its whole source lines."""
     kind: str
     start: int
     end: int
     children: list["Block"]
 
 
-def join_space(text: str, ranges: list[tuple]) -> list[list]:
-    """Ranges of white space only are joined to the one before, or to the first."""
-    joined: list[list] = []
-    for low, high, *rest in ranges:
-        if joined and is_space(text[low:high]):
-            joined[-1][1] = high
-        elif joined and is_space(text[joined[-1][0]:joined[-1][1]]):
-            joined[-1][1:] = [high, *rest]
-        else:
-            joined.append([low, high, *rest])
-    return joined
-
-
 def without_quotes(nodes: list[markdown.Node]) -> list[markdown.Node]:
+    """The blocks, with those in a quotation in its place."""
     return [inner for node in nodes for inner in
-            (without_quotes(node.children) if node.kind == "quote" and node.children else [node])]
+            (without_quotes(node.children) if node.kind == "quote" else [node])]
 
 
 def blocks(text: str, nodes: list[markdown.Node], start: int, end: int,
            starts: list[int]) -> list[Block]:
-    """The parts of the nodes in [start, end). Each runs to the start of the next
-    one, so that the white space after a block is in it."""
-    nodes = without_quotes(nodes)
-    places = [starts[node.first] for node in nodes]
-    ranges = [(max(start, low), min(end, high), node)
-              for low, high, node in zip(places, places[1:] + [end], nodes)]
-    ranges = [part for part in ranges if part[0] < part[1]]
-    if ranges:
-        ranges[0] = (start, *ranges[0][1:])
-    return [Block(node.kind, low, high, blocks(text, node.children, low, high, starts))
-            for low, high, node in join_space(text, ranges)]
+    """The parts of the nodes in [start, end), and between them, as one block each,
+    the lines that belong to none (a list marker or quotation markers alone)."""
+    parts = [Block(node.kind, max(start, starts[node.first]), min(end, starts[node.last]), [])
+             for node in without_quotes(nodes)]
+    for part, node in zip(parts, without_quotes(nodes)):
+        if part.start < part.end:
+            part.children = blocks(text, node.children, part.start, part.end, starts) \
+                if node.children else []
+    return with_rest(text, [part for part in parts if part.start < part.end], start, end)
+
+
+def with_rest(text: str, parts: list[Block], start: int, end: int) -> list[Block]:
+    """The parts that are not white space, and what lies between them and is not.
+    Each begins with its first line that is not white space."""
+    result, at = [], start
+    parts = [part for part in parts if not is_space(text[part.start:part.end])]
+    for part in [*parts, Block("end", end, end, [])]:
+        if at < part.start and not is_space(text[at:part.start]):
+            result.append(Block("rest", at, part.start, []))
+        result.append(part)
+        at = part.end
+    for part in result:
+        while line := regex.compile(r"\p{White_Space}*?(?:\r\n|\r|\n)").match(text, part.start, part.end):
+            part.start = line.end()
+    return result[:-1]
 
 
 # -------------------------------------------------------------- sentences
@@ -274,43 +295,39 @@ class Unit:
     window: bool = False
 
 
-def split_text(text: str, block: Block, starts: list[int], tokens: Tokens) -> list[Unit]:
-    """A block with no smaller blocks, as sentences or lines, then windows."""
-    lines = [at for at in starts if block.start < at < block.end]
-    pieces = [] if block.kind in ("table", "code", "fence") else \
-        [block.start + cut for cut in sentences(text[block.start:block.end]) if cut]
-    cuts = [block.start, *(pieces or lines)]
-    units = [Unit(low, high) for low, high in
-             join_space(text, zip(cuts, cuts[1:] + [block.end]))]
-    result = []
-    for unit in units:
-        if tokens.count(text[unit.start:unit.end]) <= MAXIMUM:
-            result.append(unit)
-        else:
-            result += [Unit(unit.start + low, unit.start + high, True)
-                       for low, high in windows(text[unit.start:unit.end], tokens)]
-    return result
+def smaller(text: str, block: Block, starts: list[int]) -> list[Block]:
+    """The next smaller units of a block."""
+    if block.kind == "item" and any(child.kind == "item" for child in block.children):
+        # The nested items, and each run of the item's own text between them.
+        result = with_rest(text, [child for child in block.children if child.kind == "item"],
+                           block.start, block.end)
+        for part in result:
+            if part.kind == "rest":
+                part.children = [child for child in block.children
+                                 if part.start <= child.start < part.end]
+        return result
+    if block.children:
+        return block.children
+    if block.kind == "piece":
+        return []
+    low, high = block.start, block.end
+    cuts = [] if block.kind in ("table", "code", "fence", "rest") else \
+        [low + cut for cut in sentences(text[low:high]) if cut]
+    cuts = [low, *(cuts or [at for at in starts if low < at < high]), high]
+    return [Block("piece", a, b, []) for a, b in zip(cuts, cuts[1:]) if not is_space(text[a:b])]
 
 
 def split(text: str, block: Block, starts: list[int], tokens: Tokens) -> list[Unit]:
     """The block, or its next smaller units if it is above the maximum."""
     if tokens.count(text[block.start:block.end]) <= MAXIMUM:
         return [Unit(block.start, block.end)]
-    inner = block.children
-    if block.kind == "item" and any(child.kind == "item" for child in inner):
-        grouped: list[Block] = []  # the item's own text, and its nested items
-        for child in inner:
-            if child.kind != "item" and grouped and grouped[-1].kind == "own":
-                grouped[-1].end = child.end
-                grouped[-1].children.append(child)
-            elif child.kind != "item":
-                grouped.append(Block("own", child.start, child.end, [child]))
-            else:
-                grouped.append(child)
-        inner = grouped
-    if inner:
-        return [unit for child in inner for unit in split(text, child, starts, tokens)]
-    return split_text(text, block, starts, tokens)
+    if parts := smaller(text, block, starts):
+        return [unit for part in parts for unit in split(text, part, starts, tokens)]
+    low, high = body(text[block.start:block.end])
+    low, high = block.start + low, block.start + high
+    result = [Unit(low + a, low + b, True) for a, b in windows(text[low:high], tokens)]
+    result[0].start, result[-1].end = block.start, block.end
+    return result
 
 
 def pack(text: str, units: list[Unit], tokens: Tokens) -> list[Unit]:
@@ -329,10 +346,14 @@ def region_chunks(text: str, start: int, end: int, parsed: Structure,
                   tokens: Tokens) -> list[Unit]:
     if tokens.count(text[start:end]) <= MAXIMUM:
         return [Unit(start, end)]  # "A region that fits the maximum is one chunk"
-    parts = (blocks(text, parsed.document.children, start, end, parsed.starts)
-             or [Block("paragraph", start, end, [])])  # white space or definitions only
-    units = [unit for part in parts for unit in split(text, part, parsed.starts, tokens)]
-    return pack(text, units, tokens)
+    parts = blocks(text, parsed.document.children, start, end, parsed.starts)
+    chunks = pack(text, [unit for part in parts
+                         for unit in split(text, part, parsed.starts, tokens)], tokens)
+    # White space between units belongs to the chunk before it, or to the first.
+    chunks[0].start = start
+    for chunk, after in zip(chunks, [*chunks[1:], Unit(end, end)]):
+        chunk.end = max(chunk.end, after.start)
+    return chunks
 
 
 # ------------------------------------------------------------- entry point
@@ -349,6 +370,7 @@ def reference_chunks(text: str, version: int, tokens: Tokens,
     char_at = {byte: i for i, byte in enumerate(byte_at)}
     if spans is None:
         spans = [(0, byte_at[-1])] if text else []
+    sys.setrecursionlimit(max(sys.getrecursionlimit(), 8 * len(text) + 1000))  # for deep nesting
     parsed = structure(text)
 
     ranges: list[tuple[int, int, int | None, bool]] = []
@@ -357,6 +379,7 @@ def reference_chunks(text: str, version: int, tokens: Tokens,
             low, high = char_at[left], char_at[right]
             ranges += [(low + a, low + b, None, True) for a, b in windows(text[low:high], tokens)]
     elif version == 2:
+        tokens = BodyTokens(tokens._tokenizer)
         for number, (start, end, _) in enumerate(parsed.regions):
             ranges += [(unit.start, unit.end, number, unit.window) for unit in
                        region_chunks(text, start, end, parsed, tokens)]
@@ -368,7 +391,8 @@ def reference_chunks(text: str, version: int, tokens: Tokens,
         low, high = byte_at[start], byte_at[end]
         covered = tuple(number for number, (left, right) in enumerate(spans)
                         if left < high and low < right)
-        visible = start + regex.match(r"\p{White_Space}*", text[start:end]).end()
-        path = heading_path(visible, end, parsed.headings, len(text))
+        first = start if is_space(text[start:end]) else \
+            start + regex.match(r"\p{White_Space}*", text[start:end]).end()
+        path = heading_path(first, end, parsed.headings, len(text))
         result.append(Chunk(low, high, region, path, covered, window))
     return result

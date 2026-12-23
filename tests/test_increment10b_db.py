@@ -10,7 +10,9 @@ from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 
-from upms import archive, authz, config, coordination, delivery, embedding, index, label_index, lexical, reads, similarity, worker
+import numpy as np
+
+from upms import archive, authz, config, coordination, delivery, embedding, index, label_index, lexical, reads, search, similarity, worker
 from upms.errors import UpmsError
 from upms.ids import new_id
 from upms.index_jobs import APPEND, MERGE, REBUILD
@@ -111,6 +113,128 @@ class EmbeddingCase(DeletionFixture):
                     "link_ref": source, "basis": "Author clarification"}]))
         self.assertIsNone(out["error"], out)
         return out["result"]["revision_id"]
+
+
+class ChunkAmendment(EmbeddingCase):
+    def setUp(self):
+        super().setUp()
+        cfg = replace(self.inst.cfg, retrieval_configuration=2)
+        self.enterContext(patch.object(self.inst, "cfg", cfg))
+        self.enterContext(patch.object(search, "WORK_BUDGET", 60))
+        self.enterContext(patch.dict(search.CLASS_CAPS, {
+            name: (60, tokens_, content) for name, (_, tokens_, content) in search.CLASS_CAPS.items()
+        }))
+
+    def answer(self, **args):
+        out = self.send(self.mcp, "search", **args)
+        return self.envelope(out)["error"], json.loads(out["result"]) if out.get("result") else None
+
+
+class ChunkIdentity(ChunkAmendment):
+    def test_CH1_old_version_two_segment_delta_and_page_are_unused_during_rebuild(self):
+        amended = embedding.VERSIONS[2]
+        earlier = replace(amended, text_basis="source")
+        stored = self.capture_text("quartz fixture first\n\x85")
+        self.capture_text("quartz fixture second")
+        with patch.dict(embedding.VERSIONS, {2: earlier}):
+            old = self.build(tier="A", embedding_version=2)
+            self.assertEqual(old.version, earlier.identity)
+            self.assertIn(stored, {loc.revision for loc, _ in self.rows(earlier)})
+            delta = self.capture_text("quartz fixture delta")
+            self.build()
+            with reads.read_snapshot(self.core_dsn) as conn:
+                spans = lexical.spans(conn, self.tenant, self.scope, 1, 1 << 40)
+                _, missing = index.coverage(spans, [old], earlier.identity)
+                self.assertIn((delta, 0), {span.ref for span in missing})
+            error, first = self.answer(query_text="quartz fixture", page_size=1)
+            self.assertIsNone(error)
+            self.assertTrue(first["groups"]["exact"])
+            token = first["continuation_token"]
+            self.assertTrue(token)
+            self.assertIn(first["coverage"]["execution"]["similarity"]["status"], ("evaluated", "partial"))
+
+        def while_staged(candidate):
+            self.assertEqual(candidate.version, amended.identity)
+            self.assertEqual({part.identity for part in self.descriptors()}, {old.identity})
+            with patch.object(similarity, "_eligible_vectors", wraps=similarity._eligible_vectors) as read_vectors:
+                error, fresh = self.answer(query_text="quartz fixture", page_size=5)
+                self.assertIsNone(error)
+                self.assertFalse(fresh["groups"]["similarity_only"])
+                missing = fresh["coverage"]["processing"]["unprocessed"]["embedding"]
+                self.assertIn([delta, 0], missing["spans"])
+                self.assertIn([stored, 0], missing["spans"])
+                error, resumed = self.answer(continuation_token=token)
+                if error is None:
+                    self.assertFalse(resumed["groups"]["similarity_only"])
+                    self.assertNotEqual(resumed["coverage"]["execution"]["similarity"]["status"], "evaluated")
+                else:
+                    self.assertEqual(error["error"], "position_unsatisfied")
+                read_vectors.assert_not_called()
+            bound = self.sql("SELECT fields->>'embedding_version' FROM canonical.plan"
+                             " WHERE plan_id=%s", (fresh["plan_ref"],))
+            self.assertEqual(bound, [(amended.identity,)])
+
+        with patch.object(self.jobs, "served", amended):
+            with reads.read_snapshot(self.core_dsn) as conn:
+                self.assertIn(REBUILD, {mode for mode, _ in self.jobs._work(conn, self.scope, "A", amended.identity)})
+            new = self.build(tier="A", embedding_version=2, before_publish=while_staged)
+        self.assertNotEqual(new.identity, old.identity)
+        self.assertEqual({loc.revision for loc, _ in self.rows(amended)} & {stored, delta}, {stored, delta})
+        vector = next(vec for loc, vec in self.rows(amended) if loc.revision == stored)
+        expected = "passage: direct_entry\nquartz fixture first"
+        np.testing.assert_array_equal(vector, self.model_binding.get().embed(expected))
+
+
+class ChunkQuery(ChunkAmendment):
+    def test_Q2_1_overlong_query_keeps_exact_and_short_semantic_text_restores_similarity(self):
+        query = "quartz " * 511 + "fixture"
+        revision = self.capture_text(query)
+        self.build()
+        self.build(tier="A", embedding_version=2)
+        model = self.model_binding.get()
+        self.assertGreater(len(model.tokenizer.encode("query: " + query).ids), 512)
+        error, exact = self.answer(query_text=query)
+        self.assertIsNone(error)
+        self.assertIn(revision, exact["groups"]["exact"])
+        status = exact["coverage"]["execution"]["similarity"]
+        self.assertEqual((status["status"], status["reason"]), ("unevaluated", "embedding_input_too_long"))
+        error, mixed = self.answer(query_text=query, semantic_text="quartz fixture")
+        self.assertIsNone(error)
+        self.assertIn(revision, mixed["groups"]["exact"])
+        self.assertEqual(mixed["coverage"]["execution"]["similarity"]["status"], "evaluated")
+
+
+class ChunkCoverage(ChunkAmendment):
+    def test_expand_takes_a_whitespace_only_chunk_whole(self):
+        text = " \t\n\u00a0\n\x85\n"
+        revision = self.capture_text(text)
+        with patch.dict(embedding._SERVED_BY_TENANT, {self.tenant: embedding.VERSIONS[2]}):
+            out = self.expand(revision=revision, chunk=0, neighbors=0, detail="index")
+        self.assertIsNone(self.envelope(out)["error"])
+        result = json.loads(out["result"])
+        self.assertEqual(result["items"][0]["expansion"]["byte_range"], [0, len(text.encode())])
+        self.assertIn("\n" + text + "\n", out["content"])
+
+    def test_CH2_one_overlong_input_does_not_discard_the_other_passages(self):
+        revision = self.capture_text("# First\nkept\n# Second\nrejected\n# Third\nkept\n")
+        model = self.model_binding.get()
+        passage_input = model.passage_input
+        full = "one " * 510 + "one"
+        self.assertEqual(len(model.tokenizer.encode(full).ids), 513)
+        self.assertEqual(len(model.tokenizer.encode(full[4:]).ids), 512)
+        self.assertEqual(model.embed(full[4:]).size, embedding.DIMENSIONS)
+
+        def overlong(text, channel, headings, version):
+            return full if "rejected" in text else passage_input(text, channel, headings, version)
+
+        with patch.object(model, "passage_input", side_effect=overlong):
+            segment = self.build(tier="A", embedding_version=2)
+        rows = [loc for loc, _ in self.rows(embedding.VERSIONS[2], physical=True) if loc.revision == revision]
+        self.assertEqual([loc.chunk for loc in rows], [0, 2])
+        coverage, = self.sql("SELECT output_coverage FROM canonical.processing WHERE output_ref=%s",
+                             (segment.identity,))[0]
+        self.assertEqual(coverage["unprocessed"], [
+            {"revision_id": revision, "chunk_no": 1, "reason": "embedding_input_too_long"}])
 
 
 class CaptureFenceChunk(EmbeddingCase):

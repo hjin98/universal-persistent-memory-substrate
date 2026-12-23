@@ -9,6 +9,8 @@ from pathlib import Path
 from threading import Event, Lock, Thread
 import time
 
+import regex
+
 from . import canonical
 from .errors import UpmsError
 from .instance_layout import TOKENIZER_SHA256
@@ -22,6 +24,8 @@ DIMENSIONS = 384
 MODEL_LIMIT = 512
 LABEL_THRESHOLD = 0.85
 FOREGROUND_SECONDS = 1.0
+_LEADING_WHITE = regex.compile(r"\p{White_Space}*+")
+_TRAILING_WHITE = regex.compile(r"\p{White_Space}*+", regex.REVERSE)
 
 
 @dataclass(frozen=True)
@@ -41,15 +45,32 @@ class Version:
     numeric: str = "float32"
     query_prefix: str = "query: "
     pooling: str = "p7_masked_mean_l2"
+    text_basis: str = "source"
 
     @cached_property
     def identity(self):
-        return f"e5-{self.number}-" + hashlib.sha256(canonical.dumps(asdict(self))).hexdigest()
+        fields = asdict(self)
+        if self.text_basis == "source":
+            del fields["text_basis"]
+        return f"e5-{self.number}-" + hashlib.sha256(canonical.dumps(fields)).hexdigest()
+
+    def body_bounds(self, text, start, end):
+        if self.text_basis == "body" and start < end:
+            if text[start].isspace():
+                start = _LEADING_WHITE.match(text, start, end).end()
+            if start < end and text[end - 1].isspace():
+                end = _TRAILING_WHITE.match(text, start, end).start()
+        return start, end
+
+    def body(self, text):
+        start, end = self.body_bounds(text, 0, len(text))
+        return text[start:end]
 
 
 VERSIONS = {
     1: Version(1, "span_windows", 256, 256, 32, "query: ", "none", 0, False),
-    2: Version(2, "structural_regions_uax29_18", 200, 256, 32, "passage: ", "channel_heading_path", 48, True),
+    2: Version(2, "structural_regions_uax29_18", 200, 256, 32, "passage: ", "channel_heading_path", 48, True,
+               text_basis="body"),
 }
 SERVED = VERSIONS[1]
 # The version each tenant's instance serves under its retrieval configuration (D4 §9.7 item 6),
@@ -142,7 +163,7 @@ class Model:
 
     def passage_input(self, text, channel, headings, version):
         header = make_header(self, channel, headings, version.header_maximum) + "\n" if version.header_maximum else ""
-        return version.passage_prefix + header + text
+        return version.passage_prefix + header + version.body(text)
 
     def passage(self, text, channel, headings, version):
         return self.embed(self.passage_input(text, channel, headings, version))

@@ -758,6 +758,7 @@ class FStructStorage(test_increment11e_db.RetrievalFixture):
 
         def independent(text):
             ids = np.array([tokenizer.encode(text).ids], dtype=np.int64)
+            self.assertLessEqual(ids.shape[1], 512)
             hidden = model.run(None, {"input_ids": ids, "attention_mask": np.ones_like(ids),
                                       "token_type_ids": np.zeros_like(ids)})[0][0]
             pooled = hidden.astype(np.float64).mean(axis=0)
@@ -815,10 +816,9 @@ class FStructStorage(test_increment11e_db.RetrievalFixture):
                         self.assertEqual(loc.region, chunk.region, fixture.name)
                         path = chunk.heading_path
                         shapes.add((len(path), loc.region > 0, len(loc.spans) > 1))
-                        model_input = "passage: " + header(path) + "\n" + text
+                        model_input = "passage: " + header(path) + "\n" + text.strip()
                     self.assertTrue(np.array_equal(vector, independent(model_input)), (fixture.name, version, loc.chunk))
                     checked[version] += 1
         self.assertGreaterEqual(len(shapes), 4, shapes)
         print(f"CH-2 vectors checked against F-STRUCT: v1 {checked[1]}, v2 {checked[2]};"
               f" v2 shapes (path depth, region>0, spans>1) {sorted(shapes)}", flush=True)
-

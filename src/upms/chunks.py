@@ -8,6 +8,7 @@ from functools import lru_cache
 from itertools import chain, pairwise
 from operator import attrgetter
 import re
+from types import SimpleNamespace
 
 import regex
 
@@ -33,8 +34,8 @@ _PARAGRAPH_BREAK = re.compile(r"\r\n|[\r\n\u0085\u2028\u2029]")
 _PARAGRAPH_CHARACTERS = frozenset("\r\n\u0085\u2028\u2029")
 _LINE_END = re.compile(r"\r\n|\r|\n")
 _TRAILING_WHITE = regex.compile(r"\p{White_Space}*+", regex.REVERSE)
-_ASCII_BLANK = re.compile(r"[ \t\r\n]*\Z")
 _SENTENCE_REGEX_VERSION = "2026.9.29"  # Unicode 18.0.0
+_SHORT_COUNT = 1024
 
 
 @dataclass(frozen=True)
@@ -165,7 +166,7 @@ def _uax_cuts(text, start, end):
         para = next(pending, None)
 
 
-def _windows(tokenizer, text, maximum, overlap):
+def _windows(tokenizer, text, maximum, overlap, body=None):
     if not text:
         return
     starts = array("I")
@@ -183,9 +184,11 @@ def _windows(tokenizer, text, maximum, overlap):
         stop = first + maximum
         end = starts[stop] if stop < len(starts) else len(text)
         before = bisect_left(starts, end, first)
-        while tokenizer.count(text[start:end]) > maximum:
+        piece = text[start:end]
+        while tokenizer.count(body(piece) if body else piece) > maximum:
             end = starts[before - 1]
             before = bisect_left(starts, end, first, before)
+            piece = text[start:end]
         yield start, end
         if end == len(text):
             return
@@ -210,24 +213,24 @@ def _through_blank_lines(text, start, end):
 
 
 def _runs(text, start, end, candidates):
-    """Clip units and expose gaps between their nonblank source lines."""
-    pending = None
-    for lo, hi, block in chain(candidates, ((end, end, None),)):
+    """Clip units, leaving white space unclaimed and keeping uncovered marker runs."""
+    previous = start
+    for lo, hi, block in candidates:
         lo, hi = max(start, lo), min(end, hi)
-        if lo >= hi and lo != end:
+        if lo >= hi:
             continue
-        if lo < hi and (block is None or block.kind not in {"heading", "fence"}):
+        if block is None or block.kind not in {"heading", "fence"}:
             if text[lo].isspace() and (lo := _through_blank_lines(text, lo, hi)) == hi:
                 continue
             if (hi - lo > 1 and text[hi - 1].isspace() and text[hi - 2].isspace()
                     and (line := _LINE_END.search(text, _TRAILING_WHITE.match(text, lo, hi).start(), hi))):
                 hi = line.end()
-        if pending is not None:
-            first, last, previous = pending
-            yield first, lo if last < lo and not WHITE.fullmatch(text, last, lo) else last, previous
-        elif start < lo and not WHITE.fullmatch(text, start, lo):
-            lo = start
-        pending = lo, hi, block
+        if previous < lo and not WHITE.fullmatch(text, previous, lo):
+            yield _through_blank_lines(text, previous, lo), lo, None
+        yield lo, hi, block
+        previous = hi
+    if previous < end and not WHITE.fullmatch(text, previous, end):
+        yield _through_blank_lines(text, previous, end), end, None
 
 
 class _Counts:
@@ -238,14 +241,16 @@ class _Counts:
     each following line with that preceding newline, including when it starts
     with an added token. The shared space is one token if encoded on its own.
     """
-    def __init__(self, tokenizer, text, region):
+    def __init__(self, tokenizer, text, region, version):
         self.count = tokenizer.count
         self.text = text
         self.region = region
+        self.version = version
         self.starts = None
         self.first_counts = {}
 
     def __call__(self, start, end):
+        start, end = self.version.body_bounds(self.text, start, end)
         if end - start < 4096:
             return self.count(self.text[start:end])
         if self.starts is None:
@@ -260,17 +265,19 @@ class _Counts:
             first = self.count(self.text[start:first_end])
             if start == self.starts[boundary - 1]:
                 self.first_counts[start] = first
-        final = (self.prefix[last + 1] - self.prefix[last] + 1
-                 if end == self.starts[last + 1]
-                 else self.count("\n" + self.text[self.starts[last]:end]))
+        if end == self.starts[last + 1]:
+            final = self.prefix[last + 1] - self.prefix[last] + 1
+        else:
+            final = self.count("\n" + self.text[self.starts[last]:end])
         return first + self.prefix[last] - self.prefix[boundary] + final - 1
 
     def _prefix(self):
         self.starts = [self.region.start]
         self.prefix = [0]
         source = self.text
+        _, end = self.version.body_bounds(source, self.region.start, self.region.end)
         previous, contribution = None, 0
-        for line in LINE.finditer(source, self.region.start, self.region.end):
+        for line in LINE.finditer(source, self.region.start, end):
             if line.start() == line.end():
                 break
             part = line[0]
@@ -282,13 +289,7 @@ class _Counts:
 
 
 def _units(text, region, count, maximum):
-    short = lru_cache(maxsize=8)(count.count)
-
-    def size(lo, hi):
-        return short(text[lo:hi]) if hi - lo < 32 else count(lo, hi)
-
-    roots = region.roots or (Block("paragraph", region.start, region.end),)
-    stack = [_runs(text, region.start, region.end, _blocks(roots))]
+    stack = [_runs(text, region.start, region.end, _blocks(region.roots))]
     oversized = region.start, region.end
     while stack:
         run = next(stack[-1], None)
@@ -296,7 +297,7 @@ def _units(text, region, count, maximum):
             stack.pop()
             continue
         lo, hi, block = run
-        if oversized != (lo, hi) and size(lo, hi) <= maximum:
+        if oversized != (lo, hi) and count(lo, hi) <= maximum:
             yield lo, hi, False
             continue
         oversized = lo, hi
@@ -304,18 +305,20 @@ def _units(text, region, count, maximum):
         while (block and len(block.children) == 1 and (child := block.children[0]).kind == "item"
                and child.start <= lo and hi <= child.end):
             block = child
-        kind = block.kind if block else "paragraph"
+        kind = block.kind if block else "markers"
         if block and block.children:
             children = _inside(block.children, lo, hi)
-            if kind == "item_text" or len(children) > 1 or (children and children[0].kind != "paragraph"):
+            if children and (kind == "item_text" or len(children) > 1
+                             or children[0].kind != "paragraph"
+                             or children[0].start > lo or children[0].end < hi):
                 stack.append(_runs(text, lo, hi, _blocks(children, lo, hi)))
                 continue
         piece = text[lo:hi]
-        cuts = _sentences(piece) if kind not in {"table", "fence", "code"} else []
+        cuts = _sentences(piece) if kind in {"paragraph", "heading", "html", "item"} else []
         cuts = cuts or (line.end() for line in LINE.finditer(piece) if line.end() < len(piece))
         ends = [lo, *(lo + cut for cut in cuts), hi]
         for a, b, _ in _runs(text, lo, hi, ((a, b, None) for a, b in zip(ends, ends[1:]))):
-            yield a, b, size(a, b) > maximum
+            yield a, b, count(a, b) > maximum
 
 
 def _blocks(children, start=None, end=None):
@@ -335,48 +338,23 @@ def _blocks(children, start=None, end=None):
         yield start, end, Block("item_text", start, end, own)
 
 
-def _with_gaps(tokenizer, text, version, region, count):
-    """Put whitespace after the preceding unit, or before the next if it cannot fit."""
-    maximum, overlap = version.maximum, version.overlap
-    def windows(lo, hi):
-        return ((lo + a, lo + b, True) for a, b in _windows(tokenizer, text[lo:hi], maximum, overlap))
-
-    units = _units(text, region, count, maximum)
-    start = region.start
-    bounds = chain((next(units, (start, region.end, True)),), units, ((region.end, region.end, False),))
-    for (lo, hi, window), (stop, _, _) in pairwise(bounds):
-        if not window and start < lo and count(start, hi) > maximum:
-            yield from windows(start, lo)
-            start = lo
-        if window:
-            for a, b, _ in windows(start, hi):
-                if b == hi:
-                    start = a
-                    break
-                yield a, b, True
-        # E5 collapses ASCII blanks after a line end.
-        free = hi < stop and text[hi - 1] in "\r\n" and _ASCII_BLANK.fullmatch(text, hi, stop)
-        if hi < stop and not free and count(start, stop) > maximum:
-            stop = hi
-        yield start, stop, window
-        start = stop
-    yield from windows(start, region.end)
-
-
 def _pack(tokenizer, text, version, region):
-    count = _Counts(tokenizer, text, region)
+    count = _Counts(tokenizer, text, region, version)
     if count(region.start, region.end) <= version.maximum:
         yield region.start, region.end
         return
     pending = None
-    for start, end, window in _with_gaps(tokenizer, text, version, region, count):
-        if pending is not None and (window or count(pending[0], end) > version.target):
+    start = region.start
+    units = chain(_units(text, region, count, version.maximum), ((region.end, region.end, False),))
+    for (lo, hi, window), (stop, _, _) in pairwise(units):
+        if pending is not None and (window or count(pending[0], hi) > version.target):
             yield pending
             pending = None
         if window:
-            yield start, end
+            yield from _body_windows(tokenizer, text, version, lo, hi, start, stop)
         else:
-            pending = (start if pending is None else pending[0], end)
+            pending = (start if pending is None else pending[0], stop)
+        start = stop
     if pending is not None:
         yield pending
 
@@ -396,12 +374,17 @@ def split(tokenizer, raw: bytes, spans, version: Version):
         ranges = ((begin + lo, begin + hi) for begin, end in span_chars if begin < end
                   for lo, hi in _windows(tokenizer, text[begin:end], version.maximum, version.overlap))
     else:
-        ranges = (bounds for region in regions for bounds in _pack(tokenizer, text, version, region))
+        count = tokenizer.count
+        short = lru_cache(maxsize=256)(count)
+        tokens = SimpleNamespace(count=lambda piece: short(piece) if len(piece) < _SHORT_COUNT else count(piece),
+                                 offsets=tokenizer.offsets)
+        ranges = (bounds for region in regions for bounds in _pack(tokens, text, version, region))
     ends = [span[2] for span in spans]
     path, next_heading = [], 0
     for number, (lo_char, hi_char) in enumerate(ranges):
         start, end = byte_at[lo_char], byte_at[hi_char]
-        visible = byte_at[WHITE.match(text, lo_char, hi_char).end()]
+        visible = WHITE.match(text, lo_char, hi_char).end()
+        visible = byte_at[lo_char if visible == hi_char else visible]
         while next_heading < len(sections) and sections[next_heading].start <= visible:
             section = sections[next_heading]
             while path and path[-1].end <= section.start:
@@ -422,8 +405,14 @@ def split(tokenizer, raw: bytes, spans, version: Version):
 def byte_windows(tokenizer, raw, version):
     text = raw.decode("utf-8")
     byte_at = _byte_offsets(text)
-    for start, end in _windows(tokenizer, text, version.maximum, version.overlap):
+    for start, end in _body_windows(tokenizer, text, version, 0, len(text), 0, len(text)):
         yield byte_at[start], byte_at[end]
+
+
+def _body_windows(tokenizer, text, version, lo, hi, start, end):
+    lo, hi = version.body_bounds(text, lo, hi)
+    for a, b in _windows(tokenizer, text[lo:hi], version.maximum, version.overlap, version.body):
+        yield lo + a if a else start, lo + b if lo + b < hi else end
 
 
 def _byte_offsets(text):

@@ -19,6 +19,7 @@ _THEMATIC_TAIL = {mark: regex.compile(r"[" + re.escape(mark) + r" \t]*\Z", regex
 _FENCE = re.compile(r"`{3,}+|~{3,}+")
 _ITEM = re.compile(r"(?:[-+*]|([0-9]{1,9})[.)])(?=[ \t]|$)")
 _CELL = re.compile(r":?-++:?\Z")
+_TABLE_SPACE = " \t\v\f"
 _HTML_RAW = re.compile(r"<(?:pre|script|style|textarea)(?=[ \t>]|$)", re.I | re.ASCII)
 _HTML_TAG = re.compile(
     r"</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|"
@@ -103,6 +104,8 @@ def _definition(source, start):
 
 def _cells(source, start, end):
     """Cell extents, ignoring optional outer pipes and escaped pipes."""
+    if source[start:end].rstrip(_TABLE_SPACE) == "|":
+        return []
     cells = []
     left, pos = start, start
     while pos < end:
@@ -115,18 +118,18 @@ def _cells(source, start, end):
             left = pos + 1
         pos += 1
     cells.append((left, end))
-    if len(cells) > 1 and not source[slice(*cells[0])].strip(" \t"):
+    if source[start:start + 1] == "|":
         cells.pop(0)
-    if len(cells) > 1 and not source[slice(*cells[-1])].strip(" \t"):
+    if len(cells) > 1 and not source[slice(*cells[-1])].strip(_TABLE_SPACE):
         cells.pop()
     return cells
 
 
 def _table(header, source, start):
-    if not (source[start] in "|:-" and ("|" in source or ":" in source)):
+    if not (source[start] in "|:-\v\f" and ("|" in source or ":" in source or source.endswith(("\v", "\f")))):
         return False
     ends = _cells(source, start, len(source))
-    return (all(_CELL.fullmatch(source[a:b].strip(" \t")) for a, b in ends)
+    return (bool(ends) and all(_CELL.fullmatch(source[a:b].strip(_TABLE_SPACE)) for a, b in ends)
             and len(_cells(header, 0, len(header))) == len(ends))
 
 
@@ -291,7 +294,8 @@ def parse(text):
                 leaf.end = end
                 paragraph.append((start, source[mark:]))
                 break
-            if not starts and not blank and matched and kind == "table" and not indented:
+            if (not starts and not blank and matched and kind == "table" and not indented
+                    and source[mark:].rstrip(_TABLE_SPACE) != "|"):
                 leaf.end = end
                 break
 
