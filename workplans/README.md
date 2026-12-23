@@ -1048,5 +1048,10 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_83_Change_History.md` | Change map | From its predecessor candidate |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_85.md` | Evidence specification candidate | 1.85: Q4-7 restated, new case Q4-8; proposed, review requested |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_85_Change_History.md` | Change map | From its predecessor candidate |
+| `UPMS_D4_0_83_Evidence_1_85_Independent_4_Sol_Review.md` | Review record (GPT-6.2 Sol, cross-family) | **NO-PASS** for D4 0.83 and evidence 1.85: F-083-01 to -05; F-082-02 to -06 closed in the text. |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_84.md` | D4 specification candidate | 0.84: one release rule for every search answer; proposed, review requested |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_84_Change_History.md` | Change map | From its predecessor candidate |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_86.md` | Evidence specification candidate | 1.86: Q4-8 restated; proposed, review requested |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_86_Change_History.md` | Change map | From its predecessor candidate |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
