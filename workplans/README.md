@@ -1124,5 +1124,7 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Gate_B_R13_r12_PB5_Claude_Review_2026-12-23.md` | Review record (Claude, cross-family) | **NO-PASS** on row T14 at `2d14881`, for one point: a quota hit is no longer attributed to WAL. The new way of reading faults holds (F-PB5-01 to -08). |
 | `UPMS_Gate_B_R13_r12_PB5_Review_Disposition_2026-12-23.md` | Disposition (Claude, integrator) | Accepts all eight; corrects one sentence of the PB4 disposition; one small round 6, not on message reading. |
 | `UPMS_Gate_B_R13_r12_Implementation_Report_PB6_2026-12-23.md` | Implementation report (GPT-6.2 Sol) | Gate B part B round 6: WAL attribution restored, derived stop bound, shared-memory faults left out, temp_file_limit hits recorded (F-PB5-01 to -08). Candidate, **not bound**; narrow Claude review required. |
+| `UPMS_Gate_B_R13_r12_PB6_Claude_Review_2026-12-23.md` | Review record (Claude) | Review of PB6: **PASS**, and **PASS** for T14 in the fixture; F-PB6-01 to -04, none blocks. |
+| `UPMS_Gate_B_R13_r12_PB6_Review_Disposition_2026-12-23.md` | Disposition (Claude) | F-PB6-01 and -03 go to a very small round PB7; -02 and -04 are named limits. |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
