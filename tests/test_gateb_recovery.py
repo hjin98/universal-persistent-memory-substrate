@@ -239,16 +239,21 @@ class RecoveryFixture(unittest.TestCase):
         role = "scratch:verify"
         root = self.pins[role][0]
         scopes = gateb_scratch.SCOPES["verify"]
-        for scope in scopes:
-            (root / scope.name).mkdir(mode=0o700)
+        levels = []
+        for allocation, rows in gateb_scratch.SCOPES.items():
+            mount = self.pins["scratch:" + allocation][0]
+            levels.append(mount)
+            for scope in rows:
+                directory = mount / scope.name
+                directory.mkdir(mode=0o700)
+                levels.append(directory)
 
         def open_scopes(allocation, fd, held):
             pins = {}
-            if allocation == role:
-                for scope in scopes:
-                    pin = os.open(scope.name, os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
-                    held.callback(os.close, pin)
-                    pins[scope] = pin
+            for scope in gateb_scratch.SCOPES.get(allocation.removeprefix("scratch:"), ()):
+                pin = os.open(scope.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+                held.callback(os.close, pin)
+                pins[scope] = pin
             return pins
 
         def inspect(obligations=()):
@@ -256,15 +261,48 @@ class RecoveryFixture(unittest.TestCase):
 
         self.assertEqual(inspect().present, ())
         copy = next(copy for copy in self.copies if copy.role == role)
-        with self.assertRaisesRegex(p.Refused, "^recovery_copy_scope_unbound$"):
-            inspect((copy,))
+        for destination in (item for item in self.copies if item.scope is not None):
+            with self.subTest(scope=destination.scope):
+                allocation_root = self.pins[destination.role][0]
+                correctly_placed = allocation_root / destination.path
+                self.assertEqual(inspect((destination,)).obligations, (destination,))
+                if destination.directory:
+                    correctly_placed.mkdir(mode=0o700)
+                else:
+                    correctly_placed.touch(mode=0o600)
+                try:
+                    for directory in levels:
+                        if directory == correctly_placed.parent:
+                            continue
+                        with self.subTest(copy=destination.name, level=directory):
+                            self.assertEqual(inspect((destination,)).present, (destination,))
+                            wrong = directory / destination.name
+                            correctly_placed.rename(wrong)
+                            try:
+                                with self.assertRaisesRegex(p.Refused, "^recovery_copy_at_wrong_root$"):
+                                    inspect((destination,))
+                                self.assertTrue(wrong.exists())
+                            finally:
+                                wrong.rename(correctly_placed)
+                    if destination.directory:
+                        for name in (destination.name, ".s.PGSQL.5432.lock"):
+                            deeper = correctly_placed / name
+                            deeper.touch(mode=0o600)
+                            try:
+                                with self.assertRaisesRegex(p.Refused, "^recovery_copy_at_wrong_root$"):
+                                    inspect((destination,))
+                                self.assertTrue(deeper.is_file())
+                            finally:
+                                deeper.unlink()
+                finally:
+                    (correctly_placed.rmdir if destination.directory else correctly_placed.unlink)()
         wrong_scope = root / "scope-tmp"
         for directory, name, reason in (
             (root, copy.name, "recovery_copy_at_wrong_root"),
-            (root / scopes[1].name, copy.name, "recovery_copy_scope_unbound"),
-            (wrong_scope, "anchor-data", "recovery_copy_scope_unbound"),
-            (wrong_scope, "anchor-socket", "recovery_copy_scope_unbound"),
-            (wrong_scope, "source-socket", "recovery_copy_scope_unbound"),
+            (wrong_scope, copy.name, "recovery_copy_at_wrong_root"),
+            (wrong_scope, "anchor-data", "recovery_copy_at_wrong_root"),
+            (wrong_scope, "anchor-socket", "recovery_copy_at_wrong_root"),
+            (wrong_scope, "source-socket", "recovery_copy_at_wrong_root"),
         ):
             with self.subTest(directory=directory, name=name):
                 entry = directory / name
@@ -289,6 +327,51 @@ class RecoveryFixture(unittest.TestCase):
                         with self.assertRaisesRegex(p.Refused, "^recovery_copy_unreadable$"):
                             inspect()
                     entry.rmdir()
+
+        final = self.path(self.final)
+        final.write_bytes(b"sealed fixture")
+
+        def refuse_and_keep(reason, obligations=(self.final,)):
+            with self.assertRaisesRegex(p.Refused, "^" + reason + "$"):
+                inspect(obligations)
+            self.assertEqual(final.read_bytes(), b"sealed fixture")
+            for lock in (self.acquisition, self.cutover, self.lease):
+                lock.check()
+
+        for allocation, rows in gateb_scratch.SCOPES.items():
+            mount = self.pins["scratch:" + allocation][0]
+            for directory in (mount, *(mount / scope.name for scope in rows)):
+                for name in ("pg_hba.conf", ".s.PGSQL.5432.lock"):
+                    with self.subTest(directory=directory, sidecar=name):
+                        self.assertEqual(inspect((self.final,)).present, (self.final,))
+                        sidecar = directory / name
+                        sidecar.touch(mode=0o600)
+                        try:
+                            refuse_and_keep("recovery_copy_at_wrong_root")
+                            self.assertTrue(sidecar.exists())
+                        finally:
+                            sidecar.unlink()
+            for scope in rows:
+                with self.subTest(allocation=allocation, missing=scope.name):
+                    self.assertEqual(inspect((self.final,)).present, (self.final,))
+                    path = mount / scope.name
+                    path.rmdir()
+                    try:
+                        refuse_and_keep("recovery_copy_inventory_unproved")
+                        self.assertFalse(path.exists())
+                    finally:
+                        path.mkdir(mode=0o700)
+
+        for directory in (root, wrong_scope):
+            with self.subTest(directory=directory, name="unassigned"):
+                self.assertEqual(inspect((self.final,)).present, (self.final,))
+                extra = directory / "unassigned"
+                extra.touch(mode=0o600)
+                try:
+                    refuse_and_keep("recovery_copy_name_unclassifiable")
+                    self.assertTrue(extra.exists())
+                finally:
+                    extra.unlink()
 
     def test_W44a_unreadable_scan_and_recreated_root_are_unknown(self):
         real_list = os.listdir
@@ -615,8 +698,16 @@ class RecoveryFixture(unittest.TestCase):
         self.assertEqual(inventory.conflicts("custody", "elsewhere"), ())
         before_bytes = self.inspect()
         verify = next(item for item in self.copies if item.role == "scratch:verify")
-        self.assertEqual(before_bytes.conflicts(verify.role, verify.name + "/payload", generation=1), (verify,))
-        self.assertEqual(before_bytes.conflicts("scratch:diag", verify.name, generation=1), ())
+        for copy in (item for item in self.copies if item.scope is not None):
+            with self.subTest(scope=copy.scope):
+                for path in (".", copy.scope, copy.path, copy.path / "payload", copy.path / "."):
+                    self.assertEqual(before_bytes.conflicts(copy.role, path, generation=copy.generation), (copy,))
+                self.assertEqual(before_bytes.conflicts(copy.role, copy.name, generation=copy.generation), ())
+                with self.assertRaisesRegex(p.Refused, "^recovery_copy_destination_unproved$"):
+                    self.inspect((replace(copy, scope="wrong-scope"),))
+                with self.assertRaisesRegex(p.Refused, "^recovery_copy_destination_unproved$"):
+                    self.inspect((replace(copy, attempt=copy.attempt + 1),))
+        self.assertEqual(before_bytes.conflicts("scratch:diag", verify.path, generation=1), ())
         with self.assertRaisesRegex(p.Refused, "removal_generation_unproved"):
             before_bytes.conflicts(verify.role, verify.name, generation=2)
         with self.assertRaisesRegex(p.Refused, "removal_scope_unproved"):

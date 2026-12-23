@@ -198,6 +198,7 @@ class ChainObservation:
     mount_id: int
     mounted_geometry: MountedGeometry | None = None
     scratch_scopes: dict | None = None
+    storage_root_inode: int | None = None
 
 
 @dataclass(frozen=True)
@@ -674,7 +675,8 @@ def _observe_chain(fd: int, record: CurrentGeneration, paths: HostPaths) -> tupl
         os.close(visible)
     fs = _ext4_uuid(fd)
     _require(fs == record.filesystem_uuid, "filesystem UUID differs from manifest")
-    return ChainObservation(fs, protection, device, mount_id, record.mounted_geometry, record.scratch_scopes), info.st_ino
+    return ChainObservation(fs, protection, device, mount_id, record.mounted_geometry, record.scratch_scopes,
+                            record.storage_root_inode), info.st_ino
 
 
 def _scope_quota(fd):
@@ -683,6 +685,11 @@ def _scope_quota(fd):
 
 def _scope_statvfs(quota, fd):
     return os.fstatvfs(fd)
+
+
+def scope_availability(info, physical, row):
+    gateb_project_quota.scope_view(info, physical, row)
+    return Availability(info.f_bavail, info.f_favail, info.f_frsize)
 
 
 @contextmanager
@@ -702,7 +709,7 @@ def storage_scope_fds(fd, record, paths):
                 scope_fd = quota.open_scope(scope.name, row, mount_id=lambda pin: _mount_id(pin, paths),
                                             inode_generation=lambda pin: directory_object_witness(pin).value)
                 held.callback(os.close, scope_fd)
-                gateb_project_quota.scope_view(_scope_statvfs(quota, scope_fd), physical, row)
+                scope_availability(_scope_statvfs(quota, scope_fd), physical, row)
                 descriptors[scope] = scope_fd
         except (OSError, ValueError) as error:
             raise HostUnknown(str(error)) from error

@@ -290,7 +290,7 @@ class ProductionRouting(unittest.TestCase):
 
         def allocation(fd):
             path = host_fixture.Path(os.readlink(f"/proc/self/fd/{fd}"))
-            if path.is_relative_to(tree.paths.mounts):
+            if path != tree.paths.mounts and path.is_relative_to(tree.paths.mounts):
                 return path.relative_to(tree.paths.mounts).parts[0]
             return None
 
@@ -648,9 +648,14 @@ class ProductionRouting(unittest.TestCase):
             alias.symlink_to(parent, target_is_directory=True)
             cfg.socket = str(alias / "s")
             try:
-                with self.entry.route(cfg) as (entry, enrolled_host):
-                    self.assertIsNone(entry)
-                    self.assertTrue(enrolled_host)
+                if target.name == "diag":
+                    reason = "scratch_target_unadmitted"
+                    self._hold(reason, lambda: self._path_only(cfg=cfg))
+                else:
+                    reason = "target_allocation_unproved"
+                    with self.entry.route(cfg) as (entry, enrolled_host):
+                        self.assertIsNone(entry)
+                        self.assertTrue(enrolled_host)
                 with (patch.object(daemon.config, "load", return_value=cfg), patch.object(daemon, "disable_dumps"),
                       patch.object(daemon, "runtime_acquisition", wraps=daemon.runtime_acquisition) as acquire):
                     for name, operation in routes:
@@ -659,9 +664,9 @@ class ProductionRouting(unittest.TestCase):
                                 with (patch.object(self.entry, "refusal", wraps=self.entry.refusal) as refused,
                                       redirect_stderr(StringIO()) as stderr):
                                     self.assertEqual(operation(), 3, stderr.getvalue())
-                                refused.assert_any_call("target_allocation_unproved")
+                                refused.assert_any_call(reason)
                             else:
-                                self._hold("target_allocation_unproved", operation)
+                                self._hold(reason, operation)
                             acquire.assert_not_called()
                             self.assertEqual({path.name for path in parent.iterdir()}, {"s"})
             finally:
@@ -677,7 +682,7 @@ class ProductionRouting(unittest.TestCase):
                   patch.object(self.entry, "refusal", wraps=self.entry.refusal) as refused,
                   redirect_stderr(StringIO()) as stderr):
                 self.assertEqual(daemon.main(["--config", "fixture"]), 3, stderr.getvalue())
-                refused.assert_any_call("target_allocation_unproved")
+                refused.assert_any_call(reason)
                 acquire.assert_not_called()
                 self.assertFalse((outside / "s.cutover").exists())
 
@@ -936,8 +941,10 @@ class ProductionRouting(unittest.TestCase):
         with (daemon.runtime_acquisition(self.cfg, suffix=".cutover") as cutover,
               daemon.runtime_acquisition(self.cfg) as lease):
             tokens = cutover, lease
-            with self.entry.admit(self.cfg, endpoint_locks=tokens):
-                pass
+            with patch.object(host, "observe_readiness", wraps=host.observe_readiness) as readiness:
+                with self.entry.admit(self.cfg, endpoint_locks=tokens):
+                    pass
+            print(f"F-SR-04 ordinary readiness observations={readiness.call_count}")
             different = self.live.with_name("stage")
             self.assertEqual(different.stat().st_dev, self.live.stat().st_dev)
             cfg = SimpleNamespace(**(vars(self.cfg) | {"pg_data": str(different)}))
@@ -1602,17 +1609,31 @@ class ProductionRouting(unittest.TestCase):
         with self.entry.admit(**scope):
             self.fail("path-only entry crossed the first effect")
 
-    def test_U0_enrolled_host_keeps_its_verdicts_for_scratch_operands(self):
-        target = self.tree.paths.mounts / "verify/target"
+    def test_A5_enrolled_host_refuses_unplaced_scratch_operands(self):
         cfg = self._with(data_dir=str(self.root / "data"), pg_data=str(self.root / "data/pg"))
-        for scope in ({"extra": (target,)}, {"cfg": SimpleNamespace(**(vars(cfg) | {"owner_dir": str(target)}))}):
-            scope = {"cfg": cfg} | scope
-            with self.subTest(scope=tuple(scope)):
-                put(self.switch, "enabled\n")
-                with self.entry.route(**scope) as (entry, enrolled):
-                    self.assertTrue(entry is not None and enrolled)
-                put(self.switch, "disabled\n")
-                self._hold("gate_b_enablement_closed", lambda: self.entry.route(**scope).__enter__())
+        Path(cfg.pg_data).mkdir(parents=True, mode=0o700)
+        put(self.switch, "enabled\n")
+        with self.entry.route(cfg, extra=(self.root / "normal-kit",)) as (entry, enrolled):
+            self.assertIsNone(entry)
+            self.assertTrue(enrolled)
+        for name in ("verify", "decompress", "diag"):
+            target = self.tree.paths.mounts / name / "prospective"
+            routed = Path(cfg.pg_data) / "pg_wal"
+            routed.symlink_to(target)
+            try:
+                with self.subTest(role=name, operand="implicit pg_wal"):
+                    self._hold("scratch_target_unadmitted", lambda: self._path_only(cfg=cfg))
+                    self.assertEqual(routed.readlink(), target)
+                    self.assertFalse(target.exists())
+            finally:
+                routed.unlink()
+            for field in ("extra", "key_store", "local_log", "objects", "owner_dir"):
+                for spelling in (str(target), "/" + str(target)):
+                    with self.subTest(role=name, operand=field, path=spelling):
+                        operands = ({"cfg": cfg, "extra": (spelling,)} if field == "extra" else
+                                    {"cfg": SimpleNamespace(**(vars(cfg) | {field: spelling}))})
+                        self._hold("scratch_target_unadmitted", lambda: self._path_only(**operands))
+                        self.assertFalse(target.exists())
 
     def test_U0_names_held_on_scratch_refuse_when_they_resolve_outside(self):
         # The lock files are siblings of the configured name, not of its target.
@@ -1836,7 +1857,7 @@ class ProductionRouting(unittest.TestCase):
                 pass
 
     def test_U0_restore_archive_and_key_on_scratch_refuse_before_they_are_read(self):
-        from upms import restore_command
+        from upms import daemon, restore_command
 
         self._unenrolled()
         slot = self.tree.paths.mounts / "verify"
@@ -1881,6 +1902,30 @@ class ProductionRouting(unittest.TestCase):
             work.assert_not_called()
             kit.assert_not_called()
         self.assertEqual(output.getvalue().count("schema_unsupported"), 2)
+
+        self._line("active")
+        control = self._with(data_dir=str(self.root / "unmanaged"), pg_data=str(self.root / "unmanaged/pg"),
+                             tenant="fixture")
+        data = Path(control.data_dir)
+        data.mkdir(mode=0o700)
+        Path(control.pg_data).mkdir(mode=0o700)
+        before = (self.ledger.read_bytes(), self.tree.marker_path.read_bytes())
+        with (patch.object(restore_command, "_test_work", side_effect=Reached) as work,
+              patch.object(daemon, "endpoint_acquisitions", wraps=daemon.endpoint_acquisitions) as acquire,
+              patch.object(self.entry, "refusal", wraps=self.entry.refusal) as refusal,
+              patch.object(restore_command, "_read_kit", side_effect=AssertionError("opened the kit")),
+              redirect_stderr(StringIO()) as output):
+            args = ["--test", "--archive", ordinary["archive"], "--recovery-key", ordinary["key"], "--kit"]
+            with self.assertRaises(Reached):
+                restore_command.main(control, [*args, ordinary["kit"]])
+            work.reset_mock()
+            acquire.reset_mock()
+            self.assertEqual(restore_command.main(control, [*args, files["kit"][1]]), 1)
+            refusal.assert_called_once_with("scratch_target_unadmitted")
+            self.assertEqual(output.getvalue().strip(), "upms: schema_unsupported")
+            acquire.assert_not_called()
+            work.assert_not_called()
+        self.assertEqual((self.ledger.read_bytes(), self.tree.marker_path.read_bytes()), before)
 
     def test_U0_given_path_with_two_leading_slashes_is_the_same_path(self):
         self._unenrolled()

@@ -6,8 +6,9 @@ from dataclasses import dataclass, replace
 import os
 from pathlib import Path
 import stat
+from types import MappingProxyType
 
-from . import gateb_protocol as model
+from . import gateb_host as host, gateb_protocol as model
 from .gateb_adapter import Target, _projection
 from .gateb_ledger import Chains, LedgerStore, READ_FILE, require
 from .gateb_owner_records import read_owner_records
@@ -107,7 +108,7 @@ class NoncePublisher:
         self.cutover = cutover
         self.lease = lease
         self.observe = observe
-        self.paths = dict.fromkeys(model.ROLES, NONCE_NAMES) if paths is None else dict(paths)
+        self.paths = MappingProxyType(dict.fromkeys(model.ROLES, NONCE_NAMES) if paths is None else dict(paths))
         require(set(self.paths) == set(model.ROLES)
                 and all(type(final) is str and type(temporary) is str
                     and not _reserved_copy_name(role, final) and not _reserved_copy_name(role, temporary)
@@ -194,6 +195,8 @@ class NoncePublisher:
                      (model.Operation.WRITE_NONCE_TEMPORARY, model.Operation.SYNC_NONCE_TEMPORARY) else after.final)
             require(nonce == row.data[1], "registration_nonce_plan_differs")
             final, temporary = self.paths[step.role]
+            if step.role in model.PROFILE_SCRATCH:
+                self._require_scratch_root(step, pins[step.role])
             self._receipt = None
             affected = self._perform(fd, step.operation, final, temporary, nonce, point)
             actual = self.observed_inputs(plan.target, self.acquisition)
@@ -209,6 +212,19 @@ class NoncePublisher:
                 if step.after.nonce_sync is not None:
                     self._receipt = ((session, step.role, row.digest, final_stamp, temp_stamp), step.after.nonce_sync)
             return actual
+
+    def _require_scratch_root(self, step, pin):
+        reading = host.observe_readiness(self.acquisition)
+        require(reading.status == "current" and reading.projection == step.before.readiness,
+                "registration_nonce_readiness_unproved")
+        allocation = step.role.removeprefix("scratch:")
+        chain = next((item for item in reading.observations if item.protection.allocation == allocation), None)
+        path, fd = pin
+        info = host._descriptor_stat(fd)
+        require(chain is not None and chain.scratch_scopes is not None and chain.storage_root_inode is not None
+                and path == Path("mnt/upms") / allocation
+                and (chain.storage_root_inode, os.makedev(*chain.device)) == (info.st_ino, info.st_dev),
+                "registration_nonce_pin_unproved")
 
     @staticmethod
     def _perform(fd, operation, final, temporary, nonce, point):

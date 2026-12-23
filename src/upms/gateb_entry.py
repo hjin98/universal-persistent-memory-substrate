@@ -250,7 +250,7 @@ def _readiness(lock):
     reading = host.observe_readiness(lock)
     if reading.status != "current":
         raise refusal("readiness_" + reading.status)
-    return {item.protection.allocation: item for item in reading.observations}
+    return reading
 
 
 def _scratch_unmapped(paths):
@@ -412,7 +412,7 @@ def _classify(paths, targets, lock, stack, *, pg_data=None):
            for path in targets for slot in slots):
         return True
     observed = _readiness(lock)
-    devices = {os.makedev(*chain.device) for chain in observed.values()}
+    devices = {os.makedev(*chain.device) for chain in observed.observations}
     return pg_device in devices or any(_path_device(path, stack)[1] in devices for path in targets)
 
 
@@ -446,7 +446,7 @@ def require_external_socket_parent(cfg, paths):
         raise refusal("target_allocation_unproved") from None
 
 
-def _require_unenrolled(cfg, extra, data_dir):
+def _require_ordinary_targets(cfg, extra, data_dir):
     """Classify every operand, and what PostgreSQL and the service follow out of their directories."""
     def fields(*names):
         return [value for name in names if (value := getattr(cfg, name, None)) is not None]
@@ -467,7 +467,7 @@ class _Entry:
         self.owner = owner
         self.stack = stack
         self.endpoint_locks = endpoint_locks
-        self.bound = False
+        self.bind_mode = None
         self.restricted_disposition = False
 
     def reader_handoff(self, state):
@@ -484,7 +484,8 @@ class _Entry:
             raise model.Refused("reader_inventory_unproved")
         sinks = prospective_copies(state.enrollment.identity, history.head.attempt,
                                    generations=dict(inventory.data[1]))
-        if any(copy.role not in self.session.pins for copy in sinks):
+        if any((copy.role if copy.scope is None else (copy.role, copy.scope)) not in self.session.pins
+               for copy in sinks):
             raise model.Refused("recovery_copy_allocation_unavailable")
         self._require_stopped_live(state.container.directories[0].system_identifier)
         # The B-5a preflight covers only through INVENTORY. B-5b must supply
@@ -500,18 +501,27 @@ class _Entry:
         current = replace(current, protection=replace(current.protection, backing_path=str(backing)))
         return host._observe_chain(fd, current, self.paths)[0]
 
+    def _require_bind_mode(self, mode):
+        if self.bind_mode not in (None, mode):
+            raise model.Refused("gate_b_entry_operation_changed")
+
     def _bind(self, *, disposition_only=False, owner_policy=False, full_identity=False):
-        if self.bound:
+        mode = "owner_policy" if owner_policy else "disposition" if disposition_only else "default"
+        restricted = mode != "default"
+        self._require_bind_mode(mode)
+        if self.bind_mode is not None:
             if full_identity and LIVE_PG not in self.session.pins:
                 raise model.Refused("target_allocation_unproved")
             return
-        without_marker = disposition_only or owner_policy
-        chains = {} if without_marker else _readiness(self.lock)
-        if without_marker:
-            if self.owner.manifest.enrollment[-1] != "active":
+        ready = None if restricted else _readiness(self.lock)
+        chains = {} if ready is None else {item.protection.allocation: item for item in ready.observations}
+        records = {item.name: item for item in self.owner.manifest.current}
+        if restricted:
+            line = self.owner.manifest.enrollment
+            if line is None or line[-1] != "active":
                 raise model.Refused("active_enrollment_required")
-            records = {item.name: item for item in self.owner.manifest.current}
-            if records.keys() != set(host.ALLOCATIONS):
+            required = {"instance"} if owner_policy else set(host.ALLOCATIONS)
+            if not required <= records.keys():
                 raise model.Refused("recovery_copy_allocation_unavailable")
 
             def observe_chain(acquisition, name, fd):
@@ -521,7 +531,7 @@ class _Entry:
                 return self._observe_current_chain(acquisition, records, name, fd)
 
         self.restricted_disposition = disposition_only and _scratch_unmapped(self.paths)
-        roles = model.PERSISTENT_ROLES if self.restricted_disposition else model.ROLES
+        roles = model.PERSISTENT_ROLES if self.restricted_disposition or owner_policy else model.ROLES
         pins = {}
         for role in roles:
             name = role.removeprefix("scratch:") if role in model.PROFILE_SCRATCH else "instance"
@@ -531,7 +541,7 @@ class _Entry:
             fd = host._open_directory(path)
             self.stack.callback(os.close, fd)
             pins[role] = path, fd
-            if without_marker:
+            if restricted:
                 chain = observe_chain(self.lock, name, fd)
                 if chains.setdefault(name, chain) != chain:
                     raise model.Refused("target_allocation_unproved")
@@ -556,13 +566,22 @@ class _Entry:
                 name = role[0].removeprefix("scratch:")
                 return host._mount_id(fd, self.paths) == chains[name].mount_id
             name = role.removeprefix("scratch:") if role in model.PROFILE_SCRATCH else "instance"
-            current = (observe_chain(acquisition, name, fd) if without_marker else _readiness(acquisition)[name])
+            if restricted:
+                current = observe_chain(acquisition, name, fd)
+            else:
+                # The live role is present in every default session. Check the
+                # complete readiness proof once per revalidation, then join
+                # each pinned role to the frozen set.
+                if role == "live" and _readiness(acquisition) != ready:
+                    return False
+                current = chains[name]
             info = host._descriptor_stat(fd)
             return (current == chains[name] and info.st_dev == os.makedev(*current.device)
                     and host._mount_id(fd, self.paths) == current.mount_id)
 
         self.session = self.stack.enter_context(locks.descriptor_session(self.lock, pins, verify))
         self.chains = chains
+        self.readiness_projection = None if ready is None else ready.projection
 
         def document(role, name):
             return Document(self.session.pins[role][1], name, (os.geteuid(),), name,
@@ -571,7 +590,7 @@ class _Entry:
         projections = Projections(document("custody", "authority"), document("custody", "journal"),
                                   document("stage", "marker"))
         self.adapter = SupervisorAdapter(projections, self._custody)
-        self.bound = True
+        self.bind_mode = mode
 
     def _verify_live_pg(self, live, pg, mount):
         directory = os.fstat(pg)
@@ -646,7 +665,7 @@ class _Entry:
 
         policy = tuple(host.sample_memory_policy(self.paths).values())
         return HostObservation(self.session, tuple(self._directory(role) for role in model.PERSISTENT_ROLES),
-                               scratches, (), None, attest, policy)
+                               scratches, (), None, attest, policy, readiness=self.readiness_projection)
 
     def _measure(self, target, acquisition):
         self.session.revalidate(acquisition)
@@ -658,8 +677,11 @@ class _Entry:
     def _disposition_observed(self, target, acquisition):
         self.session.revalidate(acquisition)
         self._require_configured_live(require_pg=False)
-        if not _scratch_unmapped(self.paths):
+        if self.restricted_disposition and not _scratch_unmapped(self.paths):
             raise model.Refused("scratch_mapping_absence_unproved")
+        if not self.restricted_disposition:
+            measured = self._measure(target, acquisition)
+            return self._inventory(target, acquisition, measured).project(measured)
         measured = self._measure_directories(
             acquisition, tuple(ScratchObservation(role, None, None) for role in model.PROFILE_SCRATCH))
         result = observe_disposition_inventory(acquisition, measured, self.cfg.socket, *self.endpoint_locks,
@@ -741,6 +763,7 @@ class _Entry:
 
     def _supervisor_policy_observer(self):
         """R13 instance anchor for the four-field witness, independent of readiness."""
+        self._require_bind_mode("supervisor_policy")
         records = {item.name: item for item in self.owner.manifest.current}
         if "instance" not in records:
             raise model.Refused("external_ledger_filesystem_unproved")
@@ -759,6 +782,7 @@ class _Entry:
         target = Target(self.owner.instance, live, Transaction.IN_PROCESS)
         self._require_configured_live(require_pg=False)
         self.adapter = SupervisorAdapter(None, None)
+        self.bind_mode = "supervisor_policy"
         incident = secrets.token_bytes(32).hex()
 
         def observe(current, acquisition):
@@ -793,7 +817,9 @@ class _Entry:
 
         def observe(current, acquisition):
             self._require_configured_live(require_pg=False)
-            measured = self._measure(current, acquisition)
+            self.session.revalidate(acquisition)
+            scratches = tuple(ScratchObservation(role, None, None) for role in model.PROFILE_SCRATCH)
+            measured = self._measure_directories(acquisition, scratches)
             return self._policy_observation(measured, host.sample_memory_policy(self.paths),
                                             incident, supervisor_first=False)
 
@@ -892,6 +918,7 @@ class _Entry:
         sample = host.sample_memory_policy(self.paths)
         if incident is None and host.Status.VIOLATION not in sample.values():
             return None
+        self._require_bind_mode("supervisor_policy" if incident is None else "owner_policy")
         before_observe()
         target, observe = (self._supervisor_policy_observer() if incident is None
                            else self._owner_policy_observer())
@@ -937,12 +964,8 @@ class _Entry:
                     if not self.restricted_disposition:
                         self.require_external_endpoints()
                     acquire_endpoints()
-                if self.restricted_disposition:
-                    observed = self._disposition_observed
-                    target = Target(self.owner.instance, self._directory("live"), Transaction.IN_PROCESS)
-                else:
-                    observed = self._observed
-                    target = self._target(Transaction.IN_PROCESS)
+                observed = self._disposition_observed
+                target = Target(self.owner.instance, self._directory("live"), Transaction.IN_PROCESS)
                 result = self.adapter.reconcile_one(target, self.lock, observed)
                 if result.plan is not None and result.plan.step.operation is model.Operation.PROJECT_OWNER_DISPOSITION:
                     return self.adapter.execute(result.plan, observed, self.lock, point=point)
@@ -969,6 +992,7 @@ def route(cfg=None, *, extra=(), data_dir=None, endpoint_locks=None, distinct=Fa
             if not _present(paths.run / "upms-luks/lifecycle.lock"):
                 if _present(paths.etc / "upms-luks.d/manifest.tsv"):
                     raise refusal("lifecycle_lock_unavailable")
+                _require_ordinary_targets(cfg, extra, data_dir)
                 entry, enrolled_host = None, False
             else:
                 if _uses_successor_locks(root):
@@ -985,6 +1009,7 @@ def route(cfg=None, *, extra=(), data_dir=None, endpoint_locks=None, distinct=Fa
                     if chains.ledger.records:
                         raise refusal("owner_enrollment_line_missing")
                 entry = None
+                _require_ordinary_targets(cfg, extra, data_dir)
                 if enrolled_host:
                     if require_existing and any(not Path(path).is_absolute() or not Path(path).is_dir()
                                                 for path in extra):
@@ -1010,8 +1035,6 @@ def route(cfg=None, *, extra=(), data_dir=None, endpoint_locks=None, distinct=Fa
                         entry = _Entry(cfg, paths, lock, owner, stack, endpoint_locks)
                     if distinct:
                         _require_distinct(cfg, entry)
-            if not enrolled_host:
-                _require_unenrolled(cfg, extra, data_dir)
         except model.Refused as error:
             raise refusal(str(error)) from None
         except (OSError, host.HostUnknown, locks.LockUnavailable, RuntimeError, ValueError):

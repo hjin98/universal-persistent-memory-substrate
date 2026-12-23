@@ -5,6 +5,7 @@ from concurrent.futures import Future
 from contextlib import ExitStack, nullcontext
 import ast
 import ctypes
+from dataclasses import replace
 from datetime import datetime, timezone
 import errno
 import fcntl
@@ -46,7 +47,7 @@ from upms import gateb_b3_glue as glue
 from upms import gateb_b3_helper as helper
 from upms.gateb_b3_capacity import AnchorPace, stopped_control
 from upms.db import migrate
-from upms import archive, backup, daemon, gateb_entry, gateb_protocol, gateb_recovery, gateb_scratch, restore, upgrade
+from upms import archive, backup, daemon, gateb_entry, gateb_host, gateb_protocol, gateb_recovery, gateb_scratch, restore, upgrade
 from upms import upgrade_capture, upgrade_custody, upgrade_image, upgrade_log, upgrade_roles, upgrade_source
 from upms.committer import Committer
 from upms.ids import new_id
@@ -57,9 +58,9 @@ from upms.gateb_b0d_launch import (Birth, CLONE_INTO_CGROUP, LIVE_PG, SOURCE_SOC
                                   SOURCE_TMP, LivePgPin, Pin)
 from upms.gateb_lock import trusted_directory
 from upms.gateb_first_write import _crc32c, stopped_system_identifier, system_identifier
-from upms.gateb_project_quota import FSGETXATTR, PROJINHERIT
+from upms.gateb_project_quota import FSGETXATTR, PROJINHERIT, ProjectQuota
 
-from . import gateb_sparse
+from . import gateb_quota_stub, gateb_sparse
 from .test_gateb_b0d import FixtureCase, ROLE, fork
 
 
@@ -656,6 +657,17 @@ class EndpointFixtureSupport(FixtureCase):
 
         self.enterContext(patch.object(fcntl, "ioctl", side_effect=project))
 
+        def fixture_quota(fd):
+            return ProjectQuota(fd, ioctl=project, control=gateb_quota_stub.Kernel(fd).control)
+
+        def fixture_view(quota, fd):
+            if fd == quota.mount_fd:
+                return os.fstatvfs(fd)
+            return gateb_quota_stub.Kernel(quota.mount_fd).project_view(fd)
+
+        self.enterContext(patch.object(gateb_host, "_scope_quota", side_effect=fixture_quota))
+        self.enterContext(patch.object(gateb_host, "_scope_statvfs", side_effect=fixture_view))
+
     def endpoint(self, *, socket_directory=True):
         live = self.role_pin("live")
         verify = self.role_pin(ROLE)
@@ -681,6 +693,9 @@ class EndpointFixtureSupport(FixtureCase):
             for scope in gateb_scratch.SCOPES["verify"]:
                 (scratch.path / scope.name).mkdir(mode=0o700)
                 pin = Pin.from_parent(scratch, scope.name)
+                os.setxattr(pin.fd, "user.stub_project", struct.pack("=IIIII8x", PROJINHERIT, 0, 0, scope.project, 0))
+                os.setxattr(scratch.fd, f"user.stub_quota_{scope.project}", struct.pack("=QQQQQQ",
+                            scope.hard_kib, 0, scope.hard_inodes, 0, os.fstat(pin.fd).st_blocks * 512, 1))
                 self.scratch_scopes[ROLE, scope.name] = pin
                 self.addCleanup(pin.close)
         return self.scratch_scopes
@@ -983,6 +998,85 @@ class EndpointFixture(EndpointFixtureSupport):
         self.addCleanup(endpoint.socket_pin.close)
         self.assertTrue(socket_dir.is_dir())
 
+    def test_T6_socket_writers_require_project_and_physical_headroom(self):
+        source = self.endpoint(socket_directory=False)
+        verify = self.verification_endpoint(source.scratch, socket_directory=False)
+        anchor = FixtureEndpoint(role=ROLE, data=source.scratch, scratch=source.scratch, port=5461,
+                                  database="postgres", anchor=True, scopes=source.scopes)
+        supervisor = glue.DraftSupervisor(self.fixture, self.activate(), self.parent, "capacity", "capacity")
+        self.addCleanup(supervisor.drain)
+        authorize = Mock(return_value=True)
+        producer = helper._Producer(supervisor, source, verify, anchor, None, "boot", "capacity", authorize, None, None)
+        project = source.socket_parent
+        view = gateb_host._scope_statvfs
+        availability = gateb_host.physical_availability
+        resident_bytes = sum(pin.path.stat().st_blocks * 512 for pin in source.scopes.values())
+        block_size = os.fstatvfs(source.scratch.fd).f_frsize
+        exact_physical = gateb_host.Availability((7552 * capacity.MIB - resident_bytes + block_size - 1) // block_size,
+                                                 239680 - len(source.scopes), block_size)
+        for endpoint in (source, verify, anchor):
+            name = endpoint.purpose
+            target = project.path / endpoint.socket_name
+            with patch.object(gateb_host, "physical_availability", return_value=exact_physical):
+                producer.provision(endpoint, name)
+            self.assertEqual((target / "pg_hba.conf").read_bytes(), endpoint._hba_content())
+            endpoint.socket_pin.close()
+            shutil.rmtree(target)
+            wrong = "anchor" if name == "source" else "source"
+            for operation in (wrong, "unplaced"):
+                with self.subTest(cluster=name, operation=operation):
+                    try:
+                        with self.assertRaisesRegex(locks.Held, "^b3_postgres_endpoint_unproved$"):
+                            producer.provision(endpoint, operation)
+                        self.assertFalse(target.exists())
+                    finally:
+                        if target.exists():
+                            endpoint.socket_pin.close()
+                            shutil.rmtree(target)
+            for channel in ("blocks", "inodes", "block_limit", "inode_limit", "physical_blocks", "physical_inodes"):
+                def counters(quota, fd):
+                    info = view(quota, fd)
+                    if fd == project.fd:
+                        changed = {"blocks": "f_bavail", "inodes": "f_favail", "block_limit": "f_blocks",
+                                   "inode_limit": "f_files"}.get(channel)
+                        if changed is not None:
+                            return SimpleNamespace(**(vars(info) | {changed: 0}))
+                    return info
+
+                def physical(*args, **kwargs):
+                    original = availability(*args, **kwargs)
+                    if channel.startswith("physical_"):
+                        return replace(original, **{channel.removeprefix("physical_"): 0})
+                    return original
+
+                with self.subTest(cluster=name, channel=channel):
+                    try:
+                        with (patch.object(gateb_host, "_scope_statvfs", side_effect=counters),
+                              patch.object(gateb_host, "physical_availability", side_effect=physical),
+                              self.assertRaisesRegex(locks.Held, "^b3_scratch_capacity_unproved$")):
+                            producer.provision(endpoint, name)
+                        self.assertFalse(target.exists())
+                        self.assertTrue(self.parent.empty())
+                        supervisor.lifecycle.check()
+                    finally:
+                        if target.exists():
+                            endpoint.socket_pin.close()
+                            shutil.rmtree(target)
+            for error, reason in ((errno.EDQUOT, "b3_scratch_writer_quota_exceeded"),
+                                  (errno.ENOSPC, "b3_scratch_write_fault")):
+                with (self.subTest(cluster=name, writer_error=error),
+                      patch.object(endpoint, "_create_socket", side_effect=OSError(error, "fixture write fault")),
+                      self.assertRaisesRegex(locks.Held, f"^{reason}$")):
+                    producer.provision(endpoint, name)
+                self.assertFalse(target.exists())
+                self.assertTrue(self.parent.empty())
+                supervisor.lifecycle.check()
+            authorize.return_value = False
+            with self.assertRaisesRegex(locks.Held, "^b3_helper_operation_held$"):
+                producer.provision(endpoint, name)
+            self.assertFalse(target.exists())
+            authorize.return_value = True
+
     def test_layout_helper_remembers_an_unproved_stop(self):
         endpoint = self.endpoint()
         source = upgrade_capture._HelperSource(None, SimpleNamespace(source=endpoint), "1")
@@ -1141,12 +1235,18 @@ class EndpointFixture(EndpointFixtureSupport):
         self.addCleanup(anchor.close)
         wal = anchor.path / "pg_wal"
         wal.mkdir()
+        nested = [wal / name for name in ("archive_status", "summaries")]
+        for directory in nested:
+            directory.mkdir()
+        unlinked = [directory / "unlinked" for directory in nested]
         named, duplicate, child_only = (wal / name for name in ("named", "duplicate", "child-only"))
         outside = source.source_tmp.path / "not-wal"
-        for path in (named, duplicate, child_only, outside):
+        for path in (named, duplicate, child_only, outside, *unlinked):
             path.write_bytes(b"x" * 4096)
         with duplicate.open("rb") as held, outside.open("rb"):
             with ExitStack() as stack:
+                for path in unlinked:
+                    stack.enter_context(path.open("rb"))
                 ready_in, ready_out = os.pipe()
                 done_in, done_out = os.pipe()
                 for fd in (ready_in, ready_out, done_in, done_out):
@@ -1165,16 +1265,18 @@ class EndpointFixture(EndpointFixtureSupport):
                 release.callback(finish)
                 stack.enter_context(release)
                 self.assertEqual(os.read(ready_in, 1), b"1")
-                expected = sum(path.stat().st_blocks * 512 for path in (wal, named, duplicate, child_only))
+                charged = (wal, named, duplicate, child_only, *nested, *unlinked)
+                expected = sum(path.stat().st_blocks * 512 for path in charged)
                 child_charge = child_only.stat().st_blocks * 512
-                for path in (duplicate, child_only, outside):
+                for path in (duplicate, child_only, outside, *unlinked):
                     path.unlink()
                 self.assertEqual(os.fstat(held.fileno()).st_nlink, 0)
                 with patch.object(AnchorPace, "check_wal_charge") as charge:
                     pace = AnchorPace(None, source, postmaster_pid=os.getpid())
                     pace._sample()
-                    charge.assert_called_once_with(expected, 4)
+                    charge.assert_called_once_with(expected, len(charged))
                     original_open = os.open
+                    original_listdir = os.listdir
 
                     charge.reset_mock()
                     for failure in (PermissionError(errno.EACCES, "descriptor access denied"),
@@ -1188,17 +1290,60 @@ class EndpointFixture(EndpointFixtureSupport):
                             with self.assertRaisesRegex(locks.Held, "^b3_anchor_wal_inventory_unproved$"):
                                 pace._sample()
                     charge.assert_not_called()
-                    original_listdir = os.listdir
+
+                    def child_descriptors(fd):
+                        return isinstance(fd, int) and os.readlink(f"/proc/self/fd/{fd}") == f"/proc/{pid}/fd"
+
+                    def deny_descriptor(path, *args, **kwargs):
+                        if child_descriptors(kwargs.get("dir_fd")):
+                            raise PermissionError(errno.EACCES, "one descriptor unreadable")
+                        return original_open(path, *args, **kwargs)
+
+                    def deny_listing(fd):
+                        if child_descriptors(fd):
+                            raise PermissionError(errno.EACCES, "descriptor listing unreadable")
+                        return original_listdir(fd)
+
+                    for operation, denied in (("open", deny_descriptor), ("listdir", deny_listing)):
+                        with self.subTest(operation=operation), patch.object(capacity.os, operation, side_effect=denied):
+                            with self.assertRaisesRegex(locks.Held, "^b3_anchor_wal_inventory_unproved$"):
+                                pace._sample()
+                            charge.assert_not_called()
 
                     def exit_during_read(fd):
-                        if isinstance(fd, int) and os.readlink(f"/proc/self/fd/{fd}") == f"/proc/{pid}/fd":
+                        if child_descriptors(fd):
                             release.close()
                             raise ProcessLookupError(errno.ESRCH, "fixture process exited")
                         return original_listdir(fd)
 
                     with patch.object(capacity.os, "listdir", side_effect=exit_during_read):
                         pace._sample()
-                    charge.assert_called_once_with(expected - child_charge, 3)
+                    charge.assert_called_once_with(expected - child_charge, len(charged) - 1)
+                    charge.reset_mock()
+
+                    pid = fork(lambda: None)
+                    os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+                    self.assertRaises(PermissionError, original_open, Path(f"/proc/{pid}/fd"), capacity._DIR)
+                    collected = False
+
+                    def collect_after_refusal(path, *args, **kwargs):
+                        nonlocal collected
+                        try:
+                            return original_open(path, *args, **kwargs)
+                        except PermissionError:
+                            if path == Path(f"/proc/{pid}/fd"):
+                                self.wait_ok(pid)
+                                collected = True
+                            raise
+
+                    try:
+                        with patch.object(capacity.os, "open", side_effect=collect_after_refusal):
+                            pace._sample()
+                    finally:
+                        if not collected:
+                            self.wait_ok(pid)
+                    self.assertTrue(collected)
+                    charge.assert_called_once_with(expected - child_charge, len(charged) - 1)
 
     def test_anchor_progress_sampling_uses_older_redo_and_requires_order(self):
         conn = Mock()
@@ -1249,7 +1394,7 @@ class EndpointFixture(EndpointFixtureSupport):
         source = SimpleNamespace(manifest={"schema": [(migration.version, migration.digest())], "parts": parts},
                                  open_part=lambda name: BytesIO(content))
         launcher = SimpleNamespace(anchor=object(), connect=lambda endpoint: nullcontext(),
-                                   postmaster_pid=lambda _: 42)
+                                   postmaster_pid=lambda _: 42, stop_failed_anchor=Mock())
         for status, boundaries in ((0, [call.boundary(), call.boundary()]),
                                    (1, [call.begin_stop(), call.stop_boundary()])):
             with self.subTest(status=status):
@@ -1258,18 +1403,33 @@ class EndpointFixture(EndpointFixtureSupport):
                 child.wait.return_value = status
                 child.poll.return_value = status
                 launcher.start_anchor_restore = lambda _: nullcontext(child)
-                with (patch.object(capacity, "AnchorPace", return_value=nullcontext(pace)),
-                      patch.object(helper, "child_output", return_value=()),
+                with (patch.object(capacity, "AnchorPace", return_value=nullcontext(pace)) as sampler,
+                      patch.object(helper, "child_output", return_value=()) as output,
                       patch.object(migrate, "migrate_connection"),
                       patch.object(archive, "check_test_restore", return_value={}) as check):
                     if status:
                         with self.assertRaisesRegex(archive.UpmsError, "archive_failed"):
                             archive._test_restore(source, "", "", launcher)
                         check.assert_not_called()
+                        output.assert_called_with(child, timeout=10)
+                        launcher.stop_failed_anchor.assert_called_once_with()
+                        self.assertEqual(child.wait.call_count, 2)
                     else:
                         self.assertEqual(archive._test_restore(source, "", "", launcher), {})
                         check.assert_called_once()
+                        launcher.stop_failed_anchor.assert_not_called()
+                    self.assertEqual(sampler.call_args_list,
+                                     [call(None, launcher.anchor, postmaster_pid=42)] * (1 if status else 2))
                 self.assertEqual(pace.mock_calls, boundaries)
+
+        wire = object.__new__(helper.LaunchHelper)
+        wire.anchor = launcher.anchor
+        wire._call = Mock(side_effect=(b"live", b"live", b"0"))
+        wire.read_stopped = Mock()
+        wire.stop_failed_anchor()
+        self.assertEqual(wire._call.call_args_list,
+                         [call("stop", "anchor"), call("poll", "anchor"), call("poll", "anchor")])
+        wire.read_stopped.assert_called_once_with(wire.anchor, after=True)
 
     def test_anchor_over_deadline_refuses_even_completed_checkpoint(self):
         pace = AnchorPace(Mock(), None)
@@ -1534,16 +1694,22 @@ class EndpointFixture(EndpointFixtureSupport):
         state = SimpleNamespace(ledger=None, enrollment=SimpleNamespace(identity="fixture"), scratches=(),
                                 container=SimpleNamespace(directories=(SimpleNamespace(system_identifier="1"),)))
         entry = gateb_entry._Entry(None, None, SimpleNamespace(root=W), None, None, ())
-        entry.session = SimpleNamespace(revalidate=Mock(), pins={ROLE: None})
+        entry.session = SimpleNamespace(revalidate=Mock(), pins={ROLE: None, VERIFIER_SCOPE: None})
         with (patch.object(gateb_entry, "_successor_selection", return_value={"F-capture", "F-launch"}),
               patch.object(gateb_entry, "_uses_successor_locks", return_value=True),
               patch.object(gateb_protocol, "_history", return_value=history),
-              patch.object(gateb_entry, "prospective_copies", return_value=[SimpleNamespace(role=ROLE)]),
+              patch.object(gateb_entry, "prospective_copies",
+                           return_value=[SimpleNamespace(role=ROLE, scope=VERIFIER_SCOPE[1])]),
               patch.object(entry, "_require_stopped_live") as stopped):
             with self.assertRaisesRegex(gateb_protocol.Refused, "^reader_full_demand_unproved$"):
                 upgrade_capture.installed_reader(entry, state)
-        stopped.assert_called_once_with("1")
-        entry.session.revalidate.assert_called_once_with(entry.lock)
+            stopped.assert_called_once_with("1")
+            entry.session.revalidate.assert_called_once_with(entry.lock)
+            entry.session.pins.pop(VERIFIER_SCOPE)
+            stopped.reset_mock()
+            with self.assertRaisesRegex(gateb_protocol.Refused, "^recovery_copy_allocation_unavailable$"):
+                upgrade_capture.installed_reader(entry, state)
+            stopped.assert_not_called()
 
         with self.assertRaisesRegex(locks.Held, "^b3_fixture_binding_required$"):
             helper.start_public_helper(
@@ -1844,7 +2010,7 @@ class EndpointFixture(EndpointFixtureSupport):
         endpoint = object()
         child = SimpleNamespace(input_closed_early=True, wait=lambda **_: 0, poll=lambda: 0)
         launch = SimpleNamespace(anchor=endpoint, connect=lambda _: nullcontext(None),
-                                 postmaster_pid=lambda _: 42,
+                                 postmaster_pid=lambda _: 42, stop_failed_anchor=Mock(),
                                  start_anchor_restore=lambda _: nullcontext(child))
         pace = Mock()
         with (patch.object(migrate, "migrate_connection"),
@@ -1857,6 +2023,7 @@ class EndpointFixture(EndpointFixtureSupport):
             pace.boundary.assert_not_called()
             pace.begin_stop.assert_called_once_with()
             pace.stop_boundary.assert_called_once_with()
+            launch.stop_failed_anchor.assert_called_once_with()
             check.assert_not_called()
 
     def test_helper_stops_clients_before_postmasters(self):
@@ -2498,17 +2665,18 @@ class EndpointFixture(EndpointFixtureSupport):
                         mock = Mock()
                         credentials = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
                         pid, uid, gid = struct.unpack("3i", credentials)
-                        mock.getsockopt.return_value = struct.pack("3i", pid, uid + 1, gid)
+                        mock.getsockopt.return_value = struct.pack("3i", pid + wrong_pid, uid + (not wrong_pid), gid)
                         return nullcontext(mock)
 
                     socket_api = SimpleNamespace(**{**vars(socket), "socket": observed})
-                    with patch.object(workload_module, "socket", socket_api):
-                        with self.assertRaisesRegex(locks.Held, "^b3_postgres_peer_unproved$"):
-                            endpoint.connect(os.getpid())
-                    connect.assert_called_once()
-                    conn.close.assert_called_once()
-                    connect.reset_mock()
-                    conn.close.reset_mock()
+                    for wrong_pid in (False, True):
+                        with self.subTest(wrong_pid=wrong_pid), patch.object(workload_module, "socket", socket_api):
+                            with self.assertRaisesRegex(locks.Held, "^b3_postgres_peer_unproved$"):
+                                endpoint.connect(os.getpid())
+                        connect.assert_called_once()
+                        conn.close.assert_called_once()
+                        connect.reset_mock()
+                        conn.close.reset_mock()
                     other = stack.enter_context(socket.socket(socket.AF_INET))
                     conn.pgconn.socket = other.fileno()
                     with self.assertRaisesRegex(locks.Held, "^b3_postgres_peer_unproved$"):
@@ -3764,7 +3932,7 @@ class WorkloadFixture(FreshFixture, EndpointFixtureSupport):
                         conn.execute("CREATE SCHEMA canonical")
                         conn.execute("CREATE TABLE canonical.large_cut (id integer PRIMARY KEY, value text NOT NULL)")
                         conn.execute("INSERT INTO canonical.large_cut SELECT i, repeat(md5(i::text), 16)"
-                                     " FROM generate_series(1, 24000) AS g(i)")
+                                     " FROM generate_series(1, 84000) AS g(i)")
                         conn.execute("CREATE TABLE canonical.event (payload_ref text PRIMARY KEY)")
                         conn.execute("CREATE TABLE canonical.tombstone (logical_or_revision_id text PRIMARY KEY)")
                         conn.execute("INSERT INTO canonical.event VALUES ('fixture-payload')")
@@ -3791,6 +3959,8 @@ class WorkloadFixture(FreshFixture, EndpointFixtureSupport):
                             image = dump.stdout.read()
                             self.assertEqual(dump.wait(10), 0, dump.stderr.read())
                             self.assertTrue(image.startswith(b"PGDMP"))
+                            self.assertGreaterEqual(len(image), 40 * capacity.MIB)
+                            print(f"E24 native dump bytes={len(image)}", flush=True)
                     with launch.write_phase(ROLE):
                         selection = launch.prepare_selection()
                         dump_file = selection / "fixture.dump"
@@ -3821,7 +3991,7 @@ class WorkloadFixture(FreshFixture, EndpointFixtureSupport):
                                     pace.boundary()
                                     self.assertGreater(pace.pauses, 2)
                                     print(f"E24 anchor {part} pauses={pace.pauses} sampled_WAL={pace.peak}", flush=True)
-                                self.assertEqual(conn.execute("SELECT count(*) FROM canonical.large_cut").fetchone(), (24000,))
+                                self.assertEqual(conn.execute("SELECT count(*) FROM canonical.large_cut").fetchone(), (84000,))
                                 if part == "tenant":
                                     conn.execute("TRUNCATE canonical.large_cut, canonical.event, canonical.tombstone")
                             with conn.transaction():
@@ -3894,7 +4064,7 @@ class WorkloadFixture(FreshFixture, EndpointFixtureSupport):
                     with (launch.connect(anchor) as conn, conn.transaction(),
                           launch.connect(source) as origin, origin.transaction()):
                         self.assertEqual(upgrade_capture.logical_digest(conn), first_digest)
-                        counts = {"large_cut": 24000, "event": 1, "tombstone": 0}
+                        counts = {"large_cut": 84000, "event": 1, "tombstone": 0}
                         cut = SimpleNamespace(manifest={"row_counts": counts, "log": {"last": 0}})
                         upgrade_source._projection(origin, conn, cut, "fixture", ["a", "b", "c"])
                         print(f"E24 ordered anchor digest and projection passed at {size} bytes", flush=True)

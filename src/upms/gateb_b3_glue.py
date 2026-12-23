@@ -11,7 +11,7 @@ import stat
 import sys
 import time
 
-from .gateb_b0d_launch import CLONE_INTO_CGROUP, Supervisor, empty_parent
+from .gateb_b0d_launch import CLONE_INTO_CGROUP, SOURCE_SOCKETS, Supervisor, empty_parent
 from .gateb_b0d_lock import Held, acquire, allocation, component, identity, require
 from .gateb_lock import trusted_directory
 from .gateb_proc import ProcView, Reference
@@ -232,6 +232,11 @@ class DraftSupervisor(Supervisor):
                 argv, env = args
                 args = argv, (*env, f"PATH={workload.initializer_path()}")
             endpoint.recheck(program, setting=setting, restore=restore)
+            if program == "postgres" and setting is None:
+                endpoint.require_scope_fit(SOURCE_SOCKETS, payload=4096, inodes=2)
+            elif program == "initdb":
+                endpoint.require_scope_fit(endpoint.data_scope, inodes=0,
+                                           empty_child=(endpoint.data_role, endpoint.verification_data))
             # Keep the listener proof last, immediately before native birth.
             if program == "pg_dump" or program == "pg_restore" and restore not in {"event", "tombstone"}:
                 endpoint.check_peer(peer_pid)

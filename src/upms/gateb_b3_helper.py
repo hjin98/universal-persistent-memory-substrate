@@ -3,6 +3,7 @@
 from array import array
 from contextlib import ExitStack, closing, contextmanager
 import ctypes
+import errno
 import os
 import re
 import resource
@@ -20,7 +21,7 @@ from psycopg.generators import execute as receive_results
 from psycopg.pq import ExecStatus
 
 from .gateb_b0d_cutover import Cutover
-from .gateb_b0d_launch import Pin, check_scratch_pin, empty_parent
+from .gateb_b0d_launch import SOURCE_SOCKETS, Pin, check_scratch_pin, empty_parent
 from .gateb_b0d_lock import Held, acquire, allocation, endpoint_key
 from .gateb_b3_capacity import (ANCHOR_SLICE, CHECKPOINT_SECONDS, MIB, ORDINARY_DUMP_CEILING,
                                 cancel_query, stopped_control)
@@ -85,7 +86,8 @@ _REFUSALS = frozenset({
     "b3_helper_operation_held", "b3_helper_request_unproved", "b3_helper_child_unproved",
     "b3_postgres_endpoint_unproved", "b3_postgres_peer_unproved", "b3_postgres_recovery_file_present",
     "b3_postgres_stopped_state_unproved",
-    "b3_workload_inventory_unproved", "b3_scratch_in_use", "b0d_placement_unproved",
+    "b3_workload_inventory_unproved", "b3_scratch_in_use", "b3_scratch_capacity_unproved", "b0d_placement_unproved",
+    "b3_scratch_writer_quota_exceeded", "b3_scratch_write_fault",
     "b0d_postlaunch_identity_unproved", "b0d_postlaunch_hold", "b0d_pin_unproved",
     "b3_initializer_shell_unproved", "b3_initializer_path_unproved",
     "b3_initializer_loader_unproved", "b3_initializer_libc_unproved", VERIFIER_RESTORE_HELD,
@@ -192,13 +194,31 @@ class _Producer:
                 raise Held("b3_helper_operation_held")
             try:
                 if operation in _POSTMASTERS:
+                    if endpoint.purpose != operation:
+                        raise Held("b3_postgres_endpoint_unproved")
+                    endpoint.require_scope_fit(SOURCE_SOCKETS, payload=4096, directories=1, inodes=2)
                     endpoint._create_socket()
                     return
+                if endpoint.purpose != "anchor" or operation not in {"anchor-init", "selection"}:
+                    raise Held("b3_postgres_endpoint_unproved")
                 role = (*ANCHOR_SCOPE, ANCHOR_DATA) if operation == "anchor-init" else (
                     *SELECTION_SCOPE, ARCHIVE_SELECTION)
+                endpoint.require_scope_fit(role[:-1], directories=1, inodes=1)
                 pin = endpoint.create_child(role)
             except FileExistsError:
                 raise Held("b3_scratch_in_use") from None
+            except OSError as error:
+                if error.errno == errno.EDQUOT:
+                    raise Held("b3_scratch_writer_quota_exceeded") from error
+                if error.errno == errno.ENOSPC:
+                    # Preserve the residue. A named write fault needs a
+                    # second, passing capacity observation after the failure.
+                    if operation in _POSTMASTERS:
+                        endpoint.require_scope_fit(SOURCE_SOCKETS, payload=4096, directories=1, inodes=2)
+                    else:
+                        endpoint.require_scope_fit(role[:-1], directories=1, inodes=1)
+                    raise Held("b3_scratch_write_fault") from error
+                raise
             if operation == "anchor-init":
                 endpoint.verification_data = pin
                 endpoint._check_verification_data()
@@ -710,6 +730,15 @@ class LaunchHelper:
             raise Held("b3_helper_request_unproved")
         return self._call(f"anchor-{part}")
 
+    def stop_failed_anchor(self):
+        self._call("stop", "anchor")
+        deadline = time.monotonic() + 10
+        while self._call("poll", "anchor") == b"live":
+            if time.monotonic() >= deadline:
+                raise Held("b3_postgres_stopped_state_unproved")
+            time.sleep(0.02)
+        self.read_stopped(self.anchor, after=True)
+
     def start_selection_read(self, table):
         if table not in {"event", "tombstone"}:
             raise Held("b3_helper_request_unproved")
@@ -741,7 +770,9 @@ class LaunchHelper:
         with ExitStack() as checked:
             fd = self._call("selection")
             checked.callback(release)
-            self._joined_child(self.anchor, (*SELECTION_SCOPE, ARCHIVE_SELECTION), fd, checked)
+            role = (*SELECTION_SCOPE, ARCHIVE_SELECTION)
+            pin = self._joined_child(self.anchor, role, fd, checked)
+            self.anchor.require_scope_fit(SELECTION_SCOPE, inodes=0, empty_child=(role, pin))
             self.selection_fd = fd
             self._stack.enter_context(checked.pop_all())
         return expected

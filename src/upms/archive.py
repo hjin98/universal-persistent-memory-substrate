@@ -1270,9 +1270,19 @@ def _test_restore(v, scratch_conninfo, pg_bin, launcher):
                     try:
                         if child.poll() is None:
                             child.kill()
+                        for _ in child_output(child, timeout=10):
+                            pass
+                        child.wait(timeout=10)
+                    except (OSError, ValueError):
+                        error.add_note("b3_anchor_restore_drain_unproved")
+                    try:
                         pace.stop_boundary()
                     except (OSError, ValueError) as stop_error:
                         error.add_note(str(stop_error))
+                    try:
+                        launcher.stop_failed_anchor()
+                    except (OSError, ValueError):
+                        error.add_note("b3_postgres_stopped_state_unproved")
                     raise
         if status != 0:
             raise UpmsError("archive_failed", reason="verification_failed", part=part, detail="pg_dump")

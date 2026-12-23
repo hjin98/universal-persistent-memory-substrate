@@ -926,13 +926,14 @@ binding = "conservative"
             mountinfo.write_text(raw + "200 " + canonical.split(" ", 1)[1].replace(slot, str(alias), 1) + "\n")
             aliased = True
             before = self.preparation_stores(), self.owner.snapshot_files()
+            reason = "scratch_target_unadmitted" if allocation in scratch.SCOPES else "target_allocation_unproved"
             try:
                 with patch.object(daemon, "runtime_acquisition", wraps=daemon.runtime_acquisition) as acquire:
-                    self.command("--reconcile-gate-b", status=3, reason="target_allocation_unproved")
+                    self.command("--reconcile-gate-b", status=3, reason=reason)
                     with (patch.object(entry, "refusal", wraps=entry.refusal) as refused,
                           redirect_stderr(StringIO()) as stderr):
                         self.assertEqual(start(), 3, stderr.getvalue())
-                    refused.assert_any_call("target_allocation_unproved")
+                    refused.assert_any_call(reason)
                     acquire.assert_not_called()
                 self.assertEqual(set(alias.iterdir()), original_entries)
                 self.assertEqual((self.preparation_stores(), self.owner.snapshot_files()), before)

@@ -1238,7 +1238,14 @@ class ScopeA2(unittest.TestCase):
                 path, fd = entry.session.pins[role, name]
                 self.assertEqual(path, Path("mnt/upms") / role.removeprefix("scratch:") / name)
                 self.assertTrue(os.path.samestat(os.fstat(fd), (host.root / path).stat()))
-            entry.session.revalidate(entry.lock)
+            verify = gateb_host._verify_readiness
+            with patch.object(gateb_host, "_verify_readiness", wraps=verify) as sampled:
+                entry.session.revalidate(entry.lock)
+                sampled.assert_called_once()
+            with self.assertRaisesRegex(gateb_protocol.Refused, "^gate_b_entry_operation_changed$"):
+                entry._bind(disposition_only=True)
+            with self.assertRaisesRegex(gateb_protocol.Refused, "^gate_b_entry_operation_changed$"):
+                entry._owner_policy_observer()
         self.assertEqual(opened, scope_names)
         self.assertEqual(observed, set(gateb_scratch.SCOPES))
         self.assertEqual(host.preparation_stores(), before)

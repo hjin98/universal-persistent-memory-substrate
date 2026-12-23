@@ -30,6 +30,25 @@ class NonceFixture(unittest.TestCase):
         self.addCleanup(self.fx.doCleanups)
         self.fx.setUp()
         self.fx.seed_manifest()  # Actual owner configuration remains unenrolled.
+        self.scope_observations = {}
+        for role in p.PROFILE_SCRATCH:
+            prior, fd = self.fx.pins[role]
+            allocation = role.removeprefix("scratch:")
+            path = self.fx.root / "mnt/upms" / allocation
+            path.parent.mkdir(parents=True, exist_ok=True)
+            prior.rename(path)
+            self.fx.pins[role] = path, fd
+            info = os.fstat(fd)
+            self.scope_observations[role] = SimpleNamespace(
+                protection=SimpleNamespace(allocation=allocation), scratch_scopes={"fixture": True},
+                storage_root_inode=info.st_ino, device=(os.major(info.st_dev), os.minor(info.st_dev)))
+        verify = self.fx.verify_ready
+
+        def verify_ready(acquisition, raw):
+            boot, rows, _ = verify(acquisition, raw)
+            return boot, rows, tuple(self.scope_observations.values())
+
+        self.fx.verify_ready = verify_ready
         self.fx.connect()
         self.endpoints = self.held.enter_context(ExitStack())
         self.endpoint = self.fx.root / "run" / "private" / "postgres"
@@ -473,6 +492,31 @@ class NonceFixture(unittest.TestCase):
     def test_W19a_W19b_W19e_registered_lower_callers_do_not_compare_historical_device(self):
         for role in p.ROLES:
             self.begin()
+            if role in p.PROFILE_SCRATCH:
+                marker = self.fx.marker.read_bytes()
+                before = self.fx.store_snapshot()
+                temporary = self.path(temporary=True, role=role)
+                with self.subTest(role=role, check="marker"):
+                    self.fx.marker.unlink()
+                    try:
+                        with self.assertRaisesRegex(p.Refused, "^registration_nonce_readiness_unproved$"):
+                            self.effect(p.Operation.WRITE_NONCE_TEMPORARY)
+                        self.assertEqual(self.fx.store_snapshot(), before)
+                        self.assertFalse(temporary.exists())
+                    finally:
+                        self.fx.marker.write_bytes(marker)
+                        temporary.unlink(missing_ok=True)
+                observation = self.scope_observations[role]
+                for field, value in (("scratch_scopes", None), ("storage_root_inode", None),
+                                     ("storage_root_inode", observation.storage_root_inode + 1), ("device", (0, 0))):
+                    with self.subTest(role=role, check=field), patch.object(observation, field, value):
+                        try:
+                            with self.assertRaisesRegex(p.Refused, "^registration_nonce_pin_unproved$"):
+                                self.effect(p.Operation.WRITE_NONCE_TEMPORARY)
+                            self.assertEqual(self.fx.store_snapshot(), before)
+                            self.assertFalse(temporary.exists())
+                        finally:
+                            temporary.unlink(missing_ok=True)
             self.finish_live()
         state, _, _ = self.snapshot(self.fx.target, self.fx.acquisition, self.publisher.observed_inputs)
         bindings = {item.role: item for item in p._history(state.ledger).registrations}

@@ -22,6 +22,8 @@ ANCHOR_ADMITTED_WAL = (288 * MIB, 384)
 ANCHOR_STOP_WAL = (384 * MIB, 512)
 VERIFIER_WAL_TERMS = (128 * MIB, 256 * MIB, 64 * MIB, 64 * MIB)
 VERIFIER_WAL_LIMIT = (512 * MIB, 2048)
+_FD_EXIT_GRACE = 1.0
+_FD_EXIT_POLL = 0.01
 _DIR = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC
 
 
@@ -67,14 +69,27 @@ def _unlinked_wal(postmaster, wal_path):
     children = (proc / str(postmaster) / "task" / str(postmaster) / "children").read_text().split()
     wal_dirs = {wal_path, wal_path / "archive_status", wal_path / "summaries"}
     for pid in (str(postmaster), *children):
-        try:
-            directory = os.open(proc / pid / "fd", _DIR)
-        except (FileNotFoundError, ProcessLookupError):
+        directory = None
+        deadline = None
+        while directory is None:
             try:
-                os.kill(int(pid), 0)
-            except ProcessLookupError:
-                continue
-            raise
+                directory = os.open(proc / pid / "fd", _DIR)
+            except PermissionError:
+                # Linux can revoke access while an exited child awaits collection.
+                now = time.monotonic()
+                if deadline is None:
+                    deadline = now + _FD_EXIT_GRACE
+                if now >= deadline:
+                    raise
+                time.sleep(min(_FD_EXIT_POLL, deadline - now))
+            except (FileNotFoundError, ProcessLookupError):
+                try:
+                    os.kill(int(pid), 0)
+                except ProcessLookupError:
+                    break
+                raise
+        if directory is None:
+            continue
         try:
             try:
                 names = os.listdir(directory)

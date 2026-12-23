@@ -62,6 +62,11 @@ class Copy:
     attempt: int
     directory: bool = False
     generation: int | None = None
+    scope: str | None = None
+
+    @property
+    def path(self):
+        return PurePosixPath(self.scope, self.name) if self.scope is not None else PurePosixPath(self.name)
 
 
 @dataclass(frozen=True)
@@ -81,7 +86,7 @@ class Inventory:
         expected = next((scratch.mapping for scratch in self.source.scratches if scratch.role == role), None)
         require(generation == expected, "recovery_copy_removal_generation_unproved")
         return tuple(copy for copy in (*self.present, *self.obligations) if copy.role == role
-                     and (path == PurePosixPath(".") or path.parts[0] == copy.name))
+                     and (path.is_relative_to(copy.path) or copy.path.is_relative_to(path)))
 
     def project(self, observed):
         """Feed only custody and decompression observations to 11i."""
@@ -116,7 +121,8 @@ def prospective_copies(enrollment, attempt, *, generations):
             and all(type(number) is int and number > 0 for number in generations.values()),
             "recovery_copy_generation_unproved")
     stem = f"upms-b8-{_tag(enrollment)}-{attempt}"
-    return tuple(Copy(role, stem + suffix, kind, attempt, directory, generations.get(role))
+    return tuple(Copy(role, stem + suffix, kind, attempt, directory, generations.get(role),
+                      _scope_name(role, stem + suffix))
                  for suffix, (role, kind, directory) in _FORMS.items())
 
 
@@ -144,16 +150,22 @@ def _checked_namespace(acquisition, descriptor_session, endpoint, cutover, lease
 _OPTION_A_NAMES = frozenset({ANCHOR_DATA, ARCHIVE_SELECTION, SOCKET_DIRECTORIES["anchor"]})
 
 
+def _scope_name(role, name):
+    return next((scope.name for scope in SCOPES.get(role.removeprefix("scratch:"), ())
+                 if name in scope.directories + scope.option_a_directories
+                 or scope.copy_suffix and name.endswith(scope.copy_suffix)), None)
+
+
 def _classify(role, name, tag):
     if name in _OPTION_A_NAMES:
         require(role == "scratch:verify", "recovery_copy_at_wrong_root")
         require(option_a_enabled(), "recovery_copy_name_unclassifiable")
     if name in SOCKET_DIRECTORIES.values():
         require(role == "scratch:verify", "recovery_copy_at_wrong_root")
-        return Copy(role, name, "postgres-socket", 0, True)
+        return Copy(role, name, "postgres-socket", 0, True, scope=_scope_name(role, name))
     if name in {ANCHOR_DATA, ARCHIVE_SELECTION}:
         require(role == "scratch:verify", "recovery_copy_at_wrong_root")
-        return Copy(role, name, "postgres-scratch", 0, True)
+        return Copy(role, name, "postgres-scratch", 0, True, scope=_scope_name(role, name))
     matched = _NAME.fullmatch(name)
     if matched:
         found, ordinal, suffix = matched.groups()
@@ -164,7 +176,7 @@ def _classify(role, name, tag):
             attempt = int(ordinal)
         except ValueError as error:
             raise model.Refused("recovery_copy_name_unclassifiable") from error
-        return Copy(role, name, kind, attempt if found == tag else 0, directory)
+        return Copy(role, name, kind, attempt if found == tag else 0, directory, scope=_scope_name(role, name))
     if name.startswith("upgrade-"):
         base = name.removeprefix("upgrade-").removesuffix(".partial")
         if base.endswith(".upmsimg") and is_id(base.removesuffix(".upmsimg")):
@@ -192,6 +204,7 @@ def _socket_sidecars(fd, name, expected):
         ports = set()
         for entry in names:
             match = _PG_SOCKET.fullmatch(entry)
+            require(not _reserved_copy_name("scratch:verify", entry), "recovery_copy_at_wrong_root")
             require(entry == "pg_hba.conf" or match is not None, "recovery_copy_name_unclassifiable")
             if match is not None:
                 port = int(match[1])
@@ -207,6 +220,20 @@ def _socket_sidecars(fd, name, expected):
             opened, os.stat(name, dir_fd=fd, follow_symlinks=False)), "recovery_copy_inventory_changed")
     finally:
         os.close(directory)
+
+
+def _check_nested_names(role, parent, name, expected):
+    fd = os.open(name, _READ | os.O_DIRECTORY, dir_fd=parent)
+    try:
+        require(os.path.samestat(os.fstat(fd), expected), "recovery_copy_inventory_changed")
+        for child in os.listdir(fd):
+            require(not (_reserved_copy_name(role, child) or _PG_SOCKET.fullmatch(child)),
+                    "recovery_copy_at_wrong_root")
+            info = os.stat(child, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                _check_nested_names(role, fd, child, info)
+    finally:
+        os.close(fd)
 
 
 def observe_inventory(acquisition, observed, endpoint, cutover, lease, enrollment, obligations=(), *,
@@ -250,7 +277,7 @@ def _observe_inventory(acquisition, observed, endpoint, cutover, lease, enrollme
                     and slot.directory.inode == os.fstat(pins[slot.role][1]).st_ino,
                     "recovery_copy_allocation_unavailable")
             generations[slot.role] = slot.mapping
-        expected = {(copy.role, copy.name): copy for copy in obligations}
+        expected = {(copy.role, copy.scope, copy.name): copy for copy in obligations}
         require(len(expected) == len(obligations), "recovery_copy_destination_ambiguous")
         for copy in obligations:
             _check_obligation(copy, tag)
@@ -258,41 +285,28 @@ def _observe_inventory(acquisition, observed, endpoint, cutover, lease, enrollme
                 "recovery_copy_allocation_unavailable")
         copies = []
         links = defaultdict(list)
-        def inspect(role, fd, scopes):
+        def inspect(role, fd, *, scope=None, children=()):
             listed = set(os.listdir(fd))
-            if not scopes:
-                names = {scope.name for scope in SCOPES.get(role.removeprefix("scratch:"), ())}
-                require(not (listed & names), "recovery_copy_scope_unbound")
-            if scopes:
-                require(not any(root == role for root, _ in expected), "recovery_copy_scope_unbound")
-                fixed = {scope.name for scope in scopes}
-                require(fixed <= listed, "recovery_copy_inventory_unproved")
-                for scope, scope_fd in scopes.items():
-                    for name in os.listdir(scope_fd):
-                        copy = _classify(role, name, tag)
-                        info = _lookup(scope_fd, name, directory=copy.directory)
-                        require(info is not None, "recovery_copy_inventory_changed")
-                        if name in scope.directories + scope.option_a_directories and copy.kind == "postgres-socket":
-                            _socket_sidecars(scope_fd, name, info)
-                        elif name in scope.option_a_directories and copy.kind == "postgres-scratch":
-                            _check_postgres_scratch(scope_fd, info)
-                        else:
-                            raise model.Refused("recovery_copy_scope_unbound")
-                listed -= fixed
-            for name in sorted(listed | {name for root, name in expected if root == role}):
+            require(set(children) <= listed, "recovery_copy_inventory_unproved")
+            listed.difference_update(children)
+            legacy = scope is None and not children
+            names = {name for root, place, name in expected if root == role and (legacy or place == scope)}
+            for name in sorted(listed | names):
                 if is_projection_temporary(role, name):
                     continue
                 if role == "live" and not _reserved_copy_name(role, name):
                     continue
                 non_copy = _NON_COPY.get(role, {})
-                if name in NONCE_NAMES or name in non_copy:
+                if scope is None and (name in NONCE_NAMES or name in non_copy):
                     owner = (0, os.geteuid()) if name == "lost+found" else None
                     info = _lookup(fd, name, directory=non_copy.get(name, False),
                                    empty=name in ("lost+found", "pg_tblspc"), owner=owner)
                     require(info is not None, "recovery_copy_inventory_changed")
                     continue
+                if role in model.PROFILE_SCRATCH and (name == "pg_hba.conf" or _PG_SOCKET.fullmatch(name)):
+                    raise model.Refused("recovery_copy_at_wrong_root")
                 copy = _classify(role, name, tag)
-                require(not scopes, "recovery_copy_at_wrong_root")
+                require(legacy or copy.scope == scope, "recovery_copy_at_wrong_root")
                 info = _lookup(fd, name, directory=copy.directory)
                 require((info is not None) == (name in listed), "recovery_copy_inventory_changed")
                 if info is not None:
@@ -301,7 +315,11 @@ def _observe_inventory(acquisition, observed, endpoint, cutover, lease, enrollme
                         continue
                     if copy.kind == "postgres-scratch":
                         _check_postgres_scratch(fd, info)
+                        if scope is not None:
+                            _check_nested_names(role, fd, name, info)
                         continue
+                    if scope is not None and copy.directory:
+                        _check_nested_names(role, fd, name, info)
                     copies.append(replace(copy, generation=generations.get(role)))
                     if not copy.directory:
                         links[info.st_dev, info.st_ino].append((copy, info.st_nlink))
@@ -309,7 +327,15 @@ def _observe_inventory(acquisition, observed, endpoint, cutover, lease, enrollme
             for role in sorted(roots if disposition else _ROOTS):
                 _, fd = pins[role]
                 scopes = open_scopes(role, fd, held) if open_scopes is not None else {}
-                inspect(role, fd, scopes)
+                defined = SCOPES.get(role.removeprefix("scratch:"), ())
+                if scopes:
+                    require(scopes.keys() == set(defined), "recovery_copy_scope_unbound")
+                else:
+                    require(not (set(os.listdir(fd)) & {scope.name for scope in defined}),
+                            "recovery_copy_scope_unbound")
+                inspect(role, fd, children=tuple(scope.name for scope in scopes))
+                for scope, scope_fd in scopes.items():
+                    inspect(role, scope_fd, scope=scope.name)
         for aliases in links.values():
             names = {copy.name for copy, _ in aliases if copy.role == "custody"}
             require(all(count == len(aliases) for _, count in aliases)
@@ -319,7 +345,7 @@ def _observe_inventory(acquisition, observed, endpoint, cutover, lease, enrollme
         _checked_namespace(acquisition, observed.descriptor_session, endpoint, cutover, lease,
                            disposition=disposition)
         return Inventory(tuple(copies), tuple(obligations), observed)
-    except (OSError, locks.LockUnavailable) as error:
+    except (OSError, locks.LockUnavailable, RecursionError) as error:
         raise model.Refused("recovery_copy_inventory_unproved") from error
 
 

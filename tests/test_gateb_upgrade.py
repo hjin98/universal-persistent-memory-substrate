@@ -949,6 +949,13 @@ class UpgradeEntry(unittest.TestCase):
         self.assertEqual(upgrade.reconcile_gate_b(cfg), "projected")
         self.box.ledger.write_bytes(ledger)
         before = self.stores()
+        scope = self.box.tree.paths.mounts / "verify/scope-verifier"
+        scope.mkdir()
+        with patch.object(routing.host, "storage_scope_fds", side_effect=AssertionError("restricted scope pin")):
+            self.box._hold("recovery_copy_scope_unbound", lambda: upgrade.reconcile_gate_b(cfg))
+        self.assertEqual(self.stores(), before)
+        self.assertTrue(scope.is_dir())
+        scope.rmdir()
         backup.rmdir()
         backup.symlink_to(stage, target_is_directory=True)
         with patch.object(daemon, "endpoint_acquisitions", wraps=daemon.endpoint_acquisitions) as acquire:
@@ -1097,6 +1104,9 @@ class UpgradeEntry(unittest.TestCase):
             supervisor = upgrade._gate_b_upgrade(self.cfg, held, require_pg=False)
             supervisor._bind(disposition_only=True)
             self.assertEqual(set(supervisor.session.pins), set(model.ROLES))
+            for operation in (lambda: supervisor.ordinary(adapter.Transaction.IN_PROCESS),
+                              lambda: supervisor.action(model.Action.PREPARE)):
+                self.box._hold("gate_b_entry_operation_changed", operation)
             with self.assertRaisesRegex(model.Refused, "^recovery_copy_allocation_unavailable$"):
                 scan(supervisor, supervisor._measure_directories(supervisor.lock, scratches))
 
@@ -1104,6 +1114,9 @@ class UpgradeEntry(unittest.TestCase):
         with ExitStack() as held:
             supervisor = upgrade._gate_b_upgrade(self.cfg, held, require_pg=False)
             supervisor._bind(disposition_only=True)
+            for operation in (lambda: supervisor.ordinary(adapter.Transaction.IN_PROCESS),
+                              lambda: supervisor.action(model.Action.PREPARE)):
+                self.box._hold("gate_b_entry_operation_changed", operation)
             measured = supervisor._measure_directories(supervisor.lock, scratches)
             self.assertEqual(scan(supervisor, measured).capture_residue, ())
             for slot in (replace(scratches[0], mapping=1), replace(scratches[0], directory=measured.directories[0]),

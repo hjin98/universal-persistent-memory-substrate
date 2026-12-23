@@ -19,7 +19,7 @@ from .gateb_b0d_launch import (LIVE_PG, SOURCE_SOCKETS, SOURCE_TMP, LivePgPin, P
                               check_scratch_pin, role_path, scratch_scope)
 from .gateb_b0d_lock import Held, identity
 from .gateb_lock import trusted_directory
-from .gateb_scratch import COPY_STEM_PATTERN
+from .gateb_scratch import COPY_STEM_PATTERN, SCOPES
 
 PROGRAMS = frozenset(("postgres", "pg_controldata", "pg_dump", "pg_restore", "pg_config", "initdb"))
 _READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
@@ -398,6 +398,49 @@ class PostgresEndpoint:
             pin.close()
             raise
         self.socket_pin = pin
+
+    def require_scope_fit(self, role, *, payload=0, directories=0, inodes, empty_child=None):
+        from . import gateb_host as host
+
+        scope = scratch_scope(role)
+        pin = self.scope_pin(role)
+        quota = host._scope_quota(self.scratch.fd)
+        try:
+            quota.check_scratch_mount()
+            root = host._scope_statvfs(quota, self.scratch.fd)
+            physical = root.f_blocks, root.f_files, root.f_frsize
+            project = host.scope_availability(host._scope_statvfs(quota, pin.fd), physical,
+                                              {"hard_kib": scope.hard_kib, "hard_inodes": scope.hard_inodes})
+            unit = project.block_size
+            blocks = (payload + unit - 1) // unit + directories
+            if empty_child is not None:
+                # For a fresh directory writer charge the hard envelope. Credit
+                # only the positively empty, pinned roots already charged.
+                child_role, child = empty_child
+                check_scratch_pin(child_role, child, pin)
+                if set(os.listdir(pin.fd)) != {child_role[-1]} or os.listdir(child.fd):
+                    raise Held("b3_scratch_in_use")
+                resident = sum(os.fstat(fd).st_blocks * 512 for fd in (pin.fd, child.fd))
+                blocks = (scope.hard_kib * 1024 - resident + unit - 1) // unit
+                inodes = scope.hard_inodes - 2
+            host.require_capacity(project, host.CapacityDemand(blocks, inodes, unit))
+            root_free = host.physical_availability(self.scratch.fd,
+                                                  geometry=host.MountedGeometry(*physical))
+            # Lines 112, 113, 115 and 116 are outside the project table.
+            limits = SCOPES["verify"]
+            physical_bytes = (sum(item.hard_kib for item in limits) + (512 + 64 + 128 + 64) * 1024) * 1024
+            physical_inodes = sum(item.hard_inodes for item in limits) + 16000 + 16000 + 1024 + 1024
+            # The root view already charges these verified scope directories.
+            physical_bytes -= sum(os.fstat(self.scope_pin((_VERIFY, item.name)).fd).st_blocks * 512
+                                  for item in limits)
+            physical_inodes -= len(limits)
+            host.require_capacity(root_free, host.CapacityDemand(
+                (physical_bytes + root_free.block_size - 1) // root_free.block_size,
+                physical_inodes, root_free.block_size))
+        except Held:
+            raise
+        except (OSError, ValueError, host.HostUnknown, host.CapacityBoundExceeded) as error:
+            raise Held("b3_scratch_capacity_unproved") from error
 
     def _hba_content(self):
         return f'local all "{self.account}" peer\n'.encode("ascii")

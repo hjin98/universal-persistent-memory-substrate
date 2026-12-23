@@ -76,6 +76,7 @@ class HostObservation:
     policy_statuses: tuple[host.Status, ...]
     policy_incident: str = ""
     nonce_sync: model.NonceSync | None = None
+    readiness: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -262,7 +263,7 @@ class SupervisorAdapter:
             serials, restore_serial = owner.serials(acquisition)
             boot = read_current_boot(acquisition)
             scratches = owner.scratches(observed.scratches, serials, boot)
-            readiness = _readiness(acquisition)
+            readiness = observed.readiness if observed.readiness is not None else _readiness(acquisition)
             container = model.Container(projection.authority, projection.journal, projection.stage_marker,
                                         projection.retained_intent, observed.directories,
                                         observed.capture_residue, observed.migration_writes,
