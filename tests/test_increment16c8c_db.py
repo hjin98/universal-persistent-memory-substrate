@@ -219,10 +219,18 @@ class AccountingCases(test_increment11e_db.RetrievalFixture):
                             args = make()
                             if requested is not None:
                                 args["detail"] = requested
+                            served_cls, served_limit = cls, known
                             env, data = tap.call(operation, args, known=known, consequence=cls)
+                            if operation == "search" and cls == "orientation" and data is None:
+                                self.assertEqual(env["status"], "budget_limited")
+                                recovery, = env["next_calls"]
+                                follow_args = {k: v for k, v in recovery["args"].items() if k != "task_ref"}
+                                larger = follow_args["consequence_class"]
+                                served_cls, served_limit = larger, SEARCH_CLASS[larger]
+                                env, data = tap.call("search", follow_args, known=served_limit, consequence=served_cls)
                             self.assertEqual(env["content_parts"], ["memory_result", "rendering"])
                             if data and data.get("continuation_token") and operation in ("search", "get_context"):
-                                pages[operation] = data["continuation_token"], cls, known
+                                pages[operation] = data["continuation_token"], served_cls, served_limit
             for state, left in (("ample", ALLOWANCE), ("nearly", 1200), ("spent", 0)):
                 for number, (operation, make, known, cls) in enumerate(producers):
                     for turn, maximum in enumerate((None, 200, 1)):
@@ -423,7 +431,9 @@ class ContextShares(test_increment11e_db.RetrievalFixture):
             self.put(f"Synthetic hub change {index} {word()} recorded after both checkpoints.")
         for layer in ("index", "excerpt"):
             with self.subTest(case="large hub, many hits", layer=layer):
-                body, hub, hits, room = self.context(server, out, busy, layer)
+                with patch.object(search, "_waiting_scope") as search_coverage:
+                    body, hub, hits, room = self.context(server, out, busy, layer)
+                search_coverage.assert_not_called()
                 self.assertEqual(body["lines"][0]["kind"], "task_checkpoint")
                 self.assertGreater(body["retrieval"]["omitted"], 0)
                 self.assertIsNotNone(body["continuation_token"])
@@ -1403,13 +1413,7 @@ class DiscoverEnvironment(test_increment11e_db.RetrievalFixture):
         self.assertTrue(all(cell["size"]["unit"] == "record" for cell in unexplored["cells"]))
         self.assertEqual(sum(part["size"]["value"] for part in unexplored["by_scope_kind"]), sum(later.values()))
 
-    @unittest.expectedFailure
     def test_T159_a_search_within_the_permitted_indexing_delta_is_answerable(self):
-        """Possible SERIOUS CHALLENGE SC-16C8C-01 (D4 owner): §10.5 names every unprocessed span in
-        the structure part, §10.10 bounds that part (12,000 at the largest class), and §9.2 allows
-        an indexing delta of up to 10,000 spans. With a delta of a few hundred spans, no class holds
-        a one-item answer, so search answers recovery_unavailable{page_over_limits}. Expected to fail
-        until the owner decides; nothing is patched around it."""
         from .fenv8c import f_env
 
         for _, payload in f_env(limit=self.PREFIX):

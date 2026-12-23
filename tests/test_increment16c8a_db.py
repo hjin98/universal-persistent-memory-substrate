@@ -529,8 +529,9 @@ class DerivedCustody(SearchCase):
             passages.assert_not_called()
             self.assertFalse(any(locator.revision == ref for locator, _ in self.rows(embedding.SERVED)))
             self.assertTrue(result["coverage"]["processing"]["unprocessed"]["embedding"])
-            pending = result["coverage"]["processing"]["unprocessed"]["embedding"]
-            self.assertIn({"scope": self.scope, "spans": 1}, pending)
+            pending = result["coverage"]["processing"]["unprocessed"]
+            self.assertEqual(pending["embedding"]["spans"], [[ref, 0]])
+            self.assertEqual(pending["scopes"][0]["reason"], "processor_ineligible")
 
     def test_T55_decision_keys_get_duplicate_cue_without_conflict(self):
         decision = test_coordination.DecisionIntegrity.decision(self, [], status="reported")
@@ -797,7 +798,13 @@ class DeliveryAndCoverage(SearchCase):
         self.create(key="fixture " + query, value="Readable coordination data.")
         prefix = {"query_text": query, "consequence_class": "explanation"}
         none = (None, "embedding_model", 0)
-        with patch.object(search, "_query_vector", return_value=none):
+        evaluation, = self.sql("SELECT clock_timestamp()")[0]
+        waiting = search._waiting_scope
+
+        def same_time(conn, tenant, scope, spans, version, at, deadline):
+            return waiting(conn, tenant, scope, spans, version, evaluation, deadline)
+
+        with patch.object(search, "_query_vector", return_value=none), patch.object(search, "_waiting_scope", same_time):
             observed_start = perf_counter_ns()
             clean, before, _ = self.search(**prefix)
             clean_ns = perf_counter_ns() - observed_start

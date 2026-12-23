@@ -1040,9 +1040,12 @@ MUTANTS += [
      [('[p for p in (out.get("result"), out.get("content")) if p is not None]',
        '[p for p in (out.get("content"),) if p is not None]')],
      ['test_a_note_and_its_expansion_through_the_tools']),
-    ('c8b_result_unsized', 'F-I8B-03 C_ref counts the JSON and the rendering', 'upms/delivery.py',
-     [('            whole = self.sizer.count(content.text) + (self.sizer.count(content.result) if content.result else 0)\n',
-       '            whole = self.sizer.count(content.text)\n')],
+    ('c8b_result_unsized',
+     'F-I8B-03 C_ref counts the JSON and the rendering',
+     'upms/delivery.py',
+     [('            whole = self.sizer.count(content.text or "") + (self.sizer.count(content.result) if '
+       'content.result else 0)\n',
+       '            whole = self.sizer.count(content.text or "")\n')],
      ['test_layers_and_the_record_of_what_was_released']),
     ('c8b_mcp_validates_arguments', 'F-I8B-04 upms-mcp refuses no tool arguments itself', 'upms/mcp.py',
      [('    if not isinstance(arguments, dict):\n        return {"arguments_not_object": True}      # upmsd refuses it, with an entry\n',
@@ -4164,10 +4167,14 @@ MUTANTS += [
     ('c11a_r10_inference_unbounded', 'F-I11AR2-04: the inference is given the remaining allowance',
      'upms/search.py', [('        return embedding.request_vector(binding, processing, text, version, remaining=left), None, count\n', '        return embedding.request_vector(binding, processing, text, version, remaining=None), None, count\n')],
      ['test_F_I11AR2_04_the_query_embedding_gets_only_what_the_exact_routes_left']),
-    ('c11a_r10_recovery_page_size', 'F-I11AR2-03: a page no item fits offers an executable recovery call',
-     'upms/search.py', [('        raise NothingFits(calls, {"returned": 0, "total": len(ordered)}, replay=replay)',
-                            '        raise NothingFits([{"tool": "upms_search", "args": {"page_size": 1},'
-                            ' "estimated_content_ref": None}], {"returned": 0, "total": len(ordered)}, replay=replay)')],
+    ('c11a_r10_recovery_page_size',
+     'F-I11AR2-03: a page no item fits offers an executable recovery call',
+     'upms/search.py',
+     [('        content = Content(None, [], "budget_limited", None, {"returned": 0, "total": len(ordered)}, '
+       'calls,',
+       '        calls = [{"tool": "upms_search", "args": {"page_size": 1}, "estimated_content_ref": None}]\n'
+       '        content = Content(None, [], "budget_limited", None, {"returned": 0, "total": len(ordered)}, '
+       'calls,')],
      ['test_F_I11AR2_03_a_page_no_item_fits_offers_a_call_that_obtains_it']),
     ('c11a_r10_reissue_any_arguments', 'I-212: a re-issue changes only the class and page size',
      'upms/search.py', [('    if set(args) - REISSUE_ARGUMENTS or not is_id(args["plan_ref"]):\n', '    if not is_id(args["plan_ref"]):\n')],
@@ -5171,15 +5178,23 @@ MUTANTS += [
      [('page = {key: current[key] for key in ("continuation", "continuation_token") if key in current}',
        'page = {}')],
      ["test_F01_expand_and_search_approval_progresses_from_page_two"]),
-    ("c11e_r1_meter_ordinary_reads", "F02 exhausted escalation ledger cannot starve ordinary reads", "upms/search.py",
-     [('return assemble(bound_tokens, release_id, build_budget / 1000, spent_compiling)\n        reserved = 0',
-       'return assemble(bound_tokens, release_id, min(build_budget, escalation.engine_remaining('
-       'delivery, caller, allowance) or 0) / 1000, spent_compiling)\n        reserved = 0')],
-     ["test_F02_ordinary_recall_still_runs_on_a_spent_engine_ledger"]),
-    ("c11e_r1_spent_reassembly", "F03 each approved reassembly gets its whole cap", "upms/search.py",
-     [('            return assemble(bound_tokens, release_id, build_budget / 1000, spent_compiling)\n        finally:',
-       '            return assemble(bound_tokens, release_id, reserved / 1000, spent_compiling)\n        finally:')],
-     ["test_F03_approved_reassembly_gets_the_same_engine_cap"]),
+    ('c11e_r1_meter_ordinary_reads',
+     'F02 exhausted escalation ledger cannot starve ordinary reads',
+     'upms/search.py',
+     [('return assemble(bound_tokens, release_id, build_budget / 1000, spent_compiling, readable)\n'
+       '        reserved = 0',
+       'return assemble(bound_tokens, release_id, min(build_budget, escalation.engine_remaining(delivery, '
+       'caller, allowance) or 0) / 1000, spent_compiling, readable)\n'
+       '        reserved = 0')],
+     ['test_F02_ordinary_recall_still_runs_on_a_spent_engine_ledger']),
+    ('c11e_r1_spent_reassembly',
+     'F03 each approved reassembly gets its whole cap',
+     'upms/search.py',
+     [('            return assemble(bound_tokens, release_id, build_budget / 1000, spent_compiling, readable)\n'
+       '        finally:',
+       '            return assemble(bound_tokens, release_id, reserved / 1000, spent_compiling, readable)\n'
+       '        finally:')],
+     ['test_F03_approved_reassembly_gets_the_same_engine_cap']),
     ("c11e_r1_log_dependent_reads", "F04 an escalation offer is independent of the recovery log", "upms/delivery.py",
      [('                        ref = escalation.offer(',
        '                        self.logged.log.append({})\n                        ref = escalation.offer(')],
@@ -5658,11 +5673,13 @@ MUTANTS += [
      ['test_Q4_4_task_before_bm25_and_newest_for_ties']),
     ('c16c6a_pending_blocks_absence', 'Q4-4 pending document embeddings leave absence available', 'upms/search.py',
      [('and outcome.similarity.get("status") == "evaluated")',
-       'and not outcome.embedding_pending and outcome.similarity.get("status") == "evaluated")')],
+       'and not outcome.waiting["embedding"]["total"] and outcome.similarity.get("status") == "evaluated")')],
      ['test_Q4_4_absence_names_pending_embedding_but_requires_query_vector']),
-    ('c16c6a_pending_becomes_anonymous', 'Q4-4 name pending document embeddings', 'upms/search.py',
-     [('out.embedding_pending.extend(pending)',
-       'pass')],
+    ('c16c6a_pending_becomes_anonymous',
+     'Q4-4 name pending document embeddings',
+     'upms/search.py',
+     [('        result[kind] = {',
+       '        if kind == "embedding":\n            names = []\n        result[kind] = {')],
      ['test_Q4_4_absence_names_pending_embedding_but_requires_query_vector']),
     ('c16c6a_absence_without_query_vector', 'Q4-4 require an available similarity tier', 'upms/search.py',
      [('and outcome.similarity.get("status") == "evaluated")',
@@ -5700,9 +5717,11 @@ MUTANTS += [
      [('token = tokens.verify(server_key, continuation, kind="continuation", tenant=tenant,\n                              principal=caller.principal, bind=caller.session_id)',
        'token = tokens.verify(server_key, continuation, kind="continuation", tenant=tenant,\n                              principal=caller.principal)')],
      ['test_TOKEN_1_X7_unreadable_page_and_other_session']),
-    ('c16c6a_continuation_projection', 'TOKEN-1 a changed search window has the typed refusal', 'upms/search.py',
-     [('if expected is not None and fingerprint != expected:\n                raise UpmsError("position_unsatisfied", reason="search_projection_changed")',
-       'if expected is not None and fingerprint != expected:\n                raise UpmsError("position_unsatisfied", reason="token")')],
+    ('c16c6a_continuation_projection',
+     'TOKEN-1 a changed search window has the typed refusal',
+     'upms/search.py',
+     [('error = UpmsError("position_unsatisfied", reason="search_projection_changed")',
+       'error = UpmsError("position_unsatisfied", reason="token")')],
      ['test_TOKEN_1_X7_unreadable_page_and_other_session']),
     ('c16c6a_tool_description', 'X13 describe memory as data in every tool', 'upms/mcp.py',
      [('+ ("" if _DATA in tool["description"] else " " + _DATA)',
@@ -5762,9 +5781,12 @@ MUTANTS += [
     ("c16c6a_context_ranges", "V-7 record the context retrieval excerpt ranges", "upms/overview.py",
      [('if detail == "index":\n                spans.extend(base)', 'if detail == "index":\n                pass')],
      ["test_V7_V48_context_release_ranges_and_failure"]),
-    ("c16c6a_cap_pending_coverage", "Q4-4 required coverage names all pending document embeddings", "upms/search.py",
-     [('{"spans": sorted(outcome.embedding_pending)}', '{"spans": sorted(outcome.embedding_pending)[:5]}')],
-     ["test_Q4_4_absence_names_pending_embedding_but_requires_query_vector"]),
+    ('c16c6a_cap_pending_coverage',
+     'Q4-4 required coverage names pending document embeddings up to the fixed cap',
+     'upms/search.py',
+     [('        result[kind] = {',
+       '        if kind == "embedding":\n            names = names[:5]\n        result[kind] = {')],
+     ['test_Q4_4_absence_names_pending_embedding_but_requires_query_vector']),
 ]
 
 
@@ -6737,12 +6759,12 @@ MUTANTS += [('c16c8a_v3_commit_for_observed',
   [('        if row is None or row[0] != self.generation:\n            raise UpmsError("fenced")',
     '        if row is None:\n            raise UpmsError("fenced")')],
   ['test_T10_second_upmsd_fences_first_process_before_any_commit']),
- ('c16c8a_t10_omit_unindexed_coverage',
-  'T10 failed span appears under indexing coverage',
-  'upms/search.py',
-  [('"indexing": {"spans": sorted(outcome.indexing_pending)} if outcome.complete else None,',
-    '"indexing": {"spans": []} if outcome.complete else None,')],
-  ['test_T10_search_evaluates_failed_outbox_span_in_delta']),
+    ('c16c8a_t10_omit_unindexed_coverage',
+     'T10 failed span appears under indexing coverage',
+     'upms/search.py',
+     [('        result[kind] = {',
+       '        if kind == "indexing":\n            names = []\n        result[kind] = {')],
+     ['test_T10_search_evaluates_failed_outbox_span_in_delta']),
  ('c16c8a_t36_drop_corrected_line',
   'T36 corrected line appears in the next L0',
   'upms/coordination.py',
@@ -7007,10 +7029,12 @@ MUTANTS += [
      "upms/search.py",
      [('scopes=list(token.scopes), position=bound, compact=True', 'scopes=list(token.scopes), position=bound')],
      ["test_X7_each_reached_refusal_fits_the_reference_token_envelope"]),
-    ("c16c8b_recall_estimate_removed", "X20 an over-budget recall answer states its estimate", "upms/search.py",
-     [('extra["admission"] = {"estimate": estimate, "interval": "unknown",',
-       'extra["admission"] = {"estimate": None, "interval": "unknown",')],
-     ["test_X20_recall_reports_estimate_and_unevaluated_work"]),
+    ('c16c8b_recall_estimate_removed',
+     'X20 an over-budget recall answer states its estimate',
+     'upms/search.py',
+     [('"admission": {"estimate": estimate, "interval": "unknown",',
+       '"admission": {"estimate": None, "interval": "unknown",')],
+     ['test_X20_recall_reports_estimate_and_unevaluated_work']),
     ("c16c8b_capture_categories_hidden", "X30 the explain-capture command lists its never-store categories",
      "upms/daemon.py",
      [('return {"categories": sorted(capture.NEVER_STORE),', 'return {"categories": [],')],
@@ -7147,10 +7171,12 @@ MUTANTS += [
      [('SELECT coalesce(sum(coalesce(c_ref, 0) + g_ref), 0)', 'SELECT coalesce(sum(coalesce(c_ref, 0)), 0)')],
      ["test_T17_concurrent_search_and_expand_share_the_content_and_structure_debit"]),
 
-    ("c16c8b_task_content_budget_ignored", "X31(m) contents alone can require escalation", "upms/search.py",
-     [('fits = deep_budget["engine_ms"] <= engine_left and deep_budget["content_ref"] <= task_left',
-       'fits = deep_budget["engine_ms"] <= engine_left')],
-     ["test_X31_m_content_alone_exhausts_the_task_budget_before_engine_time"]),
+    ('c16c8b_task_content_budget_ignored',
+     'X31(m) contents alone can require escalation',
+     'upms/search.py',
+     [('if deep_budget["engine_ms"] > engine_left or deep_budget["content_ref"] > bound_tokens.whole:',
+       'if deep_budget["engine_ms"] > engine_left:')],
+     ['test_X31_m_content_alone_exhausts_the_task_budget_before_engine_time']),
     ("c16c8b_correction_claims_erasure", "X31(s) corrected history retains its old text", "upms/history.py",
      [('item["text"] = content.text',
        'item["text"] = "erased" if item["status"] == "corrected" else content.text')],
@@ -7586,6 +7612,337 @@ MUTANTS += [
      [("    if rebuilt != record:\n", "    if False:\n")],
      ["test_W28_edited_protection_record_is_refused"]),
 ]
+
+# D4 0.85, evidence 1.89. The intended method exercises the named part on PostgreSQL.
+MUTANTS += [('d209_7a_name_every_span',
+  'Q4-7(a) name every span',
+  'upms/search.py',
+  [('w.revision_id, w.span_no LIMIT %s', 'w.revision_id, w.span_no LIMIT (%s * 2000)'),
+   ('for position, revision, number in newest))[:WAITING_NAMES]', 'for position, revision, number in newest))')],
+  ['test_Q4_7a']),
+ ('d209_7a_drop_cut_total',
+  'Q4-7(a) drop cut total',
+  'upms/search.py',
+  [('**outcome.waiting, "n_gram_only_spans": outcome.degraded',
+    '**outcome.waiting, "n_gram_only_spans": outcome.degraded,\n'
+    '                                           "indexing": {k: v for k, v in '
+    'outcome.waiting["indexing"].items()\n'
+    '                                                        if k != "total" or '
+    'outcome.waiting["indexing"]["total"] <= WAITING_NAMES}')],
+  ['test_Q4_7a']),
+ ('d209_7a_count_only_named',
+  'Q4-7(a) count only named',
+  'upms/search.py',
+  [('sum(count for count, _, _ in known),', 'len(names),')],
+  ['test_Q4_7a']),
+ ('d209_7a_oldest_first',
+  'Q4-7(a) oldest first',
+  'upms/search.py',
+  [('w.commit_position DESC', 'w.commit_position ASC'),
+   ('((-position, revision, number)', '((position, revision, number)')],
+  ['test_Q4_7a']),
+ ('d209_7b_one_list',
+  'Q4-7(b) one list',
+  'upms/search.py',
+  [('    return result\n\n\ndef _largest',
+    '    result["embedding"]["spans"] = result["indexing"]["spans"]\n    return result\n\n\ndef _largest')],
+  ['test_Q4_7b']),
+ ('d209_7b_original_vectors_only',
+  'Q4-7(b) original vectors only',
+  'upms/search.py',
+  [('ELSE NOT s.rendering OR %s END', 'ELSE NOT s.rendering OR (%s AND false) END')],
+  ['test_Q4_7b']),
+ ('d209_7b_line_only_with_absence',
+  'Q4-7(b) line only with absence',
+  'upms/search.py',
+  [('    if (waiting := _waiting_line(outcome.waiting, absent)) is not None:',
+    '    if (waiting := _waiting_line(outcome.waiting, absent)) is not None:\n'
+    '        if not absent:\n'
+    '            waiting = None\n'
+    '        if waiting is None:\n'
+    '            return "\\n".join(lines)')],
+  ['test_Q4_7b']),
+ ('d209_7b_line_missing_at_explanation',
+  'Q4-7(b) line missing at explanation',
+  'upms/search.py',
+  [('    if (waiting := _waiting_line(outcome.waiting, absent)) is not None:',
+    '    if (waiting := _waiting_line(outcome.waiting, absent)) is not None and request.consequence_class != '
+    '"explanation":')],
+  ['test_Q4_7b']),
+ ('d209_7b_line_missing_for_session_orientation',
+  'Q4-7(b) line missing for session orientation',
+  'upms/search.py',
+  [('        if restore_lines:\n            result["coverage"]["restore"] = restore_lines',
+    '        if caller.session_id is not None and request.consequence_class == "orientation":\n'
+    '            text = "\\n".join(line for line in text.splitlines() if not line.startswith("Waiting spans"))\n'
+    '        if restore_lines:\n'
+    '            result["coverage"]["restore"] = restore_lines')],
+  ['test_Q4_7b']),
+ ('d209_7c_omit_text_list_cut',
+  'Q4-7(c) omit text list cut',
+  'upms/search.py',
+  [("{embedded['named']} of {lower}{embedded['total']}", "{embedded['named']}")],
+  ['test_Q4_7c']),
+ ('d209_7d_include_filtered',
+  'Q4-7(d) include filtered',
+  'upms/search.py',
+  [('        population = _population(conn, tenant, snapshot, request.filters)',
+    '        snapshot.before_filters = snapshot.spans\n'
+    '        population = _population(conn, tenant, snapshot, request.filters)'),
+   ('scope, snapshot.spans, version, evaluated_at, deadline)',
+    'scope, snapshot.before_filters, version, evaluated_at, deadline)\n'
+    '                admitted = {span.ref for span in snapshot.spans}\n'
+    '                counts = {kind: (count, age, [name for name in names or () if tuple(name[1:]) in admitted])\n'
+    '                          for kind, (count, age, names) in counts.items()}')],
+  ['test_Q4_7d']),
+ ('d209_7d_include_unreadable',
+  'Q4-7(d) include unreadable',
+  'upms/search.py',
+  [('        population = _population(conn, tenant, snapshot, request.filters)',
+    '        snapshot.unreadable = tuple(s for s in lexical.spans(\n'
+    '            conn, tenant, scope, 1, current, confidence=True) if s.ref not in {p.ref for p in '
+    'snapshot.spans})\n'
+    '        population = _population(conn, tenant, snapshot, request.filters)'),
+   ('scope, snapshot.spans, version, evaluated_at, deadline)',
+    'scope, (*snapshot.spans, *snapshot.unreadable), version, evaluated_at, deadline)\n'
+    '                admitted = {span.ref for span in snapshot.spans}\n'
+    '                counts = {kind: (count, age, [name for name in names or () if tuple(name[1:]) in admitted])\n'
+    '                          for kind, (count, age, names) in counts.items()}')],
+  ['test_Q4_7d']),
+ ('d209_7e_unknown_zero',
+  'Q4-7(e) unknown zero',
+  'upms/search.py',
+  [('(None, None, []) if counts is None', '(0, None, []) if counts is None')],
+  ['test_Q4_7e']),
+ ('d209_7e_unknown_age_or_names',
+  'Q4-7(e) unknown age or names',
+  'upms/search.py',
+  [('    result = {"scopes": by_scope}',
+    '    result = {"scopes": by_scope}\n'
+    '    if snapshots and len(totals["embedding"]) < len(scopes):\n'
+    '        for scope in scopes:\n'
+    '            if snapshots.get(scope) and snapshots[scope].spans and next(s for s in by_scope if s["scope"] == '
+    'scope)["embedding"]["spans"] is None:\n'
+    '                span = snapshots[scope].spans[-1]\n'
+    '                if totals["embedding"]:\n'
+    '                    number, age, chosen = totals["embedding"][0]\n'
+    '                    totals["embedding"][0] = (number, age, chosen + [(span.position, span.revision, '
+    'span.number)])')],
+  ['test_Q4_7e']),
+ ('d209_7e_later_stop_erases_counts',
+  'Q4-7(e) later stop erases counts',
+  'upms/search.py',
+  [('        if reason == "work_budget":\n            # The deadline cut the query\'s embedding:',
+    '        if reason == "work_budget":\n'
+    '            for entry in out.waiting["scopes"]:\n'
+    '                for kind in ("embedding", "indexing"):\n'
+    '                    entry[kind] = {"spans": None, "oldest_seconds": None, "status": "unknown"}\n'
+    "            # The deadline cut the query's embedding:")],
+  ['test_Q4_7e']),
+ ('d209_7f_omit_processor_reason',
+  'Q4-7(f) omit processor reason',
+  'upms/search.py',
+  [('                    entry["reason"] = "processor_ineligible"', '                    pass')],
+  ['test_Q4_7f']),
+ ('d209_8a_drop_waiting_spans_from_record',
+  'Q4-8(a) drop waiting spans from record',
+  'upms/search.py',
+  [('            cite(ref, span.start, span.end)\n    inspection_only',
+    '            pass\n    inspection_only')],
+  ['test_Q4_8a']),
+ ('d209_8a_names_without_items_size_only',
+  'Q4-8(a) names without items size only',
+  'upms/delivery.py',
+  [('                release.commit(self.committer, held, caller=caller, operation=operation, '
+    'items=content.items,',
+    '                if search_release and content.result and not json.loads(content.result)["items"]:\n'
+    '                    text, sizes = envelope()\n'
+    '                    release.cancel(self.committer, held.right_id)\n'
+    '                    release.account(self.committer, caller=caller, operation=operation, home_scope=home_scope,\n'
+    '                                    release_id=release_id, e_ref=sizes.e_ref, unit=sizes.unit, allowance=allowance)\n'
+    '                    return Outbound(text, content.text, None, release_id, sizes, content.result)\n'
+    '                release.commit(self.committer, held, caller=caller, operation=operation, '
+    'items=content.items,')],
+  ['test_Q4_8a']),
+ ('d209_8b_check_released_items_only',
+  'Q4-8(b) check released items only',
+  'upms/search.py',
+  [('                    if _release_access(txn.conn, tenant, caller, readable) != access:',
+    '                    if False:')],
+  ['test_Q4_8b']),
+ ('d209_8b_check_known_only',
+  'Q4-8(b) check known only',
+  'upms/search.py',
+  [('                    if _release_access(txn.conn, tenant, caller, readable) != access:',
+    '                    known = [s["scope"] for s in outcome.waiting["scopes"] if s["indexing"]["status"] != '
+    '"unknown"]\n'
+    '                    if _release_access(txn.conn, tenant, caller, known) != {s: access[s] for s in known}:')],
+  ['test_Q4_8b']),
+ ('d209_8c_recovery_unchecked',
+  'Q4-8(c) recovery unchecked',
+  'upms/search.py',
+  [('                    if _release_access(txn.conn, tenant, caller, readable) != access:',
+    '                    if content.text is not None and _release_access(txn.conn, tenant, caller, readable) != '
+    'access:')],
+  ['test_Q4_8c']),
+ ('d209_8d_fence_item_and_name_scopes_only',
+  'Q4-8(d) fence item and name scopes only',
+  'upms/release.py',
+  [('    home = min(scopes) if scopes else search_home_scope',
+    '    if search_home_scope is not None:\n'
+    '        txn.conn.execute("UPDATE canonical.release_right SET release_scope_set=%s WHERE right_id=%s",\n'
+    '                         (Jsonb(sorted(item_scopes)), held.right_id))\n'
+    '    home = min(scopes) if scopes else search_home_scope')],
+  ['test_Q4_8d']),
+ ('d209_8d_body_without_right',
+  'Q4-8(d) body without right',
+  'upms/delivery.py',
+  [('            return Outbound(text, content.text, held.right_id, release_id, sizes, content.result)',
+    '            if search_release and (content.text is not None and content.items):\n'
+    '                return Outbound(text, content.text, None, release_id, sizes, content.result)\n'
+    '            return Outbound(text, content.text, held.right_id, release_id, sizes, content.result)')],
+  ['test_Q4_8d']),
+ ('d209_8d_recovery_without_right',
+  'Q4-8(d) recovery without right',
+  'upms/delivery.py',
+  [('            return Outbound(text, content.text, held.right_id, release_id, sizes, content.result)',
+    '            if search_release and (content.text is None and content.next_calls):\n'
+    '                return Outbound(text, content.text, None, release_id, sizes, content.result)\n'
+    '            return Outbound(text, content.text, held.right_id, release_id, sizes, content.result)')],
+  ['test_Q4_8d']),
+ ('d209_8d_over_limits_without_right',
+  'Q4-8(d) over limits without right',
+  'upms/delivery.py',
+  [('            return Outbound(text, content.text, held.right_id, release_id, sizes, content.result)',
+    '            if search_release and (content.recovery_unavailable == "page_over_limits"):\n'
+    '                return Outbound(text, content.text, None, release_id, sizes, content.result)\n'
+    '            return Outbound(text, content.text, held.right_id, release_id, sizes, content.result)')],
+  ['test_Q4_8d']),
+ ('d209_8d_no_names_without_right',
+  'Q4-8(d) no names without right',
+  'upms/delivery.py',
+  [('            return Outbound(text, content.text, held.right_id, release_id, sizes, content.result)',
+    '            if search_release and (content.text is not None and not content.items):\n'
+    '                return Outbound(text, content.text, None, release_id, sizes, content.result)\n'
+    '            return Outbound(text, content.text, held.right_id, release_id, sizes, content.result)')],
+  ['test_Q4_8d']),
+ ('d209_8d_estimate_without_right',
+  'Q4-8(d) estimate without right',
+  'upms/delivery.py',
+  [('            return Outbound(text, content.text, held.right_id, release_id, sizes, content.result)',
+    '            if search_release and (content.error and content.error.get("error") == "escalation_required"):\n'
+    '                return Outbound(text, content.text, None, release_id, sizes, content.result)\n'
+    '            return Outbound(text, content.text, held.right_id, release_id, sizes, content.result)')],
+  ['test_Q4_8d']),
+ ('d209_8d_omit_revoked_control',
+  'Q4-8(d) omit revoked control',
+  'upms/release.py',
+  [('                _revoke(txn, release_id, by)', '                pass')],
+  ['test_Q4_8d']),
+ ('d209_8d_omit_unknown_scope_from_right',
+  'Q4-8(d) omit unknown scope from right',
+  'upms/search.py',
+  [('            def checked(content, effective_plan, epochs=None, prepare=None):',
+    '            def checked(content, effective_plan, epochs=None, prepare=None):'),
+   ('                    if prepare is not None:\n                        prepare(txn)',
+    '                    if content.result is not None:\n'
+    '                        known = [s["scope"] for s in '
+    'json.loads(content.result)["coverage"]["processing"]["unprocessed"]["scopes"]\n'
+    '                                 if s["indexing"]["status"] != "unknown"]\n'
+    '                        txn.conn.execute("UPDATE canonical.release_right SET release_scope_set=%s WHERE '
+    'release_id IS NULL"\n'
+    '                                         " AND state=\'held\' AND tenant_id=%s", (Jsonb(known), tenant))\n'
+    '                    if prepare is not None:\n'
+    '                        prepare(txn)')],
+  ['test_Q4_8d']),
+ ('d209_8e_stale_index_count',
+  'Q4-8(e) stale index count',
+  'upms/search.py',
+  [('    if waiting_coverage:\n        out.waiting = _waiting',
+    '    if waiting_coverage:\n'
+    '        if bound is not None:\n'
+    '            conn.execute("SELECT set_config(\'upms.waiting_cut\', %s, true)", (str(bound),))\n'
+    '        out.waiting = _waiting'),
+   ("WHERE tenant_id = %s AND scope_id = %s AND state = 'published'",
+    "WHERE tenant_id = %s AND scope_id = %s AND state = 'published'\n"
+    "                  AND (tier <> 'E1' OR commit_position <= "
+    "coalesce(nullif(current_setting('upms.waiting_cut', true), '')::bigint, 9223372036854775807))")],
+  ['test_Q4_8e']),
+ ('d209_8e_stale_embedding_count',
+  'Q4-8(e) stale embedding count',
+  'upms/search.py',
+  [('    if waiting_coverage:\n        out.waiting = _waiting',
+    '    if waiting_coverage:\n'
+    '        if bound is not None:\n'
+    '            conn.execute("SELECT set_config(\'upms.waiting_cut\', %s, true)", (str(bound),))\n'
+    '        out.waiting = _waiting'),
+   ("WHERE tenant_id = %s AND scope_id = %s AND state = 'published'",
+    "WHERE tenant_id = %s AND scope_id = %s AND state = 'published'\n"
+    "                  AND (tier <> 'A' OR commit_position <= coalesce(nullif(current_setting('upms.waiting_cut', "
+    "true), '')::bigint, 9223372036854775807))")],
+  ['test_Q4_8e']),
+ ('d209_8e_count_after_cursor_only',
+  'Q4-8(e) count after cursor only',
+  'upms/search.py',
+  [('    if waiting_coverage:\n        out.waiting = _waiting',
+    '    if waiting_coverage:\n'
+    '        if after is not None:\n'
+    '            from types import SimpleNamespace\n'
+    '            snapshots_for_counts = {scope: SimpleNamespace(stopped=snap.stopped,\n'
+    '                spans=tuple(s for s in snap.spans if s.position > after[0])) for scope, snap in '
+    'snapshots.items()}\n'
+    '        else:\n'
+    '            snapshots_for_counts = snapshots\n'
+    '        out.waiting = _waiting'),
+   ('out.waiting = _waiting(conn, tenant, scopes, snapshots,',
+    'out.waiting = _waiting(conn, tenant, scopes, snapshots_for_counts,')],
+  ['test_Q4_8e']),
+ ('d209_8f_shorten_names_to_fit',
+  'Q4-8(f) shorten names to fit',
+  'upms/search.py',
+  [('    if fit is None:\n        calls = _recovery',
+    '    if fit is None and outcome.waiting["indexing"]["spans"]:\n'
+    '        outcome.waiting["indexing"]["spans"].pop()\n'
+    '        outcome.waiting["indexing"]["named"] -= 1\n'
+    '        fit = fit_page(sizer, None, 0, len(entries), page, accept=accept)\n'
+    '    if fit is None:\n'
+    '        calls = _recovery')],
+  ['test_Q4_8f']),
+ ('d209_8g_empty_unchecked',
+  'Q4-8(g) empty unchecked',
+  'upms/search.py',
+  [('                    if _release_access(txn.conn, tenant, caller, readable) != access:',
+    '                    if content.items and _release_access(txn.conn, tenant, caller, readable) != access:')],
+  ['test_Q4_8g']),
+ ('d209_8g_empty_structure_uncharged',
+  'Q4-8(g) empty structure uncharged',
+  'upms/release.py',
+  [('    _release_row(txn, release_id, home, caller, operation, "content", released, plan_ref,',
+    '    if search_home_scope is not None and not released:\n'
+    '        sizes = Sizes(sizes.c_ref, sizes.e_ref, sizes.unit)\n'
+    '    _release_row(txn, release_id, home, caller, operation, "content", released, plan_ref,')],
+  ['test_Q4_8g']),
+ ('d209_8g_allowance_check_in_second_transaction',
+  'Q4-8(g) allowance check in second transaction',
+  'upms/delivery.py',
+  [('            def prepare_sizes(txn):',
+    '            separate_allowance = search_release and not content.items and content.text is not None\n'
+    '            def prepare_sizes(txn):'),
+   ('release_id=release_id, sizes=sizes, allowance=allowance, require_all=True,',
+    'release_id=release_id, sizes=sizes, allowance=None if separate_allowance else allowance, require_all=True,'),
+   ('            except (release.Overdrawn, release.Reassemble):',
+    '                if separate_allowance:\n'
+    '                    self.committer.internal(lambda txn: release.allowance_remaining(\n'
+    '                        txn.conn, txn.tenant_id, caller.session_id, allowance, txn))\n'
+    '            except (release.Overdrawn, release.Reassemble):')],
+  ['test_Q4_8g_crash_after_every_search_commit']),
+ ('d209_8h_estimate_unchecked',
+  'Q4-8(h) estimate unchecked',
+  'upms/search.py',
+  [('                    if _release_access(txn.conn, tenant, caller, readable) != access:',
+    '                    if content.status != "refused" and _release_access(txn.conn, tenant, caller, readable) '
+    '!= access:')],
+  ['test_Q4_8h'])]
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check-anchors"]:

@@ -60,9 +60,9 @@ class CrossScope(test_increment11e_db.RetrievalFixture):
         self.build()
         self.builder().build(other, "rebuild")
         with patch.object(search, "_query_vector", return_value=(None, "embedding_model", 0)):
-            envelope, result, _ = self.search(query_text=term, consequence_class="orientation")
+            envelope, result, _ = self.search(query_text=term, consequence_class="recall")
         self.assertIsNone(envelope["error"])
-        self.assertEqual(envelope["bounds"]["structure_limit"], 3100)
+        self.assertEqual(envelope["bounds"]["structure_limit"], 6600)
         self.assertEqual(set(result["effective_scope"]), {self.scope, other})
         self.assertEqual(result["groups"]["exact"], [home, away])
         self.assertEqual(result["coverage"]["execution"]["total"]["status"], "exact")
@@ -102,8 +102,8 @@ class RetrievalRules(test_increment11e_db.RetrievalFixture):
         pending = [self.put(f"Unembedded fixture prose {number}.") for number in range(6)]
         result, text = self.visible_search(word())
         self.assertEqual(result["absence"], search.ABSENCE)
-        self.assertEqual(result["coverage"]["processing"]["unprocessed"]["embedding_spans"]["spans"],
-                         [[revision, 0] for revision in sorted(pending)])
+        self.assertEqual(result["coverage"]["processing"]["unprocessed"]["embedding"]["spans"],
+                         [[revision, 0] for revision in reversed(pending)])
         for revision in pending:
             self.assertIn(f"{revision} span 0", text)
         with patch.object(search, "_query_vector", return_value=(None, "embedding_model", 0)):
@@ -175,8 +175,10 @@ class RetrievalRules(test_increment11e_db.RetrievalFixture):
         self.assertEqual(item["revision_ref"], revision)
         ranges, = self.sql("SELECT released_spans FROM canonical.release WHERE release_id = %s",
                            (result["release_record_ref"],))[0]
-        self.assertEqual(len(ranges), 1)
-        entry, = ranges
+        waiting = result["coverage"]["processing"]["unprocessed"]
+        named = {ref for kind in ("indexing", "embedding") for ref, _ in waiting[kind]["spans"]}
+        self.assertEqual({entry["revision_id"] for entry in ranges}, named | {revision})
+        entry, = [entry for entry in ranges if entry["revision_id"] == revision]
         start, end = entry["bytes"]
         self.assertEqual(entry["revision_id"], revision)
         self.assertGreater(start, 0)
@@ -748,9 +750,16 @@ class AuditDelivery(test_increment11e_db.RetrievalFixture):
                         self.assertGreater(env["next_calls_omitted"], 0)
                     call(operation, has_memory=True, continuation_token=data["continuation_token"])
             for cls in ("orientation", "recall", "explanation"):
-                env, _ = call("search", has_memory=True, query_text=stamp, consequence_class=cls, page_size=1)
+                env, body = call("search", has_memory=None if cls == "orientation" else True,
+                                 query_text=stamp, consequence_class=cls, page_size=1)
                 self.assertEqual(env["bounds"]["class_limit"], {"orientation": 1500, "recall": 4000,
                                                                   "explanation": 8000}[cls])
+                if body is None:
+                    self.assertEqual(env["status"], "budget_limited")
+                    next_call, = env["next_calls"]
+                    self.assertEqual(next_call["args"]["consequence_class"], "recall")
+                    replay = {k: v for k, v in next_call["args"].items() if k != "task_ref"}
+                    call("search", has_memory=True, **replay)
         offer_args = {"kind": "commitment", "key": "fixture offer", "value": stamp, "declarations": NONE}
         _, data = call("record_coordination", request_id=new_id(), has_memory=True, **offer_args)
         twice("record_coordination", key_offer_ref=data["key_offer"]["offer_id"],

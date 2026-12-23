@@ -56,7 +56,11 @@ class RecoveryFixture(test_deletion.DeletionFixture):
         self.assertEqual(envelope["status"], "budget_limited")
         self.assertIsNone(out["result"])
         self.assertIsNone(out["content"])
-        self.assertIsNone(out["right_id"])
+        if operation == "search":
+            self.assertIsNotNone(out["right_id"])
+            self.assertEqual(self.release_row(envelope["release_record_ref"])[:2], ("content", 0))
+        else:
+            self.assertIsNone(out["right_id"])
         self.assertNotIn("next_calls_omitted", envelope)
         self.assertEqual(len(envelope["next_calls"]), 1)
         call, = envelope["next_calls"]
@@ -939,7 +943,11 @@ class TerminalRecovery(RecoveryFixture):
         self.assertEqual(envelope["status"], "budget_limited")
         self.assertIsNone(out["result"])
         self.assertIsNone(out["content"])
-        self.assertIsNone(out["right_id"])
+        if envelope["operation"] == "search":
+            self.assertIsNotNone(out["right_id"])
+            self.assertEqual(self.release_row(envelope["release_record_ref"])[:2], ("content", 0))
+        else:
+            self.assertIsNone(out["right_id"])
         self.assertEqual(envelope["next_calls"], [])
         self.assertNotIn("next_calls_omitted", envelope)
         self.assertEqual(envelope.get("recovery_unavailable"), {"reason": reason})

@@ -438,7 +438,7 @@ class RepairsOne(SearchCase):
         self.assertIn({"route": "similarity", "scope": None, "part": "A", "spans": None, "reason": "model_unbound",
                        "records": None, "chunks": None, "candidates": None}, result["coverage"]["execution"]["skipped"])
         self.assertIn("similarity A: model_unbound", text)
-        self.assertTrue(result["coverage"]["processing"]["unprocessed"]["embedding"])
+        self.assertGreater(result["coverage"]["processing"]["unprocessed"]["embedding"]["total"], 0)
         self.assertEqual(result["coverage"]["availability"]["unavailable_bytes"]["status"], "not_evaluated")
 
     def test_I203_a_chinese_query_finds_the_chinese_span(self):
@@ -458,7 +458,8 @@ class RepairsSimilarity(SearchCase):
         self.build(tier="A")
         for size in range(1, 6):
             with self.subTest(size=size):
-                _, result, _ = self.search(query_text=w, page_size=size)
+                task = f"page-size-{size}"
+                _, result, _ = self.search(query_text=w, page_size=size, task_ref=task)
                 seen, proposals = set(), set()
                 while True:
                     shown = len(result["groups"]["exact"]) + len(result["groups"]["similarity_only"])
@@ -467,7 +468,8 @@ class RepairsSimilarity(SearchCase):
                     proposals |= set(result["groups"]["similarity_only"])
                     if not result["continuation_token"]:
                         break
-                    _, result, _ = self.search(query_text="ignored", continuation_token=result["continuation_token"])
+                    _, result, _ = self.search(query_text="ignored", continuation_token=result["continuation_token"],
+                                               task_ref=task)
                 self.assertEqual(seen, exact)
                 self.assertTrue(proposals)
 
@@ -1953,7 +1955,8 @@ class OwnerD187(SearchCase):
             now[0] += 10 ** 6       # the budget runs out before the first block, in every run of the window
         with patch.dict(search.CLASS_CAPS, REAL_CAPS), patch.object(search, "time", fake), \
                 patch.object(search, "CANDIDATE_CAP", 2), patch.object(search, "_identifiers", identifiers), \
-                patch.object(search, "FIRST_BLOCK_ITEMS", 1):
+                patch.object(search, "FIRST_BLOCK_ITEMS", 1), \
+                patch.dict(search.STRUCTURE_LIMITS, orientation=search.STRUCTURE_LIMITS["recall"]):
             envelope, first, _ = self.search(query_text=" ".join(named), consequence_class="orientation", page_size=1)
             self.assertEqual(len(first["groups"]["exact"]), 1, first["coverage"]["execution"])
             self.assertIsNotNone(first["continuation_token"])

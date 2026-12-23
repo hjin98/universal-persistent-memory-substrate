@@ -236,11 +236,14 @@ def _print_released(client, reply, *, as_json=False):
     timer = threading.Timer(1.0, os._exit, (3,))
     timer.start()
     try:
+        result = reply.get("result")
         if as_json:
-            print(json.dumps({"envelope": envelope, "result": json.loads(reply["result"]),
-                              "rendering": reply["content"]}, ensure_ascii=False), flush=True)
+            print(json.dumps({"envelope": envelope, "result": json.loads(result) if result is not None else None,
+                              "rendering": reply.get("content")}, ensure_ascii=False), flush=True)
+        elif result is None:
+            print(reply["envelope"], flush=True)
         else:
-            print(reply["envelope"], reply["result"], reply["content"], sep="\n", flush=True)
+            print(reply["envelope"], result, reply["content"], sep="\n", flush=True)
     finally:
         timer.cancel()
     client.call("end_send", right_id=right)

@@ -50,7 +50,7 @@ def _active(conn, tenant, state):
         (tenant, state["principal"], state["session"])).fetchone() is not None)
 
 
-def offer(delivery, caller, scope, operation, task_ref, budget, args, *, self_service=False, ref=None):
+def offer(delivery, caller, scope, operation, task_ref, budget, args, *, self_service=False, ref=None, txn=None):
     allowance = delivery.allowance(caller, task_ref)
     if allowance is None:
         raise unavailable()
@@ -63,9 +63,12 @@ def offer(delivery, caller, scope, operation, task_ref, budget, args, *, self_se
     page = args.get("continuation_token", args.get("continuation"))
     if page is not None:
         state["page_digest"] = hmac.digest(key, canonical.dumps(["retrieval-page", page]), "sha256").hex()
-    binding = hmac.digest(key, canonical.dumps([
+    subject = [
         "retrieval-approval", caller.principal, caller.session_id, scope, allowance.task_key,
-        operation, self_service, args]), "sha256")
+        operation, self_service, args]
+    if operation == "search":
+        subject.append(budget)
+    binding = hmac.digest(key, canonical.dumps(subject), "sha256")
 
     def write(txn):
         if not _active(txn.conn, txn.tenant_id, state):
@@ -83,7 +86,7 @@ def offer(delivery, caller, scope, operation, task_ref, budget, args, *, self_se
                                            "phase": REQUEST, "state": Jsonb(state)})
         return ref_value
 
-    return delivery.committer.internal(write)
+    return delivery.committer.internal(write) if txn is None else write(txn)
 
 
 def _advance(txn, ref, phase):

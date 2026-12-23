@@ -823,6 +823,62 @@ class McpServer(SessionCase):
         self.assertEqual(self.rpc(s, out, "tools/call", {"name": "upms_reserve_context"})["error"]["code"], -32602)
         self.assertEqual(self.rpc(s, out, "resources/list")["error"]["code"], -32601)
 
+    def test_CM8_size_only_outputs_wait_for_commit_and_fail_closed(self):
+        from upms.committer import request_ref
+
+        server, stream, _ = self.server()
+        self.rpc(server, stream, "initialize", {})
+        revision = self.direct("CM-8 withheld at a spent allowance")
+        self.inst.delivery.initial_allowance = 0
+        request = new_id()
+        binding = request_ref(self.inst.committer.request_key, self.tenant, self.ids["owner"], request)
+        cases = [
+            ("save_note", {"request_id": request, "text": "CM-8 write", "marks": [],
+                           "declarations": [{"kind": "none"}]}),
+            ("expand", {"revision": revision}),
+            ("search", {}),
+        ]
+        for operation, args in cases:
+            with self.subTest(operation=operation):
+                params = {"name": f"upms_{operation}", "arguments": args}
+                failed = delivery.Failpoints({"account.before_commit": "fail"})
+                self.inst.delivery.failpoints = failed
+                reply = self.rpc(server, stream, "tools/call", params)
+                self.assertEqual(failed.fired, ["account.before_commit"])
+                self.assertEqual([json.loads(part["text"]) for part in reply["result"]["content"]],
+                                 [{"error": "release_unavailable"}])
+                committed = self.sql("SELECT outcome, result_ref FROM canonical.idempotency WHERE request_ref=%s",
+                                     (binding,))
+                self.assertEqual(len(committed), 1)
+                self.assertEqual(committed[0][0], "committed")
+
+                parked = threading.Event()
+                point = "account.hold_commit"
+                held = delivery.Failpoints({point: "hold"}, log=lambda _: parked.set())
+                self.inst.delivery.failpoints = held
+                stream.seek(0)
+                stream.truncate()
+                worker = threading.Thread(target=server.handle, args=(
+                    {"jsonrpc": "2.0", "id": 217, "method": "tools/call", "params": params},))
+                worker.start()
+                try:
+                    self.assertTrue(parked.wait(10))
+                    self.assertEqual(held.fired, [point])
+                    self.assertEqual(stream.getvalue(), b"")
+                finally:
+                    held.release(point)
+                    worker.join(10)
+                self.assertFalse(worker.is_alive())
+                envelope, = json.loads(stream.getvalue())["result"]["content"]
+                env = json.loads(envelope["text"])
+                self.assertEqual(self.release_row(env["release_record_ref"])[:2], ("size_only", 0))
+                self.assertEqual(self.sql("SELECT outcome, result_ref FROM canonical.idempotency WHERE request_ref=%s",
+                                          (binding,)), committed)
+                if operation == "save_note":
+                    self.assertTrue(env["result"]["replayed"])
+                if operation == "search":
+                    self.assertEqual(env["error"]["error"], "plan_invalid")
+
 
 class Envelopes(unittest.TestCase):
     """§10.10: the envelope states its own size and stays within 256 reference tokens."""

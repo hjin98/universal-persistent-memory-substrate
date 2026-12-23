@@ -169,7 +169,7 @@ class EnvelopeTooLarge(RuntimeError):
 class Content:
     """An assembled content part under its bound."""
 
-    text: str                        # the text rendering
+    text: str | None                 # the text rendering
     items: list[str]
     status: str                      # "complete", "cut" or, for a cap-stopped search, "budget_limited"
     detail: str | None
@@ -187,6 +187,8 @@ class Content:
     structure_limit: int | None = None   # the answer's own structure limit, when it differs (SC-D186R-A)
     inspection_items: frozenset[str] = frozenset()  # Historical support for labels on released items.
     spans: list[tuple[str, int, int]] = field(default_factory=list)  # Revision and UTF-8 byte interval.
+    recovery_unavailable: str | None = None
+    prepare: Callable | None = None   # Finalize the envelope inside the checked release transaction.
 
 
 @dataclass(frozen=True)
@@ -306,7 +308,7 @@ class Delivery:
 
     # -------------------------------------------------- content-bearing results
     def read(self, *, caller: authz.Caller, connection_id: str, process_id: str, operation: str,
-             class_limit: int, max_content: int | None, task_ref: str | None, scopes: list[str],
+             class_limit: int, max_content: int | None, task_ref: str | None, scopes: list[str] | Callable,
              home_scope: str, build: Callable[[int, str], Content],
              proactive: bool = False,
              structure_limit: int | None = None, budget_validate: Callable | None = None,
@@ -323,6 +325,7 @@ class Delivery:
         memory text is bound by the class's limit and ``max_content``, the rest by
         ``structure_limit``, and the task allowance is charged with both."""
         allowance = self.allowance(caller, task_ref)
+        search_release = callable(scopes)
         for _ in range(MAX_REASSEMBLY):
             remaining = self.remaining(caller, allowance)
             bound = min(x for x in (class_limit, max_content, remaining) if x is not None)
@@ -330,11 +333,16 @@ class Delivery:
             if structure_limit is not None:
                 split = Bounds(min(x for x in (class_limit, max_content) if x is not None), structure_limit,
                                remaining)
-            held = release.hold(self.committer, scopes=scopes, connection_id=connection_id,
+            effective = scopes() if search_release else scopes
+            held = release.hold(self.committer, scopes=effective, connection_id=connection_id,
                                 process_id=process_id, proactive=proactive or caller.route == "proactive")
             release_id = new_id()
             try:
-                content = build(bound if split is None else split, release_id)
+                size_bound = bound if split is None else split
+                content = build(size_bound, release_id, effective) if search_release else build(size_bound, release_id)
+            except release.Reassemble:
+                release.cancel(self.committer, held.right_id)
+                continue
             except (CoverageUnavailable, NothingFits) as failure:
                 release.cancel(self.committer, held.right_id)
                 if isinstance(failure, CoverageUnavailable):
@@ -378,7 +386,7 @@ class Delivery:
             except BaseException:
                 release.cancel(self.committer, held.right_id)
                 raise
-            whole = self.sizer.count(content.text) + (self.sizer.count(content.result) if content.result else 0)
+            whole = self.sizer.count(content.text or "") + (self.sizer.count(content.result) if content.result else 0)
             if split is None:
                 c_ref, g_ref = whole, 0
                 over = c_ref > bound
@@ -391,12 +399,22 @@ class Delivery:
             if g_ref < 0 or over:
                 release.cancel(self.committer, held.right_id)
                 raise UpmsError("release_unavailable")
-            text, e_ref = self.envelope(self._fields(
-                operation=operation, status=content.status, detail=content.detail, c_ref=c_ref,
-                class_limit=class_limit, max_content=max_content, remaining=remaining,
-                counts=content.counts, next_calls=content.next_calls, release_id=release_id, error=content.error,
-                g_ref=None if split is None else g_ref, structure_limit=structure_limit))
-            sizes = release.Sizes(c_ref, e_ref, self.sizer.identity, g_ref)
+            def envelope():
+                text, e_ref = self.envelope(self._fields(
+                    operation=operation, status=content.status, detail=content.detail, c_ref=c_ref,
+                    class_limit=class_limit, max_content=max_content, remaining=remaining,
+                    counts=content.counts, next_calls=content.next_calls, release_id=release_id, error=content.error,
+                    g_ref=None if split is None else g_ref, structure_limit=structure_limit,
+                    recovery_unavailable=content.recovery_unavailable))
+                return text, release.Sizes(c_ref, e_ref, self.sizer.identity, g_ref)
+
+            def prepare_sizes(txn):
+                nonlocal text, sizes
+                content.prepare(txn)
+                text, sizes = envelope()
+                return sizes
+
+            text, sizes = envelope() if content.prepare is None else (None, None)
             try:
                 if content.validate is not None:
                     self.failpoints.hit("release.after_assemble_before_commit")
@@ -406,7 +424,8 @@ class Delivery:
                                hub_lines=content.hub_lines, key_offer_ref=content.key_offer_ref,
                                validate=content.validate, plan_ref=content.plan_ref,
                                deletion_preview_ref=deletion_preview_ref, inspection_items=content.inspection_items,
-                               spans=content.spans)
+                               spans=content.spans, search_home_scope=home_scope if search_release else None,
+                               prepare_sizes=prepare_sizes if content.prepare is not None else None)
             except (release.Overdrawn, release.Reassemble):
                 release.cancel(self.committer, held.right_id)
                 continue                                   # assembled again under the new state

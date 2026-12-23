@@ -193,7 +193,8 @@ def commit(committer: Committer, held: Held, *, caller: authz.Caller, operation:
            require_all: bool = False, hub_lines: list[str] | None = None,
            key_offer_ref: str | None = None, validate: Callable | None = None,
            deletion_preview_ref: str | None = None, inspection_items: frozenset[str] = frozenset(),
-           spans: tuple | list = ()) -> dict:
+           spans: tuple | list = (), search_home_scope: str | None = None,
+           prepare_sizes: Callable | None = None) -> dict:
     """Commit the release record for ``items`` (record revisions) under ``held`` (§13.1, §13.2).
 
     Each item must still be readable by the caller at this commit; an item that
@@ -212,7 +213,7 @@ def commit(committer: Committer, held: Held, *, caller: authz.Caller, operation:
         return _internal(committer, lambda txn: _commit(txn, held, caller, operation, items, plan_ref,
                                                         release_id, sizes, allowance, require_all,
                                                         hub_lines, key_offer_ref, validate, deletion_preview_ref,
-                                                        inspection_items, spans))
+                                                        inspection_items, spans, search_home_scope, prepare_sizes))
     except UpmsError:
         raise
     except psycopg.Error:
@@ -223,8 +224,10 @@ def _commit(txn: Txn, held: Held, caller: authz.Caller, operation: str, items: l
             plan_ref: str | None, release_id: str | None, sizes: Sizes | None,
             allowance: Allowance | None, require_all: bool, hub_lines: list[str] | None,
             key_offer_ref: str | None, validate: Callable | None, deletion_preview_ref: str | None,
-            inspection_items: frozenset[str], spans) -> dict:
+            inspection_items: frozenset[str], spans, search_home_scope, prepare_sizes) -> dict:
     state, scopes, recorded, _ = _state(txn.conn, txn.tenant_id, held.right_id)
+    if search_home_scope is not None and state == "fenced":
+        raise Reassemble()
     if state != "held":
         raise UpmsError("release_revoked")
     for s in scopes:
@@ -251,11 +254,15 @@ def _commit(txn: Txn, held: Held, caller: authz.Caller, operation: str, items: l
         raise UpmsError("release_unavailable")       # an item outside the right's scopes
     current = _epochs(txn.conn, txn.tenant_id, list(scopes))
     if current != recorded:
+        if search_home_scope is not None:
+            raise Reassemble()
         # The epochs moved since the check: the read above is the revalidation (§13.2).
         txn.conn.execute("UPDATE canonical.release_right SET barrier_epochs_at_check = %s"
                          " WHERE right_id = %s", (Jsonb(current), held.right_id))
     if validate is not None:
         validate(txn)
+    if prepare_sizes is not None:
+        sizes = prepare_sizes(txn)
     if allowance is not None:
         if caller.session_id is None or sizes is None:
             raise ValueError("a task allowance belongs to a session's sized release")
@@ -264,7 +271,8 @@ def _commit(txn: Txn, held: Held, caller: authz.Caller, operation: str, items: l
             raise Overdrawn(left)
     release_id = release_id or new_id()
     write_spans = [(rev, start, end) for rev, start, end in spans if rev in released]
-    _release_row(txn, release_id, sorted(scopes)[0], caller, operation, "content", released, plan_ref,
+    home = min(scopes) if scopes else search_home_scope
+    _release_row(txn, release_id, home, caller, operation, "content", released, plan_ref,
                  sizes, allowance, hub_lines, key_offer_ref, deletion_preview_ref, write_spans)
     txn.conn.execute("UPDATE canonical.release_right SET state = 'committed', release_id = %s"
                      " WHERE right_id = %s", (release_id, held.right_id))
