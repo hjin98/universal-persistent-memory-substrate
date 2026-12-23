@@ -119,7 +119,9 @@ def _rewrite(txn, jobs, identity):
     old = None if building or unbacked else conn.execute(
         f"SELECT postings, summary, statistics FROM {relation} WHERE tenant_id = %s AND segment_id = %s",
         (tenant, identity)).fetchone()
-    if building or previous.tier == "A" and old is None:
+    if old is None:
+        # A published part without a body (or a usable A key) has no
+        # replacement. Its surviving inputs must be found by the next append.
         pieces = (previous,)
         if previous.tier == "A":
             catalog = index.segments(conn, tenant, previous.scope, "A", row[-1])
@@ -127,12 +129,7 @@ def _rewrite(txn, jobs, identity):
             pieces = [part for part in catalog if part.identity in lost]
         jobs.discard_pieces(txn, previous.scope, previous.tier, pieces)
         if not building:
-            jobs.rewind_a_scan(txn, previous.scope, previous.version, min(part.first for part in pieces))
-        return
-    if old is None:
-        # Archives omit serving bodies. A fresh build can only select surviving spans.
-        conn.execute("UPDATE canonical.segment SET state = 'retired' WHERE tenant_id = %s AND segment_id = %s",
-                     (tenant, identity))
+            jobs.rewind_scan(txn, previous.scope, previous.tier, previous.version, min(part.first for part in pieces))
         return
     if previous.tier == "A":
         replacement, bodies = similarity.rewrite(jobs, txn, previous, old)

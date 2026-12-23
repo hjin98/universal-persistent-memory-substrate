@@ -593,6 +593,7 @@ class Outcome:
     proposals: list = field(default_factory=list)
     skipped: list = field(default_factory=list)          # [{route, scope, part, spans, reason}]
     skipped_exact_spans: int = 0                         # distinct span refs in skipped exact parts
+    unavailable_parts: int = 0
     events: list = field(default_factory=list)           # candidate_cap, work_budget, internal_tokens
     complete: bool = True                                 # every exact route evaluated everything
     similarity: dict = field(default_factory=lambda: {"status": "not_run", "reason": None, "k": K})
@@ -650,7 +651,7 @@ def _complete(ex) -> bool:
             and (ex.rendering is None or _complete(ex.rendering)))
 
 
-def _skipped(ex, route, scope):
+def _skipped(ex, route, scope, spans, representation=analyzer.ORIGINAL):
     """Unevaluated parts with eligible span refs and reasons, for grouping across blocks."""
     from . import e2
     out = []
@@ -664,21 +665,23 @@ def _skipped(ex, route, scope):
     if isinstance(ex, e2.ExactExecution):
         for lookup in ex.e2.values():
             if lookup.unavailable is not None:
-                out.append({"route": route, "scope": scope, "part": "E2", "_ids": (), "reason": lookup.unavailable})
+                out.append({"route": route, "scope": scope, "part": "E2",
+                            "_refs": {s.ref for s in spans}, "reason": lookup.unavailable})
             for name, part in lookup.parts.items():
                 if part.status not in ("evaluated", "pruned"):
                     add("E2 delta" if name == "delta" else "E2 segment", name, part)
         for e in ex.e1:
-            out.extend(_skipped(e, route, scope))
+            out.extend(_skipped(e, route, scope, spans))
         return out
     if ex.unavailable is not None:
-        out.append({"route": route, "scope": scope, "part": "E1", "_ids": (), "reason": ex.unavailable})
-        return out
-    for name, part in ex.segments.items():
-        if part.status not in ("evaluated", "pruned"):
-            add("E1 segment", name, part)
-    if ex.delta.status != "evaluated":
-        add("E1 delta", "delta", ex.delta)
+        out.append({"route": route, "scope": scope, "part": "E1", "reason": ex.unavailable,
+                    "_refs": {s.ref for s in spans if s.representation == representation}})
+    else:
+        for name, part in ex.segments.items():
+            if part.status not in ("evaluated", "pruned"):
+                add("E1 segment", name, part)
+        if ex.delta.status != "evaluated":
+            add("E1 delta", "delta", ex.delta)
     reasons = {}
     for ref, reason in ex.unevaluated_spans.items():
         reasons.setdefault(reason, set()).add(ref)
@@ -687,14 +690,23 @@ def _skipped(ex, route, scope):
     if ex.pruning_disabled:
         out.append({"route": route, "scope": scope, "part": "E1 pruning", "_ids": (), "reason": "pruning_disabled"})
     if ex.rendering is not None:
-        out.extend(_skipped(ex.rendering, route + " (rendering)", scope))
+        out.extend(_skipped(ex.rendering, route + " (rendering)", scope, spans, analyzer.RENDERING))
     return out
 
 
+AVAILABILITY_REASONS = ("canonical_or_key_unavailable", "index_key", "segment_integrity", "postings_integrity",
+                        "segment_key_or_integrity", "payload_unavailable", "body_missing", "rendering_input",
+                        "missing", "key", "embedding_segment")
+
+
 def _group_skipped(out):
-    grouped, result, unevaluated = {}, [], set()
+    grouped, result, unavailable, unevaluated = {}, [], set(), set()
     for row in out.skipped:
         ids, refs = row.pop("_ids", None), row.pop("_refs", None)
+        if row["reason"] in AVAILABILITY_REASONS:
+            # With no physical identifier, the unavailable part is the scope's
+            # named tier, delta or other logical component.
+            unavailable.update((row["scope"], row["part"], identity) for identity in ids or (None,))
         if ids is None and refs is None:
             result.append(row)
             continue
@@ -712,6 +724,7 @@ def _group_skipped(out):
         entry["spans"] = len(spans) if refs is not None else None
     out.skipped = result
     out.skipped_exact_spans = len(unevaluated)
+    out.unavailable_parts = len(unavailable)
 
 
 def _matches(ex):
@@ -1326,7 +1339,7 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                     snapshot.spans = full[scope]
                 if not _complete(execution):
                     out.complete = False
-                    parts = _skipped(execution, member.name, scope)
+                    parts = _skipped(execution, member.name, scope, spans)
                     if any(part["reason"] == "work_budget" for part in parts):
                         # Only what the stop left undecided clamps the window; a part no window can
                         # decide (an unbuilt tier, an unrepresentable atom) is reported, not waited on (R5-2).
@@ -1695,6 +1708,7 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
     _group_skipped(out)
     # Every field present, null where it does not apply (D4 §10.5, R4-6).
     for part in out.skipped:
+        part.setdefault("parts", None)
         part.setdefault("records", None)
         part.setdefault("chunks", None)
         part.setdefault("candidates", None)
@@ -1726,7 +1740,7 @@ def _exact_elsewhere(snapshots, full, jobs, compiled, plans, unconfirmed, out, s
                 if not _complete(execution):
                     # Unknown whether it is exact: never proposed as similarity-only (R3-6: named).
                     unknown.update(s.revision for s in subset)
-                    reasons.update(part["reason"] for part in _skipped(execution, member.name, scope))
+                    reasons.update(part["reason"] for part in _skipped(execution, member.name, scope, subset))
         finally:
             snapshot.spans = spans
     return matched, unknown - matched, reasons
@@ -2357,7 +2371,7 @@ def _metadata_cut(outcome, route):
     if "work_budget" not in outcome.events:
         outcome.events.append("work_budget")
     outcome.skipped.append({"route": route, "scope": None, "part": route,
-                            "spans": None, "reason": "work_budget"})
+                            "spans": None, "parts": None, "reason": "work_budget"})
 
 
 def _capture_gaps(conn, tenant, caller, outcome, deadline=None):
@@ -2530,7 +2544,8 @@ def context_hits(conn, delivery, jobs, caller, query_text, processing, conf, sco
     total = _total(outcome)
     # Context carries these alongside the hub in one content bound. Unset dimensions
     # contribute no information, and the scope statement is already in its envelope.
-    skipped = [{key: value for key, value in part.items() if value is not None} for part in outcome.skipped]
+    skipped = [{key: value for key, value in part.items() if value is not None or key == "parts"}
+               for part in outcome.skipped]
     versions = {**outcome.versions, "embedding": conf.embedding}
     return hits, {"status": "complete" if outcome.complete else "partial", "exact": total, "versions": versions,
                   "similarity": outcome.similarity, "skipped": skipped, "events": outcome.events}, outcome.next_cursor
@@ -3023,20 +3038,19 @@ def _recovery(sizer, page, plan, request, max_content, limit, session, remaining
     return []
 
 
-AVAILABILITY_REASONS = ("canonical_or_key_unavailable", "index_key", "segment_integrity", "postings_integrity",
-                        "segment_key_or_integrity", "payload_unavailable", "body_missing", "rendering_input")
-
-
 def _memory_result(plan, request, outcome, snapshot, watermarks, release_id, detail, exact, props, items, total,
                    events, cont, absent, requested, answered):
     skipped_spans = outcome.skipped_exact_spans + sum(
         s["spans"] or 0 for s in outcome.skipped
         if s["route"] not in ("ranking statistics", "similarity")
-        and s["part"] not in ("E1 segment", "E2 segment", "E1 delta", "E2 delta", "spans"))
+        and s["part"] not in ("E1", "E2", "E1 segment", "E2 segment", "E1 delta", "E2 delta", "spans"))
     own = [s for s in outcome.skipped if s["route"] != "unexplored"]      # the search's own parts
-    unavailable_parts = sum(s.get("parts") or 1 for s in outcome.skipped if s["reason"] in AVAILABILITY_REASONS)
+    # The cursor carries whether an earlier window missed spans, but not their count.
+    evaluated = ({"value": None, "unit": "span", "status": "unknown"} if outcome.carried_unknown else
+                 _n(max(0, outcome.population - skipped_spans), "span", "exact" if not own else "lower_bound"))
     # A payload can become unavailable while assembling excerpts after exact matching.
-    unavailable_parts += sum(item["exact_facts"]["source_integrity"] == "unavailable" for item in items)
+    unavailable_sources = {item["revision_ref"] for item in items
+                           if item["exact_facts"]["source_integrity"] == "unavailable"}
     not_evaluated = {"value": None, "unit": None, "status": "not_evaluated"}
     return {
         "operation": "search", "query_id": plan.plan_id, "intent": request.intent,
@@ -3063,8 +3077,7 @@ def _memory_result(plan, request, outcome, snapshot, watermarks, release_id, det
             "execution": {"population": _n(outcome.population, "span"),
                           "coordination_records": _n(outcome.population_records, "record",
                                                      "exact" if outcome.records_complete else "lower_bound"),
-                          "evaluated": _n(max(0, outcome.population - skipped_spans), "span",
-                                          "exact" if not own else "lower_bound"),
+                          "evaluated": evaluated,
                           "skipped": outcome.skipped, "reason": events[0] if events else None, "events": events,
                           "refines_plan": plan.fields.get("refines_plan"),
                           "unexplored": ({k: v for k, v in outcome.unexplored.items() if k != "skipped"}
@@ -3079,7 +3092,7 @@ def _memory_result(plan, request, outcome, snapshot, watermarks, release_id, det
             # Quantities this execution did not establish are reported as not evaluated, never as zero.
             "availability": {"unavailable_bytes": not_evaluated, "deletion_markers": not_evaluated,
                              "private_source_endpoints": not_evaluated,
-                             "unavailable_parts": _n(unavailable_parts, "part"),
+                             "unavailable_parts": _n(outcome.unavailable_parts + len(unavailable_sources), "part"),
                              "unavailable_coordination_records": _n(outcome.unavailable_records, "record")},
             "interpretation": {"interpretation_only_matches": _n(outcome.rendering_only, "item"),
                                "ambiguous_sources": not_evaluated},

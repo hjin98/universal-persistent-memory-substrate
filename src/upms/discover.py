@@ -204,6 +204,8 @@ def count(conn, committer, caller, filters, *, budget=None, clock=None, bound=No
     if not skipped and (halted := stop()) is not None:
         skipped.append({"scope": None, "part": "counts", "reason": halted})
     status = "exact" if not skipped else "lower_bound"
+    for part in skipped:
+        part["parts"] = None
     rows = [{"scope": scope, "month": month, "kind": kind, "count": _n(value, "record", status)}
             for (scope, month, kind), value in sorted(cells.items(), key=lambda item: tuple(map(str, item[0])))]
     return position, scopes, rows, _n(unknown, "span", status), skipped
@@ -287,7 +289,7 @@ def unexplored(conn, committer, caller, root_id, request_filters: dict, *, stop=
         summary[key] = (value + cell["size"]["value"],
                         "exact" if status == cell["size"]["status"] == "exact" else "unknown")
     # Every field of a skipped part present, null where it does not apply (D4 §10.5; F-11B-R3-04).
-    stop_part = {"route": "unexplored", "scope": None, "spans": None, "records": None, "chunks": None,
+    stop_part = {"route": "unexplored", "scope": None, "spans": None, "parts": None, "records": None, "chunks": None,
                  "candidates": None, "reason": "work_budget"}
     skipped = ([{**stop_part, "part": "root counts"}] if skipped_whole else []) + \
               ([{**stop_part, "part": "narrowed counts"}] if skipped_kept else [])

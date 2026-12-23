@@ -7,7 +7,8 @@ import time
 import unittest
 from unittest.mock import patch
 
-from upms import bootstrap, capture, delivery, embedding, escalation, lang, lexical, release, rendering, search, sessions
+from upms import (bootstrap, capture, delivery, embedding, escalation, lang, lexical, release, rendering,
+                  search, sessions, similarity)
 from upms.errors import UpmsError
 from upms.ids import new_id
 from upms.index_jobs import APPEND, REBUILD
@@ -228,12 +229,14 @@ class SkippedCoverage(unittest.TestCase):
             skipped("home", "body_missing", ("one", "two"), {a, b}),
             skipped("home", "work_budget", ("one",), {a}),
             skipped("peer", "body_missing", ("peer-part",), {c}),
+            {**skipped("home", "segment_integrity", ("one",), {a}), "route": "alternative:1"},
         ])
         search._group_skipped(outcome)
         self.assertEqual([(row["scope"], row["reason"], row["parts"], row["spans"]) for row in outcome.skipped],
                          [("home", "body_missing", 2, 2), ("home", "work_budget", 1, 1),
-                          ("peer", "body_missing", 1, 1)])
+                          ("peer", "body_missing", 1, 1), ("home", "segment_integrity", 1, 1)])
         self.assertEqual(outcome.skipped_exact_spans, 3)
+        self.assertEqual(outcome.unavailable_parts, 3)
 
 
 class SkippedParts(WaitingFixture):
@@ -289,6 +292,7 @@ class SkippedParts(WaitingFixture):
         self.check_group(page, "similarity", "A", "key", 20)
         self.assertIn("60 parts", content)
         self.assertIn("20 parts", content)
+        self.assertEqual(page["coverage"]["availability"]["unavailable_parts"]["value"], len(bad))
         self.assertEqual(page["coverage"]["execution"]["total"]["value"], 6)
         self.assertEqual(self.summary(page)["embedding"]["total"], 60)
 
@@ -319,6 +323,8 @@ class SkippedParts(WaitingFixture):
         for route in ("query_text", "alternative:1"):
             self.check_group(page, route, "E1", "canonical_or_key_unavailable", len(bad), len(bad))
         self.assertIn("80 parts", content)
+        self.assertIn("80 spans", content)
+        self.assertEqual(page["coverage"]["availability"]["unavailable_parts"]["value"], len(bad))
         self.assertEqual(page["coverage"]["execution"]["evaluated"]["value"], len(matches))
 
     def test_many_e2_parts(self):
@@ -332,6 +338,7 @@ class SkippedParts(WaitingFixture):
         for route in routes:
             self.check_group(page, route, "E2", "body_missing", len(bad), len(bad))
         self.assertIn("80 parts", content)
+        self.assertEqual(page["coverage"]["availability"]["unavailable_parts"]["value"], len(bad))
         self.assertEqual(execution["evaluated"]["value"], len(matches))
 
     def budget_leaves_parts(self, tier):
@@ -357,6 +364,159 @@ class SkippedParts(WaitingFixture):
 
     def test_budget_leaves_many_e2_parts(self):
         self.budget_leaves_parts("E2")
+
+
+class SkippedBoundaries(WaitingFixture):
+    check_group = SkippedParts.check_group
+
+    def test_availability_counts_one_part_across_blocks_and_routes(self):
+        self.grant(False)
+        refs = [self.put_spans(self.b, 1, 20 + i, "Cobalt issue #4711 and #4712.") for i in range(4)]
+        for tier in ("E1", "E2"):
+            self.publish(self.b, tier, refs)
+        self.sql("DELETE FROM serving.e2_body WHERE segment_id IN (SELECT segment_id FROM canonical.segment"
+                 " WHERE tier='E2' AND span_ranges ? %s)", (refs[0],))
+        routes = {"lexical": "issue:#4711 AND issue:#4712", "structural": ["issue:#4711"]}
+        with (patch.object(search, "_query_vector", return_value=NO_VECTOR),
+              patch.object(search, "FIRST_BLOCK_ITEMS", 1)):
+            _, page, _ = self.answer(routes=routes)
+        self.assertEqual(page["coverage"]["availability"]["unavailable_parts"]["value"], 1)
+        names = [route["member"] for route in page["plan"]["routes"] if route["group"] == "structural"]
+        self.assertEqual(len(names), 2)
+        for name in names:
+            self.check_group(page, name, "E2", "body_missing", 1, 4)
+
+    def test_exact_routes_that_did_not_run_evaluate_zero_spans(self):
+        self.grant(False)
+        ref = self.put_spans(self.b, 3, 20, "Cobalt issue #4711. ")
+        self.publish(self.b, "E1", [ref])
+        self.sql("DELETE FROM serving.e2_ready WHERE scope_id=%s", (self.b,))
+        with patch.object(search, "_query_vector", return_value=NO_VECTOR):
+            _, page, _ = self.answer(routes={"structural": ["issue:#4711"]})
+            self.assert_whole_route_skipped(page, "E2", "e2_unbuilt")
+            with patch.object(self.jobs, "index_key", side_effect=UpmsError("payload_unavailable", reason="index_key")):
+                _, page, _ = self.answer()
+            self.assert_whole_route_skipped(page, "E1", "index_key")
+
+    def assert_whole_route_skipped(self, page, tier, reason):
+        coverage = page["coverage"]["execution"]
+        self.assertEqual(coverage["population"]["value"], 3)
+        self.assertEqual(coverage["evaluated"], {"value": 0, "unit": "span", "status": "lower_bound"})
+        self.assertEqual(coverage["total"]["status"], "unknown")
+        self.assertEqual([(row["spans"], row["parts"]) for row in coverage["skipped"]
+                          if (row["part"], row["reason"]) == (tier, reason)], [(3, None)])
+        self.assertTrue(all("parts" in row for row in coverage["skipped"]))
+
+    def test_next_window_does_not_claim_spans_skipped_in_an_earlier_window(self):
+        self.grant(False)
+        refs = [self.put_spans(self.b, 1, 20 + i, "Cobalt issue #4711.") for i in range(3)]
+        self.publish(self.b, "E1", refs)
+        self.sql("DELETE FROM serving.e2_ready WHERE scope_id=%s", (self.b,))
+        with (patch.object(search, "_query_vector", return_value=NO_VECTOR),
+              patch.object(search, "CANDIDATE_CAP", 1),
+              patch.object(search, "FIRST_BLOCK_ITEMS", 1)):
+            _, first, _ = self.answer(routes={"structural": ["issue:#4711"]})
+            self.assertEqual(first["coverage"]["execution"]["evaluated"]["value"], 0)
+            self.assertIsNotNone(first["continuation_token"])
+            _, second, _ = self.answer(continuation_token=first["continuation_token"])
+        self.assertEqual(second["coverage"]["execution"]["evaluated"],
+                         {"value": None, "unit": "span", "status": "unknown"})
+
+    def test_e2_delta_reduces_evaluated_count(self):
+        self.grant(False)
+        indexed = self.put_spans(self.b, 1, 20, "Cobalt issue #4711.")
+        waiting = self.put_spans(self.b, 1, 21, "Cobalt issue #4711.")
+        self.publish(self.b, "E1", [indexed, waiting])
+        self.publish(self.b, "E2", [indexed])
+        with patch.object(search, "_query_vector", return_value=NO_VECTOR):
+            _, page, _ = self.answer(routes={"structural": ["issue:#4711"]})
+        coverage = page["coverage"]["execution"]
+        self.assertEqual(coverage["evaluated"]["value"], 1)
+        self.assertIn((1, None), [(row["spans"], row["parts"]) for row in coverage["skipped"]
+                                 if row["part"] == "E2 delta"])
+
+    def partial_exact_budget(self, tier, *, later_blocks=False):
+        self.grant(False)
+        refs = [self.put_spans(self.b, 1, 20 + n, "Cobalt issue #4711.") for n in range(4 if later_blocks else 2)]
+        self.publish(self.b, "E1", refs)
+        if tier == "E2":
+            self.publish(self.b, "E2", refs)
+        native = self.jobs.evaluate
+
+        def stop_after_one(snapshot, plan, *, stop):
+            return native(snapshot, plan, stop=lambda checked: "work_budget" if checked else stop())
+
+        options = {"query_text": "#4711", "routes": {"structural": ["issue:#4711"]}} if tier == "E2" else {}
+        with (patch.object(search, "_query_vector", return_value=NO_VECTOR),
+              patch.object(search, "FIRST_BLOCK_ITEMS", 2),
+              patch.object(self.jobs, "evaluate", stop_after_one)):
+            _, page, _ = self.answer(**options)
+        execution = page["coverage"]["execution"]
+        self.assertEqual(execution["evaluated"]["value"], 1)
+        self.assertIn((1, 1), [(row["spans"], row["parts"]) for row in execution["skipped"]
+                              if row["part"] == f"{tier} segment" and row["reason"] == "work_budget"])
+        if later_blocks:
+            self.assertIn(2, [row["spans"] for row in execution["skipped"] if row["part"] == "population blocks"])
+
+    def test_budget_inside_e1_part_names_later_blocks(self):
+        self.partial_exact_budget("E1", later_blocks=True)
+
+    def test_budget_inside_e2_part_counts_only_pending_spans(self):
+        self.partial_exact_budget("E2")
+
+    def test_similarity_budget_names_interrupted_part_and_later_parts(self):
+        self.similarity_budget("inside")
+
+    def test_similarity_budget_counts_parts_in_stopped_scope(self):
+        self.similarity_budget("scope")
+
+    def test_similarity_budget_names_scope_without_snapshot(self):
+        self.similarity_budget("before_snapshot")
+
+    def similarity_budget(self, boundary):
+        from numpy import zeros
+
+        if boundary == "before_snapshot":
+            self.grant(True)
+        else:
+            self.grant(False)
+        refs = [self.put_spans(self.b, 1, 20 + i, "Cobalt note.") for i in range(2)]
+        self.publish(self.b, "E1", refs)
+        for ref in refs:
+            self.publish(self.b, "A", [ref])
+        now = [0.0]
+        clock = type("Clock", (), {"monotonic": staticmethod(lambda: now[0])})
+        native_vectors = similarity.published_vectors
+        native_snapshot = search.index.Snapshot
+
+        def streams(*args, **kwargs):
+            for row in native_vectors(*args, **kwargs):
+                if boundary == "inside":
+                    now[0] = 1e6
+                yield row
+
+        def query(*args, **kwargs):
+            if boundary == "scope":
+                now[0] = 1e6
+            return zeros(embedding.DIMENSIONS), None, 1
+
+        def snapshot(*args, **kwargs):
+            result = native_snapshot(*args, **kwargs)
+            if boundary == "before_snapshot" and result.scope == self.b:
+                now[0] = 1e6
+            return result
+
+        with (patch.object(search, "time", clock), patch.object(search, "_query_vector", query),
+              patch.object(search.index, "Snapshot", snapshot),
+              patch.object(similarity, "published_vectors", streams)):
+            _, page, _ = self.answer()
+        if boundary == "before_snapshot":
+            self.assertIn(("A", None), [(row["part"], row["parts"])
+                                       for row in page["coverage"]["execution"]["skipped"]
+                                       if (row["route"], row["scope"], row["reason"]) ==
+                                       ("similarity", self.a, "work_budget")])
+        else:
+            self.check_group(page, "similarity", "A", "work_budget", 2)
 
 
 class WaitingSizes(WaitingFixture):

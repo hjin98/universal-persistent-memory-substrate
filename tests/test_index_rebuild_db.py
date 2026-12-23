@@ -283,23 +283,28 @@ class WholeVectorStreams(waiting.WaitingFixture):
         self.jobs.batch_spans = 1
         self.build_tier(REBUILD, "A", version)
         neighbour = self.add("Alpha note written after the cut.")
+        tail = self.add("Last note of the part written after the cut.")
         self.jobs.batch_spans = 1000
         at_risk = self.build_tier(APPEND, "A", version)
+        self.assertIn(neighbour, at_risk.span_ranges)
+        self.assertIn(tail, at_risk.span_ranges)
         later = self.add("Beta note written after the cut.")
         self.build_tier(APPEND, "A", version)
         self.drop_body(prefix if dependent_tail else at_risk)
         self.resume("A", version)
         self.assertEqual(self.compared(later), {0})
-        self.assert_waiting(1)
+        self.assert_waiting(2)
         self.assertEqual(self.sql("SELECT state FROM canonical.segment WHERE segment_id=%s",
                                   (at_risk.identity,)), [("retired",)])
         self.assert_reoffered(version, neighbour)
 
     def recover_after_purge_drop(self, version):
         self.configure(version)
-        private = self.add("Short private note.")
         neighbour = self.add("Healthy neighbour note.")
+        private = self.add("Short private note.")
+        tail = self.add("Last surviving note of the lost part.")
         part = self.build_tier(APPEND, "A", version)
+        self.assertIn(tail, part.span_ranges)
         token, _, _ = self.preview([private], self.owner)
         self.confirm(token, self.owner)
         later = self.add("A note written after the deletion.")
@@ -307,8 +312,59 @@ class WholeVectorStreams(waiting.WaitingFixture):
         self.drop_body(part)
         self.finish_purge()
         self.assertEqual(self.compared(later), {0})
-        self.assert_waiting(1)
+        self.assert_waiting(2)
         self.assert_reoffered(version, neighbour)
+
+    def recover_same_position(self, version):
+        self.configure(version)
+        self.add("Note before the cut.")
+        self.drain_append(version)
+        self.jobs.queue(self.b, new_id(), "A")
+        self.jobs.batch_spans = 1
+        self.build_tier(REBUILD, "A", version)
+        ref = self.put_spans(self.b, 3, 20, "garden bread water " * 60)
+        lost, *kept = [self.build_tier(APPEND, "A", version) for _ in range(3)]
+        self.assertEqual(lost.span_ranges, {ref: [[0, 1]]})
+        self.assertTrue(all(part.first == lost.first for part in kept))
+        self.jobs.batch_spans = 1000
+        self.drop_body(lost)
+        self.resume("A", version)
+        with patch.object(search, "_query_vector", return_value=waiting.NO_VECTOR):
+            _, page, _ = self.answer(filters={})
+        self.assertIn([ref, 0], self.summary(page)["embedding"]["spans"])
+        self.assert_reoffered(version, ref)
+
+    def recover_exact_purge(self, _version, tier, restored):
+        self.grant(False)
+        neighbour = self.add("Healthy neighbour on issue #7002.")
+        private = self.add("Private note on issue #7001.")
+        self.jobs.batch_spans = 1000
+        part = self.build_tier(APPEND, tier, 1)
+        self.assertTrue({neighbour, private} <= part.span_ranges.keys())
+        if restored:
+            tables = self.sql("SELECT tablename FROM pg_tables WHERE schemaname='serving'")
+            self.sql("TRUNCATE " + ", ".join(f"serving.{name}" for name, in tables))
+        token, _, _ = self.preview([private], self.owner)
+        self.confirm(token, self.owner)
+        later = self.add("Note on issue #7003 written after the deletion.")
+        self.assertIn(later, self.build_tier(APPEND, tier, 1).span_ranges)
+        if not restored:
+            self.sql(f"DELETE FROM serving.{tier.lower()}_body WHERE segment_id=%s", (part.identity,))
+        self.finish_purge()
+        self.assertEqual(self.sql("SELECT state FROM canonical.segment WHERE segment_id=%s",
+                                  (part.identity,)), [("retired",)])
+        scheduled = [job["mode"] for job in self.jobs.schedule(tier=tier) if job["scope"] == self.b]
+        self.assertIn(APPEND, scheduled)
+        self.assertIn(neighbour, self.build_tier(APPEND, tier, 1).span_ranges)
+        self.assertNotIn(private, self.published(self.b, tier))
+        if tier == "E1":
+            _, page, _ = self.answer(query_text="healthy neighbour")
+            self.assertEqual(self.summary(page)["indexing"]["total"], 0)
+        else:
+            _, page, _ = self.answer(query_text="#7002", routes={"structural": ["issue:#7002"]})
+            self.assertIn(neighbour, page["groups"]["exact"])
+            facts, = [item["exact_facts"] for item in page["items"] if item["revision_ref"] == neighbour]
+            self.assertTrue(any(match["route"] == "structural" for match in facts["route_matches"]))
 
     def assert_reoffered(self, version, neighbour):
         self.assertFalse(self.sql("SELECT 1 FROM serving.index_retry WHERE revision_id=%s", (neighbour,)))
@@ -527,6 +583,7 @@ for configuration in (1, 2):
         add_vector_case(WholeVectorStreams.recover_after_rebuild_drop, f"recover_rebuild_tail_{tail}",
                         configuration, tail)
     add_vector_case(WholeVectorStreams.recover_after_purge_drop, "recover_purge", configuration)
+    add_vector_case(WholeVectorStreams.recover_same_position, "recover_same_position", configuration)
     add_vector_case(WholeVectorStreams.purge_drops_dependent_tail, "purge_prefix", configuration)
     for action in ("delete", "correct", "redact"):
         add_vector_case(WholeVectorStreams.purge_during_rebuild, f"purge_{action}", configuration, action)
@@ -538,3 +595,7 @@ for configuration in (1, 2):
                         configuration, damage_kind)
 
 add_vector_case(WholeVectorStreams.filtered_stream_still_checks_hidden_owner, "filtered_stream", 2)
+for exact_tier in ("E1", "E2"):
+    for after_restore in (False, True):
+        add_vector_case(WholeVectorStreams.recover_exact_purge,
+                        f"recover_purge_{exact_tier}_restore_{after_restore}", 1, exact_tier, after_restore)

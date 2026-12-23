@@ -437,7 +437,8 @@ class RepairsOne(SearchCase):
         self.assertEqual(result["groups"]["exact"], [])
         self.assertIsNone(result["absence"])
         self.assertIn({"route": "similarity", "scope": None, "part": "A", "spans": None, "reason": "model_unbound",
-                       "records": None, "chunks": None, "candidates": None}, result["coverage"]["execution"]["skipped"])
+                       "parts": None, "records": None, "chunks": None, "candidates": None},
+                      result["coverage"]["execution"]["skipped"])
         self.assertIn("similarity A: model_unbound", text)
         self.assertGreater(result["coverage"]["processing"]["unprocessed"]["embedding"]["total"], 0)
         self.assertEqual(result["coverage"]["availability"]["unavailable_bytes"]["status"], "not_evaluated")
@@ -845,7 +846,7 @@ class RepairsFive(SearchCase):
         self.assertEqual(execution["total"]["status"], "lower_bound")
         self.assertIsNone(result["continuation_token"])
         for part in execution["skipped"]:                         # every field present (R4-6)
-            self.assertTrue({"records", "chunks", "candidates"} <= part.keys(), part)
+            self.assertTrue({"parts", "records", "chunks", "candidates"} <= part.keys(), part)
         self.assertIn("withheld_as_exact_elsewhere", execution["similarity"])
 
     def test_R4_2_an_identifier_below_the_cursor_is_released_after_a_budget_stop(self):
@@ -1113,7 +1114,7 @@ class AstraTwoOther(SearchCase):
         # Named without its scope or anything of the hidden key (F-I11AR2-02).
         self.assertEqual(part, [{"candidates": None, "chunks": None, "part": "coordination records", "reason":
                                  "key_unavailable", "records": 2, "route": "coordination", "scope": None,
-                                 "spans": None}], execution["skipped"])
+                                 "spans": None, "parts": None}], execution["skipped"])
         self.assertEqual(execution["coordination_records"]["status"], "lower_bound")     # R10-5
         self.assertNotIn(f"label {w}", text)
 

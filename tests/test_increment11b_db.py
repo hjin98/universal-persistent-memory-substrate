@@ -626,8 +626,9 @@ class RepairsThreeSearch(SearchCase):
         stops = [s for s in execution["skipped"] if s["route"] == "unexplored"]
         self.assertEqual({s["part"] for s in stops}, {"root counts", "narrowed counts"})
         for part in stops:
-            self.assertEqual(set(part), {"route", "scope", "part", "spans", "records", "chunks", "candidates",
+            self.assertEqual(set(part), {"route", "scope", "part", "spans", "parts", "records", "chunks", "candidates",
                                          "reason"})
+            self.assertIsNone(part["parts"])
         self.assertEqual(envelope["status"], "budget_limited")
         self.assertEqual(execution["evaluated"]["status"], "exact")      # the search evaluated everything
         self.assertNotIn("work_budget", execution["events"])           # the search's own events
@@ -926,7 +927,8 @@ class RepairsAstraOne(SearchCase):
         self.assertIsNotNone(page, envelope)
         execution = page["coverage"]["execution"]
         self.assertEqual(execution["status"], "budget_limited")
-        self.assertIn({"scope": None, "part": "counts", "reason": "work_budget"}, execution["skipped"])
+        self.assertIn({"scope": None, "part": "counts", "parts": None, "reason": "work_budget"},
+                      execution["skipped"])
         self.assertEqual(page["unknown_structure"]["status"], "lower_bound")
 
     def test_I11B_03_the_count_checks_its_deadline_while_counting(self):
@@ -934,7 +936,7 @@ class RepairsAstraOne(SearchCase):
         envelope, page, _ = self.crossing(repeat=300)
         self.assertIsNotNone(page, envelope)
         # Stopped inside the scope's span loop, at the 256th span: named with its scope.
-        self.assertIn({"scope": self.scope, "part": "counts", "reason": "work_budget"},
+        self.assertIn({"scope": self.scope, "part": "counts", "parts": None, "reason": "work_budget"},
                       page["coverage"]["execution"]["skipped"])
 
 
