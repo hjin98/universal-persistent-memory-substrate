@@ -415,7 +415,8 @@ class PostgresEndpoint:
         address = self._socket_address(self.scratch.path / SOURCE_SOCKETS[-1] / self.socket_name)
         name = f".s.PGSQL.{self.port}"
         if (not re.fullmatch(r"/[a-zA-Z0-9_./-]+", str(address))
-                or any(len(os.fsencode(address / leaf)) > 107 for leaf in (name, name + ".lock"))):
+                or len(os.fsencode(address / name)) > 107
+                or len(os.fsencode(address / (name + ".lock"))) > 1023):
             raise Held("b3_postgres_endpoint_unproved")
         return address
 

@@ -1,6 +1,7 @@
 """Fixture mechanisms for the proposed Gate B PostgreSQL capacity pins."""
 
 import os
+from pathlib import Path
 import re
 import stat
 import threading
@@ -48,12 +49,62 @@ def stopped_control(raw, purpose):
     return identifier
 
 
+def cancel_query(conn, endpoint, pid):
+    try:
+        endpoint.check_peer(pid)
+        conn.cancel_safe(timeout=2)
+    except (Held, OSError, psycopg.Error):
+        # The original hold and the armed statement timeout remain in force.
+        pass
+
+
+def _unlinked_wal(postmaster, wal_path):
+    if type(postmaster) is not int or postmaster <= 0:
+        raise Held("b3_anchor_wal_inventory_unproved")
+    proc = Path("/proc")
+    # PostgreSQL's postmaster forks its backends and auxiliary processes
+    # directly. Start with the supervisor's PID for this cluster.
+    children = (proc / str(postmaster) / "task" / str(postmaster) / "children").read_text().split()
+    wal_dirs = {wal_path, wal_path / "archive_status", wal_path / "summaries"}
+    for pid in (str(postmaster), *children):
+        try:
+            directory = os.open(proc / pid / "fd", _DIR)
+        except (FileNotFoundError, ProcessLookupError):
+            try:
+                os.kill(int(pid), 0)
+            except ProcessLookupError:
+                continue
+            raise
+        try:
+            try:
+                names = os.listdir(directory)
+            except ProcessLookupError:
+                continue
+            for name in names:
+                try:
+                    fd = os.open(name, os.O_PATH | os.O_CLOEXEC, dir_fd=directory)
+                except (FileNotFoundError, ProcessLookupError):
+                    # The descriptor closed or its process exited.
+                    continue
+                try:
+                    info = os.fstat(fd)
+                    if stat.S_ISREG(info.st_mode) and info.st_nlink == 0:
+                        path = os.readlink(f"/proc/self/fd/{fd}")
+                        if Path(path.removesuffix(" (deleted)")).parent in wal_dirs:
+                            yield info
+                finally:
+                    os.close(fd)
+        finally:
+            os.close(directory)
+
+
 class AnchorPace:
     """Gate the next pipe write on a completed and measured anchor checkpoint."""
 
     def __init__(self, conn, endpoint, *, slice_bytes=ANCHOR_SLICE, trigger=64 * MIB,
-                 seconds=CHECKPOINT_SECONDS):
+                 seconds=CHECKPOINT_SECONDS, postmaster_pid=None):
         self.conn, self.endpoint = conn, endpoint
+        self.postmaster_pid = postmaster_pid
         self.slice_bytes, self.trigger, self.seconds = slice_bytes, trigger, seconds
         self.remaining = slice_bytes
         self.sample_remaining = MIB
@@ -88,11 +139,7 @@ class AnchorPace:
             return
         try:
             if not self.pending.done():
-                self.conn.cancel_safe(timeout=2)
-        except (OSError, psycopg.Error):
-            # The statement timeout remains armed. The connection belongs to
-            # the worker until it finishes, even when cancellation fails.
-            pass
+                cancel_query(self.conn, self.endpoint, self.postmaster_pid)
         finally:
             self.worker.join()
 
@@ -102,7 +149,8 @@ class AnchorPace:
         def count(info):
             if info.st_dev != device:
                 raise Held("b3_anchor_wal_inventory_unproved")
-            charged[info.st_dev, info.st_ino] = info.st_blocks * 512
+            key = info.st_dev, info.st_ino
+            charged[key] = max(charged.get(key, 0), info.st_blocks * 512)
 
         try:
             parent = self.endpoint.scope_pin(ANCHOR_SCOPE)
@@ -142,6 +190,8 @@ class AnchorPace:
                             raise Held("b3_anchor_wal_inventory_unproved")
                     if not set(required) <= segments:
                         raise Held("b3_anchor_wal_inventory_unproved")
+                    for info in _unlinked_wal(self.postmaster_pid, anchor.path / "pg_wal"):
+                        count(info)
                 finally:
                     os.close(wal)
             finally:

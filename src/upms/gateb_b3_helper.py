@@ -22,7 +22,8 @@ from psycopg.pq import ExecStatus
 from .gateb_b0d_cutover import Cutover
 from .gateb_b0d_launch import Pin, check_scratch_pin, empty_parent
 from .gateb_b0d_lock import Held, acquire, allocation, endpoint_key
-from .gateb_b3_capacity import ANCHOR_SLICE, CHECKPOINT_SECONDS, MIB, ORDINARY_DUMP_CEILING, stopped_control
+from .gateb_b3_capacity import (ANCHOR_SLICE, CHECKPOINT_SECONDS, MIB, ORDINARY_DUMP_CEILING,
+                                cancel_query, stopped_control)
 from .gateb_first_write import stopped_system_identifier
 from .gateb_b3_glue import DraftSupervisor, _fixture, key_absent
 from .gateb_b3_workload import (ANCHOR_DATA, ANCHOR_SCOPE, ARCHIVE_SELECTION, SELECTION_SCOPE,
@@ -66,7 +67,6 @@ _CONTROL_TIMEOUT = 5
 _START_TIMEOUT = 30
 _BIRTH_TIMEOUT = 120
 VERIFIER_RESTORE_HELD = "b3_verifier_restore_operation_deadlines_unproved"
-INITIALIZER_HELD = "b3_initializer_first_access_unproved"
 _STAGE_SECONDS = 30
 _STAGE_TEMPLATE_BYTES = 32 * MIB
 
@@ -88,7 +88,7 @@ _REFUSALS = frozenset({
     "b3_workload_inventory_unproved", "b3_scratch_in_use", "b0d_placement_unproved",
     "b0d_postlaunch_identity_unproved", "b0d_postlaunch_hold", "b0d_pin_unproved",
     "b3_initializer_shell_unproved", "b3_initializer_path_unproved",
-    "b3_initializer_loader_unproved", "b3_initializer_libc_unproved", VERIFIER_RESTORE_HELD, INITIALIZER_HELD,
+    "b3_initializer_loader_unproved", "b3_initializer_libc_unproved", VERIFIER_RESTORE_HELD,
 })
 # The fixture bootstrap forks closures and pins. Its dedicated runner starts
 # with public memory and supplies these assignments from public fixture inputs.
@@ -208,8 +208,6 @@ class _Producer:
     def launch(self, operation, snapshot, channel):
         if operation == "verify-restore":
             raise Held(VERIFIER_RESTORE_HELD)
-        if operation in {"anchor-init", "verify-init"}:
-            raise Held(INITIALIZER_HELD)
         if operation in self.used:
             raise Held("b3_helper_request_unproved")
         role, program = _LAUNCHES[operation]
@@ -259,7 +257,7 @@ class _Producer:
             if role != "source":
                 endpoint._check_verification_data()
             endpoint._require_no_recovery(stopped=True)
-        if operation in _POSTMASTERS:
+        if operation in _POSTMASTERS or operation == "anchor-init":
             self.provision(endpoint, operation)
         setting = "data_directory" if "-config" in operation else None
         restore = (operation.removeprefix("selection-") if operation in _SELECTION else
@@ -609,7 +607,7 @@ class LaunchHelper:
         if (endpoint not in self._postmasters or endpoint is self.source
                 and self._source_session is not None and not self._source_session.closed):
             raise Held("b3_postgres_endpoint_unproved")
-        conn = endpoint.connect(self._postmasters[endpoint])
+        conn = endpoint.connect(self.postmaster_pid(endpoint))
         try:
             role = self._role(endpoint)
             self.checksums[role] = check_capacity_settings(conn, role)
@@ -619,6 +617,11 @@ class LaunchHelper:
         if endpoint is self.source:
             self._source_session = conn
         return conn
+
+    def postmaster_pid(self, endpoint):
+        if endpoint not in self._postmasters:
+            raise Held("b3_postgres_endpoint_unproved")
+        return self._postmasters[endpoint]
 
     def require_session(self, endpoint, conn):
         self.require_healthy()
@@ -667,10 +670,7 @@ class LaunchHelper:
             except (OSError, psycopg.Error) as error:
                 # Completion is uncertain. Keep the fence and all stage
                 # residue; the containing attempt must still prove drain.
-                try:
-                    conn.cancel_safe(timeout=2)
-                except (OSError, psycopg.Error):
-                    pass
+                cancel_query(conn, endpoint, self.postmaster_pid(endpoint))
                 raise Held("b3_verifier_stage_deadline_unproved") from error
 
     def start_anchor_init(self):

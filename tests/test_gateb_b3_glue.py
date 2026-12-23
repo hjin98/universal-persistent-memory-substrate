@@ -39,6 +39,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from upms import gateb_b0d_close as close
 from upms import gateb_b0d_lock as locks
+from upms import gateb_b0d_launch as launch_module
 from upms import gateb_b3_capacity as capacity
 from upms import gateb_b3_workload as workload_module
 from upms import gateb_b3_glue as glue
@@ -623,7 +624,7 @@ class FixtureEndpoint(PostgresEndpoint):
         self._fixture_pid = os.getpid()
 
     def _socket_address(self, verified_path):
-        if len(os.fsencode(verified_path / f".s.PGSQL.{self.port}.lock")) <= 107:
+        if len(os.fsencode(verified_path / f".s.PGSQL.{self.port}")) <= 107:
             return verified_path
         alias = Path("/proc") / str(self._fixture_pid) / "fd" / str(self.socket_parent.fd) / self.socket_name
         if not os.path.samefile(verified_path.parent, alias.parent):
@@ -639,14 +640,15 @@ class EndpointFixtureSupport(FixtureCase):
         def project(fd, request, *args):
             if request == FSGETXATTR:
                 path = Path(os.readlink(f"/proc/self/fd/{fd}"))
-                scratch = self.root / "mnt/upms/verify"
-                if path.is_relative_to(scratch):
-                    names = path.relative_to(scratch).parts
-                    project_id = next((scope.project for scope in gateb_scratch.SCOPES["verify"]
-                                       if names and scope.name == names[0]), 0)
-                    struct.pack_into("=IIIII", args[0], 0, PROJINHERIT if project_id else 0,
-                                     0, 0, project_id, 0)
-                    return 0
+                for allocation, scopes in gateb_scratch.SCOPES.items():
+                    scratch = self.root / "mnt/upms" / allocation
+                    if path.is_relative_to(scratch):
+                        names = path.relative_to(scratch).parts
+                        project_id = next((scope.project for scope in scopes
+                                           if names and scope.name == names[0]), 0)
+                        struct.pack_into("=IIIII", args[0], 0, PROJINHERIT if project_id else 0,
+                                         0, 0, project_id, 0)
+                        return 0
                 if path.is_relative_to(self.root / "mnt/upms/instance/live"):
                     struct.pack_into("=IIIII", args[0], 0, PROJINHERIT, 0, 0, 1, 0)
                     return 0
@@ -697,6 +699,17 @@ class EndpointFixtureSupport(FixtureCase):
             self.addCleanup(endpoint.socket_pin.close)
         return endpoint
 
+    def boundary_socket_address(self, endpoint):
+        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        parent = Path(f"/proc/{os.getpid()}/fd/{fd}")
+        leaf = f".s.PGSQL.{endpoint.port}"
+        prefix = endpoint.socket_name
+        name = prefix + "a" * (105 - len(str(parent)) - len(leaf) - len(prefix))
+        target = endpoint.socket_parent.path / prefix
+        (self.root / name).symlink_to(target)
+        return parent / name
+
     @staticmethod
     def endpoint_pins(endpoint):
         _, pins = endpoint.launch_pins("postgres" if endpoint.socket_pin is not None else "pg_controldata")
@@ -710,6 +723,129 @@ class EndpointFixtureSupport(FixtureCase):
 
 
 class EndpointFixture(EndpointFixtureSupport):
+    def test_launch_rechecks_scope_and_child_under_allocation_locks(self):
+        supervisor = self.supervisor(self.activate())
+        self.addCleanup(supervisor.drain)
+        create = Mock(side_effect=locks.Held("fixture_before_birth"))
+        read_tag = fcntl.ioctl
+        mount_id = self.fixture.mount_id
+        with ExitStack() as held:
+            pipes = [os.pipe() for _ in range(3)]
+            for pair in pipes:
+                for fd in pair:
+                    held.callback(os.close, fd)
+
+            def check(role, pins, reason="b0d_pin_unproved"):
+                create.reset_mock()
+                with self.assertRaisesRegex(locks.Held, f"^{reason}$"):
+                    supervisor.launch(boot="boot", attempt="a1", reachable=pins, cwd_role=role,
+                                      pipes=tuple(pair[0] for pair in pipes), key_absent=lambda: True,
+                                      create=create, check_child=lambda *_: True)
+                self.assertEqual(create.call_count, int(reason == "fixture_before_birth"))
+                self.assertTrue(self.parent.empty())
+
+            def altered_tag(fd, request, *args):
+                result = read_tag(fd, request, *args)
+                if request == FSGETXATTR and Path(os.readlink(f"/proc/self/fd/{fd}")) == altered:
+                    struct.pack_into("=I", args[0], offset, value)
+                return result
+
+            def pin_under(parent, name):
+                (parent.path / name).mkdir(mode=0o700)
+                pin = Pin.from_parent(parent, name)
+                held.callback(pin.close)
+                return pin
+
+            stem = "upms-b8-" + "a" * 64 + "-1"
+            for allocation, scopes in gateb_scratch.SCOPES.items():
+                allocation_role = f"scratch:{allocation}"
+                root = self.role_pin(allocation_role)
+                for scope in scopes:
+                    scope_role = allocation_role, scope.name
+                    parent = pin_under(root, scope.name)
+                    parents = {allocation_role: root, scope_role: parent}
+                    children = (*scope.directories, *scope.option_a_directories)
+                    if scope.copy_suffix == ".verify":
+                        children += (stem + scope.copy_suffix,)
+                    admitted = {scope_role: parent}
+                    admitted.update({(*scope_role, name): pin_under(parent, name) for name in children})
+                    for role, pin in admitted.items():
+                        with self.subTest(role=role):
+                            pins = {**parents, role: pin}
+                            check(role, pins, "fixture_before_birth")
+                            parent_role = allocation_role if role == scope_role else scope_role
+                            check(role, {slot: item for slot, item in pins.items() if slot != parent_role})
+                            check(role, {**pins, role: root})
+                            altered = pin.path
+                            for offset, value in ((0, 0), (12, 99)):
+                                with self.subTest(tag_field=offset), patch.object(fcntl, "ioctl", altered_tag):
+                                    check(role, pins)
+                            if role == scope_role:
+                                altered = root.path
+                                for offset, value in ((0, PROJINHERIT), (12, 99)):
+                                    with self.subTest(root_field=offset), patch.object(fcntl, "ioctl", altered_tag):
+                                        check(role, pins)
+
+                    # Pin with the modeled mount or mode already present.
+                    # This reaches the launch join after the standalone pin check.
+                    inode = parent.path.stat().st_ino
+                    with patch.object(self.fixture, "mount_id", side_effect=lambda fd:
+                                      mount_id(fd) + (os.fstat(fd).st_ino == inode)):
+                        with ExitStack() as temporary:
+                            moved = Pin.from_parent(root, scope.name)
+                            temporary.callback(moved.close)
+                            check(scope_role, {**parents, scope_role: moved})
+                    parent.path.chmod(0o750)
+                    try:
+                        mode = Pin.from_parent(root, scope.name)
+                        held.callback(mode.close)
+                        check(scope_role, {**parents, scope_role: mode})
+                    finally:
+                        parent.path.chmod(0o700)
+                    actual_fstat = os.fstat
+                    foreign = self.fixture.uid + 1
+
+                    def owner_drift(fd):
+                        info = actual_fstat(fd)
+                        if info.st_ino != inode:
+                            return info
+                        return SimpleNamespace(st_uid=foreign, st_gid=info.st_gid, st_mode=info.st_mode,
+                                               st_dev=info.st_dev, st_ino=info.st_ino)
+
+                    with (patch.object(self.fixture, "owner_uid", foreign),
+                          patch.object(launch_module.os, "fstat", side_effect=owner_drift)):
+                        owned = Pin.from_parent(root, scope.name)
+                        held.callback(owned.close)
+                        with self.assertRaisesRegex(locks.Held, "^b0d_pin_unproved$"):
+                            launch_module.check_scratch_pin(scope_role, owned, root)
+
+                    if scope.copy_suffix:
+                        wrong = ("unbound.verify" if scope.copy_suffix == ".verify" else stem + scope.copy_suffix)
+                        pin = pin_under(parent, wrong)
+                        role = (*scope_role, wrong)
+                        check(role, {**parents, role: pin})
+
+    def test_pin_stamp_preserves_owner_group(self):
+        endpoint = self.endpoint(socket_directory=False)
+        pin = endpoint.scratch
+        pin.check()
+        original = os.fstat
+        inode = original(pin.fd)
+
+        def changed(fd):
+            info = original(fd)
+            if not os.path.samestat(info, inode):
+                return info
+            return SimpleNamespace(st_uid=info.st_uid + (field == "uid"), st_gid=info.st_gid + (field == "gid"),
+                                   st_mode=info.st_mode,
+                                   st_dev=info.st_dev, st_ino=info.st_ino)
+
+        for field in ("uid", "gid"):
+            with (self.subTest(field=field), patch.object(self.fixture, "owner_uid", inode.st_uid + 1),
+                  patch.object(launch_module.os, "fstat", side_effect=changed)):
+                with self.assertRaisesRegex(locks.Held, "^b0d_pin_unproved$"):
+                    pin.check()
+
     def test_layout_source_pg_pin_rechecks_project(self):
         endpoint = self.endpoint()
         endpoint.recheck("pg_controldata")
@@ -764,6 +900,74 @@ class EndpointFixture(EndpointFixtureSupport):
         with self.assertRaisesRegex(locks.Held, "^b3_postgres_endpoint_unproved$"):
             endpoint.launch_inputs(*inputs, setting="data_directory")
         self.assertEqual(config_file.stat().st_mode & 0o777, 0o644)
+
+    def test_operand_checks_birth_intermediate_leaf_and_required_pins(self):
+        endpoint = self.endpoint()
+        pins = self.endpoint_pins(endpoint)
+        birth = self.birth(endpoint, endpoint.data)
+        mount_id = self.fixture.mount_id
+        walk = lambda origin: endpoint._operand(origin, pins, LIVE_PG, SOURCE_TMP)
+        walk(birth)
+        alternate_cwd = endpoint.data.path.with_name("alternate")
+        alternate_cwd.mkdir(mode=0o700)
+        fd = os.open(alternate_cwd, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        with self.assertRaisesRegex(locks.Held, "^b3_postgres_endpoint_unproved$"):
+            walk(Birth(birth.flags, birth.cgroup_fd, fd, birth.pipes, birth.paths))
+        duplicate = os.dup(birth.cwd_fd)
+        self.addCleanup(os.close, duplicate)
+        intermediate = os.fstat(endpoint.scratch.fd)
+        for fd in (duplicate, None):
+            def moved_mount(opened):
+                different = (opened == fd if fd is not None else
+                             opened != endpoint.scratch.fd and os.path.samestat(os.fstat(opened), intermediate))
+                return mount_id(opened) + different
+
+            with self.subTest(birth_descriptor=fd is not None), patch.object(self.fixture, "mount_id", moved_mount):
+                changed = Birth(birth.flags, birth.cgroup_fd, duplicate if fd is not None else birth.cwd_fd,
+                                birth.pipes, birth.paths)
+                with self.assertRaisesRegex(locks.Held, "^b3_postgres_endpoint_unproved$"):
+                    walk(changed)
+        args = ("postgres", "postgres", birth)
+        endpoint.launch_inputs(*args, pins, LIVE_PG)
+        changed_paths = {**birth.paths, endpoint.socket_role: birth.paths[SOURCE_TMP]}
+        wrong_hba = Birth(birth.flags, birth.cgroup_fd, birth.cwd_fd, birth.pipes, changed_paths)
+        with self.assertRaisesRegex(locks.Held, "^b3_postgres_endpoint_unproved$"):
+            endpoint.launch_inputs("postgres", "postgres", wrong_hba, pins, LIVE_PG)
+        alternate = Pin.from_parent(endpoint.socket_parent, endpoint.socket_name)
+        self.addCleanup(alternate.close)
+        with self.assertRaisesRegex(locks.Held, "^b3_postgres_endpoint_unproved$"):
+            endpoint.launch_inputs(*args, {**pins, endpoint.socket_role: alternate}, LIVE_PG)
+
+        config = endpoint.data.path / "postgresql.conf"
+        saved = config.with_suffix(".saved")
+        open_file = os.open
+
+        def replaced(name, *flags, **kwargs):
+            if name == config.name:
+                config.rename(saved)
+                config.touch(mode=0o600)
+            return open_file(name, *flags, **kwargs)
+
+        with patch.object(workload_module.os, "open", side_effect=replaced):
+            try:
+                with self.assertRaisesRegex(locks.Held, "^b3_postgres_endpoint_unproved$"):
+                    endpoint.launch_inputs(*args, pins, LIVE_PG)
+            finally:
+                if saved.exists():
+                    saved.replace(config)
+        with patch.object(self.fixture, "mount_id", side_effect=lambda fd:
+                          mount_id(fd) + (Path(os.readlink(f"/proc/self/fd/{fd}")) == config)):
+            with self.assertRaisesRegex(locks.Held, "^b3_postgres_endpoint_unproved$"):
+                endpoint.launch_inputs(*args, pins, LIVE_PG)
+
+        hba = endpoint.socket_pin.path / "pg_hba.conf"
+        with hba.open("rb") as stream:
+            endpoint._check_hba(stream.fileno(), hba.stat().st_dev)
+            stream.seek(0)
+            hba.with_suffix(".link").hardlink_to(hba)
+            with self.assertRaisesRegex(locks.Held, "^b3_postgres_endpoint_unproved$"):
+                endpoint._check_hba(stream.fileno(), hba.stat().st_dev)
 
     def test_layout_source_tmp_must_be_empty_before_socket_provision(self):
         endpoint = self.endpoint(socket_directory=False)
@@ -847,7 +1051,7 @@ class EndpointFixture(EndpointFixtureSupport):
         anchor = anchor.path
         wal = anchor / "pg_wal"
         wal.mkdir(mode=0o700)
-        pace = AnchorPace(None, source)
+        pace = AnchorPace(None, source, postmaster_pid=os.getpid())
         segment = "000000010000000000000001"
         with (wal / segment).open("wb") as stream:
             stream.truncate(16 * capacity.MIB)
@@ -871,6 +1075,51 @@ class EndpointFixture(EndpointFixtureSupport):
             allocated += 512
             with self.assertRaisesRegex(locks.Held, "wal_peak_exceeded"):
                 pace._sample((segment,))
+        for directory in (wal / "archive_status", wal / "summaries"):
+            bad = directory / "fifo"
+            os.mkfifo(bad)
+            try:
+                with self.assertRaisesRegex(locks.Held, "^b3_anchor_wal_inventory_unproved$"):
+                    pace._sample()
+            finally:
+                bad.unlink()
+        inventory = {path.stat().st_ino for path in (wal, *wal.rglob("*"))}
+        for n in range(384 - len(inventory)):
+            (wal / f"inode-{n}").touch()
+        alias = wal / "alias"
+        alias.hardlink_to(wal / segment)
+        pace.stop_tail = False
+        pace._sample()
+        (wal / "wrong-device").touch()
+        with patch.object(capacity.os, "stat", side_effect=lambda name, *args, **kwargs:
+                          SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_size=0, st_dev=-1,
+                                          st_blocks=0, st_ino=999)
+                          if name == "wrong-device" else original_stat(name, *args, **kwargs)):
+            with self.assertRaisesRegex(locks.Held, "^b3_anchor_wal_inventory_unproved$"):
+                pace._sample()
+        (wal / "wrong-device").unlink()
+        mount_id = self.fixture.mount_id
+        for misplaced in (wal, wal / "archive_status", wal / "summaries"):
+            with self.subTest(wal_mount=misplaced.name):
+                with patch.object(self.fixture, "mount_id", side_effect=lambda fd:
+                                  mount_id(fd) + (Path(os.readlink(f"/proc/self/fd/{fd}")) == misplaced)):
+                    with self.assertRaisesRegex(locks.Held, "^b3_anchor_wal_inventory_unproved$"):
+                        pace._sample()
+        read_tag = fcntl.ioctl
+
+        def wrong_anchor_tag(fd, request, *args):
+            result = read_tag(fd, request, *args)
+            if request == FSGETXATTR and Path(os.readlink(f"/proc/self/fd/{fd}")) == anchor:
+                struct.pack_into("=I", args[0], 12, 99)
+            return result
+
+        with patch.object(fcntl, "ioctl", wrong_anchor_tag):
+            with self.assertRaisesRegex(locks.Held, "^b3_anchor_wal_inventory_unproved$"):
+                pace._sample()
+        (wal / "one-too-many").touch()
+        with self.assertRaisesRegex(locks.Held, "^b3_anchor_wal_peak_exceeded$"):
+            pace._sample()
+        (wal / "one-too-many").unlink()
         os.mkfifo(wal / "unexpected")
         with self.assertRaisesRegex(locks.Held, "wal_inventory_unproved"):
             pace._sample()
@@ -885,6 +1134,71 @@ class EndpointFixture(EndpointFixtureSupport):
         pace.peak = 0
         with self.assertRaisesRegex(locks.Held, "wal_inventory_unproved"):
             pace._sample(("000000010000000000000002",))
+
+    def test_anchor_wal_counts_open_deleted_inodes_and_holds_if_unreadable(self):
+        source = self.endpoint(socket_directory=False)
+        anchor = source.create_child((*ANCHOR_SCOPE, "anchor-data"))
+        self.addCleanup(anchor.close)
+        wal = anchor.path / "pg_wal"
+        wal.mkdir()
+        named, duplicate, child_only = (wal / name for name in ("named", "duplicate", "child-only"))
+        outside = source.source_tmp.path / "not-wal"
+        for path in (named, duplicate, child_only, outside):
+            path.write_bytes(b"x" * 4096)
+        with duplicate.open("rb") as held, outside.open("rb"):
+            with ExitStack() as stack:
+                ready_in, ready_out = os.pipe()
+                done_in, done_out = os.pipe()
+                for fd in (ready_in, ready_out, done_in, done_out):
+                    stack.callback(os.close, fd)
+
+                def hold_open():
+                    with child_only.open("rb"):
+                        os.write(ready_out, b"1")
+                        os.read(done_in, 1)
+
+                pid = fork(hold_open)
+                def finish():
+                    os.write(done_out, b"1")
+                    self.wait_ok(pid)
+                release = ExitStack()
+                release.callback(finish)
+                stack.enter_context(release)
+                self.assertEqual(os.read(ready_in, 1), b"1")
+                expected = sum(path.stat().st_blocks * 512 for path in (wal, named, duplicate, child_only))
+                child_charge = child_only.stat().st_blocks * 512
+                for path in (duplicate, child_only, outside):
+                    path.unlink()
+                self.assertEqual(os.fstat(held.fileno()).st_nlink, 0)
+                with patch.object(AnchorPace, "check_wal_charge") as charge:
+                    pace = AnchorPace(None, source, postmaster_pid=os.getpid())
+                    pace._sample()
+                    charge.assert_called_once_with(expected, 4)
+                    original_open = os.open
+
+                    charge.reset_mock()
+                    for failure in (PermissionError(errno.EACCES, "descriptor access denied"),
+                                    FileNotFoundError(errno.ENOENT, "live process hidden")):
+                        def denied(path, *args, **kwargs):
+                            if path == Path(f"/proc/{pid}/fd"):
+                                raise failure
+                            return original_open(path, *args, **kwargs)
+
+                        with self.subTest(failure=failure), patch.object(capacity.os, "open", side_effect=denied):
+                            with self.assertRaisesRegex(locks.Held, "^b3_anchor_wal_inventory_unproved$"):
+                                pace._sample()
+                    charge.assert_not_called()
+                    original_listdir = os.listdir
+
+                    def exit_during_read(fd):
+                        if isinstance(fd, int) and os.readlink(f"/proc/self/fd/{fd}") == f"/proc/{pid}/fd":
+                            release.close()
+                            raise ProcessLookupError(errno.ESRCH, "fixture process exited")
+                        return original_listdir(fd)
+
+                    with patch.object(capacity.os, "listdir", side_effect=exit_during_read):
+                        pace._sample()
+                    charge.assert_called_once_with(expected - child_charge, 3)
 
     def test_anchor_progress_sampling_uses_older_redo_and_requires_order(self):
         conn = Mock()
@@ -934,7 +1248,8 @@ class EndpointFixture(EndpointFixtureSupport):
         parts = dict.fromkeys(("db/tenant.dump", "db/canonical.dump"), sha256(content).hexdigest())
         source = SimpleNamespace(manifest={"schema": [(migration.version, migration.digest())], "parts": parts},
                                  open_part=lambda name: BytesIO(content))
-        launcher = SimpleNamespace(anchor=object(), connect=lambda endpoint: nullcontext())
+        launcher = SimpleNamespace(anchor=object(), connect=lambda endpoint: nullcontext(),
+                                   postmaster_pid=lambda _: 42)
         for status, boundaries in ((0, [call.boundary(), call.boundary()]),
                                    (1, [call.begin_stop(), call.stop_boundary()])):
             with self.subTest(status=status):
@@ -1037,9 +1352,11 @@ class EndpointFixture(EndpointFixtureSupport):
         conn.execute.return_value.fetchone.return_value = (True,)
         conn.wait.return_value = [Mock(status=helper.ExecStatus.COMMAND_OK, command_status=b"CREATE DATABASE",
                                       error_field=Mock(return_value=None))]
-        endpoint = SimpleNamespace(account="fixture")
+        endpoint = SimpleNamespace(account="fixture", check_peer=Mock())
         launch = SimpleNamespace(verification=endpoint, connect=Mock(return_value=conn),
+                                 postmaster_pid=lambda _: 42,
                                  write_phase=Mock(return_value=nullcontext()))
+        conn.attach_mock(endpoint.check_peer, "check_peer")
         self.enterContext(patch.object(helper, "verifier_inventory_empty", return_value=True))
         self.enterContext(patch.object(helper, "receive_results"))
         return conn, lambda: helper.LaunchHelper.create_verifier_stage(launch)
@@ -1065,10 +1382,19 @@ class EndpointFixture(EndpointFixtureSupport):
             raise psycopg.OperationalError("fixture client timeout, server has returned no result")
 
         conn.wait.side_effect = wait
-        with patch.object(helper, "time", monotonic=Mock(side_effect=[10, 11])):
-            with self.assertRaisesRegex(locks.Held, "^b3_verifier_stage_deadline_unproved$"):
-                create_stage()
-        conn.cancel_safe.assert_called_once_with(timeout=2)
+        for peer_error in (None, locks.Held("b3_postgres_peer_unproved")):
+            with self.subTest(peer_error=peer_error):
+                conn.reset_mock()
+                conn.check_peer.side_effect = peer_error
+                with patch.object(helper, "time", monotonic=Mock(side_effect=[10, 11])):
+                    with self.assertRaisesRegex(locks.Held, "^b3_verifier_stage_deadline_unproved$"):
+                        create_stage()
+                expected = [call.check_peer(42)]
+                if peer_error is None:
+                    expected.append(call.cancel_safe(timeout=2))
+                conn.assert_has_calls(expected)
+                conn.check_peer.assert_called_once_with(42)
+                self.assertEqual(conn.cancel_safe.call_count, int(peer_error is None))
 
     def test_verifier_stage_refuses_late_success(self):
         conn, create_stage = self.verifier_stage_probe()
@@ -1158,15 +1484,24 @@ class EndpointFixture(EndpointFixtureSupport):
                 with pace:
                     self.fail("entered with a failed checkpoint")
         self.assertFalse(pace.worker.is_alive())
-        allowed = threading.Event()
-        conn.cancel_safe.side_effect = lambda **_: allowed.set()
-        pace = AnchorPace(conn, None, seconds=0.03)
-        with patch.object(pace, "_checkpoint", side_effect=lambda: allowed.wait(2)):
-            with self.assertRaisesRegex(locks.Held, "checkpoint_timeout"):
-                with pace:
-                    self.fail("entered after checkpoint timeout")
-        conn.cancel_safe.assert_called_once()
-        self.assertFalse(pace.worker.is_alive())
+        for peer_error in (None, locks.Held("b3_postgres_peer_unproved")):
+            with self.subTest(peer_error=peer_error):
+                allowed = threading.Event()
+                conn.reset_mock()
+                conn.cancel_safe.side_effect = lambda **_: allowed.set()
+                conn.check_peer.side_effect = peer_error
+                endpoint = SimpleNamespace(check_peer=conn.check_peer)
+                pace = AnchorPace(conn, endpoint, seconds=0.03, postmaster_pid=42)
+                with patch.object(pace, "_checkpoint", side_effect=lambda: allowed.wait(0.3)):
+                    with self.assertRaisesRegex(locks.Held, "checkpoint_timeout"):
+                        with pace:
+                            self.fail("entered after checkpoint timeout")
+                expected = [call.check_peer(42)]
+                if peer_error is None:
+                    expected.append(call.cancel_safe(timeout=2))
+                self.assertEqual(conn.mock_calls[-len(expected):], expected)
+                self.assertEqual(conn.cancel_safe.call_count, int(peer_error is None))
+                self.assertFalse(pace.worker.is_alive())
 
     def test_option_a_inventory_requires_owner_binding_and_exact_root(self):
         ratification = W / "workplans/active/UPMS_Owner_Ratification_Gate_B_Package_2026-12-20.md"
@@ -1240,6 +1575,27 @@ class EndpointFixture(EndpointFixtureSupport):
             archive.test_restore(selected, scratch_conninfo="different", pg_bin=None, launcher=launcher)
         self.assertEqual(refused.exception.fields["part"], "selection")
         launcher.write_phase.assert_not_called()
+        with ExitStack() as stack:
+            fd = os.open(endpoint.source_tmp.path, os.O_RDONLY | os.O_DIRECTORY)
+            stack.callback(os.close, fd)
+            other = os.dup(fd)
+            stack.callback(os.close, other)
+            selected._selection_fd = fd
+            launcher.selection_fd = fd
+            launcher.write_phase.return_value = nullcontext()
+            with patch.object(archive, "_test_restore", return_value={}) as restore:
+                dsn = endpoint.conninfo()
+                self.assertEqual(archive.test_restore(selected, scratch_conninfo=dsn,
+                                                      pg_bin=None, launcher=launcher), {})
+                restore.assert_called_once()
+                launcher.write_phase.reset_mock()
+                restore.reset_mock()
+                launcher.selection_fd = other
+                with self.assertRaises(archive.UpmsError) as refused:
+                    archive.test_restore(selected, scratch_conninfo=dsn, pg_bin=None, launcher=launcher)
+                self.assertEqual(refused.exception.fields["part"], "selection")
+                launcher.write_phase.assert_not_called()
+                restore.assert_not_called()
         with self.assertRaises(archive.UpmsError) as refused:
             inspect.unwrap(upgrade_capture.capture_prepared)(
                 SimpleNamespace(cfg=None), {}, anchor=None, selected=SimpleNamespace(), archive_name="",
@@ -1306,6 +1662,29 @@ class EndpointFixture(EndpointFixtureSupport):
                 if accepted:
                     self.assertEqual(archive.validate(sealed, kit, root, **args).archive_id, archive_id)
                     select.assert_called_once()
+                    if launcher is not None:
+                        for item in root.iterdir():
+                            if item.is_dir():
+                                shutil.rmtree(item)
+                            else:
+                                item.unlink()
+                        select.reset_mock()
+                        other = os.dup(fd)
+                        held.callback(os.close, other)
+
+                        def changed(*_):
+                            launcher.selection_fd = other
+                            return archive_id
+
+                        with (patch.object(archive, "verify_signature", side_effect=changed),
+                              patch.object(archive.pyrage, "decrypt_io",
+                                           side_effect=AssertionError("changed selection reached its writer"))):
+                            with self.assertRaises(archive.UpmsError) as refused:
+                                archive.validate(sealed, kit, root, **args)
+                            self.assertEqual(refused.exception.fields["part"], "selection")
+                            self.assertEqual(list(root.iterdir()), [])
+                            select.assert_not_called()
+                        launcher.selection_fd = fd
                 else:
                     with self.assertRaises(archive.UpmsError) as refused:
                         archive.validate(sealed, kit, root, **args)
@@ -1363,20 +1742,37 @@ class EndpointFixture(EndpointFixtureSupport):
         misplaced = [endpoint.scratch.path / selected.name, endpoint.source_tmp.path / selected.name]
         for wrong in misplaced:
             wrong.mkdir(mode=0o700)
-        for wrong, bad_mount in ((selected, False), *((path, False) for path in misplaced), (selected, True)):
-            with self.subTest(scope=wrong.parent.name, mount=bad_mount), ExitStack() as stack:
+        for wrong, defect in ((selected, None), *((path, None) for path in misplaced),
+                              (selected, "mount"), (selected, "tag")):
+            with self.subTest(scope=wrong.parent.name, defect=defect), ExitStack() as stack:
                 fd = os.open(wrong, os.O_RDONLY | os.O_DIRECTORY)
                 launch = helper.LaunchHelper(None, os.getpid(), -1, endpoint, None, anchor=endpoint, stack=stack)
                 stack.enter_context(patch.object(launch, "_call", return_value=fd))
-                if bad_mount:
+                if defect == "mount":
                     existing = endpoint.scratch.fixture.mount_id
                     stack.enter_context(patch.object(endpoint.scratch.fixture, "mount_id",
                                                     side_effect=lambda value: -1 if value == fd else existing(value)))
-                if wrong == selected and not bad_mount:
+                if defect == "tag":
+                    read_tag = fcntl.ioctl
+
+                    def wrong_tag(fd, request, *args):
+                        result = read_tag(fd, request, *args)
+                        if request == FSGETXATTR and Path(os.readlink(f"/proc/self/fd/{fd}")) == selected:
+                            struct.pack_into("=I", args[0], 12, 99)
+                        return result
+
+                    stack.enter_context(patch.object(fcntl, "ioctl", wrong_tag))
+                if wrong == selected and defect is None:
                     self.assertEqual(launch.prepare_selection(), selected)
                     self.assertEqual(launch.selection_fd, fd)
+                    launch._call.reset_mock()
+                    launch._call.side_effect = AssertionError("sent a second selection request")
+                    with self.assertRaisesRegex(locks.Held, "^b3_helper_request_unproved$"):
+                        launch.prepare_selection()
+                    launch._call.assert_not_called()
                 else:
-                    with self.assertRaisesRegex(locks.Held, "^b3_postgres_endpoint_unproved$"):
+                    reason = "b0d_pin_unproved" if defect == "tag" else "b3_postgres_endpoint_unproved"
+                    with self.assertRaisesRegex(locks.Held, f"^{reason}$"):
                         launch.prepare_selection()
                     self.assertIsNone(launch.selection_fd)
                     with self.assertRaises(OSError):
@@ -1448,6 +1844,7 @@ class EndpointFixture(EndpointFixtureSupport):
         endpoint = object()
         child = SimpleNamespace(input_closed_early=True, wait=lambda **_: 0, poll=lambda: 0)
         launch = SimpleNamespace(anchor=endpoint, connect=lambda _: nullcontext(None),
+                                 postmaster_pid=lambda _: 42,
                                  start_anchor_restore=lambda _: nullcontext(child))
         pace = Mock()
         with (patch.object(migrate, "migrate_connection"),
@@ -1908,41 +2305,88 @@ class EndpointFixture(EndpointFixtureSupport):
         verify = self.verification_endpoint(source.scratch, socket_directory=False)
         anchor = FixtureEndpoint(role=ROLE, data=source.scratch, scratch=source.scratch, port=5461,
                                   database="postgres", anchor=True, scopes=source.scopes)
+        anchor.verification_data = anchor.create_child((*ANCHOR_SCOPE, "anchor-data"))
+        self.addCleanup(anchor.verification_data.close)
         for endpoint in (source, verify, anchor):
             leaf = f".s.PGSQL.{endpoint.port}"
-            control = Path("/" + "a" * (102 - len(leaf) - 2))
-            with self.subTest(cluster=endpoint.purpose), patch.object(endpoint, "_socket_address") as address:
-                address.return_value = control
-                self.assertEqual(len(os.fsencode(control / (leaf + ".lock"))), 107)
-                self.assertEqual(endpoint._checked_socket_address(), control)
-                target = endpoint.socket_parent.path / endpoint.socket_name
-                for size in (103, 107, 108):
-                    with self.subTest(socket_bytes=size, operation="create"):
-                        address.return_value = Path(str(control) + "a" * (size - 102))
-                        try:
-                            with self.assertRaisesRegex(locks.Held, "^b3_postgres_endpoint_unproved$"):
-                                endpoint._create_socket()
-                            self.assertFalse(target.exists())
-                        finally:
-                            if target.exists():
-                                endpoint.socket_pin.close()
-                                endpoint.socket_pin = None
-                                shutil.rmtree(target)
-                address.return_value = control
+            control = self.boundary_socket_address(endpoint)
+            too_long = control.with_name(control.name + "a")
+            with self.subTest(cluster=endpoint.purpose), ExitStack() as stack:
+                address = stack.enter_context(patch.object(endpoint, "_socket_address", return_value=control))
+                self.assertEqual(len(os.fsencode(control / leaf)), 107)
+                self.assertEqual(len(os.fsencode(control / (leaf + ".lock"))), 112)
+                self.assertEqual(len(os.fsencode(too_long / leaf)), 108)
                 endpoint._create_socket()
                 self.addCleanup(endpoint.socket_pin.close)
                 self.assertEqual(conninfo_to_dict(endpoint.conninfo())["host"], str(control))
-                hba = endpoint.socket_pin.path / "pg_hba.conf"
-                sentinel = hba.read_bytes()
-                for size in (103, 107, 108):
-                    with (self.subTest(socket_bytes=size, operation="connect"),
-                          patch.object(workload_module.psycopg, "connect") as connect):
-                        address.return_value = Path(str(control) + "a" * (size - 102))
-                        self.assertEqual(len(os.fsencode(address.return_value / leaf)), size)
-                        with self.assertRaisesRegex(locks.Held, "^b3_postgres_endpoint_unproved$"):
-                            endpoint.connect(os.getpid())
-                        connect.assert_not_called()
-                        self.assertEqual(hba.read_bytes(), sentinel)
+                data = endpoint.verification_data or endpoint.data
+                (data.path / "postgresql.conf").touch(mode=0o600)
+                server_pins = self.endpoint_pins(endpoint)
+                server = ("postgres", "postgres", self.birth(endpoint, data), server_pins, endpoint.data_role)
+                argv, _ = endpoint.launch_inputs(*server)
+                self.assertIn(f"unix_socket_directories={control}", argv)
+                with (self.subTest(operation="create"),
+                      patch.object(endpoint, "create_child",
+                                   side_effect=AssertionError("108-byte socket reached creation")) as create):
+                    address.return_value = too_long
+                    with self.assertRaisesRegex(locks.Held, "^b3_postgres_endpoint_unproved$"):
+                        endpoint._create_socket()
+                    create.assert_not_called()
+                with self.subTest(operation="server argv"):
+                    with self.assertRaisesRegex(locks.Held, "^b3_postgres_endpoint_unproved$"):
+                        endpoint.launch_inputs(*server)
+                address.return_value = control
+                listener = stack.enter_context(socket.socket(socket.AF_UNIX))
+                listener.bind(str(control / leaf))
+                listener.listen(8)
+                stream = stack.enter_context(socket.socket(socket.AF_UNIX))
+                stream.connect(str(control / leaf))
+                conn = SimpleNamespace(pgconn=SimpleNamespace(socket=stream.fileno()), close=Mock())
+                connect = stack.enter_context(patch.object(workload_module.psycopg, "connect", return_value=conn))
+                self.assertIs(endpoint.connect(os.getpid()), conn)
+                self.assertEqual(conninfo_to_dict(connect.call_args.args[0])["host"], str(control))
+                connect.reset_mock()
+                with (self.subTest(operation="connect"),
+                      patch.object(listener.__class__, "connect", side_effect=AssertionError("108 dialled"))):
+                    address.return_value = too_long
+                    with self.assertRaisesRegex(locks.Held, "^b3_postgres_endpoint_unproved$"):
+                        endpoint.connect(os.getpid())
+                    connect.assert_not_called()
+                address.return_value = control
+                for program, restore in (("pg_dump", None), ("pg_restore", "anchor")):
+                    if program == "pg_restore" and endpoint is source:
+                        continue
+                    with self.subTest(program=program):
+                        cwd, pins = endpoint.launch_pins(program, restore=restore)
+                        birth = Birth(CLONE_INTO_CGROUP, -1, pins[cwd].fd, (),
+                                      {role: os.path.relpath(pin.path, pins[cwd].path) for role, pin in pins.items()})
+                        workload = SimpleNamespace(namespace=self.fixture, verify=lambda _: (self.root / program, ""))
+                        supervisor = SimpleNamespace(fixture=self.fixture)
+                        born = Mock()
+
+                        def start(*, launch_inputs, **_):
+                            born(*launch_inputs(birth))
+
+                        supervisor.start = start
+                        launch = lambda pid: glue.DraftSupervisor.start_postgres(
+                            supervisor, workload=workload, program=program, endpoint=endpoint,
+                            reachable=pins, cwd_role=cwd, peer_pid=pid, restore=restore,
+                            snapshot="00000003-000001D4-1" if program == "pg_dump" else None)
+                        launch(os.getpid())
+                        argv, _ = born.call_args.args
+                        self.assertEqual(conninfo_to_dict(argv[argv.index("--dbname") + 1])["host"], str(control))
+                        born.reset_mock()
+                        with self.assertRaisesRegex(locks.Held, "^b3_postgres_peer_unproved$"):
+                            launch(os.getpid() + 1)
+                        born.assert_not_called()
+                        listener.accept()[0].close()
+                        listener.accept()[0].close()
+                        address.return_value = too_long
+                        with self.subTest(operation="child argv"):
+                            with self.assertRaisesRegex(locks.Held, "^b3_postgres_endpoint_unproved$"):
+                                launch(os.getpid())
+                            born.assert_not_called()
+                        address.return_value = control
 
     def test_child_readback_and_hba_bound_precede_first_use(self):
         source = self.endpoint(socket_directory=False)
@@ -1974,7 +2418,8 @@ class EndpointFixture(EndpointFixtureSupport):
                         result = read_tag(fd, request, *args)
                         if (request == FSGETXATTR and condition
                                 and Path(os.readlink(f"/proc/self/fd/{fd}")) == target):
-                            struct.pack_into("=I", args[0], 12 if condition == "wrong ID" else 0, 0)
+                            struct.pack_into("=I", args[0], 12 if condition == "wrong ID" else 0,
+                                             99 if condition == "wrong ID" else 0)
                         return result
 
                     made = None
@@ -2034,6 +2479,36 @@ class EndpointFixture(EndpointFixtureSupport):
                     with self.assertRaisesRegex(locks.Held, "^b3_postgres_peer_unproved$"):
                         endpoint.connect(os.getpid() + 1)
                     connect.assert_not_called()
+                    residue = endpoint.source_tmp.path / "occupied"
+                    residue.touch()
+                    try:
+                        with patch.object(endpoint, "check_peer", wraps=endpoint.check_peer) as peer:
+                            with self.assertRaisesRegex(locks.Held, "^b3_scratch_in_use$"):
+                                endpoint.connect(os.getpid())
+                            peer.assert_not_called()
+                            connect.assert_not_called()
+                    finally:
+                        residue.unlink()
+                    real_socket = socket.socket
+
+                    def observed(*args, **kwargs):
+                        if "fileno" not in kwargs:
+                            return real_socket(*args, **kwargs)
+                        peer = stack.enter_context(real_socket(*args, **kwargs))
+                        mock = Mock()
+                        credentials = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+                        pid, uid, gid = struct.unpack("3i", credentials)
+                        mock.getsockopt.return_value = struct.pack("3i", pid, uid + 1, gid)
+                        return nullcontext(mock)
+
+                    socket_api = SimpleNamespace(**{**vars(socket), "socket": observed})
+                    with patch.object(workload_module, "socket", socket_api):
+                        with self.assertRaisesRegex(locks.Held, "^b3_postgres_peer_unproved$"):
+                            endpoint.connect(os.getpid())
+                    connect.assert_called_once()
+                    conn.close.assert_called_once()
+                    connect.reset_mock()
+                    conn.close.reset_mock()
                     other = stack.enter_context(socket.socket(socket.AF_INET))
                     conn.pgconn.socket = other.fileno()
                     with self.assertRaisesRegex(locks.Held, "^b3_postgres_peer_unproved$"):
@@ -2333,6 +2808,16 @@ class HelperDeath(FreshFixture, EndpointFixtureSupport):
         inputs = self.launch_inputs()
         self.activate()
         launch = helper.LaunchHelper(None, os.getpid(), -1, inputs["source"], inputs["verification"])
+        with patch.object(launch, "require_healthy"):
+            with launch.write_phase(ROLE):
+                self.assertEqual(os.listdir(launch.source.source_tmp.fd), [])
+            residue = launch.source.source_tmp.path / "occupied"
+            residue.write_bytes(b"fixture")
+            with self.assertRaisesRegex(locks.Held, "^b3_scratch_in_use$"):
+                with launch.write_phase(ROLE):
+                    self.fail("write phase entered with temp residue")
+            self.assertEqual(residue.read_bytes(), b"fixture")
+            residue.unlink()
         with patch.object(launch, "require_healthy", side_effect=locks.Held("b3_helper_lost")):
             with self.assertRaisesRegex(locks.Held, "b3_helper_lost"):
                 with launch.write_phase(ROLE):
@@ -2764,21 +3249,35 @@ class HelperDeath(FreshFixture, EndpointFixtureSupport):
         self.wait_ok(fork(lambda: upgrade.run_e24_fixture(launch_inputs=inputs, accept_private=lambda: None,
                                                          capture=exercise)))
 
-    def test_initializers_stay_held_before_birth_and_keep_helper_available(self):
+    def test_initializer_trust_walk_refusal_keeps_helper_available(self):
         inputs = self.launch_inputs()
+        prefix = self.root / "initializer"
+        prefix.mkdir(mode=0o770)
+        prefix.chmod(0o770)
+        (prefix / "empty-path").mkdir()
+        inventory = {f"bin/{name}": "" for name in PROGRAMS}
+        inventory.update({"lib/ld-linux-x86-64.so.2": "", "share/postgresql/postgres.bki": ""})
+        workload = Workload(self.fixture, prefix, inventory)
+        inputs["workload"].initializer_path = workload.initializer_path
 
         def exercise(launch, _):
-            for start in (launch.start_anchor_init, launch.start_verifier_init):
-                with self.assertRaisesRegex(locks.Held, "^b3_initializer_first_access_unproved$"):
-                    start()
+            with self.assertRaisesRegex(locks.Held, "^b3_initializer_path_unproved$"):
+                launch.start_verifier_init()
+            with self.assertRaisesRegex(locks.Held, "^b0d_postlaunch_hold$"):
                 launch.require_healthy()
-                self.assertTrue(self.parent.empty())
-                self.assertEqual(os.listdir(inputs["source"].scopes[ANCHOR_SCOPE].fd), [])
-                self.assertEqual(os.listdir(inputs["verification"].verification_data.fd), [])
+            self.assertTrue(self.parent.empty())
+            self.assertEqual(os.listdir(launch.verification.verification_data.fd), [])
+            residue = launch.source.source_tmp.path / "occupied"
+            residue.write_bytes(b"fixture")
+            with self.assertRaisesRegex(locks.Held, "^b3_scratch_in_use$"):
+                launch.drain()
+            self.assertEqual(residue.read_bytes(), b"fixture")
+            residue.unlink()
             launch.drain()
 
-        self.wait_ok(fork(lambda: upgrade.run_e24_fixture(launch_inputs=inputs, accept_private=lambda: None,
-                                                         capture=exercise)))
+        with patch.object(workload, "_verify_initializer_file"):
+            self.wait_ok(fork(lambda: upgrade.run_e24_fixture(launch_inputs=inputs, accept_private=lambda: None,
+                                                             capture=exercise)))
 
     def test_private_intake_latch_remains_set_in_a_fork_after_drain(self):
         inputs = self.launch_inputs()
@@ -3066,12 +3565,35 @@ class WorkloadFixture(FreshFixture, EndpointFixtureSupport):
                     path.write_bytes(old)
                     path.chmod(mode)
 
-    @unittest.skip("SC-R5-INIT holds both scratch initializers on this route")
     def test_supervisor_runs_both_postmasters_and_native_clients_in_one_attempt(self):
+        # This sandbox can map host root to overflowuid. Translate only the
+        # native initializer runtime's ownership observation in that namespace.
+        host_root = Path("/").stat().st_uid
+        if host_root == int(Path("/proc/sys/kernel/overflowuid").read_text()):
+            runtime = {path.resolve() for path in (workload_module._INIT_SHELL,
+                                                  workload_module._INIT_LOADER,
+                                                  workload_module._INIT_LIBC)}
+
+            def walk(root, path, uid):
+                return trusted_directory(root, path, host_root if root == Path("/") and uid == 0 else uid)
+
+            def observed(fd):
+                info = os.fstat(fd)
+                if info.st_uid != host_root or Path(os.readlink(f"/proc/self/fd/{fd}")) not in runtime:
+                    return info
+                return SimpleNamespace(st_uid=0, st_mode=info.st_mode, st_dev=info.st_dev,
+                                       st_ino=info.st_ino, st_ctime_ns=info.st_ctime_ns)
+
+            self.enterContext(patch.object(workload_module, "trusted_directory", side_effect=walk))
+            self.enterContext(patch.object(workload_module, "os", SimpleNamespace(**{**vars(os), "fstat": observed})))
         source = self.endpoint(socket_directory=False)
         verify = self.verification_endpoint(source.scratch, socket_directory=False)
         anchor = FixtureEndpoint(role=ROLE, data=source.scratch, scratch=source.scratch, port=5461,
                                   database="postgres", anchor=True, scopes=source.scopes)
+        for endpoint in (source, anchor, verify):
+            address = self.boundary_socket_address(endpoint)
+            self.assertEqual(len(os.fsencode(address / f".s.PGSQL.{endpoint.port}")), 107)
+            self.enterContext(patch.object(endpoint, "_socket_address", return_value=address))
         result = subprocess.run((self.prefix / "bin/initdb", "-D", ".", "-U", source.account,
                                  "--no-locale", "--encoding=UTF8", "--auth=peer", "--data-checksums"),
                                 cwd=source.data.path,
@@ -3134,9 +3656,10 @@ class WorkloadFixture(FreshFixture, EndpointFixtureSupport):
         scope = locks.endpoint_key(inputs["endpoint"])
         allowed = {self.group, self.group / "boot:image", source.data.path, source.scratch.path,
                    source.source_tmp.path, source.socket_parent.path,
-                   source.socket_parent.path / source.socket_name,
-                   verify.verification_data.path, source.scratch.path / "anchor-data",
-                   source.scratch.path / "archive-selection", self.artifact,
+                   *(endpoint.socket_parent.path / endpoint.socket_name for endpoint in (source, anchor, verify)),
+                   verify.verification_data.path, source.scopes[ANCHOR_SCOPE].path / "anchor-data",
+                   source.scopes[SELECTION_SCOPE].path / "archive-selection", self.artifact,
+                   *(pin.path for pin in source.scopes.values()),
                    self.fixture.legacy, self.fixture.locks / "lifecycle",
                    self.fixture.locks / "launch-barrier", self.fixture.locks / "use-instance",
                    self.fixture.locks / "use-scratch:verify",
@@ -3229,7 +3752,7 @@ class WorkloadFixture(FreshFixture, EndpointFixtureSupport):
                         self.assertIn(b"no usable system locales were found", init.notices)
                     anchor_pg = streams.enter_context(launch.start_postmaster(anchor))
                     postmasters.append(anchor_pg)
-                    ready(anchor, anchor_pg, source.scratch.path / "anchor-data")
+                    ready(anchor, anchor_pg, source.scopes[ANCHOR_SCOPE].path / "anchor-data")
                     source_pg = streams.enter_context(launch.start_postmaster(source))
                     postmasters.append(source_pg)
                     ready(source, source_pg, source.data.path)
@@ -3275,11 +3798,13 @@ class WorkloadFixture(FreshFixture, EndpointFixtureSupport):
                         dump_file.chmod(0o600)
                         digest_of_dump = sha256(image).hexdigest()
                         self.assertEqual(archive._copy_column(None, dump_file.name, "event", ["payload_ref"],
-                                                              launcher=launch, digest=digest_of_dump),
+                                                              launcher=launch, selection_fd=launch.selection_fd,
+                                                              digest=digest_of_dump),
                                          [("fixture-payload",)])
                         self.assertEqual(archive._copy_column(None, dump_file.name, "tombstone",
                                                               ["logical_or_revision_id"],
-                                                              launcher=launch, digest=digest_of_dump), [])
+                                                              launcher=launch, selection_fd=launch.selection_fd,
+                                                              digest=digest_of_dump), [])
                         with launch.connect(anchor) as conn:
                             conn.execute("CREATE SCHEMA canonical")
                             conn.execute("CREATE TABLE canonical.large_cut (id integer PRIMARY KEY, value text NOT NULL)")
@@ -3287,7 +3812,8 @@ class WorkloadFixture(FreshFixture, EndpointFixtureSupport):
                             conn.execute("CREATE TABLE canonical.tombstone (logical_or_revision_id text PRIMARY KEY)")
                             for part in ("tenant", "canonical"):
                                 with (launch.connect(anchor) as checkpoint,
-                                      AnchorPace(checkpoint, anchor) as pace,
+                                      AnchorPace(checkpoint, anchor,
+                                                 postmaster_pid=launch.postmaster_pid(anchor)) as pace,
                                       launch.start_anchor_restore(part) as restore):
                                     list(helper.child_output(restore, BytesIO(image), pace=pace))
                                     self.assertEqual(restore.wait(10), 0, restore.notices)

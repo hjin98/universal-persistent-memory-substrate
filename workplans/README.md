@@ -1068,5 +1068,6 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Gate_B_R13_r12_Implementation_Report_PB1_2026-12-22.md` | Implementation report (GPT-6.2 Sol) | R13 part B, round 1: scope pins, launch placement, connections, archive selection. Fixture candidate, unbound; Claude review requested. |
 | `UPMS_Gate_B_R13_r12_PB1_Claude_Review_2026-12-22.md` | Review record (Claude, cross-family) | **NO-PASS** for part B, round 1 at `a7e889b`: F-PB1-01 to -06, small repairs. |
 | `UPMS_Gate_B_R13_r12_PB1_Review_Disposition_2026-12-22.md` | Disposition (Claude, integrator) | Accepts all six; the lock-name bound; the initializer hold covers the installed path, not the fixture. |
+| `UPMS_Gate_B_R13_r12_Implementation_Report_PB1_R1_2026-12-22.md` | Implementation report (GPT-6.2 Sol) | R13 part B, round 1, repairs of F-PB1-01 to -06. Fixture candidate, unbound; Claude recheck requested. |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.

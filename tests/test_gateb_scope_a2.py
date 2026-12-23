@@ -26,6 +26,15 @@ SCOPE_PAIRS = tuple((name, scope) for name, scopes in gateb_scratch.SCOPES.items
 FIRST_ROLE, FIRST_SCOPE = SCOPE_PAIRS[0]
 
 
+def bind_fixture_socket(sock, path):
+    # Keep the socket in the owner STUB tree even in a deep checkout.
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        sock.bind(f"/proc/self/fd/{fd}/{path.name}")
+    finally:
+        os.close(fd)
+
+
 class ScopeA2(unittest.TestCase):
     @contextmanager
     def owner(self, control):
@@ -571,7 +580,7 @@ class ScopeA2(unittest.TestCase):
                     name = child / "unattributed"
                     with socket.socket(socket.AF_UNIX) as sock:
                         if kind == "socket":
-                            sock.bind(str(name))
+                            bind_fixture_socket(sock, name)
                         elif kind == "fifo":
                             os.mkfifo(name)
                         elif kind == "symlink":
@@ -953,7 +962,7 @@ class ScopeA2(unittest.TestCase):
         parent.mkdir(mode=0o700)
         endpoint = parent / ".s.PGSQL.5432"
         with socket.socket(socket.AF_UNIX) as sock:
-            sock.bind(str(endpoint))
+            bind_fixture_socket(sock, endpoint)
         endpoint.chmod(0o700)
         owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
         with host.ordinary() as entry:

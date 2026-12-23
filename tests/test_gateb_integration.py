@@ -117,10 +117,19 @@ service_dir = "{root / 'service'}"
 [sessions]
 binding = "conservative"
 """)
-        self.cfg = config.load(self.config_file)
+        self.cfg = self.fixture_config(self.config_file, config.load)
         self.paths = host.HostPaths(**{name: root / name for name in ("proc", "sys", "dev", "run", "etc")},
                                     mounts=root / "mnt/upms")
         self.project_mountinfo()
+
+    def fixture_config(self, path, load):
+        if (path is None or Path(path) != self.config_file
+                or len(os.fsencode(self.root / "e/pg/.s.PGSQL.5432")) < config.SOCKET_PATH_MAX):
+            return load(path)
+        # This STUB tests fencing at an unused service endpoint. Its legacy
+        # lock locators must stay beneath the canonical fixture root.
+        with patch.object(config, "SOCKET_PATH_MAX", config.SOCKET_PATH_MAX + len(os.fsencode(self.root))):
+            return load(path)
 
     def project_mountinfo(self):
         rows = json.loads((self.root / "mounts.json").read_text())
@@ -146,6 +155,7 @@ binding = "conservative"
         return original
 
     def simulate_kernel(self):
+        original_config = config.load
         original_acquire = locks.acquire
         original_observe = host._observe_chain
         original_ioctl = fcntl.ioctl
@@ -238,6 +248,7 @@ binding = "conservative"
             return self.capacity_counters[path]
 
         for owner, name, implementation in (
+            (config, "load", lambda path=None: self.fixture_config(path, original_config)),
             (locks, "acquire", acquire),
             (entry, "_paths", lambda: self.paths),
             (host, "_descriptor_stat", descriptor_stat),

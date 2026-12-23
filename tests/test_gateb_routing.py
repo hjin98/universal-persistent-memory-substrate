@@ -1404,14 +1404,16 @@ class ProductionRouting(unittest.TestCase):
 
     def test_W12_E12_cleanup_refuses_and_retains_the_job(self):
         from tests.test_daemon import make_config
-        from upms import restore_command
+        from upms import config, restore_command
 
         put(self.switch, "disabled\n")
         root = restore_command._test_root(self.live)
         job = root / "job-candidate"
         job.mkdir(parents=True)
         retained = put(job / "retained", "fixture")
-        cfg = replace(make_config(str(self.root), "fixture"), data_dir=str(self.live))
+        # The disabled entry refuses before it can use this service endpoint.
+        with patch.object(config, "SOCKET_PATH_MAX", config.SOCKET_PATH_MAX + len(os.fsencode(self.root))):
+            cfg = replace(make_config(str(self.root), "fixture"), data_dir=str(self.live))
         with patch.object(restore_command.shutil, "rmtree", side_effect=AssertionError("removed before admission")):
             self._hold("gate_b_enablement_closed", lambda: restore_command._remove_stage(
                 cfg, job, cluster_dir=job / "data"))

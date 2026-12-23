@@ -1250,7 +1250,9 @@ def _test_restore(v, scratch_conninfo, pg_bin, launcher):
             from .gateb_b3_helper import child_output
 
             slot = "tenant" if part == "db/tenant.dump" else "canonical"
-            with (launcher.connect(launcher.anchor) as checkpoint, AnchorPace(checkpoint, launcher.anchor) as pace,
+            with (launcher.connect(launcher.anchor) as checkpoint,
+                  AnchorPace(checkpoint, launcher.anchor,
+                             postmaster_pid=launcher.postmaster_pid(launcher.anchor)) as pace,
                   v.open_part(part) as source, launcher.start_anchor_restore(slot) as child):
                 try:
                     checked = _PartStream(source, m["parts"][part], part)
