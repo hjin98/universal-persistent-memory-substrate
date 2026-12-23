@@ -1031,5 +1031,11 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_80_Change_History.md` | Change map | From its predecessor candidate |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_82.md` | Evidence specification candidate | 1.82: case Q4-7 for the waiting spans; builds on the unratified 1.81; proposed, review requested |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_82_Change_History.md` | Change map | From its predecessor candidate |
+| `UPMS_D4_0_80_Evidence_1_82_Independent_Sol_Review.md` | Review record (GPT-6.2 Sol, cross-family) | **NO-PASS** for D4 0.80 and evidence 1.82: F-080-01 (Serious Challenge: who decides what D1 F-46.3 asks for) to F-080-06. |
+| `UPMS_D1_1_22_Reading_F46_3_Waiting_Spans_Proposed_2026-12-22.md` | Proposed D1 reading | "Listed" is met for unprocessed spans by kind and exact number; for the owner to accept or refuse. |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_81.md` | D4 specification candidate | 0.81: answers F-080-01 to -06; proposed, review requested |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_81_Change_History.md` | Change map | From its predecessor candidate |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_83.md` | Evidence specification candidate | 1.83: Q4-7 restated with pinned fixtures; proposed, review requested |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_83_Change_History.md` | Change map | From its predecessor candidate |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
