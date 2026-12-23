@@ -516,3 +516,11 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** SC-16C8C-01, and the owner's direction "Short list plus totals".
 - **Affected:** the reading of D1 F-46.3; D4 §§10.3, 10.4, 10.5, 10.10, 13.1 to 13.3 and R-46; evidence Q4-7, Q4-8 and CM-8. D2 1.18 and core 6.34 are unchanged.
 - **Disposition:** ratified by the owner on 22 December 2026 (`UPMS_Owner_Ratification_D4_0_85_Evidence_1_89_2026-12-22.md`). The code does not follow it yet.
+
+## Version 2 of the chunker leaves out the white space at a text's ends (23 December 2026)
+
+- **Previous:** D4 0.85 §9.7 counted and embedded a chunk as written and gave white space to the chunk before it. With the limit of 256 tokens, some texts had no lawful chunks (SC-CH-01).
+- **Replacement (D-210):** version 2 counts, cuts and embeds the text without the white space at its two ends; positions and excerpts stay those of the text as written. The paragraph on units is replaced, and the header's format is stated.
+- **Trigger:** SC-CH-01. Five drafts that relied on how the tokenizer treats white space each failed on a further input, so the rule no longer depends on it.
+- **Affected:** D4 0.85 §§9.7 and 10.1; evidence 1.89 CH-1 to CH-3, Q2-1 and row C-9.7-9. Version 1 is unchanged.
+- **Disposition:** ratified by the owner on 23 December 2026 (`UPMS_Owner_Ratification_D4_0_85_Amendment_1_2026-12-23.md`). The code does not follow it yet.
