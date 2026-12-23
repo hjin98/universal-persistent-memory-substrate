@@ -36,3 +36,6 @@ SCOPES = MappingProxyType({
     "decompress": (Scope("scope-spool", 21, 896 * 1024, 2056, (), copy_suffix=".staging"),),
     "diag": (Scope("scope-diag", 31, 256 * 1024, 4096, (), copy_suffix=".diag", copy_is_file=True),),
 })
+
+# Capacity r6 lines 112, 113, 115 and 116 (KiB, inodes). They have no project.
+VERIFY_UNSCOPED = ((512 * 1024, 16000), (64 * 1024, 16000), (128 * 1024, 1024), (64 * 1024, 1024))

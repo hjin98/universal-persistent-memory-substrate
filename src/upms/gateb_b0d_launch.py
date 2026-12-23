@@ -199,27 +199,35 @@ def role_path(root, role):
     return mount / role if name == "instance" else mount
 
 
+class ScratchMismatch(Held):
+    """The read completed and the scratch identity differs."""
+
+
 def check_scratch_pin(role, pin, parent):
     scope = scratch_scope(role)
     if (scope is None or parent is None or pin.fixture is not parent.fixture
             or pin.path != parent.path / role[-1]):
         raise Held("b0d_pin_unproved")
-    pin.check()
     fixture = pin.fixture
     try:
         info = os.fstat(pin.fd)
         if ((info.st_uid, info.st_gid, info.st_mode) != (fixture.uid, fixture.gid, stat.S_IFDIR | 0o700)
                 or fixture.mount_id(pin.fd) != fixture.mount_id(parent.fd)
                 or not os.path.samestat(info, os.stat(role[-1], dir_fd=parent.fd, follow_symlinks=False))):
-            raise Held("b0d_pin_unproved")
+            raise ScratchMismatch("b0d_pin_unproved")
         quota = ProjectQuota(parent.fd, ioctl=fcntl.ioctl)
         if len(role) == 2:
             flags, _, _, project, _, _ = quota.attributes(parent.fd)
             if project or flags & PROJINHERIT:
-                raise Held("b0d_pin_unproved")
-        quota.check_tag(pin.fd, scope.project)
+                raise ScratchMismatch("b0d_pin_unproved")
+        flags, _, _, project, _, _ = quota.attributes(pin.fd)
+        if project != scope.project or not flags & PROJINHERIT:
+            raise ScratchMismatch("b0d_pin_unproved")
+    except ScratchMismatch:
+        raise
     except (OSError, ValueError) as error:
         raise Held("b0d_pin_unproved") from error
+    pin.check()
 
 
 class Supervisor:

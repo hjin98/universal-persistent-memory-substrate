@@ -4,14 +4,15 @@ from contextlib import ExitStack
 import os
 from pathlib import Path
 import shlex
+import sys
 import subprocess
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import psycopg
 
-from upms import gateb_b3_workload as workload
+from upms import gateb_b3_capacity as capacity, gateb_b3_workload as workload
 from upms.db import migrate
 from upms.gateb_b0d_lock import Held
 from upms.gateb_b3_capacity import AnchorPace
@@ -41,12 +42,73 @@ class LockCapacity(unittest.TestCase):
         self.addCleanup(cluster.stop)
         return cluster.start_for(role, overrides, checksums=checksums) if role else cluster.start()
 
+    def test_wal_list_enoent_requires_the_child_to_be_gone(self):
+        for gone in (False, True):
+            with self.subTest(gone=gone), subprocess.Popen(
+                    (sys.executable, "-c", "import signal; signal.pause()")) as child:
+                try:
+                    path = Path("/proc") / str(child.pid) / "fd"
+                    wal = Path("fixture-wal")
+                    real_open, real_list = os.open, os.listdir
+                    seen = []
+
+                    def track(target, *args, **kwargs):
+                        fd = real_open(target, *args, **kwargs)
+                        if target == path:
+                            seen.append(fd)
+                        return fd
+
+                    def listing(fd):
+                        if seen and fd == seen[-1]:
+                            if gone:
+                                child.terminate()
+                                child.wait(5)
+                            raise FileNotFoundError("fixture list race after open")
+                        return real_list(fd)
+
+                    self.assertEqual(list(capacity._unlinked_wal(os.getpid(), wal)), [])
+                    with patch.object(os, "open", track), patch.object(os, "listdir", listing):
+                        if gone:
+                            self.assertEqual(list(capacity._unlinked_wal(os.getpid(), wal)), [])
+                        else:
+                            with self.assertRaisesRegex(FileNotFoundError, "fixture list race"):
+                                list(capacity._unlinked_wal(os.getpid(), wal))
+                    self.assertTrue(seen)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait(5)
+
+    def test_running_postgres_primary_distinguishes_file_fault_diagnostics(self):
+        from upms.gateb_b3_helper import LaunchHelper
+
+        primary = self.cluster()
+        with psycopg.connect(primary.conninfo(), autocommit=True) as conn:
+            self.assertEqual(conn.execute("SELECT 1").fetchone(), (1,))
+            for detail, reason in (("Disk quota exceeded", workload.WRITER_QUOTA),
+                                   ("No space left on device", workload.WRITE_FAULT)):
+                with self.subTest(detail=detail):
+                    endpoint = Mock()
+                    wire = LaunchHelper(None, os.getpid(), -1, None, endpoint)
+                    with self.assertRaises(psycopg.errors.DiskFull) as caught:
+                        # Set the server's primary field on a real running
+                        # PostgreSQL. Kernel exhaustion belongs to T15.
+                        conn.execute(f"""DO $$ BEGIN RAISE SQLSTATE '53100' USING
+                            MESSAGE = 'could not extend file "base/example": {detail}'; END $$""")
+                    self.assertEqual(wire.writer_fault(endpoint, caught.exception), reason)
+                    self.assertEqual(conn.execute("SELECT 1").fetchone(), (1,))
+
     def test_verifier_refuses_wrong_startup_pin_before_load(self):
-        target = self.cluster("verify", max_locks_per_transaction="128")
-        with psycopg.connect(target.conninfo(), autocommit=True) as conn:
-            with self.assertRaisesRegex(Held, "b3_postgres_settings_unproved"):
-                check_capacity_settings(conn, "verify")
-            self.assertEqual(conn.execute("SELECT to_regnamespace('canonical') IS NULL").fetchone(), (True,))
+        for role, setting, wrong in (("verify", "max_locks_per_transaction", "128"),
+                                     ("anchor", "restart_after_crash", "on"),
+                                     ("verify", "restart_after_crash", "on")):
+            with self.subTest(role=role, setting=setting):
+                target = self.cluster(role, **{setting: wrong})
+                with psycopg.connect(target.conninfo(), autocommit=True) as conn:
+                    with self.assertRaisesRegex(Held, "^b3_postgres_settings_unproved$"):
+                        check_capacity_settings(conn, role)
+                    self.assertEqual(conn.execute("SELECT to_regnamespace('canonical') IS NULL").fetchone(), (True,))
+                target.stop()
 
     def test_capacity_refuses_checksums_prepared_transactions_and_role_overrides(self):
         checksummed = self.cluster("verify", checksums=True)

@@ -95,6 +95,12 @@ def _unlinked_wal(postmaster, wal_path):
                 names = os.listdir(directory)
             except ProcessLookupError:
                 continue
+            except FileNotFoundError:
+                try:
+                    os.kill(int(pid), 0)
+                except ProcessLookupError:
+                    continue
+                raise
             for name in names:
                 try:
                     fd = os.open(name, os.O_PATH | os.O_CLOEXEC, dir_fd=directory)
@@ -125,6 +131,7 @@ class AnchorPace:
         self.sample_remaining = MIB
         self.pending = None
         self.peak = 0
+        self.peak_inodes = 0
         self.stop_tail = False
         self.pauses = 0
 
@@ -158,7 +165,7 @@ class AnchorPace:
         finally:
             self.worker.join()
 
-    def _sample(self, required=()):
+    def _sample(self, required=(), *, stopped=False):
         charged = {}
 
         def count(info):
@@ -205,8 +212,9 @@ class AnchorPace:
                             raise Held("b3_anchor_wal_inventory_unproved")
                     if not set(required) <= segments:
                         raise Held("b3_anchor_wal_inventory_unproved")
-                    for info in _unlinked_wal(self.postmaster_pid, anchor.path / "pg_wal"):
-                        count(info)
+                    if not stopped:
+                        for info in _unlinked_wal(self.postmaster_pid, anchor.path / "pg_wal"):
+                            count(info)
                 finally:
                     os.close(wal)
             finally:
@@ -217,6 +225,7 @@ class AnchorPace:
 
     def check_wal_charge(self, allocated, inodes):
         self.peak = max(self.peak, allocated)
+        self.peak_inodes = max(self.peak_inodes, inodes)
         block_limit, inode_limit = ANCHOR_STOP_WAL if self.stop_tail else ANCHOR_ADMITTED_WAL
         if allocated > block_limit or inodes > inode_limit:
             if self.stop_tail:
@@ -231,6 +240,14 @@ class AnchorPace:
         self.begin_stop()
         self._join_checkpoint()
         self._sample()
+
+    def stopped_boundary(self):
+        self._sample(stopped=True)
+
+    def quota_wal_line(self):
+        if self.peak > ANCHOR_STOP_WAL[0] or self.peak_inodes > ANCHOR_STOP_WAL[1]:
+            return 107
+        return None
 
     def _positions(self):
         redo, inserted, checkpoint = self.conn.execute(

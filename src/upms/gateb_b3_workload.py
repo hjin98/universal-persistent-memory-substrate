@@ -15,16 +15,21 @@ import psycopg
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
-from .gateb_b0d_launch import (LIVE_PG, SOURCE_SOCKETS, SOURCE_TMP, LivePgPin, Pin,
+from .gateb_b0d_launch import (LIVE_PG, SOURCE_SOCKETS, SOURCE_TMP, LivePgPin, Pin, ScratchMismatch,
                               check_scratch_pin, role_path, scratch_scope)
 from .gateb_b0d_lock import Held, identity
 from .gateb_lock import trusted_directory
-from .gateb_scratch import COPY_STEM_PATTERN, SCOPES
+from .gateb_scratch import COPY_STEM_PATTERN, SCOPES, VERIFY_UNSCOPED
+from .gateb_project_quota import scope_view
 
 PROGRAMS = frozenset(("postgres", "pg_controldata", "pg_dump", "pg_restore", "pg_config", "initdb"))
 _READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _VERIFY = "scratch:verify"
+PREFLIGHT_UNPROVED = "b3_scratch_capacity_unproved"
+BOUNDARY_MISMATCH = "b3_scratch_boundary_mismatch"
+WRITER_QUOTA = "b3_scratch_writer_quota_exceeded"
+WRITE_FAULT = "b3_scratch_write_fault"
 _LOADER = "lib/ld-linux-x86-64.so.2"
 _INIT_SHELL = Path("/bin/sh")
 _INIT_LOADER = Path("/lib64/ld-linux-x86-64.so.2")
@@ -68,10 +73,11 @@ _CLUSTER_SETTINGS = MappingProxyType({
                                 "checkpoint_timeout": "1d", "wal_recycle": "off", "temp_file_limit": "0",
                                 "statement_timeout": "5min"}),
     "anchor": MappingProxyType({"wal_level": "replica", "max_wal_size": "128MB",
-                                "checkpoint_timeout": "5min", "wal_recycle": "on", "temp_file_limit": "640MB"}),
+                                "checkpoint_timeout": "5min", "wal_recycle": "on", "temp_file_limit": "640MB",
+                                "restart_after_crash": "off"}),
     "verify": MappingProxyType({"wal_level": "minimal", "wal_skip_threshold": "0",
                                 "max_wal_size": "4GB", "checkpoint_timeout": "1d",
-                                "wal_recycle": "off", "temp_file_limit": "640MB"}),
+                                "wal_recycle": "off", "temp_file_limit": "640MB", "restart_after_crash": "off"}),
 })
 
 
@@ -399,48 +405,76 @@ class PostgresEndpoint:
             raise
         self.socket_pin = pin
 
-    def require_scope_fit(self, role, *, payload=0, directories=0, inodes, empty_child=None):
+    def require_scope_fit(self, role=None, *, payload=0, directories=0, inodes=None, empty_child=None):
         from . import gateb_host as host
 
-        scope = scratch_scope(role)
-        pin = self.scope_pin(role)
-        quota = host._scope_quota(self.scratch.fd)
+        scope_role = role
+        target = None
         try:
+            if role is not None and (len(role) != 2 or scratch_scope(role) is None or role[0] != _VERIFY):
+                raise Held(PREFLIGHT_UNPROVED)
+            self.scratch.check()
+            quota = host._scope_quota(self.scratch.fd)
+            # The per-scope pin joins also check the mount-root tag before
+            # quota state can conflate a verified change with an unreadable view.
+            pins = {}
+            for scope in SCOPES["verify"]:
+                scope_role = (_VERIFY, scope.name)
+                pins[scope_role] = self.scope_pin(scope_role)
+            scope_role = role
             quota.check_scratch_mount()
             root = host._scope_statvfs(quota, self.scratch.fd)
             physical = root.f_blocks, root.f_files, root.f_frsize
-            project = host.scope_availability(host._scope_statvfs(quota, pin.fd), physical,
-                                              {"hard_kib": scope.hard_kib, "hard_inodes": scope.hard_inodes})
-            unit = project.block_size
-            blocks = (payload + unit - 1) // unit + directories
             if empty_child is not None:
-                # For a fresh directory writer charge the hard envelope. Credit
-                # only the positively empty, pinned roots already charged.
+                pin = pins[role]
                 child_role, child = empty_child
                 check_scratch_pin(child_role, child, pin)
                 if set(os.listdir(pin.fd)) != {child_role[-1]} or os.listdir(child.fd):
                     raise Held("b3_scratch_in_use")
-                resident = sum(os.fstat(fd).st_blocks * 512 for fd in (pin.fd, child.fd))
-                blocks = (scope.hard_kib * 1024 - resident + unit - 1) // unit
-                inodes = scope.hard_inodes - 2
-            host.require_capacity(project, host.CapacityDemand(blocks, inodes, unit))
+            physical_bytes = sum(kib * 1024 for kib, _ in VERIFY_UNSCOPED)
+            physical_inodes = sum(count for _, count in VERIFY_UNSCOPED)
+            for scope in SCOPES["verify"]:
+                scope_role = (_VERIFY, scope.name)
+                pin = pins[scope_role]
+                info = host._scope_statvfs(quota, pin.fd)
+                hard_kib, byte_remainder = divmod(info.f_blocks * info.f_frsize, 1024)
+                if byte_remainder:
+                    raise ValueError(PREFLIGHT_UNPROVED)
+                used_bytes, used_inodes = scope_view(
+                    info, physical, {"hard_kib": hard_kib, "hard_inodes": info.f_files})
+                if (hard_kib, info.f_files) != (scope.hard_kib, scope.hard_inodes):
+                    raise ScratchMismatch(BOUNDARY_MISMATCH)
+                remaining_bytes = scope.hard_kib * 1024 - used_bytes
+                remaining_inodes = scope.hard_inodes - used_inodes
+                physical_bytes += remaining_bytes
+                physical_inodes += remaining_inodes
+                if role is None or role == scope_role:
+                    unit = info.f_frsize
+                    available = host.Availability(info.f_bavail, info.f_favail, unit)
+                    if inodes is None:
+                        demand = host.CapacityDemand((remaining_bytes + unit - 1) // unit, remaining_inodes, unit)
+                    else:
+                        demand = host.CapacityDemand((payload + unit - 1) // unit + directories, inodes, unit)
+                    host.require_capacity(available, demand)
+                    if scope_role == role:
+                        target = available
+            scope_role = role
             root_free = host.physical_availability(self.scratch.fd,
                                                   geometry=host.MountedGeometry(*physical))
-            # Lines 112, 113, 115 and 116 are outside the project table.
-            limits = SCOPES["verify"]
-            physical_bytes = (sum(item.hard_kib for item in limits) + (512 + 64 + 128 + 64) * 1024) * 1024
-            physical_inodes = sum(item.hard_inodes for item in limits) + 16000 + 16000 + 1024 + 1024
-            # The root view already charges these verified scope directories.
-            physical_bytes -= sum(os.fstat(self.scope_pin((_VERIFY, item.name)).fd).st_blocks * 512
-                                  for item in limits)
-            physical_inodes -= len(limits)
             host.require_capacity(root_free, host.CapacityDemand(
                 (physical_bytes + root_free.block_size - 1) // root_free.block_size,
                 physical_inodes, root_free.block_size))
-        except Held:
-            raise
-        except (OSError, ValueError, host.HostUnknown, host.CapacityBoundExceeded) as error:
-            raise Held("b3_scratch_capacity_unproved") from error
+            return target
+        except ScratchMismatch as error:
+            fault = Held(BOUNDARY_MISMATCH)
+            fault.scratch_scope = scope_role
+            raise fault from error
+        except (Held, OSError, ValueError, host.HostUnknown, host.CapacityBoundExceeded) as error:
+            if isinstance(error, Held) and str(error) == "b3_scratch_in_use":
+                raise
+            fault = Held(PREFLIGHT_UNPROVED)
+            fault.scratch_scope = scope_role
+            raise fault from error
 
     def _hba_content(self):
         return f'local all "{self.account}" peer\n'.encode("ascii")

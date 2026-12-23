@@ -17,7 +17,7 @@ import tempfile
 from threading import Lock
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from upms import cli, config, daemon, gateb_adapter as adapter, gateb_entry as entry
 from upms import gateb_first_write as first_write, gateb_host as host, gateb_lock as locks
@@ -839,6 +839,112 @@ binding = "conservative"
         self.assertEqual(after.ledger, before.ledger)
         self.assertEqual(len(after.policy.records), 1)
         self.assertEqual(self.owner.ready.read_text(), "unproved fixture marker\n")
+
+    def test_A6_policy_routes_open_no_scope_and_cannot_switch_mode(self):
+        self.enroll()
+        owner = self.owner
+        initial = owner.snapshot_files()
+        ledger = self.ledger.read_bytes()
+        mountinfo = self.paths.proc / "self/mountinfo"
+        mounts = mountinfo.read_bytes()
+        for mode in ("supervisor_policy", "owner_policy", "owner_policy_unmapped"):
+            with self.subTest(mode=mode):
+                owner.restore_files(initial)
+                self.ledger.write_bytes(ledger)
+                mountinfo.write_bytes(mounts)
+                owner.pattern.write_text("|fixture-pipe\n")
+                if mode.startswith("owner"):
+                    owner.invoke("policy-check", status=1, reason="core pattern")
+                if mode.endswith("unmapped"):
+                    self.hide_scratch_mounts()
+                with ExitStack() as held:
+                    supervisor = upgrade._gate_b_upgrade(self.cfg, held, require_pg=False)
+                    with patch.object(host, "storage_scope_fds", side_effect=AssertionError("policy opened scope")):
+                        result = supervisor.reconcile_policy()
+                    self.assertIsNotNone(result)
+                    expected = {"live"} if mode == "supervisor_policy" else set(model.PERSISTENT_ROLES)
+                    self.assertEqual(set(supervisor.session.pins), expected)
+                    self.assertEqual(self.read().ledger, Chains.decode(ledger).ledger)
+                    before = self.preparation_stores(), owner.snapshot_files()
+                    self.hold("gate_b_entry_operation_changed",
+                              lambda: supervisor.ordinary(adapter.Transaction.IN_PROCESS))
+                    effect = Mock()
+                    self.hold("gate_b_entry_operation_changed",
+                              lambda: supervisor.action(model.Action.PREPARE, point=effect))
+                    effect.assert_not_called()
+                    supervisor.lock.check()
+                    self.assertEqual((self.preparation_stores(), owner.snapshot_files()), before)
+        owner.restore_files(initial)
+        self.ledger.write_bytes(ledger)
+        mountinfo.write_bytes(mounts)
+        owner.pattern.write_text("core.%p\n")
+        with ExitStack() as held:
+            supervisor = upgrade._gate_b_upgrade(self.cfg, held)
+            supervisor.ordinary(adapter.Transaction.IN_PROCESS)
+            owner.pattern.write_text("|fixture-pipe\n")
+            with self.assertRaisesRegex(model.Refused, "^gate_b_entry_operation_changed$"):
+                supervisor.reconcile_policy(before_observe=Mock(side_effect=AssertionError("policy effect")))
+            supervisor.lock.check()
+        self.assertEqual(self.ledger.read_bytes(), ledger)
+
+    def test_A5_markerless_prepare_rejects_a_named_scratch_operand_before_effect(self):
+        self.enroll()
+        candidate = self.paths.mounts / "verify" / "prospective-endpoint"
+        with self.ordinary() as supervisor:
+            self.assertTrue(supervisor)
+        marker = self.owner.ready.read_bytes()
+        self.owner.ready.unlink()
+        try:
+            self.hold("readiness_absent", self._enter_ordinary)
+            before = self.preparation_stores(), self.owner.snapshot_files()
+            with self.socket_setting(candidate):
+                for options in ((), ("--abandon-prepared",)):
+                    self.command(*options, status=3, reason="scratch_target_unadmitted")
+                    self.assertFalse(candidate.exists())
+                    self.assertFalse(candidate.with_name(candidate.name + ".cutover").exists())
+                    self.assertFalse(candidate.with_name(candidate.name + ".lease").exists())
+            self.assertEqual((self.preparation_stores(), self.owner.snapshot_files()), before)
+        finally:
+            self.owner.ready.write_bytes(marker)
+
+    def test_T14_fault_facts_append_to_the_existing_normal_chain(self):
+        from upms.gateb_b3_helper import _record_fault
+        from upms.gateb_b3_workload import (ANCHOR_SCOPE, VERIFIER_SCOPE, BOUNDARY_MISMATCH,
+                                            PREFLIGHT_UNPROVED, WRITE_FAULT, WRITER_QUOTA)
+
+        self.enroll()
+        self.command()
+        self.require_ordinary_hold()
+        before = self.read()
+        owner_before = self.owner.snapshot_files()
+        with ExitStack() as held:
+            supervisor = upgrade._gate_b_upgrade(self.cfg, held)
+            fd = supervisor.session.pins["live"][1]
+            owner = supervisor.owner.instance
+
+            def record(reason, scope, line=None):
+                _record_fault(supervisor.lock, owner, fd, "1", reason, scope, line)
+
+            cases = ((PREFLIGHT_UNPROVED, ANCHOR_SCOPE, None, "preflight_unproved", ()),
+                     (BOUNDARY_MISMATCH, VERIFIER_SCOPE, None, "verified_mismatch", ()),
+                     (WRITER_QUOTA, ANCHOR_SCOPE, None, "qualification_failure", (106, 107, 108)),
+                     (WRITER_QUOTA, ANCHOR_SCOPE, 107, "qualification_failure", (107,)),
+                     (WRITER_QUOTA, VERIFIER_SCOPE, None, "qualification_failure", (109, 110, 111)),
+                     (WRITE_FAULT, VERIFIER_SCOPE, None, "write_fault", ()))
+            for reason, scope, line, classification, lines in cases:
+                with self.subTest(reason=reason, scope=scope, line=line):
+                    tip = self.read()
+                    record(reason, scope, line)
+                    after = self.read()
+                    self.assertEqual(after.policy, tip.policy)
+                    self.assertEqual(after.ledger.records[:-1], tip.ledger.records)
+                    row = after.ledger.records[-1]
+                    self.assertEqual((row.kind, row.attempt, row.previous, row.data),
+                                     ("scratch_fault", 1, tip.ledger.tail, (classification, *scope, lines)))
+                    supervisor.lock.check()
+        self.assertEqual(self.read().ledger.records[:len(before.ledger.records)], before.ledger.records)
+        self.assertEqual(self.owner.snapshot_files(), owner_before)
+        self.require_ordinary_hold()
 
     @contextmanager
     def backup_endpoint(self):
@@ -1848,6 +1954,18 @@ binding = "conservative"
                     scratch_exposed = self.preparation_stores()
                 for operation in operations:
                     effect(operation)
+                root = self.paths.mounts / role.removeprefix("scratch:")
+                self.assertEqual((root / ".upms-nonce").stat().st_size, 32)
+                before = self.preparation_stores()
+
+                def refuse_unplaced():
+                    with entry.route(self.cfg, extra=(root / "unplaced-writer",)):
+                        self.fail("unplaced scratch writer reached its effect")
+
+                self.hold("scratch_target_unadmitted", refuse_unplaced)
+                self.assertFalse((root / "unplaced-writer").exists())
+                self.assertEqual(self.preparation_stores(), before)
+                supervisor.lock.check()
             self.assertEqual(decide().outcome, model.Outcome.PROCEED)
             self.assertEqual(sum(row.kind == "registered" for row in self.read().ledger.records), len(model.ROLES))
         # The public command reacquires its own exclusion and reads the

@@ -506,6 +506,19 @@ class NonceFixture(unittest.TestCase):
                     finally:
                         self.fx.marker.write_bytes(marker)
                         temporary.unlink(missing_ok=True)
+                original = n.host.observe_readiness
+                with self.subTest(role=role, check="stale projection"):
+                    def stale(acquisition):
+                        reading = original(acquisition)
+                        return replace(reading, _projection=(*reading.projection, "stale fixture"))
+
+                    with patch.object(n.host, "observe_readiness", side_effect=stale):
+                        with self.assertRaisesRegex(p.Refused, "^registration_nonce_readiness_unproved$"):
+                            self.effect(p.Operation.WRITE_NONCE_TEMPORARY)
+                    self.assertEqual(self.fx.store_snapshot(), before)
+                    self.assertFalse(temporary.exists())
+                    for lock in (self.fx.acquisition, self.cutover, self.lease):
+                        lock.check()
                 observation = self.scope_observations[role]
                 for field, value in (("scratch_scopes", None), ("storage_root_inode", None),
                                      ("storage_root_inode", observation.storage_root_inode + 1), ("device", (0, 0))):

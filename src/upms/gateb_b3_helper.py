@@ -21,13 +21,14 @@ from psycopg.generators import execute as receive_results
 from psycopg.pq import ExecStatus
 
 from .gateb_b0d_cutover import Cutover
-from .gateb_b0d_launch import SOURCE_SOCKETS, Pin, check_scratch_pin, empty_parent
+from .gateb_b0d_launch import SOURCE_SOCKETS, SOURCE_TMP, Pin, ScratchMismatch, check_scratch_pin, empty_parent
 from .gateb_b0d_lock import Held, acquire, allocation, endpoint_key
 from .gateb_b3_capacity import (ANCHOR_SLICE, CHECKPOINT_SECONDS, MIB, ORDINARY_DUMP_CEILING,
                                 cancel_query, stopped_control)
 from .gateb_first_write import stopped_system_identifier
 from .gateb_b3_glue import DraftSupervisor, _fixture, key_absent
-from .gateb_b3_workload import (ANCHOR_DATA, ANCHOR_SCOPE, ARCHIVE_SELECTION, SELECTION_SCOPE,
+from .gateb_b3_workload import (ANCHOR_DATA, ANCHOR_SCOPE, ARCHIVE_SELECTION, SELECTION_SCOPE, VERIFIER_SCOPE,
+                                BOUNDARY_MISMATCH, PREFLIGHT_UNPROVED, WRITER_QUOTA, WRITE_FAULT,
                                 check_capacity_settings, check_source_settings,
                                 verifier_inventory_empty)
 
@@ -70,6 +71,15 @@ _BIRTH_TIMEOUT = 120
 VERIFIER_RESTORE_HELD = "b3_verifier_restore_operation_deadlines_unproved"
 _STAGE_SECONDS = 30
 _STAGE_TEMPLATE_BYTES = 32 * MIB
+_FAULT_CLASSES = {
+    PREFLIGHT_UNPROVED: "preflight_unproved",
+    BOUNDARY_MISMATCH: "verified_mismatch",
+    WRITER_QUOTA: "qualification_failure",
+    WRITE_FAULT: "write_fault",
+}
+_FAULT_SCOPES = {scope[-1]: scope for scope in
+                 (SOURCE_SOCKETS, SOURCE_TMP, ANCHOR_SCOPE, VERIFIER_SCOPE, SELECTION_SCOPE)}
+_CLUSTER_LINES = {ANCHOR_SCOPE: (106, 107, 108), VERIFIER_SCOPE: (109, 110, 111)}
 
 
 def stream_timeout(operation):
@@ -87,7 +97,7 @@ _REFUSALS = frozenset({
     "b3_postgres_endpoint_unproved", "b3_postgres_peer_unproved", "b3_postgres_recovery_file_present",
     "b3_postgres_stopped_state_unproved",
     "b3_workload_inventory_unproved", "b3_scratch_in_use", "b3_scratch_capacity_unproved", "b0d_placement_unproved",
-    "b3_scratch_writer_quota_exceeded", "b3_scratch_write_fault",
+    *_FAULT_CLASSES,
     "b0d_postlaunch_identity_unproved", "b0d_postlaunch_hold", "b0d_pin_unproved",
     "b3_initializer_shell_unproved", "b3_initializer_path_unproved",
     "b3_initializer_loader_unproved", "b3_initializer_libc_unproved", VERIFIER_RESTORE_HELD,
@@ -109,6 +119,11 @@ def _request(operation, value):
         valid = _SNAPSHOT.fullmatch(value)
     elif operation in {"poll", "stop", "cancel"}:
         valid = value in _LAUNCHES
+    elif operation == "fault":
+        reason, _, target = value.partition("/")
+        scope, _, line = target.partition("/")
+        valid = (reason in _FAULT_CLASSES and scope in _FAULT_SCOPES
+                 and (not line or (reason, scope, line) == (WRITER_QUOTA, "scope-anchor", "107")))
     else:
         valid = (operation in _LAUNCHES or operation in {"health", "drain", "selection"}) and value == ""
     if not valid:
@@ -173,6 +188,65 @@ def _open_pidfd(pid):
     return fd
 
 
+def _postgres_errno(primary):
+    # Only the fixed C-locale file-write diagnostic, without any query text.
+    match = re.fullmatch(rb'could not (?:'
+                         rb'write to WAL segment [0-9A-F]{24} at offset [0-9]+, length [0-9]+|'
+                         rb'(?:write (?:to |block [0-9]+ (?:in|of) )?|fsync |extend |'
+                         rb'create (?:temporary )?|open )file "[^"\r\n]+"'
+                         rb'(?: at block [0-9]+| with FileFallocate\(\)| \(target block [0-9]+\)|, wrote [0-9]+ of [0-9]+)?'
+                         rb'): (Disk quota exceeded|No space left on device)',
+                      primary)
+    if match:
+        return errno.EDQUOT if match[1] == b"Disk quota exceeded" else errno.ENOSPC
+    return None
+
+
+def _diagnostic_errno(notices):
+    for line in notices.splitlines():
+        match = re.match(rb'^(?:[0-9-]+ [0-9:.]+ [A-Z]+ \[[0-9]+\] )?'
+                         rb'(?:pg_restore: error: (?:COPY failed for table "[^"]+": |could not execute query: )?)?'
+                         rb'(?:ERROR|PANIC|FATAL): +(.+)$', line)
+        if match and (code := _postgres_errno(match[1])) is not None:
+            return code
+    return None
+
+
+def _proved_space_fault(endpoint, scope):
+    try:
+        available = endpoint.require_scope_fit(scope)
+    except Held as error:
+        return str(error)
+    if available.blocks == 0 or available.inodes == 0:
+        return PREFLIGHT_UNPROVED
+    return WRITE_FAULT
+
+
+def _record_fault(lifecycle, instance, instance_fd, attempt, reason, scope, line):
+    from . import gateb_protocol as model
+    from .gateb_adapter import _verify_external_filesystem
+    from .gateb_ledger import LedgerStore, require
+    from .gateb_owner_records import read_owner_records
+
+    owner = read_owner_records(lifecycle)
+    require(owner.instance == instance and owner.manifest.enrollment is not None
+            and owner.manifest.enrollment[-1] == "active"
+            and re.fullmatch(r"[1-9][0-9]{0,17}", attempt) is not None, "scratch_fault_binding_unproved")
+    store = LedgerStore(lifecycle.root / owner.ledger_path.lstrip("/"), lifecycle)
+    with store.serialize() as lease:
+        _verify_external_filesystem(store, instance_fd)
+        chains = store.read()
+        head = model._history(chains.ledger).head
+        require(head is not None and head.attempt == int(attempt)
+                and head.kind in (model.Phase.PREPARED, model.Phase.STARTED), "scratch_fault_binding_unproved")
+        lines = ()
+        if reason == WRITER_QUOTA:
+            lines = (line,) if line else _CLUSTER_LINES.get(scope, ())
+        row = model._record("scratch_fault", head.attempt,
+                            (_FAULT_CLASSES[reason], *scope, lines), chains.ledger.tail)
+        store.compare_and_append(chains.tails, row, lease)
+
+
 class _Producer:
     def __init__(self, supervisor, source, verification, anchor, workload, boot, attempt, authorize, backend, view):
         self.supervisor = supervisor
@@ -182,6 +256,15 @@ class _Producer:
         self.children = {}
         self.used = set()
         self.selection = None
+        self.instance = None
+        self.fault = None
+
+    def record_fault(self, reason, scope, line=None):
+        self.fault = reason
+        live = self.endpoints["source"].data.live
+        live.check()
+        _record_fault(self.supervisor.lifecycle, self.instance, live.fd,
+                      self.inputs["attempt"], reason, scope, line)
 
     def provision(self, endpoint, operation):
         with ExitStack() as locks:
@@ -192,32 +275,32 @@ class _Producer:
             self.supervisor.require_launch_healthy()
             if self.inputs["authorize"](self.supervisor.lifecycle) is not True or not key_absent():
                 raise Held("b3_helper_operation_held")
-            try:
-                if operation in _POSTMASTERS:
-                    if endpoint.purpose != operation:
-                        raise Held("b3_postgres_endpoint_unproved")
-                    endpoint.require_scope_fit(SOURCE_SOCKETS, payload=4096, directories=1, inodes=2)
-                    endpoint._create_socket()
-                    return
-                if endpoint.purpose != "anchor" or operation not in {"anchor-init", "selection"}:
-                    raise Held("b3_postgres_endpoint_unproved")
+            if operation in _POSTMASTERS and endpoint.purpose == operation:
+                scope = SOURCE_SOCKETS
+                demand = dict(payload=4096, directories=1, inodes=2)
+            elif endpoint.purpose == "anchor" and operation in {"anchor-init", "selection"}:
                 role = (*ANCHOR_SCOPE, ANCHOR_DATA) if operation == "anchor-init" else (
                     *SELECTION_SCOPE, ARCHIVE_SELECTION)
-                endpoint.require_scope_fit(role[:-1], directories=1, inodes=1)
+                scope = role[:-1]
+                demand = dict(directories=1, inodes=1)
+            else:
+                raise Held("b3_postgres_endpoint_unproved")
+            endpoint.require_scope_fit(scope, **demand)
+            try:
+                if scope == SOURCE_SOCKETS:
+                    endpoint._create_socket()
+                    return
                 pin = endpoint.create_child(role)
             except FileExistsError:
                 raise Held("b3_scratch_in_use") from None
             except OSError as error:
                 if error.errno == errno.EDQUOT:
-                    raise Held("b3_scratch_writer_quota_exceeded") from error
+                    raise Held(WRITER_QUOTA) from error
                 if error.errno == errno.ENOSPC:
                     # Preserve the residue. A named write fault needs a
                     # second, passing capacity observation after the failure.
-                    if operation in _POSTMASTERS:
-                        endpoint.require_scope_fit(SOURCE_SOCKETS, payload=4096, directories=1, inodes=2)
-                    else:
-                        endpoint.require_scope_fit(role[:-1], directories=1, inodes=1)
-                    raise Held("b3_scratch_write_fault") from error
+                    endpoint.require_scope_fit(scope, **demand)
+                    raise Held(WRITE_FAULT) from error
                 raise
             if operation == "anchor-init":
                 endpoint.verification_data = pin
@@ -228,6 +311,8 @@ class _Producer:
     def launch(self, operation, snapshot, channel):
         if operation == "verify-restore":
             raise Held(VERIFIER_RESTORE_HELD)
+        if self.fault is not None and "-clean-" not in operation:
+            raise Held("b3_helper_operation_held")
         if operation in self.used:
             raise Held("b3_helper_request_unproved")
         role, program = _LAUNCHES[operation]
@@ -341,6 +426,8 @@ class _Producer:
 
     def control(self, operation, value):
         if operation in {"health", "selection"}:
+            if self.fault is not None:
+                raise Held("b3_helper_operation_held")
             self.supervisor.lifecycle.check()
             self.supervisor.require_launch_healthy()
             if operation == "selection":
@@ -387,6 +474,15 @@ def _serve(channel, peer, holder, producer):
             if _request(operation, value) != data or not _alive(holder):
                 break
             try:
+                if operation == "fault":
+                    reason, _, target = value.partition("/")
+                    scope, _, line = target.partition("/")
+                    try:
+                        producer.record_fault(reason, _FAULT_SCOPES[scope], int(line) if line else None)
+                        _send(channel, b"ok")
+                    except (OSError, ValueError, RuntimeError):
+                        _send(channel, b"!b3_helper_operation_held")
+                    continue
                 if operation in _LAUNCHES:
                     producer.launch(operation, value, channel)
                     continue
@@ -395,8 +491,22 @@ def _serve(channel, peer, holder, producer):
                     _send(channel, result, (producer.selection.fd,))
                     continue
             except Held as error:
-                reason = str(error)
-                result = b"!" + (reason if reason in _REFUSALS else "b3_helper_operation_held").encode("ascii")
+                reason = BOUNDARY_MISMATCH if isinstance(error, ScratchMismatch) else str(error)
+                prefix = b"!"
+                if reason in _FAULT_CLASSES:
+                    scope = getattr(error, "scratch_scope", None)
+                    if scope is None:
+                        if operation == "selection":
+                            scope = SELECTION_SCOPE
+                        elif operation.startswith(("anchor-", "verify-")):
+                            scope = ANCHOR_SCOPE if operation.startswith("anchor-") else VERIFIER_SCOPE
+                        else:
+                            scope = SOURCE_SOCKETS
+                    try:
+                        producer.record_fault(reason, scope)
+                    except (OSError, ValueError, RuntimeError):
+                        prefix = b"?"
+                result = prefix + (reason if reason in _REFUSALS else "b3_helper_operation_held").encode("ascii")
             except OSError:
                 result = b"!b3_helper_operation_held"
             _send(channel, result)
@@ -497,8 +607,10 @@ class Child:
             ]
             opened.pop_all()
         self.notices = b""
+        self.postgres_errno = None
         self._reader = None
         self._close_output = threading.Event()
+        self._output_eof = False
         if slot in _POSTMASTERS:
             self.stdin.close()
             self._reader = threading.Thread(target=self._postmaster_output, daemon=True)
@@ -513,9 +625,18 @@ class Child:
                     streams.remove(stream)
                 elif stream is self.stderr:
                     self.notices = (self.notices + data)[-16384:]
+                    if self.postgres_errno is None:
+                        self.postgres_errno = _diagnostic_errno(self.notices)
+        self._output_eof = not streams
 
     def __enter__(self):
         return self
+
+    def output_drained(self):
+        if self._reader is None:
+            return True
+        self._reader.join(timeout=2)
+        return self._output_eof
 
     def __exit__(self, *_):
         if self._reader is not None:
@@ -552,12 +673,14 @@ class LaunchHelper:
         self._owner = os.getpid(), threading.get_ident()
         self.source, self.verification, self.anchor = source, verification, anchor
         self._postmasters = {}
+        self._postmaster_children = {}
         self._source_session = None
         self.checksums = {}
         self.stopped_ids = {}
         self._initializers = set()
         self._stack = stack
         self.selection_fd = None
+        self._fault = None
 
     def _call(self, operation, value=""):
         packet = _request(operation, value)  # Reject before any byte is sent.
@@ -578,8 +701,9 @@ class LaunchHelper:
                 data, fds = _receive(self._channel, self._peer, count, received)
                 if operation != "drain" and not _alive(self._pidfd):
                     raise Held("b3_helper_lost")
-                if not fds and data.startswith(b"!") and data[1:].decode("ascii") in _REFUSALS:
+                if not fds and data[:1] in {b"!", b"?"} and data[1:].decode("ascii") in _REFUSALS:
                     refusal = data[1:].decode("ascii")
+                    record_failed = data.startswith(b"?")
                 elif launch:
                     if (len(fds) != count[-1] or not re.fullmatch(rb"[1-9][0-9]{0,9}", data)
                             or any(not stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in fds[:3])):
@@ -592,7 +716,7 @@ class LaunchHelper:
                     return Child(self, operation, int(data), fds[:3])
                 elif operation == "selection" and data == b"ok" and len(fds) == 1:
                     return os.dup(fds[0])
-                elif operation == "health" and data == b"ok":
+                elif operation in {"health", "fault"} and data == b"ok":
                     return data
                 elif operation == "drain" and data in {b"ok", b"populated"}:
                     return data
@@ -603,7 +727,45 @@ class LaunchHelper:
         except (EOFError, OSError, ValueError):
             self._channel.close()
             raise Held("b3_helper_lost") from None
-        raise Held(refusal)
+        error = Held(refusal)
+        if refusal in _FAULT_CLASSES:
+            error.scratch_fault_recorded = True
+            self._fault = refusal
+            if record_failed:
+                error.add_note("b3_scratch_fault_record_unproved")
+        raise error
+
+    def record_fault(self, error, scope, *, reason=None, line=None):
+        reason = str(error) if reason is None else reason
+        if reason not in _FAULT_CLASSES or getattr(error, "scratch_fault_recorded", False):
+            return
+        scope = getattr(error, "scratch_scope", None) or scope
+        self._fault = reason
+        error.add_note(reason)
+        try:
+            target = f"{reason}/{scope[-1]}"
+            self._call("fault", target if line is None else f"{target}/{line}")
+        except (OSError, ValueError, RuntimeError):
+            error.add_note("b3_scratch_fault_record_unproved")
+        error.scratch_fault_recorded = True
+
+    def writer_fault(self, endpoint, error, notices=b""):
+        cause = error
+        code = None
+        while cause is not None and code is None:
+            if isinstance(cause, psycopg.Error):
+                primary = cause.diag.message_primary
+                code = _postgres_errno(primary.encode()) if primary else None
+            elif isinstance(cause, OSError):
+                code = cause.errno
+            cause = cause.__cause__
+        postmaster = self._postmaster_children.get(endpoint)
+        code = code or (postmaster.postgres_errno if postmaster is not None else None) or _diagnostic_errno(notices)
+        if code == errno.EDQUOT:
+            return WRITER_QUOTA
+        if code == errno.ENOSPC:
+            return _proved_space_fault(endpoint, endpoint.data_scope)
+        return None
 
     def _role(self, endpoint):
         if endpoint is self.source:
@@ -620,6 +782,7 @@ class LaunchHelper:
             self.read_stopped(endpoint)
         child = self._call(role)
         self._postmasters[endpoint] = child.pid
+        self._postmaster_children[endpoint] = child
         return child
 
     def connect(self, endpoint):
@@ -668,7 +831,22 @@ class LaunchHelper:
     def create_verifier_stage(self):
         """Exercise the fixed stage CREATE independently of the held restore."""
         endpoint = self.verification
-        with self.write_phase("scratch:verify"), closing(self.connect(endpoint)) as conn:
+        try:
+            with self.write_phase(VERIFIER_SCOPE):
+                self._create_verifier_stage(endpoint)
+        except Exception as error:
+            reason = self.writer_fault(endpoint, error)
+            if reason is not None or str(error) in _FAULT_CLASSES:
+                try:
+                    if self._stop_failed_postmaster(endpoint) is False:
+                        error.add_note("b3_postgres_output_drain_unproved")
+                except Exception:
+                    error.add_note("b3_postgres_stopped_state_unproved")
+                self.record_fault(error, VERIFIER_SCOPE, reason=reason)
+            raise
+
+    def _create_verifier_stage(self, endpoint):
+        with closing(self.connect(endpoint)) as conn:
             if (not verifier_inventory_empty(conn, endpoint.account)
                     or conn.execute("SELECT pg_catalog.pg_database_size('template0') <= %s",
                                     (_STAGE_TEMPLATE_BYTES,)).fetchone() != (True,)):
@@ -686,6 +864,10 @@ class LaunchHelper:
                 if (results[0].error_field(psycopg.pq.DiagnosticField.SQLSTATE) == b"57014"):
                     raise Held("b3_verifier_stage_deadline_unproved")
                 if results[0].status != ExecStatus.COMMAND_OK or results[0].command_status != b"CREATE DATABASE":
+                    primary = results[0].error_field(psycopg.pq.DiagnosticField.MESSAGE_PRIMARY)
+                    code = _postgres_errno(primary) if primary else None
+                    if code is not None:
+                        raise Held("b3_verifier_stage_completion_unproved") from OSError(code, os.strerror(code))
                     raise Held("b3_verifier_stage_completion_unproved")
             except (OSError, psycopg.Error) as error:
                 # Completion is uncertain. Keep the fence and all stage
@@ -731,13 +913,20 @@ class LaunchHelper:
         return self._call(f"anchor-{part}")
 
     def stop_failed_anchor(self):
-        self._call("stop", "anchor")
+        return self._stop_failed_postmaster(self.anchor)
+
+    def _stop_failed_postmaster(self, endpoint):
+        role = self._role(endpoint)
+        self._call("stop", role)
         deadline = time.monotonic() + 10
-        while self._call("poll", "anchor") == b"live":
+        while self._call("poll", role) == b"live":
             if time.monotonic() >= deadline:
                 raise Held("b3_postgres_stopped_state_unproved")
             time.sleep(0.02)
-        self.read_stopped(self.anchor, after=True)
+        child = self._postmaster_children.get(endpoint)
+        drained = child is None or child.output_drained()
+        self.read_stopped(endpoint, after=True)
+        return drained
 
     def start_selection_read(self, table):
         if table not in {"event", "tombstone"}:
@@ -772,7 +961,11 @@ class LaunchHelper:
             checked.callback(release)
             role = (*SELECTION_SCOPE, ARCHIVE_SELECTION)
             pin = self._joined_child(self.anchor, role, fd, checked)
-            self.anchor.require_scope_fit(SELECTION_SCOPE, inodes=0, empty_child=(role, pin))
+            try:
+                self.anchor.require_scope_fit(SELECTION_SCOPE, empty_child=(role, pin))
+            except Held as error:
+                self.record_fault(error, SELECTION_SCOPE)
+                raise
             self.selection_fd = fd
             self._stack.enter_context(checked.pop_all())
         return expected
@@ -787,11 +980,32 @@ class LaunchHelper:
         fixture = self.source.data.fixture
         with ExitStack() as locks:
             locks.enter_context(acquire(fixture, scope="lifecycle", actor="S", mode="shared"))
-            for target in sorted({allocation(role) for role in roles}):
+            for target in sorted({allocation(role[0] if isinstance(role, tuple) else role) for role in roles}):
                 locks.enter_context(acquire(fixture, scope="use", target=target, actor="S", mode="shared"))
+            if self._fault is not None:
+                raise Held(self._fault)
             self.require_healthy()
-            self.source._check_tmp()
-            yield
+            scope = next((role for role in roles if isinstance(role, tuple)), None)
+            try:
+                self.source.require_scope_fit(scope)
+                self.source._check_tmp()
+                yield
+            except Held as error:
+                # Cluster writers sample the stop before recording a fault.
+                if scope not in _CLUSTER_LINES:
+                    self.record_fault(error, scope or SELECTION_SCOPE)
+                raise
+            except OSError as error:
+                if scope == SELECTION_SCOPE:
+                    code = error.errno
+                    if code in {errno.EDQUOT, errno.ENOSPC}:
+                        reason = WRITER_QUOTA if code == errno.EDQUOT else WRITE_FAULT
+                        if code == errno.ENOSPC:
+                            reason = _proved_space_fault(self.source, scope)
+                        refusal = Held(reason)
+                        self.record_fault(refusal, scope)
+                        raise refusal from error
+                raise
 
     def start_parser(self, endpoint, *, after=False):
         role = self._role(endpoint)
@@ -875,6 +1089,7 @@ def start_public_helper(*, fixture, expected, parent, endpoint, instance, source
                 source.recheck("pg_controldata")
                 producer = _Producer(supervisor, source, verification, anchor, workload, boot, attempt,
                                      authorize, backend, view)
+                producer.instance = instance
                 _serve(server, key_holder, holder, producer)
             except BaseException:
                 os._exit(1)

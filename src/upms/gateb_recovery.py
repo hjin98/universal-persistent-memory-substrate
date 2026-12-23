@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 import fcntl
 from functools import partial
 from hashlib import sha256
+import errno
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -222,18 +223,45 @@ def _socket_sidecars(fd, name, expected):
         os.close(directory)
 
 
-def _check_nested_names(role, parent, name, expected):
-    fd = os.open(name, _READ | os.O_DIRECTORY, dir_fd=parent)
+def _check_nested_names(role, parent, name, expected, *, changing=False):
+    # Only ordinary descendants of the two mutable trees can disappear.
+    # The declared tree itself and copy directories use the strict walk.
+    opened = os.open(name, _READ | os.O_DIRECTORY, dir_fd=parent)
     try:
-        require(os.path.samestat(os.fstat(fd), expected), "recovery_copy_inventory_changed")
-        for child in os.listdir(fd):
-            require(not (_reserved_copy_name(role, child) or _PG_SOCKET.fullmatch(child)),
-                    "recovery_copy_at_wrong_root")
-            info = os.stat(child, dir_fd=fd, follow_symlinks=False)
-            if stat.S_ISDIR(info.st_mode):
-                _check_nested_names(role, fd, child, info)
+        require(os.path.samestat(os.fstat(opened), expected), "recovery_copy_inventory_changed")
+        _walk_nested_names(role, opened, changing)
     finally:
-        os.close(fd)
+        os.close(opened)
+
+
+def _walk_nested_names(role, fd, changing):
+    for child in os.listdir(fd):
+        require(not (_reserved_copy_name(role, child) or _PG_SOCKET.fullmatch(child)),
+                "recovery_copy_at_wrong_root")
+        for _ in range(3):
+            try:
+                info = os.stat(child, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                if not changing:
+                    raise
+                break
+            if not stat.S_ISDIR(info.st_mode):
+                break
+            try:
+                directory = os.open(child, _READ | os.O_DIRECTORY, dir_fd=fd)
+            except OSError as error:
+                if not changing or error.errno not in {errno.ENOENT, errno.ENOTDIR}:
+                    raise
+                continue
+            try:
+                if os.path.samestat(os.fstat(directory), info):
+                    _walk_nested_names(role, directory, changing)
+                    break
+                require(changing, "recovery_copy_inventory_changed")
+            finally:
+                os.close(directory)
+        else:
+            raise model.Refused("recovery_copy_inventory_changed")
 
 
 def observe_inventory(acquisition, observed, endpoint, cutover, lease, enrollment, obligations=(), *,
@@ -316,7 +344,7 @@ def _observe_inventory(acquisition, observed, endpoint, cutover, lease, enrollme
                     if copy.kind == "postgres-scratch":
                         _check_postgres_scratch(fd, info)
                         if scope is not None:
-                            _check_nested_names(role, fd, name, info)
+                            _check_nested_names(role, fd, name, info, changing=True)
                         continue
                     if scope is not None and copy.directory:
                         _check_nested_names(role, fd, name, info)

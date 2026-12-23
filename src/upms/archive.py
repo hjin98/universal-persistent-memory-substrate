@@ -1076,7 +1076,9 @@ def validate(path: str, kit: Kit, workdir: str, *, pg_bin: str, bind_file: bool 
     if (maximum_decompressed_bytes is None or maximum_members is None
             or os.fspath(workdir) != os.fspath(launcher.selection_path())):
         raise UpmsError("archive_failed", reason="verification_failed", part="selection")
-    with launcher.write_phase("scratch:verify"):
+    from .gateb_b3_workload import SELECTION_SCOPE
+
+    with launcher.write_phase(SELECTION_SCOPE):
         if os.fspath(launcher.prepare_selection()) != os.fspath(workdir):
             raise UpmsError("archive_failed", reason="verification_failed", part="selection")
         return _validate(path, kit, workdir, pg_bin, bind_file, maximum_decompressed_bytes, maximum_members,
@@ -1215,8 +1217,7 @@ def test_restore(v: Validated, *, scratch_conninfo: str, pg_bin: str, launcher=N
         if getattr(v, "_selection_launcher", None) is not launcher or scratch_conninfo != launcher.anchor.conninfo():
             raise UpmsError("archive_failed", reason="verification_failed", part="selection")
         _require_selection(launcher, v._selection_fd)
-        with launcher.write_phase("scratch:verify"):
-            return _test_restore(v, scratch_conninfo, pg_bin, launcher)
+        return _test_restore(v, scratch_conninfo, pg_bin, launcher)
     from .upgrade import require_legacy_programs
 
     require_legacy_programs()
@@ -1224,69 +1225,111 @@ def test_restore(v: Validated, *, scratch_conninfo: str, pg_bin: str, launcher=N
 
 
 def _test_restore(v, scratch_conninfo, pg_bin, launcher):
-    m = v.manifest
-    known = {mig.version: mig.digest() for mig in migrate.MIGRATIONS}
-    for version, digest in m["schema"]:
-        if known.get(version) != digest:
-            raise UpmsError("schema_unsupported", schema_version=version)
-    target = max(version for version, _ in m["schema"])
-    migrations = tuple(x for x in migrate.MIGRATIONS if x.version <= target)
-    if launcher is None:
-        migrate.migrate(scratch_conninfo, migrations)
-    else:
-        with launcher.connect(launcher.anchor) as anchor:
-            migrate.migrate_connection(anchor, migrations)
+    if launcher is not None:
+        return _restore_anchor(v, scratch_conninfo, launcher)
+    migrate.migrate(scratch_conninfo, _restore_migrations(v))
     for part in ("db/tenant.dump", "db/canonical.dump"):
-        if launcher is None:
-            from .upgrade import require_legacy_programs
+        from .upgrade import require_legacy_programs
 
-            require_legacy_programs()
-            p = subprocess.run([os.path.join(pg_bin, "pg_restore"), "-d", scratch_conninfo, "--data-only",
+        require_legacy_programs()
+        child = subprocess.run([os.path.join(pg_bin, "pg_restore"), "-d", scratch_conninfo, "--data-only",
                                 "--disable-triggers", "--single-transaction", v.part(part)],
                                capture_output=True, text=True)
-            status = p.returncode
-        else:
-            from .gateb_b3_capacity import AnchorPace
-            from .gateb_b3_helper import child_output
-
-            slot = "tenant" if part == "db/tenant.dump" else "canonical"
-            with (launcher.connect(launcher.anchor) as checkpoint,
-                  AnchorPace(checkpoint, launcher.anchor,
-                             postmaster_pid=launcher.postmaster_pid(launcher.anchor)) as pace,
-                  v.open_part(part) as source, launcher.start_anchor_restore(slot) as child):
-                try:
-                    checked = _PartStream(source, m["parts"][part], part)
-                    for _ in child_output(child, checked, pace=pace):
-                        pass
-                    status = child.wait(timeout=10)
-                    if child.input_closed_early:
-                        raise UpmsError("archive_failed", reason="verification_failed", part=part)
-                    checked.require_digest()
-                    if status != 0:
-                        raise UpmsError("archive_failed", reason="verification_failed", part=part, detail="pg_dump")
-                    pace.boundary()
-                except BaseException as error:
-                    pace.begin_stop()
-                    try:
-                        if child.poll() is None:
-                            child.kill()
-                        for _ in child_output(child, timeout=10):
-                            pass
-                        child.wait(timeout=10)
-                    except (OSError, ValueError):
-                        error.add_note("b3_anchor_restore_drain_unproved")
-                    try:
-                        pace.stop_boundary()
-                    except (OSError, ValueError) as stop_error:
-                        error.add_note(str(stop_error))
-                    try:
-                        launcher.stop_failed_anchor()
-                    except (OSError, ValueError):
-                        error.add_note("b3_postgres_stopped_state_unproved")
-                    raise
-        if status != 0:
+        if child.returncode != 0:
             raise UpmsError("archive_failed", reason="verification_failed", part=part, detail="pg_dump")
-    return check_test_restore(v, scratch_conninfo, launcher=launcher)
+    return check_test_restore(v, scratch_conninfo, launcher=None)
+
+
+def _restore_migrations(v):
+    known = {mig.version: mig.digest() for mig in migrate.MIGRATIONS}
+    for version, digest in v.manifest["schema"]:
+        if known.get(version) != digest:
+            raise UpmsError("schema_unsupported", schema_version=version)
+    target = max(version for version, _ in v.manifest["schema"])
+    return tuple(x for x in migrate.MIGRATIONS if x.version <= target)
+
+
+def _restore_anchor(v, scratch_conninfo, launcher):
+    from .gateb_b3_capacity import AnchorPace
+    from .gateb_b3_helper import child_output
+    from .gateb_b3_workload import ANCHOR_SCOPE, WRITER_QUOTA
+
+    pace = child = None
+    with ExitStack() as phase, ExitStack() as stream:
+        try:
+            phase.enter_context(launcher.write_phase(ANCHOR_SCOPE))
+            migrations = _restore_migrations(v)
+            with launcher.connect(launcher.anchor) as anchor:
+                migrate.migrate_connection(anchor, migrations)
+            for slot in ("tenant", "canonical"):
+                part = f"db/{slot}.dump"
+                checkpoint = stream.enter_context(launcher.connect(launcher.anchor))
+                pace = AnchorPace(checkpoint, launcher.anchor,
+                                  postmaster_pid=launcher.postmaster_pid(launcher.anchor))
+                stream.enter_context(pace)
+                source = stream.enter_context(v.open_part(part))
+                child = stream.enter_context(launcher.start_anchor_restore(slot))
+                checked = _PartStream(source, v.manifest["parts"][part], part)
+                for _ in child_output(child, checked, pace=pace):
+                    pass
+                status = child.wait(timeout=10)
+                if child.input_closed_early:
+                    raise UpmsError("archive_failed", reason="verification_failed", part=part)
+                checked.require_digest()
+                if status != 0:
+                    raise UpmsError("archive_failed", reason="verification_failed", part=part, detail="pg_dump")
+                pace.boundary()
+                stream.close()
+                child = None
+            report = check_test_restore(v, scratch_conninfo, launcher=launcher)
+            if not report["ok"]:
+                raise UpmsError("archive_failed", reason="verification_failed", part="loaded_cut")
+            return report
+        except BaseException as error:
+            notices = getattr(child, "notices", b"")
+            try:
+                if pace is None:
+                    pace = AnchorPace(None, launcher.anchor,
+                                      postmaster_pid=launcher.postmaster_pid(launcher.anchor))
+                pace.begin_stop()
+            except Exception as stop_error:
+                error.add_note(str(stop_error))
+            if child is not None:
+                try:
+                    if child.poll() is None:
+                        child.kill()
+                    for _ in child_output(child, timeout=10):
+                        pass
+                    child.wait(timeout=10)
+                except Exception:
+                    error.add_note("b3_anchor_restore_drain_unproved")
+            try:
+                if pace is not None:
+                    pace.stop_boundary()
+            except Exception as stop_error:
+                error.add_note(str(stop_error))
+            try:
+                stream.close()
+            except Exception:
+                error.add_note("b3_anchor_restore_drain_unproved")
+            try:
+                if launcher.stop_failed_anchor() is False:
+                    error.add_note("b3_postgres_output_drain_unproved")
+            except Exception:
+                error.add_note("b3_postgres_stopped_state_unproved")
+            else:
+                if pace is not None:
+                    try:
+                        pace.stopped_boundary()
+                    except Exception as stop_error:
+                        error.add_note(str(stop_error))
+            try:
+                reason = launcher.writer_fault(launcher.anchor, error, notices + getattr(child, "notices", b""))
+                line = pace.quota_wal_line() if pace is not None and reason == WRITER_QUOTA else None
+                launcher.record_fault(error, ANCHOR_SCOPE, reason=reason, line=line)
+            except Exception:
+                error.add_note("b3_scratch_fault_record_unproved")
+            raise
 
 
 def check_test_restore(v: Validated, scratch_conninfo: str, *, launcher=None) -> dict:

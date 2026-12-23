@@ -234,9 +234,13 @@ class DraftSupervisor(Supervisor):
             endpoint.recheck(program, setting=setting, restore=restore)
             if program == "postgres" and setting is None:
                 endpoint.require_scope_fit(SOURCE_SOCKETS, payload=4096, inodes=2)
+                if endpoint.purpose != "source":
+                    endpoint.require_scope_fit(endpoint.data_scope)
             elif program == "initdb":
-                endpoint.require_scope_fit(endpoint.data_scope, inodes=0,
+                endpoint.require_scope_fit(endpoint.data_scope,
                                            empty_child=(endpoint.data_role, endpoint.verification_data))
+            elif program == "pg_restore" and restore == "anchor":
+                endpoint.require_scope_fit(endpoint.data_scope)
             # Keep the listener proof last, immediately before native birth.
             if program == "pg_dump" or program == "pg_restore" and restore not in {"event", "tombstone"}:
                 endpoint.check_peer(peer_pid)
@@ -263,4 +267,3 @@ def owner_exclusion(fixture, *, roles):
                                                 mode="exclusive", target=target))
                      for target in sorted({allocation(role) for role in roles}))
         yield lifecycle, uses
-

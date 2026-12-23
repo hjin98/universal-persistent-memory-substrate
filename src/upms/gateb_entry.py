@@ -763,7 +763,6 @@ class _Entry:
 
     def _supervisor_policy_observer(self):
         """R13 instance anchor for the four-field witness, independent of readiness."""
-        self._require_bind_mode("supervisor_policy")
         records = {item.name: item for item in self.owner.manifest.current}
         if "instance" not in records:
             raise model.Refused("external_ledger_filesystem_unproved")

@@ -841,6 +841,85 @@ class ScopeA2(unittest.TestCase):
             self.assertEqual(owner.snapshot_files(), before)
             owner.invoke("authorize", "enrollment-a")
 
+    def test_T8_first_enrollment_checks_each_setup_root_condition(self):
+        reason = "held: unaccounted setup root content: verify"
+        for condition, expected in (("name", reason),
+                                    ("missing", "held: readiness unproved: [Errno 2] No such file or directory: 'scope-anchor'"),
+                                    ("extra", reason),
+                                    ("entry", "scratch_scope_unproved"),
+                                    ("used-block", "scratch_scope_unproved"),
+                                    ("used-inode", "scratch_scope_unproved"),
+                                    ("view", "held: readiness unproved: held: scratch project view unproved"),
+                                    ("absent-record", "held: readiness unproved: held: generation storage record absent"),
+                                    ("absent-private-rows", "held: readiness unproved: scratch_scope_unproved")):
+            with self.subTest(condition=condition), self.owner("C1") as owner:
+                owner.stopped_live_fixture()
+                saved = owner.snapshot_files()
+                owner.invoke("authorize", "enrollment-a")
+                owner.restore_files(saved)
+                root = owner.root / "mnt/upms/verify"
+                if condition == "missing":
+                    (root / FIRST_SCOPE.name).rename(owner.root / "saved-scope")
+                elif condition == "extra":
+                    (root / "unexpected").touch(mode=0o600)
+                elif condition == "absent-record":
+                    owner.storage_record.unlink()
+                elif condition == "absent-private-rows":
+                    state = json.loads(owner.state.read_bytes())
+                    state["volumes"]["verify"][-1].pop("scope_binding")
+                    owner.state.write_bytes(gateb_storage.encode(state))
+                else:
+                    self.change_scope(owner, condition)
+                before = owner.snapshot_files()
+                owner.assert_scratch_hold(("authorize", "enrollment-a"), expected)
+                events = owner.trace_rows()
+                self.assertFalse(any(row.startswith("validate-authorize") for row in events))
+                self.assertEqual(owner.snapshot_files(), before)
+
+    def test_A9_owner_effects_keep_their_gates_in_each_control(self):
+        for control in ("C1", "C2", "C3"):
+            with self.subTest(control=control), self.owner(control) as owner:
+                if control != "C3":
+                    owner.ledger()
+                if control == "C1":
+                    owner.invoke("setup")
+                elif control == "C2":
+                    owner.invoke("open")
+                else:
+                    owner.ready.unlink()
+                owner.invoke("policy-check")
+                prefix = owner.snapshot_files()
+                owner.assert_scratch_hold(("disposition", "verify", "1"),
+                                          "current_proof_required: positive key and every-copy observation unavailable")
+                owner.assert_no_close()
+                owner.invoke("restore", "instance")
+                self.assertFalse(owner.ready.exists())
+                owner.assert_owner_steps("record_owner_restore")
+                owner.assert_scratch_hold(("restore", "instance"), "held: owner_restore_pending_provenance")
+                owner.restore_files(prefix)
+                owner.pattern.write_text("|fixture-policy\n")
+                owner.invoke("policy-check", status=1, reason="core pattern")
+                owner.assert_owner_steps("record_policy_incident")
+                self.assertFalse(owner.ready.exists())
+                incident = owner.read().incident
+                refs = tuple(("scratch:" + name, number) for name, number in incident.affected)
+                facts = owner.snapshot_files()
+                ledger = gateb_protocol._record(
+                    "policy_taint_observed", 0, (incident.identity, refs[:-1], "d" * 64), gateb_protocol.ZERO)
+                ledger_path = owner.root / "external/ledger.json"
+                records = tuple(gateb_protocol.decode_record(gateb_protocol._record_bytes(row))
+                                for row in json.loads(ledger_path.read_bytes())["ledger"])
+                owner.ledger(records, policy=(ledger,))
+                owner.assert_scratch_hold(("project-policy",), "policy_incident_scope_mismatch")
+                owner.restore_files(facts)
+                ledger = gateb_protocol._record(
+                    "policy_taint_observed", 0, (incident.identity, refs, "d" * 64), gateb_protocol.ZERO)
+                owner.ledger(records, policy=(ledger,))
+                owner.invoke("project-policy")
+                self.assertTrue(all(item.tainted for item in owner.read().current if item.name != "instance"))
+                self.assertFalse(owner.ready.exists())
+                owner.assert_no_close()
+
     def test_malformed_installed_uuid_reply_holds_replay(self):
         for length in (16, 15):
             with self.subTest(length=length), self.owner("C1") as owner:
@@ -973,6 +1052,80 @@ class ScopeA2(unittest.TestCase):
         owner.reboot()
         owner.invoke("open")
         self.assert_status(owner, "current")
+
+    def test_A10_other_adoption_residue_keeps_ordinary_and_sidecar_results(self):
+        from upms import gateb_recovery
+        from .test_gateb_integration import EnrolledHost
+
+        host = EnrolledHost()
+        self.addCleanup(host.doCleanups)
+        host.build_host()
+        host.simulate_kernel()
+        host.enroll()
+        owner = host.owner
+        root = host.paths.mounts / "verify"
+        anchor, _, _, sockets, _ = gateb_scratch.SCOPES["verify"]
+        data = root / anchor.name / "anchor-data"
+        source = root / sockets.name / "source-socket"
+        for directory, scope in ((data, anchor), (source, sockets)):
+            directory.mkdir(mode=0o700)
+            key = f"user.stub_quota_{scope.project}"
+            values = list(struct.unpack("=QQQQQQ", os.getxattr(root, key)))
+            values[4] = (directory.stat().st_blocks + directory.parent.stat().st_blocks) * 512
+            values[5] = 2
+            os.setxattr(root, key, struct.pack("=QQQQQQ", *values))
+        special = data / "ordinary-relation"
+        real_stat = os.stat
+
+        def device(name, *args, **kwargs):
+            observed = real_stat(name, *args, **kwargs)
+            if name != special.name or kwargs.get("dir_fd") is None:
+                return observed
+            return SimpleNamespace(st_mode=stat.S_IFCHR | 0o600)
+
+        def check_observers():
+            with host.ordinary() as entry:
+                self.assertTrue(entry)
+            with ExitStack() as scope:
+                fd = os.open(source.parent, os.O_RDONLY | os.O_DIRECTORY)
+                scope.callback(os.close, fd)
+                gateb_recovery._socket_sidecars(fd, source.name, source.stat())
+            self.assert_status(owner, "current")
+
+        for kind in ("fifo", "link", "device", "usage"):
+            with self.subTest(kind=kind):
+                owner.invoke("open")
+                check_observers()
+                key = f"user.stub_quota_{anchor.project}"
+                usage = os.getxattr(root, key)
+                with ExitStack() as held:
+                    if kind == "fifo":
+                        os.mkfifo(special)
+                    elif kind == "link":
+                        special.symlink_to("absent")
+                    elif kind == "device":
+                        special.touch()
+                        held.enter_context(patch.object(os, "stat", device))
+                    else:
+                        values = list(struct.unpack("=QQQQQQ", usage))
+                        values[5] += 1
+                        os.setxattr(root, key, struct.pack("=QQQQQQ", *values))
+                    before = owner.snapshot_files()
+                    if kind == "device":
+                        with patch.dict(sys.modules):
+                            tool, _, _ = owner.fixture_tool()
+                            for _ in range(2):
+                                with self.assertRaisesRegex(ValueError, "^scratch_adoption_unattributed$"):
+                                    tool.locked("open", [])
+                    else:
+                        for _ in range(2):
+                            owner.assert_scratch_hold(("open",), "scratch_adoption_unattributed")
+                    check_observers()
+                    self.assertEqual(owner.snapshot_files(), before)
+                    self.assertEqual(os.path.lexists(special), kind != "usage")
+                special.unlink(missing_ok=True)
+                os.setxattr(root, key, usage)
+        owner.invoke("open")
 
     def test_T3b_policy_is_sampled_at_every_tag_and_limit(self):
         for name, scopes in gateb_scratch.SCOPES.items():
@@ -1277,6 +1430,130 @@ class ScopeA2(unittest.TestCase):
                     self.assertEqual(record.read_bytes(), raw)
         host.command()
         self.assertEqual(host.read().ledger.records[-1].kind, "prepared")
+
+    def test_T5_entry_compares_each_nonlive_allocation_pin(self):
+        from upms import gateb_entry, gateb_lock
+        from .test_gateb_integration import EnrolledHost
+
+        host = EnrolledHost()
+        self.addCleanup(host.doCleanups)
+        host.build_host()
+        host.simulate_kernel()
+        host.enroll()
+        stores = host.preparation_stores()
+        roles = ("stage", "custody", *gateb_protocol.PROFILE_SCRATCH)
+        for role in roles:
+            for change in ("device", "mount"):
+                with self.subTest(role=role, change=change), ExitStack() as held:
+                    entry = upgrade._gate_b_upgrade(host.cfg, held)
+                    entry.session.revalidate(entry.lock)
+                    ready = gateb_entry._readiness(entry.lock)
+                    pin = entry.session.pins[role][1]
+                    stat_fd, mount_id = gateb_host._descriptor_stat, gateb_host._mount_id
+
+                    def changed_stat(fd):
+                        info = stat_fd(fd)
+                        if change == "device" and fd == pin:
+                            return SimpleNamespace(st_dev=0)
+                        return info
+
+                    def changed_mount(fd, paths):
+                        return mount_id(fd, paths) + (1 if change == "mount" and fd == pin else 0)
+
+                    with (patch.object(gateb_entry, "_readiness", return_value=ready),
+                          patch.object(gateb_host, "_descriptor_stat", changed_stat),
+                          patch.object(gateb_host, "_mount_id", changed_mount),
+                          self.assertRaisesRegex(gateb_lock.LockUnavailable,
+                                                 "^directory path no longer resolves to its pin$")):
+                        entry.session.revalidate(entry.lock)
+                    self.assertEqual(host.preparation_stores(), stores)
+                    entry.lock.check()
+
+    def test_T5_entry_refuses_changed_bound_scopes(self):
+        from .test_gateb_integration import EnrolledHost
+
+        host = EnrolledHost()
+        self.addCleanup(host.doCleanups)
+        host.build_host()
+        host.simulate_kernel()
+        host.enroll()
+        stores = host.preparation_stores(), host.owner.snapshot_files()
+        fstat = os.fstat
+
+        for name, scope in SCOPE_PAIRS:
+            root = host.paths.mounts / name
+            path = root / scope.name
+            saved = root / (scope.name + "-saved")
+            original = path.stat()
+            operations = ("mode", "uid", "gid", "inode", "generation", "name", "link", "id", "flag")
+            for change in operations:
+                with self.subTest(allocation=name, scope=scope.name, change=change), ExitStack() as held:
+                    with host.ordinary() as admitted:
+                        self.assertTrue(admitted)
+                    if change in {"mode", "uid", "gid", "inode"}:
+                        index, value = {
+                            "mode": (0, stat.S_IFDIR | 0o755), "uid": (4, original.st_uid + 1),
+                            "gid": (5, original.st_gid + 1), "inode": (1, original.st_ino + 1),
+                        }[change]
+
+                        def changed_stat(fd):
+                            info = fstat(fd)
+                            if not os.path.samestat(info, original):
+                                return info
+                            fields = list(info)
+                            fields[index] = value
+                            return os.stat_result(fields)
+
+                        held.enter_context(patch.object(os, "fstat", changed_stat))
+                    elif change in {"name", "link"}:
+                        path.rename(saved)
+                        held.callback(saved.rename, path)
+                        if change == "link":
+                            path.symlink_to(saved.name, target_is_directory=True)
+                            held.callback(path.unlink)
+                    elif change == "generation":
+                        self.change_scope(host.owner, "identity", name, scope)
+                        held.callback(os.removexattr, path, "user.stub_inode_generation")
+                    else:
+                        before = os.getxattr(path, "user.stub_project")
+                        held.callback(os.setxattr, path, "user.stub_project", before)
+                        flags = gateb_project_quota.PROJINHERIT if change == "id" else 0
+                        project = scope.project + int(change == "id")
+                        os.setxattr(path, "user.stub_project", struct.pack("=IIIII8x", flags, 0, 0, project, 0))
+                    host.hold("readiness_unproved", host._enter_ordinary)
+                    self.assertEqual((host.preparation_stores(), host.owner.snapshot_files()), stores)
+
+        from . import gateb_quota_stub
+
+        mountinfo = host.paths.proc / "self/mountinfo"
+        original_mounts = mountinfo.read_text()
+        for name in gateb_scratch.SCOPES:
+            root = host.paths.mounts / name
+            for change in ("second-mount", "submount", "root-id", "root-flag"):
+                with self.subTest(allocation=name, change=change), ExitStack() as held:
+                    with host.ordinary() as admitted:
+                        self.assertTrue(admitted)
+                    if change in {"second-mount", "submount"}:
+                        row = next(parts for line in original_mounts.splitlines()
+                                   if (parts := line.split())[4] == str(root))
+                        row[0] = "999"
+                        row[4] = str(host.root / "another-scratch-view" if change == "second-mount"
+                                     else root / "submount")
+                        if change == "submount":
+                            row[2] = "99:1"
+                        held.callback(mountinfo.write_text, original_mounts)
+                        mountinfo.write_text(original_mounts + " ".join(row) + chr(10))
+                    else:
+                        key = "user.stub_project"
+                        saved = gateb_quota_stub.read(root, key, b"")
+                        if saved:
+                            held.callback(os.setxattr, root, key, saved)
+                        else:
+                            held.callback(os.removexattr, root, key)
+                        flags = gateb_project_quota.PROJINHERIT if change == "root-flag" else 0
+                        os.setxattr(root, key, struct.pack("=IIIII8x", flags, 0, 0, int(change == "root-id"), 0))
+                    host.hold("readiness_unproved", host._enter_ordinary)
+                    self.assertEqual((host.preparation_stores(), host.owner.snapshot_files()), stores)
 
     def test_T4_private_grammar_is_checked_before_S6(self):
         with self.owner("C1") as owner:

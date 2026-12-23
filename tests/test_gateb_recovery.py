@@ -5,9 +5,12 @@ from dataclasses import replace
 import os
 from pathlib import Path
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+
+import psycopg
 
 from tests import gateb_sparse, test_gateb_protocol as cases
 from upms import gateb_lock as locks, gateb_protocol as p
@@ -285,15 +288,38 @@ class RecoveryFixture(unittest.TestCase):
                             finally:
                                 wrong.rename(correctly_placed)
                     if destination.directory:
-                        for name in (destination.name, ".s.PGSQL.5432.lock"):
-                            deeper = correctly_placed / name
-                            deeper.touch(mode=0o600)
-                            try:
-                                with self.assertRaisesRegex(p.Refused, "^recovery_copy_at_wrong_root$"):
-                                    inspect((destination,))
-                                self.assertTrue(deeper.is_file())
-                            finally:
-                                deeper.unlink()
+                        middle = correctly_placed / "nested"
+                        middle.mkdir(mode=0o700)
+                        try:
+                            for folder in (correctly_placed, middle):
+                                for name in (destination.name, ".s.PGSQL.5432.lock"):
+                                    self.assertEqual(inspect((destination,)).present, (destination,))
+                                    deeper = folder / name
+                                    deeper.touch(mode=0o600)
+                                    try:
+                                        with self.assertRaisesRegex(p.Refused, "^recovery_copy_at_wrong_root$"):
+                                            inspect((destination,))
+                                        self.assertTrue(deeper.is_file())
+                                    finally:
+                                        deeper.unlink()
+                            ordinary = middle / "ordinary"
+                            ordinary.touch(mode=0o600)
+                            self.assertEqual(inspect((destination,)).present, (destination,))
+                            listing = os.listdir
+
+                            def disappear(fd):
+                                names = listing(fd)
+                                if isinstance(fd, int) and os.path.samestat(os.fstat(fd), middle.stat()):
+                                    ordinary.unlink(missing_ok=True)
+                                return names
+
+                            with (patch.object(r.os, "listdir", disappear),
+                                  self.assertRaisesRegex(p.Refused, "^recovery_copy_inventory_unproved$")):
+                                inspect((destination,))
+                            self.assertFalse(ordinary.exists())
+                            self.acquisition.check()
+                        finally:
+                            middle.rmdir()
                 finally:
                     (correctly_placed.rmdir if destination.directory else correctly_placed.unlink)()
         wrong_scope = root / "scope-tmp"
@@ -372,6 +398,123 @@ class RecoveryFixture(unittest.TestCase):
                     self.assertTrue(extra.exists())
                 finally:
                     extra.unlink()
+
+    def test_live_postgres_inventory_tolerates_ddl_and_still_sees_deep_copy_names(self):
+        from .pgcluster import Cluster
+
+        for allocation, scopes in gateb_scratch.SCOPES.items():
+            for scope in scopes:
+                (self.pins["scratch:" + allocation][0] / scope.name).mkdir(mode=0o700)
+
+        def open_scopes(role, fd, held):
+            pins = {}
+            for scope in gateb_scratch.SCOPES.get(role.removeprefix("scratch:"), ()):
+                pin = os.open(scope.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+                held.callback(os.close, pin)
+                pins[scope] = pin
+            return pins
+
+        cluster = Cluster()
+        self.addCleanup(cluster.stop)
+        anchor = self.pins["scratch:verify"][0] / "scope-anchor" / "anchor-data"
+        cluster.data = str(anchor)
+        cluster.start()
+        inspect = lambda: self.inspect((), open_scopes=open_scopes)
+        self.assertEqual(inspect().present, ())
+
+        with psycopg.connect(cluster.conninfo(), autocommit=True) as conn:
+            conn.execute("CREATE TABLE inventory_departing (x integer)")
+            path, = conn.execute("SELECT pg_relation_filepath('inventory_departing')").fetchone()
+            relation = anchor / path
+            real_list = os.listdir
+            drops = []
+
+            def list_then_drop(fd):
+                names = real_list(fd)
+                if (isinstance(fd, int) and relation.name in names and not drops
+                        and os.path.samestat(os.fstat(fd), relation.parent.stat())):
+                    conn.execute("DROP TABLE inventory_departing")
+                    conn.execute("CHECKPOINT")
+                    drops.append(relation.name)
+                return names
+
+            with patch.object(r.os, "listdir", side_effect=list_then_drop):
+                self.assertEqual(inspect().present, ())
+            self.assertEqual(drops, [relation.name])
+            self.assertFalse(relation.exists())
+
+        created = threading.Event()
+        stop = threading.Event()
+        cycles, failures = [], []
+
+        def churn():
+            try:
+                with psycopg.connect(cluster.conninfo(), autocommit=True) as conn:
+                    while not stop.is_set():
+                        conn.execute("CREATE TABLE inventory_churn (x integer)")
+                        created.set()
+                        conn.execute("INSERT INTO inventory_churn VALUES (1)")
+                        conn.execute("DROP TABLE inventory_churn")
+                        cycles.append(1)
+            except Exception as error:
+                failures.append(error)
+                created.set()
+
+        worker = threading.Thread(target=churn)
+        worker.start()
+        try:
+            self.assertTrue(created.wait(10))
+            for _ in range(50):
+                self.assertEqual(inspect().present, ())
+        finally:
+            stop.set()
+            worker.join()
+        self.assertEqual(failures, [])
+        self.assertGreater(len(cycles), 0)
+
+        nested = relation.parent / "inner"
+        nested.mkdir(mode=0o700)
+        for place in (nested, anchor.parent.parent / "scope-selection" / "archive-selection"):
+            place.mkdir(mode=0o700, exist_ok=True)
+            self.assertEqual(inspect().present, ())
+            wrong = place / next(item.name for item in self.copies if item.role == "scratch:verify")
+            wrong.touch(mode=0o600)
+            try:
+                with self.assertRaisesRegex(p.Refused, "^recovery_copy_at_wrong_root$"):
+                    inspect()
+                self.assertTrue(wrong.exists())
+                for lock in (self.acquisition, self.cutover, self.lease):
+                    lock.check()
+            finally:
+                wrong.unlink()
+
+    def test_scoped_inventory_requires_the_exact_table_for_every_role(self):
+        for allocation, scopes in gateb_scratch.SCOPES.items():
+            root = self.pins["scratch:" + allocation][0]
+            for scope in scopes:
+                (root / scope.name).mkdir(mode=0o700)
+
+        for replaced_role, scopes in gateb_scratch.SCOPES.items():
+            def open_scopes(role, fd, held, *, changed=False):
+                allocation = role.removeprefix("scratch:")
+                rows = gateb_scratch.SCOPES.get(allocation, ())
+                result = {}
+                for scope in rows:
+                    pin = os.open(scope.name, os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+                    held.callback(os.close, pin)
+                    if changed and allocation == replaced_role and scope is scopes[0]:
+                        scope = scope._replace(hard_inodes=scope.hard_inodes + 1)
+                    result[scope] = pin
+                return result
+
+            with self.subTest(role=replaced_role):
+                self.assertEqual(self.inspect((), open_scopes=open_scopes).present, ())
+                with self.assertRaisesRegex(p.Refused, "^recovery_copy_scope_unbound$"):
+                    self.inspect((), open_scopes=lambda *args: open_scopes(*args, changed=True))
+                for lock in (self.acquisition, self.cutover, self.lease):
+                    lock.check()
+                self.assertEqual(set(os.listdir(self.pins["scratch:" + replaced_role][1])),
+                                 {scope.name for scope in scopes})
 
     def test_W44a_unreadable_scan_and_recreated_root_are_unknown(self):
         real_list = os.listdir
