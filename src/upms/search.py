@@ -783,61 +783,50 @@ def _missing_chunks(conn, jobs, records, catalog, version, deadline):
         raw = jobs.read(conn, spans[0])
         ranges = [(s.number, s.start, s.end) for s in spans]
         for chunk in chunks.split(model.get(), raw, ranges, version):
+            if deadline is not None and accounting_clock() >= deadline:
+                raise MetadataBudget()
             if (revision, chunk.number) not in present:
                 pending.update((revision, number) for number, _, _ in chunk.spans)
+    if deadline is not None and accounting_clock() >= deadline:
+        raise MetadataBudget()
     return pending
 
 
 def _waiting_scope(conn, tenant, scope, population, version, evaluated_at, deadline, *, jobs,
                    unfiltered, indexing, embedding_delta, catalog):
     """Use the search's coverage deltas. Only ambiguous records need chunk locators."""
-    counts = {}
-    ineligible = False
+    counts = {"indexing": _waiting_stats(indexing, evaluated_at)}
+    ineligible = embedding.policy(conn, tenant, scope) is None
+    excluded = {revision for revision, in conn.execute(
+        "SELECT revision_id FROM serving.a_unprocessed"
+        " WHERE tenant_id = %s AND scope_id = %s AND embedding_version = %s",
+        (tenant, scope, version.identity))}
+    pending = {s.ref for s in embedding_delta}
     try:
-        with _metadata_window(conn, deadline):
-            counts["indexing"] = _waiting_stats(indexing, evaluated_at)
-            _metadata_check(conn, deadline)
-            ineligible = embedding.policy(conn, tenant, scope) is None
-            excluded = dict(conn.execute(
-                "SELECT revision_id, reason FROM serving.a_unprocessed"
-                " WHERE tenant_id = %s AND scope_id = %s AND embedding_version = %s",
-                (tenant, scope, version.identity)).fetchall())
-            pending = {s.ref for s in embedding_delta}
-            if version.renderings and (pending or excluded or population is not unfiltered):
-                originals = {}
-                for span in population:
-                    if span.original_revision is None:
-                        originals.setdefault(span.revision, []).append(span)
-                if population is not unfiltered:
-                    selected = {s.ref for s in population}
-                    siblings = [s for s in unfiltered if s.ref not in selected and s.revision in originals]
-                    if siblings:
-                        _, delta = index.coverage(siblings, catalog, version.identity)
-                        pending.update(s.ref for s in delta)
-                        for span in siblings:
-                            originals[span.revision].append(span)
-                continued = {tuple(part.continuation[:2]) for part in catalog
-                             if part.version == version.identity and part.continuation}
-                mixed = {}
-                for revision, spans in originals.items():
-                    missing = sum(s.ref in pending for s in spans)
-                    if excluded.get(revision) == "embedding_input_too_long" or (
-                            len(spans) > 1 and revision not in excluded and (
-                                0 < missing < len(spans)
-                                or any(s.ref in continued and s.ref in pending for s in spans))):
-                        mixed[revision] = sorted(spans, key=lambda s: s.number)
-                if mixed:
+        if version.renderings and (pending or population is not unfiltered):
+            originals = {}
+            for span in population:
+                if span.original_revision is None and span.revision not in excluded:
+                    originals.setdefault(span.revision, []).append(span)
+            if population is not unfiltered:
+                selected = {s.ref for s in population}
+                siblings = [s for s in unfiltered if s.ref not in selected and s.revision in originals]
+                if siblings:
+                    _, delta = index.coverage(siblings, catalog, version.identity)
+                    pending.update(s.ref for s in delta)
+                    for span in siblings:
+                        originals[span.revision].append(span)
+            mixed = {revision: sorted(spans, key=lambda s: s.number) for revision, spans in originals.items()
+                     if 0 < sum(s.ref in pending for s in spans) < len(spans)}
+            if mixed:
+                with _metadata_window(conn, deadline):
                     exact = _missing_chunks(conn, jobs, mixed, catalog, version, deadline)
-                    pending = {ref for ref in pending if ref[0] not in mixed} | exact
-                    excluded = excluded.keys() - mixed.keys()
-            stats = _waiting_stats(
-                [s for s in population if (version.renderings or s.original_revision is None)
-                 and (s.ref in pending or s.revision in excluded)], evaluated_at)
-            _metadata_check(conn, deadline)
-            counts["embedding"] = stats
+                pending = {ref for ref in pending if ref[0] not in mixed} | exact
+        counts["embedding"] = _waiting_stats(
+            [s for s in population if (version.renderings or s.original_revision is None)
+             and (s.ref in pending or s.revision in excluded)] if pending or excluded else (), evaluated_at)
     except (MetadataBudget, UpmsError):
-        counts.setdefault("indexing", (None, None, []))
-        counts.setdefault("embedding", (None, None, []))
+        counts["embedding"] = (None, None, [])
     return ineligible, counts
 
 
@@ -2019,11 +2008,13 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
     build_budget = approved["budget"]["engine_ms"] if approved is not None else engine_cap
     internal_limit = approved["budget"]["internal_tokens"] if approved is not None else caps[1]
     reserved_once = False
+    fresh_budget = None
     metadata_seconds = compile_seconds
     # The query embedding is request-local. ``execute`` computes it after the exact routes, within
     # the same engine cap, and only in the window that serves proposals (N-9; F-I11AR2-04, R10-1).
     def query(remaining):
-        return _query_vector(committer, processing, request.semantic_text or request.query_text, internal_limit,
+        limit = fresh_budget["internal_tokens"] if fresh_budget is not None else internal_limit
+        return _query_vector(committer, processing, request.semantic_text or request.query_text, limit,
                              embedding.VERSIONS[conf.embedding], remaining=remaining)
 
     def build(bound_tokens, release_id, readable):
@@ -2048,6 +2039,8 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
             escalation.settle_engine(delivery, caller, allowance, reserved, min(build_budget / 1000, elapsed))
 
     def assemble(bound_tokens, release_id, budget, spent_compiling, readable):
+        nonlocal fresh_budget
+        build_start = accounting_clock()
         with read_snapshot(committer.conninfo) as conn:
             access = _release_access(conn, tenant, caller, readable)
             if list(access) != readable:
@@ -2128,26 +2121,61 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
                 effective_plan = replace(effective_plan, fields={**effective_plan.fields, "scopes": readable,
                     "admission": {"estimate": estimate, "interval": "unknown",
                                   "note": NO_ESTIMATE if estimate is None else "fitted predictor"}})
-            needs_deep = continuation is None and approved is None and allowance is not None and (
+            needs_deep = continuation is None and approved is None and not reserve_failed and allowance is not None and (
                 estimated_t > caps[1] or estimate is not None and (
                     estimate["engine_ms"] > engine_cap or estimate["internal_tokens"] > caps[1]
                     or estimate["content_ref"] > min(class_limit, bound_tokens.whole)))
             deep_budget = None
-            if reserve_failed and estimate is None and estimated_t <= caps[1]:
-                return checked(envelope(reason="coverage_unavailable"), effective_plan)
-            if reserve_failed or needs_deep and request.consequence_class == "decision_basis":
+            reserved = 0
+            if reserve_failed and fresh_budget is None:
+                if estimate is None:
+                    content = envelope()
+                    context = {"task_ref": task_ref} if task_ref is not None else {}
+                    content.next_calls.append({"tool": "upms_search", "args": {"plan_ref": reissue, **context}})
+                    return checked(content, effective_plan, _release_epochs(conn, tenant, readable))
+                if estimate["content_ref"] <= bound_tokens.whole:
+                    ms = estimate["engine_ms"]
+                    if approved is None:
+                        # The original offer is still live. Consume it and reserve the
+                        # fresh budget in one transaction, or leave it live on refusal.
+                        fresh = escalation.consume(delivery, caller, "search", task_ref, reissue,
+                                                   self_service=True, reserve_budget=estimate)
+                        if fresh is not None:
+                            fresh_budget, reserved = estimate, ms
+                    else:
+                        reserved = escalation.reserve_engine(delivery, caller, allowance, ms)
+                        if reserved == ms:
+                            fresh_budget = estimate
+                        else:
+                            escalation.settle_engine(delivery, caller, allowance, reserved, 0.0)
+                if fresh_budget is None:
+                    content = envelope()
+                    content.status = "refused"
+                    return checked(content, effective_plan, _release_epochs(conn, tenant, readable), prepare=attach_offer(
+                        content, estimate, {"plan_ref": reissue}))
+            if fresh_budget is not None:
+                budget = fresh_budget["engine_ms"] / 1000
+                deadline = build_start + max(0.0, budget - spent_compiling)
+                effective_plan = replace(effective_plan, fields={**effective_plan.fields, "escalation": {
+                    "request": reissue, "estimate": fresh_budget, "answer": "task"}})
+            if needs_deep and request.consequence_class == "decision_basis":
                 deep_budget = estimate or {"engine_ms": engine_cap, "internal_tokens": estimated_t, "content_ref": 0}
                 engine_left = escalation.engine_remaining(delivery, caller, allowance)
-                if reserve_failed or deep_budget["engine_ms"] > engine_left or deep_budget["content_ref"] > bound_tokens.whole:
+                if deep_budget["engine_ms"] > engine_left or deep_budget["content_ref"] > bound_tokens.whole:
                     content = envelope()
                     content.status = "refused"
                     return checked(content, effective_plan, _release_epochs(conn, tenant, readable), prepare=attach_offer(
                         content, deep_budget, {"plan_ref": plan.plan_id}, ref=plan.plan_id))
-            outcome = execute(conn, committer, jobs, caller, request, effective_plan.compiled, query, conf=conf,
-                              bound=bound, cursor=cursor, answered=answered, unknown=unknown,
-                              first_block=first_block, proposals_owed=owed, unserved=unserved,
-                              partial=partial, replay=replay, within=frozenset(readable),
-                              budget=budget, metadata_deadline=deadline, waiting_coverage=True)
+            try:
+                outcome = execute(conn, committer, jobs, caller, request, effective_plan.compiled, query, conf=conf,
+                                  bound=bound, cursor=cursor, answered=answered, unknown=unknown,
+                                  first_block=first_block, proposals_owed=owed, unserved=unserved,
+                                  partial=partial, replay=replay, within=frozenset(readable),
+                                  budget=budget, metadata_deadline=deadline, waiting_coverage=True)
+            finally:
+                if reserved:
+                    elapsed = spent_compiling + accounting_clock() - build_start
+                    escalation.settle_engine(delivery, caller, allowance, reserved, min(budget, elapsed))
             if alias_cut:
                 _metadata_cut(outcome, "declared_referents")
             outcome.versions["compiler"] = plan.fields["compiler_version"]

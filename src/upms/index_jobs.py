@@ -396,10 +396,10 @@ class IndexJobs:
         return spans
 
     def _missing(self, conn, scope, tier, program, used, barrier, *, cut=2**63 - 1, retry=True,
-                 exclude=(), persistent=False, limit=1):
-        # The durable seek point certifies the prefix at this barrier. Earlier failed
-        # inputs are sought by primary key, independently of the new arrival scan.
-        floor = max((tuple(part.scan[1:]) for part in used if part.scan and part.scan[0] == barrier),
+                 exclude=(), persistent=False, limit=1, seek=True):
+        # Seek through the ordered prefix at this barrier. Revisit its recorded
+        # failures by primary key, independently of the new arrival scan.
+        floor = max((tuple(part.scan[1:]) for part in used if seek and part.scan and part.scan[0] == barrier),
                     default=(0, "", -1))
         base = """ AND NOT EXISTS (
             SELECT 1 FROM canonical.segment p WHERE p.segment_id = ANY(%s)
@@ -442,6 +442,12 @@ class IndexJobs:
                               + failures + due + ") AND (s.commit_position,s.revision_id,s.span_no) <= (%s,%s,%s)"
                               + base, bindings=(*failure_args, *floor, *args))
         return (holes + tail)[:limit]
+
+    def _rebuild_missing(self, conn, scope, tier, program, used, barrier, **options):
+        # An append can clear a retry behind the rebuild's seek point. Use the
+        # seek point to find work, but prove exhaustion from the staged ranges.
+        return (self._missing(conn, scope, tier, program, used, barrier, **options)
+                or self._missing(conn, scope, tier, program, used, barrier, seek=False, **options))
 
     def _catalog(self, conn, scope, tier, program, *, details=True):
         published = index.published(conn, self.tenant, scope, tier, details=details)
@@ -520,11 +526,10 @@ class IndexJobs:
         if replacing:
             building = [seg for seg in building if seg.version == program and seg.key_version == live
                         and (not rotation or not seg.scan or seg.scan[0] == barrier)]
-            next_span = self._missing(conn, scope, tier, program, building, barrier,
-                                      cut=self._cut(building, published, live))
-            if next_span or not self._missing(conn, scope, tier, program, building,
-                                                              barrier, cut=self._cut(building, published, live),
-                                                              retry=False):
+            cut = self._cut(building, published, live)
+            next_span = self._rebuild_missing(conn, scope, tier, program, building, barrier, cut=cut)
+            if next_span or not self._rebuild_missing(conn, scope, tier, program, building, barrier,
+                                                      cut=cut, retry=False):
                 work.append((REBUILD, next_span if not serving else []))
         elif self._merge_pair(conn, serving, planning=True):
             work.append((MERGE, []))
@@ -788,9 +793,10 @@ class IndexJobs:
                             raise UpmsError("processing_deferred", reason="index_not_due")
                         if serving:
                             key = serving[0].key_version
-                    selected = self._missing(c, scope, tier, program, used, barrier, limit=self.batch_spans,
-                                             cut=cut if cut is not None else 2**63-1)
-                    if not selected and (mode == APPEND or self._missing(
+                    missing = self._rebuild_missing if mode == REBUILD else self._missing
+                    selected = missing(c, scope, tier, program, used, barrier, limit=self.batch_spans,
+                                       cut=cut if cut is not None else 2**63-1)
+                    if not selected and (mode == APPEND or missing(
                             c, scope, tier, program, used, barrier, cut=cut, retry=False)):
                         raise UpmsError("processing_deferred", reason="index_not_due")
                 catalog = tuple(s.identity for s in published)
@@ -1089,8 +1095,8 @@ class IndexJobs:
             with self._snapshot() as c:
                 pending = [p for p in index.segments(c, self.tenant, seg.scope, tier, "building")
                            if p.identity in job.building]
-                complete = not self._missing(c, seg.scope, tier, seg.version, pending, job.barrier,
-                                             cut=seg.rebuild_cut, retry=False, exclude=covered)
+                complete = not self._rebuild_missing(c, seg.scope, tier, seg.version, pending, job.barrier,
+                                                     cut=seg.rebuild_cut, retry=False, exclude=covered)
                 if not complete and (covered or pending):
                     # Only evidence from a readable store can qualify a failed
                     # span for omission, including after a full outage clears.
@@ -1101,9 +1107,9 @@ class IndexJobs:
                         " WHERE tenant_id=%s AND scope_id=%s AND tier=%s AND program=%s AND attempts >= 1"
                         " AND (revision_id,span_no) IN (SELECT * FROM unnest(%s::text[],%s::integer[]))",
                         (self.tenant, seg.scope, tier, seg.version, *map(list, zip(*failed))))) if isolated and failed else set()
-                    partial = isolated and not self._missing(c, seg.scope, tier, seg.version, pending, job.barrier,
-                                                            cut=seg.rebuild_cut, retry=False, persistent=True,
-                                                            exclude=covered | recurring)
+                    partial = isolated and not self._rebuild_missing(
+                        c, seg.scope, tier, seg.version, pending, job.barrier, cut=seg.rebuild_cut,
+                        retry=False, persistent=True, exclude=covered | recurring)
                     complete = partial
         wrote = bool(covered or continuation or not selected)
         merged_bad = job.mode == MERGE and bool(failed)
@@ -1165,7 +1171,11 @@ class IndexJobs:
                 if not complete or not pending:
                     return "failed"
             if job.mode == REBUILD:
-                if not complete:
+                # Qualify holes against the retry rows as they stand in this
+                # transaction, including this attempt's recorded failures.
+                if not complete or partial and self._missing(
+                        c, seg.scope, tier, seg.version, pending, job.barrier, cut=seg.rebuild_cut,
+                        retry=False, persistent=True, exclude=covered, seek=False):
                     self._clean_orphans(c, seg)
                     return "staged"
                 # Clear only retries handled by the replacement. Its holes still
@@ -1184,6 +1194,16 @@ class IndexJobs:
                         return "staged"
                     return self._publish_rotation(txn, seg.scope, tier, seg.key_version)
                 replaced = job.retiring
+                if partial and tier == "A":
+                    holes = self._missing(c, seg.scope, tier, seg.version, pending, job.barrier,
+                                          cut=seg.rebuild_cut, retry=False, exclude=covered, seek=False, limit=None)
+                    revisions = {span.revision for span in holes}
+                    # An A part can contain the only prefix of a vector stream.
+                    # Keep the old pieces of any record that has a replacement hole.
+                    replaced = [part for part in replaced if not (
+                        (part.span_ranges is None and any(part.first <= span.position <= part.last for span in holes))
+                        or revisions.intersection(part.span_ranges or {})
+                        or part.continuation and part.continuation[0] in revisions)]
                 self.discard_pieces(txn, seg.scope, tier, replaced)
                 c.execute("UPDATE canonical.segment SET state = 'published' WHERE tenant_id = %s AND segment_id = ANY(%s)",
                           (self.tenant, replacements))

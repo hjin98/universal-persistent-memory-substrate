@@ -115,7 +115,7 @@ def approve(delivery, principal, ref):
             "next_call": {"tool": "upms_" + state["operation"], "args": {"approval_ref": ref}}}
 
 
-def consume(delivery, caller, operation, task_ref, ref, *, self_service=False):
+def consume(delivery, caller, operation, task_ref, ref, *, self_service=False, reserve_budget=None):
     allowance = delivery.allowance(caller, task_ref)
     if allowance is None:
         raise unavailable()
@@ -132,13 +132,15 @@ def consume(delivery, caller, operation, task_ref, ref, *, self_service=False):
                                  canonical.dumps(["retrieval-page", page]), "sha256").hex()
             if not hmac.compare_digest(state.get("page_digest", ""), digest):
                 raise unavailable()
-        budget = state["budget"]
+        budget = state["budget"] if reserve_budget is None else reserve_budget
         if self_service and (engine_remaining(delivery, caller, allowance, conn=txn.conn) < budget["engine_ms"]
                              or delivery.remaining(caller, allowance) < budget["content_ref"]):
             # Search re-estimates under its checked release before stating a refusal.
             return None
+        if reserve_budget is not None:
+            _reserve(txn, delivery, caller, allowance, budget["engine_ms"])
         _advance(txn, ref, USED)
-        return {**state, "ref": ref}
+        return {**state, "budget": budget, "ref": ref}
 
     return delivery.committer.internal(write)
 

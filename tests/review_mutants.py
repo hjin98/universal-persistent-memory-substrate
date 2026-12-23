@@ -5449,12 +5449,13 @@ MUTANTS += [
      [('used, barrier, limit=self.batch_spans,', 'used, barrier, limit=100000,')],
      ['test_F01_split_commit_has_no_delta_after_bounded_append']),
     ('c16c_r1_restart_prefix', 'F-05: restart continues from the committed pieces', 'upms/index_jobs.py',
-     [('selected = self._missing(c, scope, tier, program, used, barrier, limit=self.batch_spans,',
-       'selected = self._missing(c, scope, tier, program, () if mode == REBUILD else used, '
+     [('selected = missing(c, scope, tier, program, used, barrier, limit=self.batch_spans,',
+       'selected = missing(c, scope, tier, program, () if mode == REBUILD else used, '
        'barrier, limit=self.batch_spans,')],
      ['test_X27_rebuild_resumes_each_exact_tier_after_worker_loss_and_restart']),
     ('c16c_r1_partial_swap', 'F-05: publish the replacement only after all bounded pieces', 'upms/index_jobs.py',
-     [('                if not complete:', '                if False:')],
+     [('                if not complete or partial and self._missing(',
+       '                if False and self._missing(')],
      ['test_X27_rebuild_resumes_each_exact_tier_after_worker_loss_and_restart']),
     ('c16c_r1_partial_ack', 'F-05: distinguish staged progress from publication', 'upms/daemon.py',
      [('            return {"state": state}\n        finally:\n            self._leave_index_lane()',
@@ -5592,7 +5593,8 @@ MUTANTS += [
 # Increment 16c-2 round two.
 MUTANTS += [
     ('c16c_r2_retire_uncovered', 'R2-01: failed spans do not authorize retirement', 'upms/index_jobs.py',
-     [('                if not complete:', '                if not complete and not failed:')],
+     [('                if not complete or partial and self._missing(',
+       '                if not complete and not failed or partial and self._missing(')],
      ['test_R2_01_failed_rebuild_preserves_incumbent_and_reports_failed']),
     ('c16c_r2_completed_on_failure', 'R2-05: a failed span is not reported completed', 'upms/index_jobs.py',
      [('outcome = "failed" if not wrote else "partial" if failed or deferred else "completed"',
@@ -7175,8 +7177,8 @@ MUTANTS += [
     ('c16c8b_task_content_budget_ignored',
      'X31(m) contents alone can require escalation',
      'upms/search.py',
-     [('if reserve_failed or deep_budget["engine_ms"] > engine_left or deep_budget["content_ref"] > bound_tokens.whole:',
-       'if reserve_failed or deep_budget["engine_ms"] > engine_left:')],
+     [('if deep_budget["engine_ms"] > engine_left or deep_budget["content_ref"] > bound_tokens.whole:',
+       'if deep_budget["engine_ms"] > engine_left:')],
      ['test_X31_m_content_alone_exhausts_the_task_budget_before_engine_time']),
     ("c16c8b_correction_claims_erasure", "X31(s) corrected history retains its old text", "upms/history.py",
      [('item["text"] = content.text',
@@ -7306,8 +7308,8 @@ MUTANTS += [
        '        work = []')],
      ["test_X27_actual_span_and_age_limits_keep_append_schedulable"]),
     ("c16c8b_r2_x27_incomplete_rebuild_swap", "X27 a staged partial replacement cannot serve", "upms/index_jobs.py",
-     [('                if not complete:\n                    self._clean_orphans(c, seg)\n                    return "staged"',
-       '                if False:\n                    self._clean_orphans(c, seg)\n                    return "staged"')],
+     [('                if not complete or partial and self._missing(',
+       '                if False and self._missing(')],
      ["test_X27_cli_rebuild_keeps_public_reads_on_the_old_set_until_each_tier_swaps"]),
     ("c16c8b_r2_x27_a_lane_reason_lost", "X27 an active ordinary worker is reported in the similarity coverage",
      "upms/search.py",
@@ -7963,10 +7965,11 @@ MUTANTS += [('sws_r1_r01',
  ('sws_r1_r05_inverse',
   'Completed continuation still makes A unknown',
   'upms/search.py',
-  [('            pending = {s.ref for s in embedding_delta}',
-    '            if not embedding_delta and any(p.continuation for p in catalog):\n'
-    '                raise MetadataBudget()\n'
-    '            pending = {s.ref for s in embedding_delta}')],
+  [('    try:\n        if version.renderings and (pending or population is not unfiltered):',
+    '    try:\n'
+    '        if not embedding_delta and any(p.continuation for p in catalog):\n'
+    '            raise MetadataBudget()\n'
+    '        if version.renderings and (pending or population is not unfiltered):')],
   ['test_two_default_embedding_batches_finish_the_scope']),
  ('sws_r1_r10',
   'A fence before commit refuses without rebuilding',
@@ -8048,6 +8051,115 @@ MUTANTS += [('sws_r1_r01',
     '        if reserved_once:\n'
     '            reserve_failed = False')],
   ['test_spent_escalation_is_reestimated_and_reservation_refusal_survives_rebuild'])]
+
+
+# Search waiting spans, second repair, and independent rebuild coverage.
+MUTANTS += [
+    ('sws_r2_counts_stop_with_routes', 'F-SWSR1-01: drop known counts after the routes',
+     'upms/search.py', [('    counts = {"indexing": _waiting_stats(indexing, evaluated_at)}',
+                         '    _metadata_check(conn, deadline)\n'
+                         '    counts = {"indexing": _waiting_stats(indexing, evaluated_at)}')],
+     ['test_waiting_counts_survive_spent_route_cap']),
+    ('sws_r2_n02_rendering_as_original', 'A rendering vector stands in for missing original text',
+     'upms/search.py', [('if locator.rendering is None and locator.revision in records:',
+                         'if locator.revision in records:')],
+     ['test_missing_original_stays_missing_with_other_version_and_rendering']),
+    ('sws_r2_n03_skip_pointer_only', 'Skip the part holding the first vectors',
+     'upms/search.py', [('        elif not (any(ref in records for ref in part.span_ranges)\n'
+                         '                  or part.continuation and part.continuation[0] in records):',
+                         '        elif not any(ref in records for ref in part.span_ranges):')],
+     ['test_pointer_only_part_supplies_earlier_chunks']),
+    ('sws_r2_n04_read_other_version', 'Use another embedding version when reading locators',
+     'upms/search.py', [('        if part.version != version.identity:\n            continue\n'
+                         '        if part.span_ranges is None:', '        if part.span_ranges is None:')],
+     ['test_missing_original_stays_missing_with_other_version_and_rendering']),
+    ('sws_r2_n08_drop_sibling_delta', 'Do not account for the missing filtered-out owner',
+     'upms/search.py', [('                    pending.update(s.ref for s in delta)\n', '')],
+     ['test_filtered_neighbour_and_failed_owner_need_stored_locators']),
+    ('sws_r2_n09_no_filtered_lookup', 'Skip filtered scopes with no selected delta',
+     'upms/search.py', [('if version.renderings and (pending or population is not unfiltered):',
+                         'if version.renderings and pending:')],
+     ['test_filtered_neighbour_and_failed_owner_need_stored_locators']),
+    ('sws_r2_n10_skip_missing_body', 'A missing body is silently ignored',
+     'upms/search.py', [('        if body is None:\n            raise MetadataBudget()\n'
+                         '        lease = jobs.segment_key(conn, part)',
+                         '        if body is None:\n            continue\n'
+                         '        lease = jobs.segment_key(conn, part)')],
+     ['test_filtered_neighbour_and_failed_owner_need_stored_locators']),
+    ('sws_r2_n11_erase_indexing', 'An embedding failure also makes indexing unknown',
+     'upms/search.py', [('    except (MetadataBudget, UpmsError):\n        counts["embedding"] = (None, None, [])',
+                         '    except (MetadataBudget, UpmsError):\n'
+                         '        counts = dict.fromkeys(("indexing", "embedding"), (None, None, []))')],
+     ['test_filtered_neighbour_and_failed_owner_need_stored_locators']),
+    ('sws_r2_n12_vector_loop_unbounded', 'Vector scan omits its deadline check',
+     'upms/search.py', [('            if i % 256 == 0 and deadline is not None and accounting_clock() >= deadline:\n'
+                         '                raise MetadataBudget()\n', '')],
+     ['test_locator_deadline_interrupts_vector_and_chunk_loops']),
+    ('sws_r2_chunk_loop_unbounded', 'F-SWSR1-04: chunk iteration omits its deadline check',
+     'upms/search.py', [('            if deadline is not None and accounting_clock() >= deadline:\n'
+                         '                raise MetadataBudget()\n'
+                         '            if (revision, chunk.number) not in present:',
+                         '            if (revision, chunk.number) not in present:')],
+     ['test_locator_deadline_interrupts_vector_and_chunk_loops']),
+    ('sws_r2_n13_v1_counts_renderings', 'Configuration 1 treats renderings as waiting for embedding',
+     'upms/search.py', [('if (version.renderings or s.original_revision is None)\n'
+                         '             and (s.ref in pending', 'if (s.ref in pending')],
+     ['test_missing_original_stays_missing_with_other_version_and_rendering']),
+    ('sws_r2_n14_exclusions_any_version', 'Another version can mark the served version unprocessed',
+     'upms/search.py', [('        " WHERE tenant_id = %s AND scope_id = %s AND embedding_version = %s",\n'
+                         '        (tenant, scope, version.identity))}',
+                         '        " WHERE tenant_id = %s AND scope_id = %s", (tenant, scope))}')],
+     ['test_excluded_embedding_record_waits_with_catalog_coverage']),
+    ('sws_r2_n15_drop_locator_deadline', 'Pass no deadline to waiting coverage',
+     'upms/search.py', [('version, evaluated_at, metadata_deadline)\n    out.elapsed',
+                         'version, evaluated_at, None)\n    out.elapsed')],
+     ['test_spent_route_cap_stops_only_locator_count']),
+    ('sws_r2_n17_consume_spent_offer', 'Use up an offer on an unaffordable attempt',
+     'upms/escalation.py', [('            return None\n        if reserve_budget is not None:',
+                             '            _advance(txn, ref, USED)\n'
+                             '            return None\n        if reserve_budget is not None:')],
+     ['test_spent_escalation_is_reestimated_and_reservation_refusal_survives_rebuild']),
+    ('sws_r2_n18_run_without_estimate', 'An escalated follow-up without an estimate runs anyway',
+     'upms/search.py', [('if reserve_failed and fresh_budget is None:',
+                         'if reserve_failed and fresh_budget is None and estimate is not None:')],
+     ['test_spent_offer_without_estimate_offers_plain_search']),
+    ('sws_r2_n19_skip_refusal_epochs', 'A refusal fails to bind its population epochs',
+     'upms/search.py', [('_release_epochs(conn, tenant, readable), prepare=attach_offer(\n'
+                         '                        content, deep_budget',
+                         'None, prepare=attach_offer(\n                        content, deep_budget')],
+     ['test_refusal_checks_epoch_of_scope_it_only_estimates']),
+    ('sws_r2_n20_refuse_fitting_estimate', 'Skip the fresh reservation after the stored one fails',
+     'upms/search.py', [('if estimate["content_ref"] <= bound_tokens.whole:', 'if False:')],
+     ['test_reestimated_offer_retries_reservation_when_it_fits']),
+    ('sws_r2_repeat_new_approval', 'A repeated refusal writes another pending approval',
+     'upms/search.py', [('content, estimate, {"plan_ref": reissue}))',
+                         'content, estimate, {"plan_ref": plan.plan_id}))')],
+     ['test_spent_escalation_is_reestimated_and_reservation_refusal_survives_rebuild']),
+    ('sws_r2_n21_first_chunk_never_missing', 'The missing first chunk never contributes a span',
+     'upms/search.py', [('if (revision, chunk.number) not in present:',
+                         'if chunk.number and (revision, chunk.number) not in present:')],
+     ['test_missing_original_stays_missing_with_other_version_and_rendering']),
+    ('sws_r2_n25_any_analyzer_version', 'An earlier analyzer version counts as indexed',
+     'upms/search.py', [('e1_assigned, indexing = index.coverage(snapshot.spans, snapshot.segments, analyzer.VERSION)',
+                         'e1_assigned, indexing = index.coverage(snapshot.spans, snapshot.segments)')],
+     ['test_old_analyzer_catalog_cannot_count_as_indexed']),
+    ('sws_r2_n26_any_embedding_version', 'An earlier embedding version counts as current',
+     'upms/search.py', [('index.coverage(snapshot.spans, covered, version.identity,\n'
+                         '                                                   include_incompatible=True)',
+                         'index.coverage(snapshot.spans, covered, include_incompatible=True)')],
+     ['test_missing_original_stays_missing_with_other_version_and_rendering']),
+    ('sws_r2_seek_proves_rebuild', 'F-SWSR1-02: a cleared retry hides holes behind the seek point',
+     'upms/index_jobs.py', [('return (self._missing(conn, scope, tier, program, used, barrier, **options)\n'
+                             '                or self._missing(conn, scope, tier, program, used, barrier, seek=False, **options))',
+                             'return self._missing(conn, scope, tier, program, used, barrier, **options)')],
+     ['test_rebuild_keeps_vectors_when_append_crosses_cut_v1',
+      'test_rebuild_keeps_vectors_when_append_ends_at_cut_v2',
+      'test_e1_rebuild_checks_its_own_coverage', 'test_e2_rebuild_checks_its_own_coverage']),
+    ('sws_r2_retire_a_prefix', 'F-SWSR1-02: retire the old prefix of a recorded persistent hole',
+     'upms/index_jobs.py', [('                if partial and tier == "A":\n                    holes = self._missing(',
+                             '                if False:\n                    holes = self._missing(')],
+     ['test_lasting_failure_keeps_a_prefix_v1', 'test_lasting_failure_keeps_a_prefix_v2']),
+]
 
 
 # D4 0.85 §9.7 source ranges and exact window arithmetic.
