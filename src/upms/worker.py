@@ -380,7 +380,7 @@ class Worker:
                     except Exception as error:
                         if (version.text_basis == "body" and isinstance(error, UpmsError)
                                 and error.fields.get("reason") == "embedding_input_too_long"):
-                            skipped.add((owner, locator.chunk))
+                            skipped.add((unit, locator.chunk))
                             continue
                         del builder.body[start:]
                         builder.count = count
@@ -401,11 +401,9 @@ class Worker:
         watchdog.hold(lease)
         parts = builder.seal(lease.use(self.clock))
         lease.use(self.clock)
-        uncovered = set(map(tuple, deferred)) | {(unit, number) for unit, number, _ in failed}
-        skipped_chunks = sorted({(owner[0], number) for owner, number in skipped if owner not in uncovered})
         return parts, {field: value for field, value in
                        (("failed", failed), ("deferred", deferred), ("continuation", continuation),
-                        ("skipped", [list(chunk) for chunk in skipped_chunks])) if value}
+                        ("skipped", [list(chunk) for chunk in sorted(skipped)])) if value}
 
     def _embedding_inputs(self, span, model, version, watchdog, segment_key):
         unit = span.revision

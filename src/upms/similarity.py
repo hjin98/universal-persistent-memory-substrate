@@ -188,8 +188,9 @@ def vectors(tenant, segment, parts, lease, clock):
             meta = json.loads(raw[split:])
             meta[4] = tuple(tuple(span) for span in meta[4])
             locator = Locator(*meta)
-            version = embedding.VERSIONS.get(locator.version)
-            if version is None or version.identity != segment.version:
+            # Purge also rewrites segments of identities no longer built. Search
+            # checks the full identity against the plan before opening a body.
+            if not segment.version.startswith(f"e5-{locator.version}-"):
                 raise ValueError("vector version mismatch")
             vector = np.frombuffer(raw, count=embedding.DIMENSIONS, dtype="<f4")
             if not np.isfinite(vector).all():

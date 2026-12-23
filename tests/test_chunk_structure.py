@@ -313,6 +313,35 @@ class ChunkStructure(unittest.TestCase):
             self.assertEqual([(b.kind, b.start, b.end) for b in blocks],
                              [("table", 0, len(text) - 4), ("thematic", len(text) - 4, len(text))])
 
+    def test_pipe_only_delimiter_leaves_the_setext_heading(self):
+        self.assert_chunks(["|\n|\nTitle\n===\n"], [("| | Title",)])
+
+    def test_table_vertical_tab_in_delimiter_or_header(self):
+        for text in ("a | b\n\v- | -\n", "a\n-\v\n", "\v| a |\n|-|-|\n"):
+            with self.subTest(text=text):
+                # VT trims within a cell. A pipe after VT is still a cell
+                # separator, so the last example has two columns.
+                blocks, _ = parse(text)
+                self.assertEqual([(b.kind, b.start, b.end) for b in blocks], [("table", 0, len(text))])
+
+    def test_blank_line_before_marker_run_stays_with_preceding_chunk(self):
+        # The 250-word paragraphs fit separately but cannot take the markers
+        # at the 200-token packing target. The first two LF end the first chunk.
+        self.assert_chunks(["one " * 250 + "\n\n", ">\n", "> " + "two " * 250 + "\n"])
+
+    def test_header_keeps_the_full_48_token_budget(self):
+        heading = lambda text: chunks.Heading(1, text, 0, 0)
+        path = [heading("Root"), heading("one " * 42 + "x")]
+        full = "cli | Root > " + "one " * 42 + "x"
+        self.assertEqual(self.tokens.count(full), 48)
+        self.assertEqual(embedding.make_header(self.tokens, "cli", path, 48), full)
+        # The channel and separator use three tokens. A trailing space uses
+        # one more. The first fitting suffix starts at the space before word 2.
+        path = [heading("one " * 45)]
+        suffix = "cli |  " + "one " * 44
+        self.assertEqual(self.tokens.count(suffix), 48)
+        self.assertEqual(embedding.make_header(self.tokens, "cli", path, 48), suffix)
+
     def test_blank_lines_before_paragraph_and_inside_heading_are_owned(self):
         first = "one " * 220 + "\n\n"
         second = "two " * 220 + "\n"
@@ -332,6 +361,17 @@ class ChunkStructure(unittest.TestCase):
         self.assertEqual([(c.start, c.end) for c in self.split(text)], expected)
         self.assertEqual(list(chunks.byte_windows(self.tokens, text.encode(), embedding.VERSIONS[2])), expected)
         self.assertEqual([(c.start, c.end) for c in self.split("one " * 256 + "\n")], [(0, 1025)])
+
+    def test_indented_code_windows_recount_the_body(self):
+        # The first token of each three-token repeat begins at byte 0, then
+        # the combining-mark token at 3 and NEL at 6. Each repeat is 8 bytes.
+        # Starts are token ordinals 0, 224, 448 and 672. Ends are 256, 480,
+        # 704 and end of text. The second raw slice counts 257, its body 254.
+        # Include the four indentation bytes at the first start, and the
+        # final NEL and LF at the last end.
+        text = "    " + "one \u0301\x85" * 300 + "\n"
+        self.assertEqual([(c.start, c.end) for c in self.split(text)],
+                         [(0, 687), (602, 1284), (1199, 1882), (1796, 2405)])
 
     def test_a_fitting_item_that_begins_with_a_heading_stays_whole(self):
         item = "- ## Step\n  " + "one " * 230 + "\n\n"

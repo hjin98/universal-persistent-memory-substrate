@@ -845,10 +845,14 @@ def _waiting_scope(conn, tenant, scope, population, version, evaluated_at, deadl
     """Use the search's coverage deltas. Only ambiguous records need chunk locators."""
     counts = {"indexing": _waiting_stats(indexing, evaluated_at)}
     ineligible = embedding.policy(conn, tenant, scope) is None
-    excluded = {revision for revision, in conn.execute(
-        "SELECT revision_id FROM serving.a_unprocessed"
+    unprocessed = dict(conn.execute(
+        "SELECT revision_id, reason FROM serving.a_unprocessed"
         " WHERE tenant_id = %s AND scope_id = %s AND embedding_version = %s",
-        (tenant, scope, version.identity))}
+        (tenant, scope, version.identity)))
+    skipped = {revision for revision, reason in unprocessed.items() if reason == "embedding_input_too_long"}
+    excluded = unprocessed.keys() - skipped
+    if catalog:
+        recheck = skipped.union(recheck)
     pending = {s.ref for s in embedding_delta}
     try:
         if recheck or version.renderings and (pending or population is not unfiltered):

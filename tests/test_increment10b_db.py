@@ -130,6 +130,85 @@ class ChunkAmendment(EmbeddingCase):
         return self.envelope(out)["error"], json.loads(out["result"]) if out.get("result") else None
 
 
+class EarlierIdentityPurge(ChunkAmendment):
+    def _purge_with_identity(self, operation, changed=True):
+        current = embedding.VERSIONS[2]
+        prior = replace(current, text_basis="source") if changed else current
+        survivor = self.capture_text("quartz surviving record")
+        target = self.capture_text("quartz private record")
+        with patch.dict(embedding.VERSIONS, {2: prior}):
+            old = self.build(tier="A", embedding_version=2)
+            before = {loc.revision: vec.tobytes() for loc, vec in self.rows(prior, physical=True)}
+            self.assertIn(target, before)
+        self.build()
+        if changed:
+            self.build(tier="A", embedding_version=2)
+            self.assertIn(old.identity, {part.identity for part in self.descriptors()})
+
+        if operation == "correct":
+            self.applied("correct", target, conn=self.owner, replacement="quartz corrected record")
+            for _ in range(8):
+                self.inst.purge.tick()
+            self.assertEqual(self.sql("SELECT segment_id FROM serving.a_rewrite WHERE segment_id=%s",
+                                      (old.identity,)), [])
+        else:
+            if operation == "redact":
+                self.applied("redact", target, conn=self.owner,
+                             remove_spans=[{"byte_start": 7, "byte_end": 14}])
+                deletion_id, = self.sql("SELECT deletion_id FROM canonical.deletion WHERE target_revisions ? %s",
+                                        (target,))[0]
+            else:
+                deletion_id = self.drop([target], self.owner)["deletion_id"]
+            self.finish_purge(deletion_id, states=("complete",))
+
+        self.assertNotIn(old.identity, {part.identity for part in self.descriptors()})
+        self.assertEqual(self.sql("SELECT segment_id FROM serving.a_body WHERE segment_id=%s", (old.identity,)), [])
+        self.assertEqual(self.sql("SELECT state FROM canonical.key_inventory WHERE subject_ref=%s"
+                                  " AND key_kind='segment'", (old.identity,)), [("destroyed",)])
+        after = {loc.revision: vec.tobytes() for loc, vec in self.rows(prior, physical=True)}
+        self.assertNotIn(target, after)
+        self.assertEqual(after[survivor], before[survivor])
+        with patch.object(similarity, "vectors", wraps=similarity.vectors) as opened:
+            error, result = self.answer(query_text="quartz surviving record")
+        self.assertIsNone(error)
+        self.assertIn(result["coverage"]["execution"]["similarity"]["status"], ("evaluated", "partial"))
+        self.assertTrue(opened.call_args_list)
+        self.assertEqual({call.args[1].version for call in opened.call_args_list}, {current.identity})
+
+    def test_earlier_identity_delete(self):
+        self._purge_with_identity("delete")
+
+    def test_earlier_identity_correct(self):
+        self._purge_with_identity("correct")
+
+    def test_earlier_identity_redact(self):
+        self._purge_with_identity("redact")
+
+    def test_current_identity_purge_control(self):
+        self._purge_with_identity("delete", changed=False)
+
+
+class StagedIdentity(ChunkAmendment):
+    def test_rebuild_discards_staged_unknown_identity(self):
+        current = embedding.VERSIONS[2]
+        prior = replace(current, text_basis="source")
+        revisions = {self.capture_text(f"quartz staged {i}\n\x85") for i in range(3)}
+        with patch.object(self.jobs, "batch_spans", 1):
+            with patch.dict(embedding.VERSIONS, {2: prior}):
+                old = self.build(tier="A", embedding_version=2)
+            self.assertEqual(self.sql("SELECT state FROM canonical.segment WHERE segment_id=%s",
+                                      (old.identity,)), [("building",)])
+            self.build(tier="A", embedding_version=2)
+            self.assertEqual(self.sql("SELECT state FROM canonical.segment WHERE segment_id=%s",
+                                      (old.identity,)), [("retired",)])
+            self.assertEqual(self.sql("SELECT segment_id FROM serving.a_body WHERE segment_id=%s",
+                                      (old.identity,)), [])
+            self.build(tier="A", embedding_version=2)
+            self.build(tier="A", embedding_version=2)
+        self.assertEqual({loc.revision for loc, _ in self.rows(current)}, revisions)
+        self.assertEqual({part.version for part in self.descriptors()}, {current.identity})
+
+
 class ChunkIdentity(ChunkAmendment):
     def test_CH1_old_version_two_segment_delta_and_page_are_unused_during_rebuild(self):
         amended = embedding.VERSIONS[2]
@@ -235,6 +314,83 @@ class ChunkCoverage(ChunkAmendment):
                              (segment.identity,))[0]
         self.assertEqual(coverage["unprocessed"], [
             {"revision_id": revision, "chunk_no": 1, "reason": "embedding_input_too_long"}])
+
+
+class SkippedPassageCase(ChunkAmendment):
+    def force_length(self):
+        model = self.model_binding.get()
+        normal = model.passage_input
+        overlong = "one " * 510 + "one"
+        self.assertEqual(len(model.tokenizer.encode(overlong).ids), 513)
+        return patch.object(model, "passage_input", side_effect=lambda text, *args:
+                            overlong if "rejected" in text else normal(text, *args))
+
+    def three_spans(self):
+        parts = ("# First\nkept one\n", "# Second\nrejected\n", "# Third\nkept three\n")
+        return self.put("".join(parts), [(part, "en", "Latn") for part in parts])
+
+    def assert_waiting(self, *refs):
+        error, answer = self.answer(query_text="kept", page_size=1)
+        self.assertIsNone(error)
+        coverage = answer["coverage"]["processing"]["unprocessed"]["embedding"]
+        self.assertEqual((coverage["total"], coverage["spans"]), (len(refs), [list(ref) for ref in refs]))
+
+    def assert_chunks_present(self, revision, numbers):
+        self.assertEqual(sorted(loc.chunk for loc, _ in self.rows(embedding.VERSIONS[2], physical=True)
+                                if loc.revision == revision), numbers)
+
+
+class SkippedPassageMerge(SkippedPassageCase):
+    def test_single_batch_merge_and_purge_count_only_the_middle_span(self):
+        revision = self.three_spans()
+        self.build()
+        with self.force_length():
+            first = self.build(tier="A", embedding_version=2)
+            self.assert_chunks_present(revision, [0, 2])
+            with self.subTest(stage="single batch"):
+                self.assert_waiting((revision, 1))
+            other = self.capture_text("another kept record")
+            self.capture_text("a record that survives both purges")
+            self.build(APPEND)
+            second = self.build(APPEND, tier="A", embedding_version=2)
+            self.assertIsNotNone(self.build(MERGE, tier="A", embedding_version=2))
+            self.assertTrue({first.identity, second.identity}.isdisjoint(part.identity for part in self.descriptors()))
+            self.assert_chunks_present(revision, [0, 2])
+            with self.subTest(stage="merge"):
+                self.assert_waiting((revision, 1))
+        self.finish_purge(self.drop([other], self.owner)["deletion_id"])
+        with self.subTest(stage="unrelated purge"):
+            self.assert_waiting((revision, 1))
+        self.finish_purge(self.drop([revision], self.owner)["deletion_id"])
+        self.assert_waiting()
+
+
+class SkippedPassageRebuild(SkippedPassageCase):
+    def test_middle_span_skip_survives_two_rebuild_batches(self):
+        revision = self.three_spans()
+        self.build()
+        with self.force_length(), patch.object(self.jobs, "batch_spans", 2):
+            self.build(tier="A", embedding_version=2)
+            self.assertFalse(self.descriptors())
+            self.build(tier="A", embedding_version=2)
+        self.assertEqual(len(self.descriptors()), 2)
+        self.assert_chunks_present(revision, [0, 2])
+        self.assert_waiting((revision, 1))
+
+
+class SkippedPassageAppend(SkippedPassageCase):
+    def test_skip_survives_when_its_span_continues_in_the_next_append(self):
+        self.build()
+        self.build(tier="A", embedding_version=2)
+        revision = self.capture_text("# First\nrejected\n# Second\nkept two\n# Third\nkept three\n")
+        self.build(APPEND)
+        with self.force_length(), patch.object(self.jobs, "body_cap", 2300):
+            first = self.build(APPEND, tier="A", embedding_version=2)
+            part = next(p for p in self.descriptors() if p.identity == first.identity)
+            self.assertEqual(part.continuation, [revision, 0, 2])
+            self.build(APPEND, tier="A", embedding_version=2)
+        self.assert_chunks_present(revision, [1, 2])
+        self.assert_waiting((revision, 0))
 
 
 class CaptureFenceChunk(EmbeddingCase):

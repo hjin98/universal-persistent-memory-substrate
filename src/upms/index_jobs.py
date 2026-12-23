@@ -1175,7 +1175,7 @@ class IndexJobs:
                     raise UpmsError("revision_conflict", reason="e1_publication")
                 self._insert_segment(txn, self._receipt(c, output, body, enforce_cap=tier == "A"),
                                      "building" if job.mode == REBUILD else "published")
-            coverage = (self._embedding_coverage(c, seg, {r for r, _ in covered}, job.excluded, skipped)
+            coverage = (self._embedding_coverage(c, seg, selected, covered, job.excluded, skipped)
                         if tier == "A" else {})
             if failed:
                 coverage["failed_spans"] = [list(ref) for ref in sorted(failed)]
@@ -1314,11 +1314,14 @@ class IndexJobs:
         if any(ref not in selected for ref, _ in skipped):
             raise UpmsError("forbidden", reason="index_attempt")
 
-    def _embedding_coverage(self, conn, seg, selected, excluded, skipped):
-        self._validate_skipped(selected, skipped)
+    def _embedding_coverage(self, conn, seg, selected, covered, excluded, skipped):
+        self._validate_skipped({ref for ref, _ in selected}, skipped)
         identity = (self.tenant, seg.scope, seg.version)
+        # A batch or a merge covering a span does not prove all its vectors
+        # exist. Retain a length skip for this immutable revision and identity.
         conn.execute("DELETE FROM serving.a_unprocessed WHERE tenant_id = %s AND scope_id = %s"
-                     " AND embedding_version = %s AND revision_id = ANY(%s)", (*identity, list(selected)))
+                     " AND embedding_version = %s AND revision_id = ANY(%s)"
+                     " AND reason <> 'embedding_input_too_long'", (*identity, list({ref for ref, _ in covered})))
         unprocessed = {ref: "processor_ineligible" for ref in excluded}
         unprocessed.update({ref: "embedding_input_too_long" for ref, _ in skipped})
         if unprocessed:
