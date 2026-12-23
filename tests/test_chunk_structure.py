@@ -1,4 +1,5 @@
 """Source-level witnesses based on CommonMark 0.31.2 and GFM 0.29."""
+from dataclasses import replace
 import os
 from pathlib import Path
 import random
@@ -142,6 +143,151 @@ class ChunkStructure(unittest.TestCase):
         self.assert_chunks([outer1, nested + outer2])
         fitting = "- " + "go " * 31 + "\n  - " + "now " * 180 + "\n"
         self.assert_chunks([fitting, outer1])
+
+    def test_seeded_small_maxima_and_default_keep_source_units(self):
+        rng = random.Random(12607)
+        maxima = [*range(5, 41), 256]
+        for maximum in maxima:
+            version = replace(embedding.VERSIONS[2], maximum=maximum,
+                              target=min(200, maximum * 3 // 4), overlap=min(32, maximum // 4))
+            for trial in range(4):
+                word = rng.choice(("one ", "two ", "new "))
+                nl = rng.choice(("\n", "\r\n"))
+                gap = rng.choice(("\u3000", "\u00a0", " "))
+                long = word * (maximum + rng.randint(6, 30))
+                short = word * rng.randint(1, maximum - 4)
+                heading = "- ## Step" + nl
+                item = heading + "  " + short + nl
+                next_heading = "  ## Next" + nl
+                first = word * (maximum - 2) + nl
+                second = word * (maximum - 2) + nl
+                cases = [
+                    (("- # " + long + nl, next_heading, "  text" + nl), (), (1,)),
+                    ((first, nl + gap + nl + nl, second), (0, 2), ()),
+                    ((item, nl, "After " + long + nl), (0,), ()),
+                    ((nl, "- - " + long + nl), (), ()),
+                    (("- > - " + long + nl, nl), (), ()),
+                    ((heading, "  " + long + nl), (), (0,)),
+                    ((nl + gap + nl, gap + nl), (), ()),
+                ]
+                for case, (parts, units, headings) in enumerate(cases):
+                    raw = "".join(parts).encode()
+                    bounds = [0]
+                    for part in parts:
+                        bounds.append(bounds[-1] + len(part.encode()))
+                    with self.subTest(maximum=maximum, trial=trial, case=case):
+                        result = list(chunks.split(self.tokens, raw, [(0, 0, len(raw))], version))
+                        prior_start, edge = -1, 0
+                        cuts = set()
+                        for number, chunk in enumerate(result):
+                            self.assertEqual(chunk.number, number)
+                            self.assertLess(chunk.start, chunk.end, "empty chunk")
+                            self.assertLess(prior_start, chunk.start)
+                            self.assertLessEqual(chunk.start, edge)
+                            self.assertLess(edge, chunk.end)
+                            part = raw[chunk.start:chunk.end].decode()
+                            self.assertTrue(part.strip() or raw.decode().isspace(), "white-space chunk")
+                            self.assertLessEqual(self.tokens.count(part), maximum)
+                            cuts.update((chunk.start, chunk.end))
+                            prior_start, edge = chunk.start, chunk.end
+                        self.assertEqual(edge, len(raw))
+                        for i in units + headings:
+                            if self.tokens.count(parts[i]) <= maximum:
+                                self.assertFalse(any(bounds[i] < cut < bounds[i + 1] for cut in cuts),
+                                                 "split fitting heading or unit")
+
+    def test_gap_follows_previous_unit_unless_that_would_exceed_the_maximum(self):
+        first = "one " * 220 + "\n\n"
+        second = "two " * 220 + "\n"
+        long_sentence = "one " * 300 + "!\n\n"
+        for blank in ("\u00a0", "\u3000"):
+            gap = blank + "\n\n"
+            self.assert_chunks([first + gap, second])
+            self.assert_chunks([first + gap, "After.\n\n", second])
+            self.assert_chunks(["# " + first + gap, second])
+            result = self.split(long_sentence + gap + second)
+            self.assertGreaterEqual(len(result), 3)
+            self.assertEqual(result[-2].end, len((long_sentence + gap).encode()))
+            self.assertEqual(result[-1].start, result[-2].end)
+        full = "one " * 255 + "\n"
+        gap = "\x85\n\n"
+        self.assertEqual(self.tokens.count(full), 256)
+        self.assertGreater(self.tokens.count(full + gap), 256)
+        self.assert_chunks([full, gap + second])
+        sentence = "one " * 254 + "!\n"
+        self.assertEqual(self.tokens.count(sentence), 256)
+        self.assert_chunks([first.replace("\n\n", "!\n"), sentence, gap + second])
+
+    def test_trailing_gap_with_no_possible_nonwhite_chunk_sc_ch_01(self):
+        heading = "# " + "one " * 254 + "\n"
+        gap = "\x85\n\n"
+        self.assertEqual(self.tokens.count(heading), 256)
+        self.assertEqual(self.tokens.count(heading + gap), 258)
+        self.assert_chunks([heading, gap])
+
+    def test_a_fitting_item_that_begins_with_a_heading_stays_whole(self):
+        item = "- ## Step\n  " + "one " * 230 + "\n\n"
+        self.assert_chunks([item, "After " + "two " * 100])
+
+    def test_no_empty_run_after_a_heading_in_a_continuing_item(self):
+        text = "- # " + "one " * 300 + "\n  ## Next\n  text\n"
+        self.assertTrue(all(c.start < c.end for c in self.split(text)))
+
+    def test_empty_quotation_is_content_of_a_list_item(self):
+        for inside, kind in (("# Title\n    Body text.\n", "heading"), ("```\n    fenced\n", "fence")):
+            prefix = "10. >\n\n"
+            text = prefix + "    " + inside
+            roots, blocks = parse(text)
+            self.assertEqual([(b.kind, b.start) for b in blocks], [(kind, len(prefix))])
+            self.assertIs(roots[0].children[0], blocks[0])
+        raw = b"10. >\n\n    # Title\n    Body text.\n"
+        self.assertEqual(reads._section(raw, raw.index(b"Body"), len(raw)), (7, len(raw)))
+
+    def test_fence_gap_stops_before_a_whitespace_setext_title_line(self):
+        fence = "```\nx\n```\n\n"
+        heading = "\u00a0\nTitle\n===\n"
+        self.assert_chunks([fence, heading], [(), ("\u00a0 Title",)])
+
+    def test_definition_only_open_paragraph_rejects_an_empty_list_interrupt(self):
+        self.assert_chunks(["[a]: /u\n", "-\nTitle\n===\n"], [(), ("- Title",)])
+
+    def test_region_of_exactly_the_maximum_stays_whole(self):
+        text = "one " * 130 + "\n\n" + "one " * 125
+        self.assertEqual(self.tokens.count(text), 256)
+        self.assert_chunks([text])
+
+    def test_oversized_html_block_splits_by_sentences(self):
+        raw = ("<div>" + "A! " * 205 + "\n").encode()
+        result = self.split(raw.decode())
+        self.assertGreater(len(result), 1)
+        self.assertEqual([c.end for c in result[:-1]], [c.start for c in result[1:]])
+        self.assertTrue(all(raw[:c.end].endswith(b"! ") for c in result[:-1]))
+
+    def test_fitting_own_text_between_nested_items_stays_whole(self):
+        first = "- lead\n"
+        nested = "  - " + "inner " * 210 + "\n\n"
+        own = "  " + "first " * 108 + "\n\n  " + "second " * 108 + "\n\n"
+        self.assert_chunks([first, nested, own, nested])
+
+    def test_oversized_own_text_descends_to_fitting_blocks(self):
+        first = "- lead\n"
+        nested = "  - " + "inner " * 210 + "\n\n"
+        paragraph = "  " + "First " * 116 + "! " + "Second " * 116 + "!\n\n"
+        other = "  " + "third " * 108 + "\n\n"
+        self.assert_chunks([first, nested, paragraph, other, nested])
+
+    def test_blank_line_ends_unmarked_quotation_inside_item(self):
+        fence = "- > ```\n  > inside\n\n"
+        self.assert_chunks([fence, "  > # Visible\n"], [(), ("Visible",)])
+
+    def test_five_spaces_after_list_marker_start_indented_code(self):
+        self.assert_chunks(["-     # Hidden\n", "# Visible\n"], [(), ("Visible",)])
+
+    def test_tab_crossing_list_indentation_retains_remaining_columns(self):
+        self.assert_chunks(["- a\n\t  # Hidden\n\n", "# Visible\n"], [(), ("Visible",)])
+
+    def test_ten_digit_list_marker_is_literal(self):
+        self.assert_chunks(["1234567890. # Literal\n", "# Visible\n"], [(), ("Visible",)])
 
     def test_whitespace_lines_and_shortened_windows_in_both_versions(self):
         self.assert_chunks(["\u2003\r\n# Name\r\n", "```\r\nx\r\n```\r\n\u00a0\r\n", "  body"],

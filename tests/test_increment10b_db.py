@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
+from dataclasses import replace
 import gc
 import json
 from threading import Event
@@ -110,6 +111,52 @@ class EmbeddingCase(DeletionFixture):
                     "link_ref": source, "basis": "Author clarification"}]))
         self.assertIsNone(out["error"], out)
         return out["result"]["revision_id"]
+
+
+class CaptureFenceChunk(EmbeddingCase):
+    def test_unclosed_list_fence_indexes_with_the_capture_span_division(self):
+        phrase = ("the index rebuild query token memory plan holds and we keep every record "
+                  "in the store while the worker reads ")
+        words = " ".join((phrase * 30).split()[:270])
+        revision = self.capture_text("- run\n  ```\n  " + words +
+                                     "\n\n\u3000\n我们今天讨论检索系统的重建工作，并且记录所有的决定。\n")
+        other = self.put("The control record still indexes.")
+        self.build(tier="A", embedding_version=2)
+        rows = [locator for locator, _ in self.rows(embedding.VERSIONS[2], physical=True)]
+        self.assertEqual({locator.revision for locator in rows}, {revision, other})
+        self.assertGreater(len({n for locator in rows if locator.revision == revision
+                                for n, _, _ in locator.spans}), 1)
+        self.assertTrue(all(locator.start < locator.end and locator.spans for locator in rows))
+        self.assertEqual(self.sql("SELECT reason FROM serving.index_retry WHERE revision_id = %s",
+                                  (revision,)), [])
+
+
+class SpanlessChunk(EmbeddingCase):
+    def test_spanless_locator_retries_its_record_and_keeps_the_next(self):
+        version = embedding.VERSIONS[2]
+        initial = self.put("Initial published control.")
+        self.build(tier="A", embedding_version=2)
+        first, second = "First paragraph.\n", "# Second paragraph\n"
+        bad = self.put(first + second, ((first, "en", "Latn"), (second, "en", "Latn")))
+        good = self.put("Other record keeps its vector.")
+        original = similarity.vector_inputs
+
+        def with_spanless(*args, **kwargs):
+            last = None
+            for locator, text, headings in original(*args, **kwargs):
+                last = locator, headings
+                yield locator, text, headings
+            if last is not None and last[0].revision == bad:
+                locator, headings = last
+                yield replace(locator, chunk=locator.chunk + 1, spans=()), "Bad locator", headings
+
+        with patch.object(similarity, "vector_inputs", with_spanless):
+            self.build(mode=APPEND, tier="A", embedding_version=2)
+        self.assertEqual(self.sql("SELECT span_no, reason FROM serving.index_retry"
+                                  " WHERE revision_id = %s ORDER BY span_no", (bad,)),
+                         [(0, "index_input"), (1, "index_input")])
+        self.assertEqual({locator.revision for locator, _ in self.rows(version, physical=True)},
+                         {initial, good})
 
 
 class Manifest(EmbeddingCase):

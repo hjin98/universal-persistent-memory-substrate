@@ -55,6 +55,10 @@ class Block:
     children: list = field(default_factory=list)
     level: int = 0
     label: str = ""
+    has_quote: bool = False
+
+    def has_content(self):
+        return self.children or self.has_quote
 
 
 def _definition(source, start):
@@ -179,12 +183,12 @@ def parse(text):
         thematic = None
         while depth < len(containers):
             width, parent, item = containers[depth]
-            if pos >= content_end and item is not None and item.children:
+            if pos >= content_end and item is not None and item.has_content():
                 # At the end of the nested content, all nonempty items can
                 # take a blank line. The next quote still needs its marker.
                 quote = bisect_left(quotes, depth)
                 depth = quotes[quote] if quote < len(quotes) else len(containers)
-                if depth == len(containers) and containers[-1][2] is not None and not containers[-1][2].children:
+                if depth == len(containers) and containers[-1][2] is not None and not containers[-1][2].has_content():
                     depth -= 1
                 children = containers[depth - 1][1]
                 break
@@ -197,7 +201,7 @@ def parse(text):
                 next_pos, next_col = _advance_space(source, pos, col, col + width)
                 if next_col - col < width and next_pos < content_end:
                     break
-                if next_pos >= content_end and not item.children:
+                if next_pos >= content_end and not item.has_content():
                     break
                 pos, col = next_pos, next_col
             children = parent
@@ -255,8 +259,8 @@ def parse(text):
                         hard.append(heading)
                         leaf = None
                         break
-                    # A definition-only paragraph cannot make a heading.
-                    leaf, kind, live_paragraph = None, "", False
+                    # A definition-only paragraph cannot make a heading, but
+                    # is still open for paragraph interruption checks.
                 if not starts and char in _THEMATIC_TAIL and source[content_end - 1] == char:
                     if thematic is None:
                         tail = _THEMATIC_TAIL[char].search(source)
@@ -299,6 +303,8 @@ def parse(text):
             matched = True
             leaf, kind = None, ""
             if starts == "quote":
+                if depth and (item := containers[-1][2]) is not None:
+                    item.has_quote = True
                 quotes.append(depth)
                 containers.append((0, children, None))
                 depth += 1

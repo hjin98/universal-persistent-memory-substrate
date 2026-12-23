@@ -340,8 +340,14 @@ class Worker:
             try:
                 key = self._lease()
                 watchdog.hold(key)
+                record_start, record_count = len(builder.body), builder.count
                 for locator, text, headings, channel, check in self._embedding_inputs(
                         units[unit], model, version, watchdog, lambda: key):
+                    if not locator.spans:
+                        del builder.body[record_start:]
+                        builder.count = record_count
+                        broken.update((ref, "index_input") for ref in unit_refs)
+                        break
                     owner = (unit, 0 if locator.rendering is not None else locator.spans[0][0])
                     cursor = (locator.chunk, locator.window)
                     if owner not in owned or owner in broken or cursor < tuple(resume.get(f"{unit}/{owner[1]}", (0, 0))):

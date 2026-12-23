@@ -4,7 +4,8 @@ from __future__ import annotations
 from array import array
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
-from itertools import chain
+from functools import lru_cache
+from itertools import chain, pairwise
 from operator import attrgetter
 import re
 
@@ -30,6 +31,9 @@ _NUMBER = regex.compile(r"\p{Sentence_Break=Numeric}")
 _CONTINUE = regex.compile(r"[\p{Sentence_Break=SContinue}\p{Sentence_Break=ATerm}\p{Sentence_Break=STerm}]")
 _PARAGRAPH_BREAK = re.compile(r"\r\n|[\r\n\u0085\u2028\u2029]")
 _PARAGRAPH_CHARACTERS = frozenset("\r\n\u0085\u2028\u2029")
+_LINE_END = re.compile(r"\r\n|\r|\n")
+_TRAILING_WHITE = regex.compile(r"\p{White_Space}*+", regex.REVERSE)
+_ASCII_BLANK = re.compile(r"[ \t\r\n]*\Z")
 _SENTENCE_REGEX_VERSION = "2026.9.29"  # Unicode 18.0.0
 
 
@@ -56,7 +60,6 @@ class Region:
     start: int
     end: int
     fence: bool = False
-    block: Block | None = None
     roots: tuple[Block, ...] = ()
 
 
@@ -64,32 +67,29 @@ def _structure(text):
     """Collect character regions and ordered heading starts."""
     blocks, hard = parse(text)
     bounds, headings = [], []
-    start, owner, visible = 0, None, 0
-    for block in hard:
-        if block.start >= visible:
-            visible = WHITE.match(text, visible).end()
-        if block.start > start and visible < block.start:
-            bounds.append((start, block.start, owner))
+    start = 0
+    for i, block in enumerate(hard):
+        if not WHITE.fullmatch(text, start, block.start):
+            bounds.append((start, block.start, None))
             start = block.start
-        owner = block
         if block.kind == "heading":
             headings.append((block.start, block.level, block.label))
         else:
-            stop = _through_blank_lines(text, block.end, len(text))
+            limit = hard[i + 1].start if i + 1 < len(hard) else len(text)
+            stop = _through_blank_lines(text, block.end, limit)
             bounds.append((start, stop, block))
-            start, owner, visible = stop, None, stop
+            start = stop
     if start < len(text):
-        bounds.append((start, len(text), owner))
+        bounds.append((start, len(text), None))
 
     regions, first = [], 0
-    for lo, hi, owner in bounds:
+    for lo, hi, fence in bounds:
         while first < len(blocks) and blocks[first].end <= lo:
             first += 1
         stop = first
         while stop < len(blocks) and blocks[stop].start < hi:
             stop += 1
-        regions.append(Region(lo, hi, owner is not None and owner.kind == "fence",
-                              owner, tuple(blocks[first:stop])))
+        regions.append(Region(lo, hi, fence is not None, (fence,) if fence else tuple(blocks[first:stop])))
     return regions, headings
 
 
@@ -202,29 +202,32 @@ def _inside(blocks, start, end):
     return blocks[first:last]
 
 
-def _block_runs(blocks, start, end):
-    """Clip blocks to one region and attach the gaps to their predecessors."""
-    pending = None
-    for block in blocks:
-        if block.end <= start or block.start >= end:
-            continue
-        if pending is not None:
-            left, before = pending
-            if left < block.start:
-                yield left, block.start, before
-            start = block.start
-        pending = start, block
-    if pending is not None:
-        yield pending[0], end, pending[1]
-    elif start < end:
-        yield start, end, None
-
-
 def _through_blank_lines(text, start, end):
     stop = WHITE.match(text, start, end).end()
     if stop == end:
         return end
     return max(start, text.rfind("\n", start, stop) + 1, text.rfind("\r", start, stop) + 1)
+
+
+def _runs(text, start, end, candidates):
+    """Clip units and expose gaps between their nonblank source lines."""
+    pending = None
+    for lo, hi, block in chain(candidates, ((end, end, None),)):
+        lo, hi = max(start, lo), min(end, hi)
+        if lo >= hi and lo != end:
+            continue
+        if lo < hi and (block is None or block.kind not in {"heading", "fence"}):
+            if text[lo].isspace() and (lo := _through_blank_lines(text, lo, hi)) == hi:
+                continue
+            if (hi - lo > 1 and text[hi - 1].isspace() and text[hi - 2].isspace()
+                    and (line := _LINE_END.search(text, _TRAILING_WHITE.match(text, lo, hi).start(), hi))):
+                hi = line.end()
+        if pending is not None:
+            first, last, previous = pending
+            yield first, lo if last < lo and not WHITE.fullmatch(text, last, lo) else last, previous
+        elif start < lo and not WHITE.fullmatch(text, start, lo):
+            lo = start
+        pending = lo, hi, block
 
 
 class _Counts:
@@ -278,21 +281,14 @@ class _Counts:
             previous = part
 
 
-def _units(tokenizer, text, version, region, count):
-    maximum = version.maximum
-    start = region.start
-    if region.block is not None:
-        block = region.block
-        stop = region.end if region.fence else _through_blank_lines(text, block.end, region.end)
-        if (not region.fence and stop > block.end and count(start, stop) > maximum
-                and count(start, block.end) <= maximum):
-            # SC-CH-01: a Unicode blank line can consume tokens. Preserve a
-            # fitting heading and the maximum when its following gap cannot join.
-            stop = block.end
-        runs = chain(((start, stop, block),), _block_runs(region.roots, stop, region.end))
-    else:
-        runs = _block_runs(region.roots, start, region.end)
-    stack = [iter(runs)]
+def _units(text, region, count, maximum):
+    short = lru_cache(maxsize=8)(count.count)
+
+    def size(lo, hi):
+        return short(text[lo:hi]) if hi - lo < 32 else count(lo, hi)
+
+    roots = region.roots or (Block("paragraph", region.start, region.end),)
+    stack = [_runs(text, region.start, region.end, _blocks(roots))]
     oversized = region.start, region.end
     while stack:
         run = next(stack[-1], None)
@@ -300,63 +296,71 @@ def _units(tokenizer, text, version, region, count):
             stack.pop()
             continue
         lo, hi, block = run
-        if oversized != (lo, hi) and count(lo, hi) <= maximum:
+        if oversized != (lo, hi) and size(lo, hi) <= maximum:
             yield lo, hi, False
             continue
         oversized = lo, hi
+        # Same-line markers can nest thousands of items over the same bytes.
+        while (block and len(block.children) == 1 and (child := block.children[0]).kind == "item"
+               and child.start <= lo and hi <= child.end):
+            block = child
         kind = block.kind if block else "paragraph"
-        if kind == "item":
+        if block and block.children:
             children = _inside(block.children, lo, hi)
-            nested = [child for child in children if child.kind == "item"]
-            if nested:
-                stack.append(_item_runs(nested, lo, hi, children))
+            if kind == "item_text" or len(children) > 1 or (children and children[0].kind != "paragraph"):
+                stack.append(_runs(text, lo, hi, _blocks(children, lo, hi)))
                 continue
-            if len(children) > 1 or (children and children[0].kind != "paragraph"):
-                stack.append(iter(_block_runs(children, lo, hi)))
-                continue
-        elif kind == "item_text" and block.children:
-            stack.append(iter(_block_runs(block.children, lo, hi)))
-            continue
         piece = text[lo:hi]
         cuts = _sentences(piece) if kind not in {"table", "fence", "code"} else []
-        if not cuts:
-            cuts = [line.end() for line in LINE.finditer(piece) if line.end() < len(piece)]
-        # Empty runs between units are owned by the previous unit.
-        ends = [0]
-        leading = WHITE.match(piece).end()
-        for cut in cuts:
-            if cut > max(leading, ends[-1]):
-                ends.append(_through_blank_lines(piece, cut, len(piece)))
-        if len(piece) > ends[-1]:
-            ends.append(len(piece))
-        for a, b in zip(ends, ends[1:]):
-            if count(lo + a, lo + b) <= maximum:
-                yield lo + a, lo + b, False
-            else:
-                for x, y in _windows(tokenizer, piece[a:b], maximum, version.overlap):
-                    yield lo + a + x, lo + a + y, True
+        cuts = cuts or (line.end() for line in LINE.finditer(piece) if line.end() < len(piece))
+        ends = [lo, *(lo + cut for cut in cuts), hi]
+        for a, b, _ in _runs(text, lo, hi, ((a, b, None) for a, b in zip(ends, ends[1:]))):
+            yield a, b, size(a, b) > maximum
 
 
-def _item_runs(nested, start, end, children):
-    own = iter(children)
-    child = next(own, None)
-    for item in nested:
-        edge = max(start, item.start)
-        blocks = []
-        while child is not None and child is not item:
-            if child.end > start:
-                blocks.append(child)
-            child = next(own, None)
-        if start < edge:
-            yield start, edge, Block("item_text", start, edge, blocks)
-        edge_end = min(item.end, end)
-        if edge < edge_end:
-            yield edge, edge_end, item
-        start = max(edge, edge_end)
-        child = next(own, None)
+def _blocks(children, start=None, end=None):
+    if start is None or not any(child.kind == "item" for child in children):
+        yield from ((child.start, child.end, child) for child in children)
+        return
+    own = []
+    for child in children:
+        if child.kind == "item":
+            if start < child.start:
+                yield start, child.start, Block("item_text", start, child.start, own)
+            yield child.start, child.end, child
+            start, own = child.end, []
+        else:
+            own.append(child)
     if start < end:
-        blocks = ([child] if child is not None else []) + list(own)
-        yield start, end, Block("item_text", start, end, blocks)
+        yield start, end, Block("item_text", start, end, own)
+
+
+def _with_gaps(tokenizer, text, version, region, count):
+    """Put whitespace after the preceding unit, or before the next if it cannot fit."""
+    maximum, overlap = version.maximum, version.overlap
+    def windows(lo, hi):
+        return ((lo + a, lo + b, True) for a, b in _windows(tokenizer, text[lo:hi], maximum, overlap))
+
+    units = _units(text, region, count, maximum)
+    start = region.start
+    bounds = chain((next(units, (start, region.end, True)),), units, ((region.end, region.end, False),))
+    for (lo, hi, window), (stop, _, _) in pairwise(bounds):
+        if not window and start < lo and count(start, hi) > maximum:
+            yield from windows(start, lo)
+            start = lo
+        if window:
+            for a, b, _ in windows(start, hi):
+                if b == hi:
+                    start = a
+                    break
+                yield a, b, True
+        # E5 collapses ASCII blanks after a line end.
+        free = hi < stop and text[hi - 1] in "\r\n" and _ASCII_BLANK.fullmatch(text, hi, stop)
+        if hi < stop and not free and count(start, stop) > maximum:
+            stop = hi
+        yield start, stop, window
+        start = stop
+    yield from windows(start, region.end)
 
 
 def _pack(tokenizer, text, version, region):
@@ -365,7 +369,7 @@ def _pack(tokenizer, text, version, region):
         yield region.start, region.end
         return
     pending = None
-    for start, end, window in _units(tokenizer, text, version, region, count):
+    for start, end, window in _with_gaps(tokenizer, text, version, region, count):
         if pending is not None and (window or count(pending[0], end) > version.target):
             yield pending
             pending = None
