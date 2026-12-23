@@ -1072,8 +1072,10 @@ class LaunchHelper:
             return True, None
         try:
             drained = self._stop_failed_postmaster(endpoint)
-        except Exception as stop_error:
+        except (Exception, KeyboardInterrupt) as stop_error:
             error.add_note("b3_postgres_stopped_state_unproved")
+            if isinstance(stop_error, KeyboardInterrupt):
+                error.add_note("PostgreSQL stop wait interrupted (KeyboardInterrupt)")
             if _fault_reason(stop_error) is not None:
                 return False, stop_error
             fault = Held(_FAILED_STOP)
