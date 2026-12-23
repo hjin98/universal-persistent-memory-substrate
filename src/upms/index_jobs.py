@@ -697,6 +697,14 @@ class IndexJobs:
             raise UpmsError("not_found_or_unauthorized")
         return "published" if row[0] is not None else "pending"
 
+    def rewind_a_scan(self, txn, scope, version, first):
+        # Keep the certified prefix before the earliest possible gap.
+        txn.conn.execute(
+            "UPDATE canonical.segment SET scan=jsonb_build_array(scan->0, %s::bigint, '', -1)"
+            " WHERE tenant_id=%s AND scope_id=%s AND tier='A' AND state='published'"
+            " AND embedding_version=%s AND (scan->>1)::bigint >= %s",
+            (first, self.tenant, scope, version, first))
+
     def discard_pieces(self, txn, scope, tier, pieces):
         ids = [s.identity for s in pieces]
         if not ids:
@@ -1222,7 +1230,10 @@ class IndexJobs:
                             or part.continuation and part.continuation[0] in revisions))
                     keep = similarity.stream_closure(backed, keep, prefixes=True)
                     replaced = [part for part in old if part.identity not in keep]
+                    first_lost = min((part.first for part in replaced if part.last > seg.rebuild_cut), default=None)
                 self.discard_pieces(txn, seg.scope, tier, replaced)
+                if tier == "A" and first_lost is not None:
+                    self.rewind_a_scan(txn, seg.scope, seg.version, max(first_lost, seg.rebuild_cut + 1))
                 c.execute("UPDATE canonical.segment SET state = 'published' WHERE tenant_id = %s AND segment_id = ANY(%s)",
                           (self.tenant, replacements))
             elif job.mode == MERGE:

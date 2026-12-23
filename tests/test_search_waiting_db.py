@@ -4,9 +4,11 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 import time
+import unittest
 from unittest.mock import patch
 
 from upms import bootstrap, capture, delivery, embedding, escalation, lang, lexical, release, rendering, search, sessions
+from upms.errors import UpmsError
 from upms.ids import new_id
 from upms.index_jobs import APPEND, REBUILD
 
@@ -212,6 +214,149 @@ class WaitingFixture(RetrievalFixture):
         with patch.object(search, "_query_vector", return_value=NO_VECTOR):
             _, page, _ = self.answer(**options)
         return next(row["embedding"] for row in self.summary(page)["scopes"] if row["scope"] == self.b)
+
+
+class SkippedCoverage(unittest.TestCase):
+    def test_groups_count_distinct_parts_and_spans(self):
+        def skipped(scope, reason, parts, spans):
+            return {"route": "formula", "scope": scope, "part": "E2 segment", "reason": reason,
+                    "_ids": parts, "_refs": spans}
+
+        a, b, c = ("revision", 0), ("revision", 1), ("peer-revision", 0)
+        outcome = search.Outcome(1, ["home", "peer"], skipped=[
+            skipped("home", "body_missing", ("one",), {a}),
+            skipped("home", "body_missing", ("one", "two"), {a, b}),
+            skipped("home", "work_budget", ("one",), {a}),
+            skipped("peer", "body_missing", ("peer-part",), {c}),
+        ])
+        search._group_skipped(outcome)
+        self.assertEqual([(row["scope"], row["reason"], row["parts"], row["spans"]) for row in outcome.skipped],
+                         [("home", "body_missing", 2, 2), ("home", "work_budget", 1, 1),
+                          ("peer", "body_missing", 1, 1)])
+        self.assertEqual(outcome.skipped_exact_spans, 3)
+
+
+class SkippedParts(WaitingFixture):
+    def many_parts(self, tier, count=80):
+        self.grant(False)
+        matches = [self.put_spans(self.b, 1, 20 + i, "Cobalt note for issue #4711 and #4712.")
+                   for i in range(6)]
+        self.publish(self.b, tier, matches)
+        if tier != "E1":
+            self.publish(self.b, "E1", matches)
+        bad = {}
+        for n in range(count):
+            ref = self.put_spans(self.b, 1, 100 + n, "Ordinary note.")
+            self.publish(self.b, tier, [ref])
+            part, = self.sql("SELECT segment_id FROM canonical.segment WHERE scope_id=%s AND tier=%s"
+                             " AND state='published' AND span_ranges ? %s", (self.b, tier, ref))
+            bad[part[0]] = ref
+        return matches, bad
+
+    def check_group(self, result, route, tier, reason, count, spans=None):
+        entries = [row for row in result["coverage"]["execution"]["skipped"]
+                   if (row["route"], row["scope"], row["part"], row["reason"]) ==
+                   (route, self.b, f"{tier} segment", reason)]
+        self.assertEqual([(row.get("parts"), row["spans"]) for row in entries], [(count, spans)])
+
+    def page_with_matches(self, matches, *, min_items=5, **kwargs):
+        env, page, raw = self.answer(page_size=5, **kwargs)
+        self.assertIsNone(env["error"])
+        self.assertIsNotNone(page)
+        self.assertLessEqual(min_items, len(page["items"]))
+        self.assertLessEqual(len(page["items"]), 5)
+        self.assertTrue(set(page["groups"]["exact"]) <= set(matches))
+        self.assertEqual(page["coverage"]["execution"]["total"]["value"], len(matches))
+        return page, raw["content"]
+
+    def test_many_a_parts(self):
+        from numpy import zeros
+
+        matches, bad = self.many_parts("A")
+        for part in list(bad)[:60]:
+            self.sql("DELETE FROM serving.a_body WHERE segment_id=%s", (part,))
+        native = self.jobs.segment_key
+
+        def unavailable(conn, segment, **kwargs):
+            if segment.identity in bad:
+                raise UpmsError("payload_unavailable", reason="key")
+            return native(conn, segment, **kwargs)
+
+        with patch.object(self.jobs, "segment_key", unavailable), patch.object(
+                search, "_query_vector", return_value=(zeros(embedding.DIMENSIONS), None, 1)):
+            page, content = self.page_with_matches(matches)
+        self.check_group(page, "similarity", "A", "missing", 60)
+        self.check_group(page, "similarity", "A", "key", 20)
+        self.assertIn("60 parts", content)
+        self.assertIn("20 parts", content)
+        self.assertEqual(page["coverage"]["execution"]["total"]["value"], 6)
+        self.assertEqual(self.summary(page)["embedding"]["total"], 60)
+
+    def exact_parts(self, tier):
+        matches, bad = self.many_parts(tier)
+        if tier == "E2":
+            query = {"routes": {"lexical": "issue:#4711 AND issue:#4712", "structural": ["issue:#4711"]}}
+        else:
+            query = {"alternatives": ["cobalt note"]}
+        return matches, bad, query
+
+    def test_many_e1_parts(self):
+        matches, bad, query = self.exact_parts("E1")
+        self.sql("DELETE FROM serving.e1_body WHERE segment_id=ANY(%s)", (list(bad),))
+        with patch.object(search, "_query_vector", return_value=NO_VECTOR):
+            page, _ = self.page_with_matches(matches, **query)
+            self.assertEqual(page["coverage"]["execution"]["total"]["value"], 6)
+            native = self.jobs.read
+            lost = set(bad.values())
+
+            def unavailable(conn, span):
+                if span.revision in lost:
+                    raise UpmsError("payload_unavailable", reason="payload_io")
+                return native(conn, span)
+
+            with patch.object(self.jobs, "read", unavailable):
+                page, content = self.page_with_matches(matches, **query)
+        for route in ("query_text", "alternative:1"):
+            self.check_group(page, route, "E1", "canonical_or_key_unavailable", len(bad), len(bad))
+        self.assertIn("80 parts", content)
+        self.assertEqual(page["coverage"]["execution"]["evaluated"]["value"], len(matches))
+
+    def test_many_e2_parts(self):
+        matches, bad, query = self.exact_parts("E2")
+        self.sql("DELETE FROM serving.e2_body WHERE segment_id=ANY(%s)", (list(bad),))
+        with patch.object(search, "_query_vector", return_value=NO_VECTOR):
+            page, content = self.page_with_matches(matches, min_items=1, **query)
+        execution = page["coverage"]["execution"]
+        routes = [entry["member"] for entry in page["plan"]["routes"] if entry["group"] == "structural"]
+        self.assertEqual(len(routes), 2)
+        for route in routes:
+            self.check_group(page, route, "E2", "body_missing", len(bad), len(bad))
+        self.assertIn("80 parts", content)
+        self.assertEqual(execution["evaluated"]["value"], len(matches))
+
+    def budget_leaves_parts(self, tier):
+        matches, bad, query = self.exact_parts(tier)
+        native = self.jobs.evaluate
+
+        def stop_after_matches(snapshot, plan, *, stop):
+            return native(snapshot, plan, stop=lambda checked: "work_budget" if len(checked) == 6 else stop())
+
+        with patch.object(search, "_query_vector", return_value=NO_VECTOR), \
+                patch.object(self.jobs, "evaluate", stop_after_matches):
+            page, content = self.page_with_matches(matches,
+                                                   min_items=1 if tier == "E2" else 5, **query)
+        group = "lexical" if tier == "E1" else "structural"
+        routes = [entry["member"] for entry in page["plan"]["routes"] if entry["group"] == group]
+        for route in routes:
+            self.check_group(page, route, tier, "work_budget", len(bad), len(bad))
+        self.assertIn("80 parts", content)
+        self.assertEqual(page["coverage"]["execution"]["evaluated"]["value"], len(matches))
+
+    def test_budget_leaves_many_e1_parts(self):
+        self.budget_leaves_parts("E1")
+
+    def test_budget_leaves_many_e2_parts(self):
+        self.budget_leaves_parts("E2")
 
 
 class WaitingSizes(WaitingFixture):
@@ -531,6 +676,33 @@ class WaitingPublication(WaitingFixture):
         self.builder().build(self.b, APPEND, tier="A", embedding_version=2)
         self.assertEqual(self.embedding_entry()["spans"], 0)
 
+
+    def test_rendering_locator_check_requires_every_window(self):
+        from upms import reads, similarity
+
+        self.grant(False)
+        origin = self.put_spans(self.b, 1, 20, "A short original.")
+        answer = self.ok(self.mcp, "add_rendering", request_id=new_id(), of_revision=origin, of_span=0,
+                         edits=[{"insert_at": 0, "text": "garden water bread " * 200,
+                                 "link_ref": origin, "basis": "author context"}], declarations=[{"kind": "none"}])
+        rendered = self.stamp(self.b, self.envelope(answer)["result"]["revision_id"], 30)
+        self.builder().build(self.b, APPEND, tier="A", embedding_version=2)
+        version = embedding.VERSIONS[2]
+        with reads.read_snapshot(self.core_dsn) as conn:
+            parts = self.descriptors()
+            spans = lexical.spans(conn, self.tenant, self.b, 1, 2**63 - 1, revision=rendered)
+            self.assertTrue(any(loc.rendering == rendered and loc.window > 0
+                                for loc, _ in self.rows(version, physical=True)))
+            self.assertEqual(search._missing_chunks(conn, self.jobs, {rendered: spans}, parts, version, None), set())
+
+            native = similarity.vectors
+
+            def lose_window(*args):
+                return ((loc, vec) for loc, vec in native(*args) if not (loc.rendering == rendered and loc.window))
+
+            with patch.object(similarity, "vectors", lose_window):
+                self.assertEqual(search._missing_chunks(conn, self.jobs, {rendered: spans}, parts, version, None),
+                                 {(rendered, 0)})
 
     def test_partial_rendering_publishes_its_remaining_vectors(self):
         self.grant(False)
@@ -972,7 +1144,14 @@ class WaitingCases(WaitingFixture):
         estimate = {"engine_ms": 7000, "internal_tokens": 37, "content_ref": 80}
         clock = [1000.0]
         calls, token_limits = [], []
-        execute, ordering = search.execute, search._ordering
+        execute, ordering, compile_request = search.execute, search._ordering, search.compile_request
+        compiled = []
+
+        def compile_with_cost(*args, **kwargs):
+            compiled.append(True)
+            if len(compiled) == 2:  # after the recorded plan was loaded, inside the new compile window
+                clock[0] += .125
+            return compile_request(*args, **kwargs)
 
         def run(*args, **kwargs):
             calls.append((kwargs["budget"], kwargs["metadata_deadline"] - clock[0]))
@@ -996,6 +1175,7 @@ class WaitingCases(WaitingFixture):
             escalation.reserve_engine(self.inst.delivery, caller, allowance, 23_500)
             point, context = self.crossing(AFTER_ASSEMBLY, lambda: self.grant(False))
             with context, patch.object(search, "execute", run), patch.object(search, "_ordering", order), \
+                    patch.object(search, "compile_request", compile_with_cost), \
                     patch.object(search, "accounting_clock", side_effect=lambda: clock[0]), \
                     patch.object(escalation, "estimate", return_value={**estimate, "engine_ms": 6000,
                                                                        "internal_tokens": 59}):
@@ -1003,9 +1183,9 @@ class WaitingCases(WaitingFixture):
         self.assertIsNone(env["error"])
         self.assertEqual(page["effective_scope"], [self.b])
         self.assertEqual(point.fired, [AFTER_ASSEMBLY] * 2)
-        self.assertEqual(calls, [(6, 6), (6, 6)])
+        self.assertEqual(calls, [(6, 5.875), (6, 6)])
         self.assertEqual(token_limits[-2:], [59, 59])
-        self.assertEqual(self.engine_used(self.mcp, task), 24_500)
+        self.assertEqual(self.engine_used(self.mcp, task), 24_625)
         self.assertEqual(self.grant_state(args["plan_ref"])[0], escalation.USED)
 
     def test_fresh_estimate_must_fit_content_allowance(self):

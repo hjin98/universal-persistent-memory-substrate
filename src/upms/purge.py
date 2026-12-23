@@ -114,23 +114,25 @@ def _rewrite(txn, jobs, identity):
         return
     previous = index.Segment(*row[:-1])
     building = row[-1] == "building"
-    if building or previous.tier == "A" and similarity.unbacked_parts(conn, tenant, (previous,)):
+    relation = table(previous.tier, "body")
+    unbacked = not building and previous.tier == "A" and similarity.unbacked_parts(conn, tenant, (previous,))
+    old = None if building or unbacked else conn.execute(
+        f"SELECT postings, summary, statistics FROM {relation} WHERE tenant_id = %s AND segment_id = %s",
+        (tenant, identity)).fetchone()
+    if building or previous.tier == "A" and old is None:
         pieces = (previous,)
         if previous.tier == "A":
             catalog = index.segments(conn, tenant, previous.scope, "A", row[-1])
             lost = similarity.stream_closure(catalog, {identity})
             pieces = [part for part in catalog if part.identity in lost]
         jobs.discard_pieces(txn, previous.scope, previous.tier, pieces)
+        if not building:
+            jobs.rewind_a_scan(txn, previous.scope, previous.version, min(part.first for part in pieces))
         return
-    relation = table(previous.tier, "body")
-    old = conn.execute(f"SELECT postings, summary, statistics FROM {relation} WHERE tenant_id = %s AND segment_id = %s",
-                       (tenant, identity)).fetchone()
     if old is None:
         # Archives omit serving bodies. A fresh build can only select surviving spans.
         conn.execute("UPDATE canonical.segment SET state = 'retired' WHERE tenant_id = %s AND segment_id = %s",
                      (tenant, identity))
-        if previous.tier == "A":
-            jobs.retire_segment_keys(txn, [identity])
         return
     if previous.tier == "A":
         replacement, bodies = similarity.rewrite(jobs, txn, previous, old)

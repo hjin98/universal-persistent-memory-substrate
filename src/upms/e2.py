@@ -188,7 +188,7 @@ def lookup(snapshot, atom, jobs, *, catalog=None, stop=None):
             continue
         halt = stop(result.satisfied) if stop is not None else None
         if halt is not None:
-            result.parts[segment.identity] = index.Part("unevaluated", len(spans), halt)
+            result.parts[segment.identity] = index.Part("unevaluated", len(spans), halt, frozenset(spans))
             continue
         lease = None
         try:
@@ -196,7 +196,7 @@ def lookup(snapshot, atom, jobs, *, catalog=None, stop=None):
                 raise UpmsError("payload_unavailable", reason="extractor_version")
             stored, halt = body_with_renewal(segment)
             if halt is not None:
-                result.parts[segment.identity] = index.Part("unevaluated", len(spans), halt)
+                result.parts[segment.identity] = index.Part("unevaluated", len(spans), halt, frozenset(spans))
                 continue
             row, lease = stored
             del stored
@@ -250,10 +250,12 @@ def lookup(snapshot, atom, jobs, *, catalog=None, stop=None):
             status, reason = "unevaluated", "segment_key_or_integrity"
         except (ValueError, TypeError, KeyError, AttributeError):
             status, reason = "unevaluated", "segment_integrity"
-        result.parts[segment.identity] = index.Part(status, len(spans), reason)
+        pending_spans = frozenset(spans.keys() - result.evaluated) if status == "unevaluated" else frozenset()
+        result.parts[segment.identity] = index.Part(status, len(spans), reason, pending_spans)
     pending = delta - result.evaluated
     result.parts["delta"] = index.Part("unevaluated" if pending else "evaluated", len(delta),
-                                       "rule_extraction_pending_or_unavailable" if pending else None)
+                                       "rule_extraction_pending_or_unavailable" if pending else None,
+                                       frozenset(pending))
     return result
 
 

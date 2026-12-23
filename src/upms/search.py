@@ -592,6 +592,7 @@ class Outcome:
     hits: dict = field(default_factory=dict)             # revision -> Hit
     proposals: list = field(default_factory=list)
     skipped: list = field(default_factory=list)          # [{route, scope, part, spans, reason}]
+    skipped_exact_spans: int = 0                         # distinct span refs in skipped exact parts
     events: list = field(default_factory=list)           # candidate_cap, work_budget, internal_tokens
     complete: bool = True                                 # every exact route evaluated everything
     similarity: dict = field(default_factory=lambda: {"status": "not_run", "reason": None, "k": K})
@@ -650,38 +651,67 @@ def _complete(ex) -> bool:
 
 
 def _skipped(ex, route, scope):
-    """Unevaluated parts with eligible span counts and reasons; never a hidden statistic."""
+    """Unevaluated parts with eligible span refs and reasons, for grouping across blocks."""
     from . import e2
     out = []
+
+    def add(kind, name, part):
+        row = {"route": route, "scope": scope, "part": kind, "reason": part.reason, "_refs": part.pending}
+        if name != "delta":
+            row["_ids"] = (name,)
+        out.append(row)
+
     if isinstance(ex, e2.ExactExecution):
-        for atom, lookup in ex.e2.items():
+        for lookup in ex.e2.values():
             if lookup.unavailable is not None:
-                out.append({"route": route, "scope": scope, "part": "E2", "spans": None, "reason": lookup.unavailable})
+                out.append({"route": route, "scope": scope, "part": "E2", "_ids": (), "reason": lookup.unavailable})
             for name, part in lookup.parts.items():
                 if part.status not in ("evaluated", "pruned"):
-                    out.append({"route": route, "scope": scope, "part": "E2 " + ("delta" if name == "delta" else "segment"),
-                                "spans": part.spans, "reason": part.reason})
+                    add("E2 delta" if name == "delta" else "E2 segment", name, part)
         for e in ex.e1:
             out.extend(_skipped(e, route, scope))
         return out
     if ex.unavailable is not None:
-        out.append({"route": route, "scope": scope, "part": "E1", "spans": None, "reason": ex.unavailable})
+        out.append({"route": route, "scope": scope, "part": "E1", "_ids": (), "reason": ex.unavailable})
         return out
-    for part in ex.segments.values():
+    for name, part in ex.segments.items():
         if part.status not in ("evaluated", "pruned"):
-            out.append({"route": route, "scope": scope, "part": "E1 segment", "spans": part.spans, "reason": part.reason})
+            add("E1 segment", name, part)
     if ex.delta.status != "evaluated":
-        out.append({"route": route, "scope": scope, "part": "E1 delta", "spans": ex.delta.spans, "reason": ex.delta.reason})
+        add("E1 delta", "delta", ex.delta)
     reasons = {}
-    for reason in ex.unevaluated_spans.values():
-        reasons[reason] = reasons.get(reason, 0) + 1
-    for reason, n in sorted(reasons.items()):
-        out.append({"route": route, "scope": scope, "part": "spans", "spans": n, "reason": reason})
+    for ref, reason in ex.unevaluated_spans.items():
+        reasons.setdefault(reason, set()).add(ref)
+    for reason, pending in sorted(reasons.items()):
+        out.append({"route": route, "scope": scope, "part": "spans", "_refs": pending, "reason": reason})
     if ex.pruning_disabled:
-        out.append({"route": route, "scope": scope, "part": "E1 pruning", "spans": None, "reason": "pruning_disabled"})
+        out.append({"route": route, "scope": scope, "part": "E1 pruning", "_ids": (), "reason": "pruning_disabled"})
     if ex.rendering is not None:
         out.extend(_skipped(ex.rendering, route + " (rendering)", scope))
     return out
+
+
+def _group_skipped(out):
+    grouped, result, unevaluated = {}, [], set()
+    for row in out.skipped:
+        ids, refs = row.pop("_ids", None), row.pop("_refs", None)
+        if ids is None and refs is None:
+            result.append(row)
+            continue
+        key = tuple(row[field] for field in ("route", "scope", "part", "reason"))
+        if key not in grouped:
+            grouped[key] = row, set(), set()
+            result.append(row)
+        entry, parts, spans = grouped[key]
+        if ids:
+            parts.update(ids)
+            entry["parts"] = len(parts)
+        if refs is not None:
+            spans.update(refs)
+            unevaluated.update(refs)
+        entry["spans"] = len(spans) if refs is not None else None
+    out.skipped = result
+    out.skipped_exact_spans = len(unevaluated)
 
 
 def _matches(ex):
@@ -1242,6 +1272,12 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
         rest = [item for blk in blocks[start:] for item in blk]
         return sum(1 for item in rest if item[4] == "span"), sum(1 for item in rest if item[4] == "coordination")
 
+    def skip_blocks(start, reason, part):
+        spans, records = remaining(start)
+        if spans or records:
+            out.skipped.append({"route": "candidate generation", "scope": None, "part": part,
+                                "spans": spans, "records": records, "reason": reason})
+
     # Identifiers first, bounded by the query's units: their hits are clamped like any other,
     # so a target keyed past where this window stops is found again by the next (R4-2).
     _identifiers(conn, committer, caller, compiled.identifiers, snapshots, out,
@@ -1264,9 +1300,7 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
             lowest.append(block[0][:3])
             out.complete = False
             note("work_budget")
-            spans_left, records_left = remaining(index_of_block)
-            out.skipped.append({"route": "candidate generation", "scope": None, "part": "population blocks",
-                                "spans": spans_left, "records": records_left, "reason": "work_budget"})
+            skip_blocks(index_of_block, "work_budget", "population blocks")
             stopped_early = True
             break
         by_scope = {}
@@ -1329,6 +1363,7 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                         hit.members.setdefault(member.name, 0.0)
         if budget_block is not None:
             lowest += [keyed(out.spans[ref]) for ref in undecided if ref in out.spans]
+            skip_blocks(index_of_block + 1, "work_budget", "population blocks")
             stopped_early = True
             break
         frontier = block[-1][:3]
@@ -1340,9 +1375,7 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
             # reach is named, and the continuation resumes there.
             stopped_early = True
             out.capped = True
-            spans_left, records_left = remaining(index_of_block + 1)
-            out.skipped.append({"route": "candidate generation", "scope": None, "part": "population after the cap",
-                                "spans": spans_left, "records": records_left, "reason": "candidate_cap"})
+            skip_blocks(index_of_block + 1, "candidate_cap", "population after the cap")
             break
 
     # Every window cut falls at a group's end, so a rendering is always decided with its source
@@ -1538,82 +1571,72 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
     else:
         scopes_of, problems = {}, []
         ready = similarity.ready_scopes(conn, tenant, version, allow_damaged=True)
-        visited, reached = set(), set()
+        reached = set()
+
+        def problem(scope, reason, parts=()):
+            row = {"route": "similarity", "scope": scope, "part": "A", "spans": None, "reason": reason}
+            if parts:
+                row.update(part="A segment", _ids=parts)
+            problems.append(row)
+            note(reason)
 
         def rows():
             seen = 0
             for scope, snapshot in snapshots.items():
-                visited.add(scope)
-                if budget_only() is not None:
-                    problems.append({"route": "similarity", "scope": scope, "part": "A", "spans": None,
-                                     "reason": "work_budget"})
-                    note("work_budget")
-                    continue
-                if embedding.policy(conn, tenant, scope) is None:
-                    problems.append({"route": "similarity", "scope": scope, "part": "A", "spans": None,
-                                     "reason": "processor_ineligible"})
-                    continue
+                stopped = budget_only()
                 if scope not in ready:
-                    # No ready A tier of the served version: the tier is unavailable here.
-                    problems.append({"route": "similarity", "scope": scope, "part": "A", "spans": None,
-                                     "reason": "a_unbuilt"})
+                    if stopped:
+                        problem(scope, stopped)
+                    elif embedding.policy(conn, tenant, scope) is None:
+                        problem(scope, "processor_ineligible")
+                    else:
+                        problem(scope, "a_unbuilt")
                     continue
                 population = {s.ref for s in snapshot.spans}
                 renderings = {s.revision for s in snapshot.spans if s.original_revision is not None}
                 catalog, assigned, unbacked = a_layout[scope]
+                parts = [segment for segment in catalog if assigned.get(segment.identity) or (
+                    segment.continuation is not None and tuple(segment.continuation[:2]) in population)]
+                if stopped:
+                    problem(scope, stopped, [segment.identity for segment in parts])
+                    continue
 
-                def covers(segment, assigned=assigned):
-                    return bool(assigned.get(segment.identity)) or (segment.continuation is not None
-                                                                   and tuple(segment.continuation[:2]) in population)
-
-                def eligible(locator, population=population, renderings=renderings):
+                def eligible(locator):
                     return (bool(locator.spans)
                             and all((locator.revision, no) in population for no, *_ in locator.spans)
                             and (locator.rendering is None or locator.rendering in renderings))
-                for segment, problem, segment_rows in similarity.published_vectors(
-                        conn, jobs, scope, embedding.VERSIONS[conf.embedding], eligible, covers=covers, catalog=catalog,
-                        timing=out.segment_timing, stop=budget_only, population=snapshot.spans, query=vector):
+
+                streams = similarity.published_vectors(
+                    conn, jobs, scope, version, eligible, catalog=parts, timing=out.segment_timing,
+                    stop=budget_only, population=snapshot.spans, query=vector)
+                for position, (segment, unavailable, segment_rows) in enumerate(streams):
+                    failure = unavailable or ("key" if segment.identity in unbacked else None)
                     if budget_only() is not None:
-                        problems.append({"route": "similarity", "scope": scope, "part": "A segment",
-                                         "spans": None, "reason": "work_budget"})
-                        note("work_budget")
+                        failure = "work_budget"
+                    if failure is None:
+                        try:
+                            for locator, score in segment_rows:
+                                # An unreadable part has no vector and never counts as reached.
+                                reached.add(scope)
+                                seen += 1
+                                if seen % 256 == 0 and budget_only() is not None:
+                                    raise UpmsError("payload_unavailable", reason="work_budget")
+                                scopes_of[locator.revision, locator.chunk] = scope
+                                yield locator, score
+                            reached.add(scope)  # Read to the end, even if no vector survived.
+                        except UpmsError as error:
+                            failure = error.fields.get("reason") or error.code
+                    if failure == "work_budget":
+                        problem(scope, failure, [part.identity for part in parts[position:]])
                         break
-                    if problem is not None:
-                        problems.append({"route": "similarity", "scope": scope, "part": "A segment",
-                                         "spans": None, "reason": problem})
-                        continue
-                    if segment.identity in unbacked:
-                        problems.append({"route": "similarity", "scope": scope, "part": "A segment",
-                                         "spans": None, "reason": "key"})
-                        continue
-                    try:
-                        for locator, score in segment_rows:
-                            # Reached once a vector is read: the rows are read lazily, so a key or
-                            # body that fails is a problem before any vector (R16-1).
-                            reached.add(scope)
-                            seen += 1
-                            if seen % 256 == 0 and budget_only() is not None:
-                                problems.append({"route": "similarity", "scope": scope, "part": "A segment",
-                                                 "spans": None, "reason": "work_budget"})
-                                note("work_budget")
-                                return
-                            scopes_of[locator.revision, locator.chunk] = scope
-                            yield locator, score
-                        # Read to its end without a failure: evaluated, if vacuously (R16-1).
-                        reached.add(scope)
-                    except UpmsError as error:
-                        if error.fields.get("reason") == "work_budget":
-                            note("work_budget")
-                        problems.append({"route": "similarity", "scope": scope, "part": "A segment", "spans": None,
-                                         "reason": error.fields.get("reason") or error.code})
+                    if failure is not None:
+                        problem(scope, failure, (segment.identity,))
 
         best = similarity.best(None, rows(), K)
         reached_any = bool(reached)
         for scope in scopes:
-            if scope not in visited:
-                # Left when the budget ran out in an earlier scope: named, never silent (M4).
-                problems.append({"route": "similarity", "scope": scope, "part": "A", "spans": None,
-                                 "reason": "work_budget"})
+            if scope not in snapshots:
+                problem(scope, "work_budget")
         out.similarity = {"status": "evaluated" if not problems else "partial", "reason": None, "k": K,
                           "withheld_as_exact_elsewhere": 0}
         out.skipped.extend(problems)
@@ -1665,6 +1688,7 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
     evaluated_nothing = status == "unevaluated" or (status == "partial" and not reached_any)
     out.never_served = not later and not out.proposals and evaluated_nothing
     out.partial_first = not later and status == "partial" and not out.never_served
+    _group_skipped(out)
     # Every field present, null where it does not apply (D4 §10.5, R4-6).
     for part in out.skipped:
         part.setdefault("records", None)
@@ -3001,9 +3025,12 @@ AVAILABILITY_REASONS = ("canonical_or_key_unavailable", "index_key", "segment_in
 
 def _memory_result(plan, request, outcome, snapshot, watermarks, release_id, detail, exact, props, items, total,
                    events, cont, absent, requested, answered):
-    skipped_spans = sum(s["spans"] or 0 for s in outcome.skipped)
+    skipped_spans = outcome.skipped_exact_spans + sum(
+        s["spans"] or 0 for s in outcome.skipped
+        if s["route"] not in ("ranking statistics", "similarity")
+        and s["part"] not in ("E1 segment", "E2 segment", "E1 delta", "E2 delta", "spans"))
     own = [s for s in outcome.skipped if s["route"] != "unexplored"]      # the search's own parts
-    unavailable_parts = sum(1 for s in outcome.skipped if s["reason"] in AVAILABILITY_REASONS)
+    unavailable_parts = sum(s.get("parts") or 1 for s in outcome.skipped if s["reason"] in AVAILABILITY_REASONS)
     # A payload can become unavailable while assembling excerpts after exact matching.
     unavailable_parts += sum(item["exact_facts"]["source_integrity"] == "unavailable" for item in items)
     not_evaluated = {"value": None, "unit": None, "status": "not_evaluated"}
@@ -3151,8 +3178,19 @@ def _rendering(plan, request, outcome, exact, props, items, total, events, absen
         lines.append(language_note)
     if (waiting := _waiting_line(outcome.waiting, absent)) is not None:
         lines.append(waiting)
-    skipped = "; ".join(f"{s['route']} {s['part']}" + (f" in {s['scope']}" if s["scope"] else "") + f": {s['reason']}"
-                        for s in outcome.skipped) or "none"
+    def skipped_text(row):
+        scope = f" in {row['scope']}" if row["scope"] else ""
+        count = row.get("parts")
+        amounts = []
+        if count is not None:
+            amounts.append(f"{count} {'part' if count == 1 else 'parts'}")
+            if row["spans"] is not None:
+                spans = row["spans"]
+                amounts.append(f"{spans} {'span' if spans == 1 else 'spans'}")
+        suffix = f" ({', '.join(amounts)})" if amounts else ""
+        return f"{row['route']} {row['part']}{scope}: {row['reason']}{suffix}"
+
+    skipped = "; ".join(map(skipped_text, outcome.skipped)) or "none"
     lines.append(f"[execution: {total['status']}; events: {','.join(events) or 'none'}; skipped: {skipped};"
                  f" capture gaps: {'; '.join(outcome.capture_gaps)}; {SCOPE_NOTE}]")
     left = outcome.unexplored

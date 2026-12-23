@@ -1,6 +1,7 @@
 """Increment 11a: ``search`` (D4 §§10.1–10.5) through the registered daemon handler."""
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import unittest
 from unittest.mock import patch
@@ -1469,7 +1470,7 @@ class AstraThree(SearchCase):
 
         def vectors(*args, **kwargs):
             yield from native(*args, **kwargs)
-            yield None, "missing", ()      # one more segment whose body is missing
+            yield replace(kwargs["catalog"][0], identity=new_id()), "missing", ()
         with patch.object(search, "CANDIDATE_CAP", 2), patch.object(search.similarity, "published_vectors", vectors):
             _, first, _ = self.search(query_text=w, page_size=1)
             self.assertEqual(self.similarity_of(first), ("partial", None, ["missing"]))
@@ -1537,7 +1538,7 @@ class AstraThree(SearchCase):
             for segment, problem, rows in native(*args, **kwargs):
                 # Read to its end, no row eligible: evaluated, if vacuously.
                 yield segment, problem, (rows if problem is not None else iter(()))
-            yield None, "missing", ()
+            yield replace(kwargs["catalog"][0], identity=new_id()), "missing", ()
         with patch.object(search, "CANDIDATE_CAP", 2), patch.object(search.similarity, "published_vectors", vectors):
             _, first, _ = self.search(query_text=w, page_size=1)
             self.assertEqual(self.similarity_of(first), ("partial", None, ["missing"]))
@@ -1568,7 +1569,7 @@ class AstraThreeServed(SearchCase):
 
         def vectors(*args, **kwargs):
             yield from native(*args, **kwargs)
-            yield None, "missing", ()
+            yield replace(kwargs["catalog"][0], identity=new_id()), "missing", ()
         with patch.object(search, "CANDIDATE_CAP", 2), patch.object(search.similarity, "published_vectors", vectors):
             _, first, _ = self.search(query_text=w, page_size=1)
             self.assertTrue(first["groups"]["similarity_only"], first["coverage"]["execution"]["similarity"])

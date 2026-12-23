@@ -204,6 +204,7 @@ class Part:
     status: str
     spans: int
     reason: str | None = None
+    pending: frozenset[tuple[str, int]] = frozenset()
 
 
 @dataclass
@@ -689,10 +690,11 @@ class Snapshot:
 
         def with_coverage(part, rows):
             # A stop names its own reason; an unrepresentable span never hides it.
-            if part.reason in ("work_budget", "candidate_cap"):
-                return part
-            if any(s.ref in out.unevaluated_spans for s in rows):
-                return Part("unevaluated", len(rows), "atom_not_representable")
+            reason = part.reason
+            if reason not in ("work_budget", "candidate_cap") and any(s.ref in out.unevaluated_spans for s in rows):
+                part = Part("unevaluated", len(rows), "atom_not_representable")
+            if part.status == "unevaluated":
+                return replace(part, pending=frozenset(s.ref for s in rows if s.ref not in out.evaluated))
             return part
 
         out.delta = with_coverage(scan(delta), delta)

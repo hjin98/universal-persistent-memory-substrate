@@ -1,9 +1,10 @@
 """A rebuild owns the coverage proof for the parts it will publish."""
 from collections import Counter
 from dataclasses import replace
+import unittest
 from unittest.mock import patch
 
-from upms import chunks, embedding, index, lexical, reads, search, similarity, worker
+from upms import capture, chunks, embedding, index, lang, lexical, reads, search, similarity, worker
 from upms.errors import UpmsError
 from upms.ids import new_id
 from upms.index_jobs import APPEND, REBUILD, IndexJobs
@@ -264,6 +265,139 @@ class WholeVectorStreams(waiting.WaitingFixture):
         self.resume("A", version)
         self.assertEqual(*self.vectors_for(interrupted, version))
 
+    def drop_body(self, part):
+        self.sql("DELETE FROM serving.a_body WHERE segment_id=%s", (part.identity,))
+
+    def recover_after_rebuild_drop(self, version, dependent_tail):
+        self.configure(version)
+        first = self.add("garden bread water " * 450)
+        self.add("Last note before the rebuild cut.")
+        self.jobs.batch_spans, self.jobs.body_cap = 1, 6000
+        prefix = self.build_tier(APPEND, "A", version)
+        self.assertEqual(self.sql("SELECT continuation->>0 FROM canonical.segment WHERE segment_id=%s",
+                                  (prefix.identity,)), [(first,)])
+        self.jobs.batch_spans, self.jobs.body_cap = 1000, None
+        if not dependent_tail:
+            self.drain_append(version)
+        self.jobs.queue(self.b, new_id(), "A")
+        self.jobs.batch_spans = 1
+        self.build_tier(REBUILD, "A", version)
+        neighbour = self.add("Alpha note written after the cut.")
+        self.jobs.batch_spans = 1000
+        at_risk = self.build_tier(APPEND, "A", version)
+        later = self.add("Beta note written after the cut.")
+        self.build_tier(APPEND, "A", version)
+        self.drop_body(prefix if dependent_tail else at_risk)
+        self.resume("A", version)
+        self.assertEqual(self.compared(later), {0})
+        self.assert_waiting(1)
+        self.assertEqual(self.sql("SELECT state FROM canonical.segment WHERE segment_id=%s",
+                                  (at_risk.identity,)), [("retired",)])
+        self.assert_reoffered(version, neighbour)
+
+    def recover_after_purge_drop(self, version):
+        self.configure(version)
+        private = self.add("Short private note.")
+        neighbour = self.add("Healthy neighbour note.")
+        part = self.build_tier(APPEND, "A", version)
+        token, _, _ = self.preview([private], self.owner)
+        self.confirm(token, self.owner)
+        later = self.add("A note written after the deletion.")
+        self.build_tier(APPEND, "A", version)
+        self.drop_body(part)
+        self.finish_purge()
+        self.assertEqual(self.compared(later), {0})
+        self.assert_waiting(1)
+        self.assert_reoffered(version, neighbour)
+
+    def assert_reoffered(self, version, neighbour):
+        self.assertFalse(self.sql("SELECT 1 FROM serving.index_retry WHERE revision_id=%s", (neighbour,)))
+        self.assertIn(APPEND, self.scheduled())
+        self.build_tier(APPEND, "A", version)
+        self.assertEqual(*self.vectors_for(neighbour, version))
+        self.assert_waiting(0)
+
+    def purge_drops_dependent_tail(self, version):
+        self.configure(version)
+        private = self.add("Short private note.")
+        long = self.add("garden bread water " * 450)
+        self.jobs.body_cap = 6000
+        prefix = self.build_tier(APPEND, "A", version)
+        self.assertEqual(self.sql("SELECT continuation->>0 FROM canonical.segment WHERE segment_id=%s",
+                                  (prefix.identity,)), [(long,)])
+        self.jobs.body_cap = None
+        tail = self.build_tier(APPEND, "A", version)
+        self.assertEqual(*self.vectors_for(long, version))
+        self.drop_body(prefix)
+        token, _, _ = self.preview([private], self.owner)
+        self.confirm(token, self.owner)
+        self.finish_purge()
+        self.assertEqual(self.sql("SELECT state FROM canonical.segment WHERE segment_id=%s",
+                                  (tail.identity,)), [("retired",)])
+        self.assert_waiting(1)
+        self.assert_reoffered(version, long)
+
+    def damaged_tier_offers_rebuild_only(self, version):
+        self.configure(version)
+        self.add("Note with a lost summary.")
+        part = self.build_tier(APPEND, "A", version)
+        self.sql("UPDATE serving.a_body SET summary=NULL WHERE segment_id=%s", (part.identity,))
+        self.add("New note while a published part is damaged.")
+        self.assertEqual(self.scheduled(), {REBUILD})
+        with self.assertRaises(UpmsError) as refused:
+            self.build_tier(APPEND, "A", version)
+        self.assertEqual(refused.exception.fields.get("reason"), "index_not_due")
+        self.resume("A", version)
+        self.assert_waiting(0)
+
+    def stage_loss_is_rechecked(self, version):
+        self.configure(version)
+        self.add("One note before the rebuild.")
+        self.jobs.queue(self.b, new_id(), "A")
+        self.jobs.batch_spans = 1
+        staged = self.build_tier(REBUILD, "A", version)
+        self.jobs.batch_spans = 1000
+        with self.assertRaises(UpmsError) as refused:
+            self.builder().build(self.b, REBUILD, tier="A", embedding_version=version,
+                                 before_publish=lambda _: self.drop_body(staged))
+        self.assertEqual(refused.exception.fields.get("reason"), "index_selection")
+        with patch.object(self.jobs, "_rebuild_missing", wraps=self.jobs._rebuild_missing) as missing:
+            self.assertIn(REBUILD, self.scheduled())
+        self.assertTrue(missing.call_args_list)
+        self.assertTrue(all(staged.identity not in {part.identity for part in call.args[4]}
+                            for call in missing.call_args_list))
+        self.resume("A", version)
+        self.assert_waiting(0)
+
+    def filtered_stream_still_checks_hidden_owner(self, version):
+        self.configure(version)
+        raw = b"garden " * 270
+        first, second = chunks.split(self.model_binding.get(), raw, [(0, 0, len(raw))], self.jobs.served)
+        cut = second.start + 14
+        self.assertLess(cut, first.end)  # The prefix vector includes bytes of the second span.
+        tags = [(0, cut, "A", lang.TaggedSpan(0, cut, "fr", "Latn", .9)),
+                (cut, len(raw), "A", lang.TaggedSpan(cut, len(raw), "en", "Latn", .9))]
+        with patch.object(capture, "spans_for", return_value=tags):
+            target = self.stamp(self.b, self.capture_text(raw.decode()), 21)
+        self.jobs.batch_spans, self.jobs.body_cap = 1, 3000
+        prefix = self.build_tier(APPEND, "A", version)
+        self.assertEqual(self.sql("SELECT continuation FROM canonical.segment WHERE segment_id=%s",
+                                  (prefix.identity,)), [([target, 0, second.number],)])
+        self.jobs.body_cap = None
+        tail = self.build_tier(APPEND, "A", version)
+        later = self.build_tier(APPEND, "A", version)
+        self.assertEqual(self.sql("SELECT span_ranges->%s FROM canonical.segment WHERE segment_id=%s",
+                                  (target, tail.identity)), [([[0, 1]],)])
+        self.assertEqual(self.sql("SELECT span_ranges->%s FROM canonical.segment WHERE segment_id=%s",
+                                  (target, later.identity)), [([[1, 2]],)])
+        self.assertEqual(*self.vectors_for(target, version))
+        self.drop_body(prefix)
+        with patch.object(search, "_query_vector", return_value=waiting.NO_VECTOR):
+            _, page, _ = self.answer(filters={**self.window, "languages": ["en"]})
+        row = self.summary(page)["embedding"]
+        self.assertEqual((row["total"], row["status"]), (1, "exact"))
+        self.assertEqual(row["spans"], [[target, 1]])
+
     def assert_waiting(self, total):
         with patch.object(search, "_query_vector", return_value=waiting.NO_VECTOR):
             _, page, _ = self.answer(filters={})
@@ -337,7 +471,9 @@ class WholeVectorStreams(waiting.WaitingFixture):
         if damage == "all":
             self.sql("DELETE FROM serving.a_body WHERE scope_id=%s", (self.b,))
         elif damage == "prefix":
-            self.sql("DELETE FROM serving.a_body WHERE segment_id=%s", (first.identity,))
+            self.drop_body(first)
+        elif damage == "summary":
+            self.sql("UPDATE serving.a_body SET summary=NULL WHERE segment_id=%s", (first.identity,))
         else:
             self.assertTrue(self.compared(long))  # warm the segment cache before removing the live key
             self.sql("UPDATE canonical.key_inventory SET state='retired' WHERE subject_ref=%s", (first.identity,))
@@ -365,6 +501,15 @@ class WholeVectorStreams(waiting.WaitingFixture):
         self.assert_waiting(0)
 
 
+class StreamClosure(unittest.TestCase):
+    def test_stream_dependency_stays_in_its_embedding_version(self):
+        prefix = index.Segment("prefix", "scope", 1, 1, 1, "config-one", None, None, "A",
+                               continuation=["revision", 0, 1])
+        tail = replace(prefix, identity="tail", version="config-two", continuation=None,
+                       span_ranges={"revision": [[0, 1]]})
+        self.assertEqual(similarity.stream_closure((prefix, tail), {prefix.identity}), {prefix.identity})
+
+
 def add_vector_case(method, name, version, *args):
     # The fixture holds its database across methods. Each history starts clean.
     def run(self):
@@ -376,11 +521,20 @@ def add_vector_case(method, name, version, *args):
 
 
 for configuration in (1, 2):
+    add_vector_case(WholeVectorStreams.stage_loss_is_rechecked, "stage_loss_rechecked", configuration)
+    add_vector_case(WholeVectorStreams.damaged_tier_offers_rebuild_only, "damaged_tier_offers_rebuild", configuration)
+    for tail in (False, True):
+        add_vector_case(WholeVectorStreams.recover_after_rebuild_drop, f"recover_rebuild_tail_{tail}",
+                        configuration, tail)
+    add_vector_case(WholeVectorStreams.recover_after_purge_drop, "recover_purge", configuration)
+    add_vector_case(WholeVectorStreams.purge_drops_dependent_tail, "purge_prefix", configuration)
     for action in ("delete", "correct", "redact"):
         add_vector_case(WholeVectorStreams.purge_during_rebuild, f"purge_{action}", configuration, action)
     add_vector_case(WholeVectorStreams.purge_during_rebuild, "stage_body", configuration, "stage_body")
     add_vector_case(WholeVectorStreams.overlap_after_failed_rebuild, "overlap", configuration)
     add_vector_case(WholeVectorStreams.schedule_cleared_retry, "schedule_cleared_retry", configuration)
-    for damage_kind in ("all", "prefix", "key"):
+    for damage_kind in ("all", "prefix", "key", "summary"):
         add_vector_case(WholeVectorStreams.damage_during_failed_rebuild, f"damage_{damage_kind}",
                         configuration, damage_kind)
+
+add_vector_case(WholeVectorStreams.filtered_stream_still_checks_hidden_owner, "filtered_stream", 2)
