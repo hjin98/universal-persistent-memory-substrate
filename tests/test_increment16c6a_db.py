@@ -512,7 +512,7 @@ class AuditSearch(test_increment11e_db.RetrievalFixture):
         self.assertIsNone(item["excerpt"])
         self.assertEqual(item["exact_facts"]["source_integrity"], "unavailable")
         self.assertEqual(result["coverage"]["availability"]["unavailable_parts"],
-                         {"value": 1, "unit": "part", "status": "exact"})
+                         {"value": 1, "unit": "part", "status": "lower_bound"})
         self.assertIn("(source unavailable)", text)
         self.assertIsNone(result["absence"])
 

@@ -2896,7 +2896,8 @@ def _content(delivery, server_key, caller, plan, request, outcome, ordered, prop
         items += [_proposal_item(p, meta, texts.get(p.ref), outcome.versions, snapshot,
                                  texts.get((p.ref, "original"))) for p in props]
         result = _memory_result(plan, request, outcome, snapshot, watermarks, release_id, detail, exact, props,
-                                items, total, events, cont, absent, max_content, outcome.answered)
+                                items, total, events, cont, absent, max_content, outcome.answered,
+                                len(ordered) + len(proposals))
         text = _rendering(plan, request, outcome, exact, props, items, total, events, absent)
         if restore_lines:
             result["coverage"]["restore"] = restore_lines
@@ -3043,7 +3044,7 @@ def _recovery(sizer, page, plan, request, max_content, limit, session, remaining
 
 
 def _memory_result(plan, request, outcome, snapshot, watermarks, release_id, detail, exact, props, items, total,
-                   events, cont, absent, requested, answered):
+                   events, cont, absent, requested, answered, window_items):
     skipped_spans = outcome.skipped_exact_spans + sum(
         s["spans"] or 0 for s in outcome.skipped
         if s["route"] not in ("ranking statistics", "similarity")
@@ -3055,7 +3056,12 @@ def _memory_result(plan, request, outcome, snapshot, watermarks, release_id, det
     # A payload can become unavailable while assembling excerpts after exact matching.
     unavailable_sources = {item["revision_ref"] for item in items
                            if item["exact_facts"]["source_integrity"] == "unavailable"}
-    partial_availability = outcome.cursor is not None or outcome.generation_stopped or "work_budget" in events
+    partial_availability = (
+        outcome.cursor is not None or outcome.generation_stopped or "work_budget" in events
+        or outcome.similarity.get("status") == "unevaluated"
+        or len(items) < window_items
+        or any(s["reason"] == "atom_not_representable" for s in outcome.skipped)
+    )
     not_evaluated = {"value": None, "unit": None, "status": "not_evaluated"}
     return {
         "operation": "search", "query_id": plan.plan_id, "intent": request.intent,

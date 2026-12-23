@@ -10244,6 +10244,27 @@ MUTANTS += [
      ["test_X32_correction_damage"]),
 ]
 
+MUTANTS += [
+    ("swsr6_availability_without_similarity_exact", "F-SWSR6-01: unevaluated similarity leaves a lower bound",
+     "upms/search.py", [('        or outcome.similarity.get("status") == "unevaluated"\n', '')],
+     ["test_availability_is_a_lower_bound_without_similarity"]),
+    ("swsr6_availability_partial_page_exact", "F-SWSR6-01: a page can omit items counted by the window",
+     "upms/search.py", [('        or len(items) < window_items\n', '')],
+     ["test_availability_is_a_lower_bound_on_each_page_of_one_window"]),
+    ("swsr6_availability_unrepresentable_exact", "F-SWSR6-02: an unrepresentable atom can hide a read failure",
+     "upms/search.py", [('        or any(s["reason"] == "atom_not_representable" for s in outcome.skipped)\n', '')],
+     ["test_unrepresentable_atom_can_hide_an_unavailable_source"]),
+    ("swsr6_original_outage_claims_whole", "F-SWSR6-03: an original outage can leave renderings evaluated",
+     "upms/search.py", [('        whole = ex.rendering is None or ex.rendering.unavailable is not None',
+                         '        whole = True')],
+     ["test_partial_e1_outage_misses_only_originals"]),
+    ("swsr6_rendering_outage_omitted", "F-SWSR6-03: a rendering outage has its own missed spans",
+     "upms/search.py", [('    if ex.rendering is not None:\n        rendered = (s for s in spans',
+                         '    if ex.rendering is not None and ex.rendering.unavailable is None:\n'
+                         '        rendered = (s for s in spans')],
+     ["test_partial_e1_outage_misses_only_renderings"]),
+]
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check-anchors"]:
         sys.exit(0 if check_anchors(Path(ROOT) / "src") else 2)

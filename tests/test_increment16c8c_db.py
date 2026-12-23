@@ -632,21 +632,47 @@ class ContextShares(test_increment11e_db.RetrievalFixture):
         # makes them exceed the hub's quarter there too (each precondition is asserted below).
         for layer, maximum in (("excerpt", None), ("index", 1300)):
             with self.subTest(layer=layer):
-                body, hub, hits, room = self.context(server, out, task, layer, maximum)
+                measured = []
+                page_size = overview.reads.page_size
+
+                def measure(sizer, parts):
+                    size = page_size(sizer, parts)
+                    if parts is not None:
+                        measured.append((json.loads(parts[0]), size))
+                    return size
+
+                with patch.object(overview.reads, "page_size", measure):
+                    body, hub, hits, room = self.context(server, out, task, layer, maximum)
                 self.assertEqual(body["lines"][0]["kind"], "task_checkpoint")
                 self.assertGreater(hub[0], room // 4)              # the oversized checkpoint
                 self.assertEqual(len(hits), 1)                      # every hit placed
                 self.assertEqual(body["retrieval"]["omitted"], 0)
                 self.assertLessEqual(sum(hub) + sum(hits), room)
                 self.assertIsNotNone(body["continuation_token"])   # hub lines remain
-                # Further hub lines came in. Only the next waiting line can
-                # show that the room left was too small for another line.
+                # Further hub lines came in and the continuation starts with the waiting row.
                 self.assertGreater(len(hub), 1, (room, hub, hits))
-                _, waiting_hub, waiting_hits, _ = self.context(
+                waiting, waiting_hub, waiting_hits, _ = self.context(
                     server, out, task, layer, maximum, continuation=body["continuation_token"])
                 self.assertEqual(waiting_hits, [])
                 self.assertGreater(len(waiting_hub), 0)
-                self.assertGreater(sum(hub) + sum(hits) + waiting_hub[0], room)
+                fixed, fixed_size = measured[0]
+                served, served_size = measured[-1]
+                self.assertEqual(fixed["lines"], [])
+                self.assertEqual(fixed["retrieval"]["items"], [])
+                self.assertEqual(served, body)
+                next_size = waiting_hub[0]
+                occupied = sum(hub) + sum(hits)
+                # grow_hub used the empty page's fixed cost. If the whole-page check trimmed
+                # the waiting row, use that probe's marginal cost instead. The difference
+                # includes separators, tokenizer joins and the changed page fields.
+                overhead = fixed_size - (served_size - occupied)
+                for candidate, size in measured[1:-1]:
+                    if (candidate["lines"] == body["lines"] + waiting["lines"][:1]
+                            and candidate["retrieval"]["items"] == body["retrieval"]["items"]):
+                        overhead = size - served_size - next_size
+                        break
+                margin = max(0, overhead)
+                self.assertGreater(occupied + next_size + margin, room, (layer, next_size, margin, room - occupied))
 
     def test_X21_retrieval_reuses_a_small_hub_share_in_the_packer(self):
         rows = [overview.Line("line-0", "Hub fixture", "scope", {"value": "small hub"}, ())]
