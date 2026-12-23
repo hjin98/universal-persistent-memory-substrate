@@ -728,7 +728,7 @@ class IndexJobs:
                      " WHERE tenant_id=%s AND scope_id=%s AND NOT published AND key_version=ANY(%s)",
                      (self.tenant, scope, list(versions)))
 
-    def check_purge(self, conn, scope, tier):
+    def check_purge(self, conn, scope, tier, *, requested_rebuild=False):
         if conn.execute("SELECT 1 FROM canonical.deletion WHERE tenant_id = %s AND state = 'purging'"
                         " AND barrier_cutoff ? %s LIMIT 1", (self.tenant, scope)).fetchone():
             raise UpmsError("revision_conflict", reason="purge_priority")
@@ -736,7 +736,10 @@ class IndexJobs:
                 "SELECT 1 FROM serving.a_cleanup WHERE tenant_id = %s AND scope_id = %s"
                 " UNION ALL SELECT 1 FROM serving.a_rewrite WHERE tenant_id = %s AND scope_id = %s LIMIT 1",
                 (self.tenant, scope, self.tenant, scope)).fetchone():
-            raise UpmsError("processing_deferred", reason="purge_priority")
+            # An explicit rebuild can replace an old body whose wrap the
+            # correction cannot open. Its inputs still honor the barrier.
+            if not requested_rebuild or not _pending(conn, self.tenant, scope, tier):
+                raise UpmsError("processing_deferred", reason="purge_priority")
 
     def _epoch(self, conn, scope):
         row = conn.execute("SELECT barrier_epoch FROM canonical.epoch WHERE tenant_id=%s AND scope_id=%s",
@@ -765,7 +768,8 @@ class IndexJobs:
                 self.committer.disk.require()
             with self._snapshot() as c:
                 self.committer.check_open(scope)
-                self.check_purge(c, scope, tier)
+                self.check_purge(c, scope, tier,
+                                 requested_rebuild=mode == REBUILD and program == self.served.identity)
                 barrier = self._epoch(c, scope)
                 published, serving, live = self._catalog(c, scope, tier, program)
                 rotation = _rotation(c, self.tenant, scope) if tier != "A" else None
@@ -838,7 +842,8 @@ class IndexJobs:
             c = txn.conn
             self.committer.require_local(c, scope=scope)
             self.committer.check_open(scope)
-            self.check_purge(c, scope, tier)
+            self.check_purge(c, scope, tier,
+                             requested_rebuild=mode == REBUILD and program == self.served.identity)
             if acquired is not None:
                 acquired()
             if self.committer.disk is not None:
@@ -1141,7 +1146,8 @@ class IndexJobs:
             if acquired is not None:
                 acquired()
             self._check_barrier(c, job)
-            self.check_purge(c, seg.scope, tier)
+            self.check_purge(c, seg.scope, tier,
+                             requested_rebuild=job.mode == REBUILD and seg.version == self.served.identity)
             if self.committer.disk is not None:
                 self.committer.disk.require()
             if self._published_ids(c, seg.scope, tier, seg.version) != job.prior:

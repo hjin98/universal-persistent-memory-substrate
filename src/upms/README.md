@@ -206,6 +206,23 @@ Use `upms correct`, `upms suppress`, `upms lift-suppression` or `upms redact` wi
 
 ### Increment 14a deletion and purge
 
+The Amendment 3 implementation candidate uses the missing-body path when E1 or
+E2 postings cannot be read with a fresh, live index-key lease, or when A's
+authenticated body or its required metadata fails validation with a live
+segment-key lease. E1 and E2 regenerate dictionaries and statistics from readable
+postings. An A segment with no recorded live wrap uses the missing-body path.
+A refused unwrap, even for a damaged wrap, and lease or database failures leave
+the old body in place for retry. A complete explicit rebuild of the served A
+version can replace a part whose wrap cannot be opened, including during pending
+correction cleanup. Processing eligibility and restore containment still apply.
+
+Purge retires a lost part, removes its body and retires its A key in one
+transaction with the scan rewind and the removal of the rewrite entry. Dependent
+A parts follow the same disposition. After commit, the worker logs scope, tier
+and segment IDs. Eligible survivors enter the delta and are picked up by later
+index work. Corrections use the same path for A. Archive pins and ordinary
+replica and backup completion rules still apply.
+
 | Owner | Contract | Files |
 | --- | --- | --- |
 | Schema 16 | Deletion progress, replayable ingestion tombstones, result dependencies, key-version custody | `db/migrations/0016_deletion.sql`, `db/migrate.py` |

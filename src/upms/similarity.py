@@ -17,6 +17,11 @@ _FORMAT = 1
 MAX_BODY_BYTES = 128 << 20
 
 
+class DamagedBody(UpmsError):
+    def __init__(self):
+        super().__init__("payload_unavailable", reason="embedding_segment")
+
+
 def unbacked_parts(conn, tenant, parts):
     """Parts with no complete body or no live segment key in this snapshot."""
     ids = {part.identity for part in parts}
@@ -167,6 +172,7 @@ def vectors(tenant, segment, parts, lease, clock):
 
     body, summary, stats = parts
     try:
+        lease.use(clock)
         if not body or body[0] != _FORMAT:
             raise ValueError("unknown vector format")
         if index.digest(summary) != segment.summary_ref or index.digest(stats) != segment.stats_ref:
@@ -190,8 +196,9 @@ def vectors(tenant, segment, parts, lease, clock):
             locator = Locator(*meta)
             # Purge also rewrites segments of identities no longer built. Search
             # checks the full identity against the plan before opening a body.
-            if not segment.version.startswith(f"e5-{locator.version}-"):
-                raise ValueError("vector version mismatch")
+            if (not segment.version.startswith(f"e5-{locator.version}-") or not locator.spans
+                    or any(len(span) != 3 for span in locator.spans)):
+                raise ValueError("invalid vector locator")
             vector = np.frombuffer(raw, count=embedding.DIMENSIONS, dtype="<f4")
             if not np.isfinite(vector).all():
                 raise ValueError("invalid vector")
@@ -199,8 +206,9 @@ def vectors(tenant, segment, parts, lease, clock):
             yield locator, vector
         if pos != len(body):
             raise ValueError("unexpected vector data")
-    except (InvalidTag, TypeError, ValueError, IndexError, KeyError, struct.error):
-        raise UpmsError("payload_unavailable", reason="embedding_segment") from None
+    except (InvalidTag, TypeError, ValueError, IndexError, KeyError, RecursionError, struct.error):
+        lease.use(clock)
+        raise DamagedBody() from None
 
 
 def best(query, candidates, k):
@@ -318,8 +326,8 @@ def _eligible_vectors(conn, jobs, segment, stamp, epoch, eligible, surviving, ti
 
 def rewrite(jobs, txn, previous, parts):
     conn, tenant = txn.conn, txn.tenant_id
+    old_key = jobs.segment_key(conn, previous, cache=False)
     replacement = replace(previous, identity=jobs.new_segment_key_id(txn, previous.scope))
-    old_key = jobs.segment_key(conn, previous)
     new_key = jobs.segment_key(conn, replacement, cache=False)
     builder = Builder(tenant, replacement)
     with lexical.statement_deadline(conn, min(old_key.deadline, new_key.deadline), jobs.clock):

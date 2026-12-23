@@ -391,8 +391,10 @@ def _json_size(sizer, row):
 class ContextShares(test_increment11e_db.RetrievalFixture):
     """X21: the 25%/75% split of get_context's content bound, with the unused share reused."""
 
-    def context(self, server, out, task, detail, max_content=None):
+    def context(self, server, out, task, detail, max_content=None, *, continuation=None):
         args = {} if max_content is None else {"max_content": max_content}
+        if continuation is not None:
+            args["continuation_token"] = continuation
         with patch.object(search, "_query_vector", return_value=(None, "embedding_model", 0)), \
                 patch.object(overview, "time", SCAN_CLOCK):
             env, body, rendering = self.tool(server, out, "get_context", task_ref=task, detail=detail, **args)
@@ -615,17 +617,17 @@ class ContextShares(test_increment11e_db.RetrievalFixture):
         that leaves room. Reuse follows the retrieval work left after packing, so further hub
         lines come in; the hits are all kept."""
         server, out, conn = self.mcp_server()
-        needle = word()
+        needle = "kingfisher"
         self.put(f"Synthetic {needle} retrieval source.")      # one hit: a small nonempty set
         self.build()
-        task = "context-" + word()
-        steps = ["Synthetic next step " + " ".join(word() for _ in range(6))]
+        task = "context-checkpoint-reuse"
+        steps = ["Synthetic next step inspect the baseline and record each measurement carefully."]
         values = {**fields(task), "objective": needle, "decision_refs": [], "obligation_refs": [],
                   "artifact_refs": [], "confirmed_work": [], "blockers": [], "open_questions": [],
                   "next_steps": steps}
         self.assertIsNone(self.checkpoint(values, conn, declarations=NONE)["error"])
         for index in range(40):
-            self.put(f"Synthetic hub change {index} {word()} recorded after the checkpoint.")
+            self.put(f"Synthetic hub change {index} recorded after the checkpoint.")
         # The index layer projects the checkpoint as its headings; a requested bound of 1,300
         # makes them exceed the hub's quarter there too (each precondition is asserted below).
         for layer, maximum in (("excerpt", None), ("index", 1300)):
@@ -637,9 +639,14 @@ class ContextShares(test_increment11e_db.RetrievalFixture):
                 self.assertEqual(body["retrieval"]["omitted"], 0)
                 self.assertLessEqual(sum(hub) + sum(hits), room)
                 self.assertIsNotNone(body["continuation_token"])   # hub lines remain
-                # Further hub lines came in, to within one line of the room the hits left.
+                # Further hub lines came in. Only the next waiting line can
+                # show that the room left was too small for another line.
                 self.assertGreater(len(hub), 1, (room, hub, hits))
-                self.assertGreater(sum(hub) + sum(hits), room - max(hub[1:]))
+                _, waiting_hub, waiting_hits, _ = self.context(
+                    server, out, task, layer, maximum, continuation=body["continuation_token"])
+                self.assertEqual(waiting_hits, [])
+                self.assertGreater(len(waiting_hub), 0)
+                self.assertGreater(sum(hub) + sum(hits) + waiting_hub[0], room)
 
     def test_X21_retrieval_reuses_a_small_hub_share_in_the_packer(self):
         rows = [overview.Line("line-0", "Hub fixture", "scope", {"value": "small hub"}, ())]

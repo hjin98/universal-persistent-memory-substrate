@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import timedelta
+import logging
 
 import psycopg
 from cryptography.exceptions import InvalidTag
@@ -23,6 +24,11 @@ CUSTODY_BATCH = 16
 SCHEDULE_BATCH = 16
 # Leave a full hour for maintenance before the oldest pending barrier's deadline.
 ADMISSION_MARGIN = timedelta(hours=1)
+LOG = logging.getLogger(__name__)
+
+
+class DamagedPostings(Exception):
+    """Stored postings could not be read with a live index key."""
 
 
 def held_scopes(conn, tenant):
@@ -119,9 +125,19 @@ def _rewrite(txn, jobs, identity):
     old = None if building or unbacked else conn.execute(
         f"SELECT postings, summary, statistics FROM {relation} WHERE tenant_id = %s AND segment_id = %s",
         (tenant, identity)).fetchone()
-    if old is None:
-        # A published part without a body (or a usable A key) has no
-        # replacement. Its surviving inputs must be found by the next append.
+    rewritten = None
+    if old is not None:
+        try:
+            if previous.tier == "A":
+                # Roll back the replacement key if reading the old body fails.
+                with conn.transaction():
+                    rewritten = similarity.rewrite(jobs, txn, previous, old)
+            else:
+                rewritten = _rewrite_exact(txn, jobs, previous, old)
+        except (DamagedPostings, similarity.DamagedBody):
+            pass
+    if rewritten is None:
+        # A part with no usable body has no replacement. Reoffer its inputs.
         pieces = (previous,)
         if previous.tier == "A":
             catalog = index.segments(conn, tenant, previous.scope, "A", row[-1])
@@ -130,11 +146,8 @@ def _rewrite(txn, jobs, identity):
         jobs.discard_pieces(txn, previous.scope, previous.tier, pieces)
         if not building:
             jobs.rewind_scan(txn, previous.scope, previous.tier, previous.version, min(part.first for part in pieces))
-        return
-    if previous.tier == "A":
-        replacement, bodies = similarity.rewrite(jobs, txn, previous, old)
-    else:
-        replacement, bodies = _rewrite_exact(txn, jobs, previous, old)
+        return pieces if not building else ()
+    replacement, bodies = rewritten
     spans = lexical.spans(conn, tenant, previous.scope, previous.first, previous.last)
     survivors = index.coverage(spans, (previous,))[0][previous.identity]
     conn.execute(f"INSERT INTO {relation} (segment_id, tenant_id, scope_id, postings, summary, statistics)"
@@ -156,20 +169,34 @@ def _rewrite(txn, jobs, identity):
     jobs.retire_segment_keys(txn, [identity])
 
 
+def _read_postings(tenant, previous, lease, clock, sealed, surviving):
+    key = lease.use(clock)
+    try:
+        postings = index.decode(tenant, previous, index.POSTINGS, key, sealed)
+        if not isinstance(postings, dict):
+            raise ValueError("invalid postings map")
+        for entries in postings.values():
+            if not isinstance(entries, list):
+                raise ValueError("invalid postings list")
+            for entry in entries:
+                if (not isinstance(entry, list) or len(entry) < 2 or not isinstance(entry[0], str)
+                        or type(entry[1]) is not int
+                        or (len(entry) != 3 if previous.tier == "E1" else len(entry) not in (2, 3, 4))):
+                    raise ValueError("invalid posting locator")
+        return rewrite_postings(postings, surviving)
+    except (InvalidTag, ValueError, RecursionError):
+        lease.use(clock)
+        raise DamagedPostings() from None
+
+
 def _rewrite_exact(txn, jobs, previous, old):
     conn, tenant = txn.conn, txn.tenant_id
-    lease = jobs.index_key(conn, previous.scope, previous.key_version)
+    lease = jobs.index_key(conn, previous.scope, previous.key_version, fresh=True)
     with lexical.statement_deadline(conn, lease.deadline, jobs.clock):
         spans = lexical.spans(conn, tenant, previous.scope, previous.first, previous.last)
         surviving = {span.ref for span in index.coverage(spans, (previous,))[0][previous.identity]}
         key = lease.use(jobs.clock)
-        postings = index.decode(tenant, previous, index.POSTINGS, key, old[0])
-        if not isinstance(postings, dict):
-            raise UpmsError("payload_unavailable", reason="segment_format")
-        try:
-            postings = rewrite_postings(postings, surviving)
-        except (TypeError, IndexError, KeyError):
-            raise UpmsError("payload_unavailable", reason="segment_format") from None
+        postings = _read_postings(tenant, previous, lease, jobs.clock, old[0], surviving)
         if previous.tier == "E2":
             _remove_deleted_referents(conn, tenant, previous, key, postings)
         stats = {"spans": len(surviving)}
@@ -182,6 +209,11 @@ def _rewrite_exact(txn, jobs, previous, old):
                   ((index.POSTINGS, postings), (index.SUMMARY, sorted(postings)), (index.STATISTICS, stats))]
         lease.use(jobs.clock)
     return replacement, bodies
+
+
+def _log_discarded(parts):
+    for part in parts or ():
+        LOG.warning("segment_discarded scope=%s tier=%s segment=%s", part.scope, part.tier, part.identity)
 
 
 def _clean_fields(txn, refs):
@@ -239,11 +271,11 @@ def _step(txn, jobs, store, row, hook):
                 return
     if row["rewrite_segments"]:
         segment, *rest = row["rewrite_segments"]
-        _rewrite(txn, jobs, segment)
+        discarded = _rewrite(txn, jobs, segment)
         hook("purge.mid_rewrite")
         conn.execute("UPDATE canonical.deletion SET rewrite_segments = %s WHERE tenant_id = %s AND deletion_id = %s",
                      (Jsonb(rest), tenant, identity))
-        return
+        return discarded
     batch = conn.execute(
         "SELECT u.revision_id, u.ctid::text FROM canonical.deletion_unit u"
         " WHERE u.tenant_id = %s AND u.deletion_id = %s"
@@ -446,12 +478,19 @@ class Controller:
             self.jobs.retire_abandoned_a(txn, scope)
             txn.conn.execute("DELETE FROM serving.a_cleanup WHERE tenant_id = %s AND scope_id = %s", (tenant, scope))
             if identity is not None:
-                _rewrite(txn, self.jobs, identity)
+                discarded = _rewrite(txn, self.jobs, identity)
                 self.hook("purge.mid_rewrite")
                 txn.conn.execute("DELETE FROM serving.a_rewrite WHERE tenant_id = %s AND segment_id = %s",
                                  (tenant, identity))
+                return discarded
 
-        self.committer.internal(rewrite)
+        try:
+            _log_discarded(self.committer.internal(rewrite))
+        except (crypto.KmsUnavailable, OSError, psycopg.Error, UpmsError) as error:
+            if isinstance(error, UpmsError) and error.code != "payload_unavailable":
+                raise
+            LOG.warning("correction_rewrite_retry scope=%s tier=A segment=%s error=%s",
+                        scope, identity, type(error).__name__)
 
     def _retire(self):
         from .reads import read_snapshot
@@ -507,11 +546,11 @@ class Controller:
             return
 
         def step(txn):
-            _step(txn, self.jobs, self.store, deletion.work_row(txn.conn, txn.tenant_id, identity), self.hook)
+            return _step(txn, self.jobs, self.store, deletion.work_row(txn.conn, txn.tenant_id, identity), self.hook)
 
         try:
-            self.committer.internal(step)
-        except (crypto.KmsUnavailable, InvalidTag, ObjectUnavailable, OSError, ValueError, UpmsError) as error:
+            _log_discarded(self.committer.internal(step))
+        except (crypto.KmsUnavailable, InvalidTag, ObjectUnavailable, OSError, ValueError, psycopg.Error, UpmsError) as error:
             if isinstance(error, UpmsError) and error.code != "payload_unavailable":
                 raise
             detail = getattr(error, "fields", {}).get("reason")

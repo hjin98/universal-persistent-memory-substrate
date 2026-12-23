@@ -641,8 +641,8 @@ class Reserve(BatchFixture):
         self.assertEqual([s.identity for s in self.catalog(state="building")], [staged.identity])
         planned, seen = self.jobs.check_purge, []
 
-        def after_planning(conn, scope, tier):
-            planned(conn, scope, tier)
+        def after_planning(conn, scope, tier, **options):
+            planned(conn, scope, tier, **options)
             if not seen:
                 seen.append(scope)
                 change(scope)
