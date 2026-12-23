@@ -153,8 +153,8 @@ class PinnedModel(unittest.TestCase):
             # all blocks fit; each block starts a heading, fence or document.
             suffix = str(rng.randrange(10**5))
             regions = ["前言 " + suffix + "\n", "# Plan\nExecution.\n",
-                       "## 状态\n下一步；保持。\n", "~~~text\n## literal " + suffix + "\n~~~\n",
-                       "   \n", "# End\nConclusion.\n"]
+                       "## 状态\n下一步；保持。\n", "~~~text\n## literal " + suffix + "\n~~~\n   \n",
+                       "# End\nConclusion.\n"]
             raw = "".join(regions).encode()
             end = 0
             expected = []
@@ -222,6 +222,10 @@ class PinnedModel(unittest.TestCase):
         self.assertEqual([(c.start, c.end) for c in self.chunks(full, 2)],
                          [(0, len(paragraph)), (len(paragraph), len(full))])
         self.assertEqual(len(self.chunks(paragraph, 2)), 1)
+        fitting_region = ("The " + "plan " * 110 + ".\n\n") * 2
+        self.assertGreater(self.model.count(fitting_region), 200)
+        self.assertLessEqual(self.model.count(fitting_region), 256)
+        self.assertEqual(len(self.chunks(fitting_region, 2)), 1)
         chinese = "研究" * 160 + "；" + "计划" * 160 + "。"
         raw = chinese.encode()
         parts = self.chunks(chinese, 2)

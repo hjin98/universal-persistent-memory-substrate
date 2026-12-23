@@ -1,23 +1,24 @@
 """Original byte regions, section paths and windows for D4 §9.7."""
 from __future__ import annotations
 
-from bisect import bisect_right
+from array import array
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
+from itertools import chain
+from operator import attrgetter
 import re
 
 import regex
 
+from .chunk_markdown import Block, LINE, WHITE, parse
 from .embedding import Version
 from .errors import UpmsError
 
-_ATX = re.compile(r" {0,3}(#{1,6})(?:[ \t]+(.*)|$)")
-_SETEXT = re.compile(r" {0,3}(=+|-+)[ \t]*$")
-_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
-_LIST = re.compile(r"[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+")
-_TABLE = re.compile(r"[ \t]*\|?[ \t]*:?-{1,}:?[ \t]*(?:\|[ \t]*:?-{1,}:?[ \t]*)+\|?[ \t]*$")
-_LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n|$)")
-_PUNCTUATION = regex.compile(r"\p{Sentence_Break=ATerm}|\p{Sentence_Break=STerm}|[。！？；]")
+_PUNCTUATION = regex.compile(r"\p{Sentence_Break=ATerm}|\p{Sentence_Break=STerm}")
 _IGNORED = regex.compile(r"[\p{Sentence_Break=Extend}\p{Sentence_Break=Format}]+")
+_CHINESE = regex.compile(r"[。！？；]++")
+_CHINESE_TRAIL = regex.compile(r"[\p{Pe}\p{Pf}\"']*+[^\S\r\n\x85\u2028\u2029]*+"
+                               r"(?:\r\n|[\r\n\x85\u2028\u2029])?")
 _TRAIL = regex.compile(r"\p{Sentence_Break=Close}*\p{Sentence_Break=Sp}*"
                        r"(?:\r\n|[\r\n\u0085\u2028\u2029])?")
 _LOWER_AHEAD = regex.compile(r"[^\p{Sentence_Break=OLetter}\p{Sentence_Break=Upper}"
@@ -55,51 +56,40 @@ class Region:
     start: int
     end: int
     fence: bool = False
-
-
-def _lines(text):
-    return [match for match in _LINE.finditer(text) if match.start() != match.end()]
+    block: Block | None = None
+    roots: tuple[Block, ...] = ()
 
 
 def _structure(text):
-    """Collect disjoint character regions and ordered heading starts."""
-    lines = _lines(text)
-    regions, headings = [], []
-    start, i = 0, 0
-    while i < len(lines):
-        line = lines[i]
-        body = line[0].rstrip("\r\n")
-        fence = _FENCE.fullmatch(body)
-        if fence and (fence[1][0] == "~" or "`" not in fence[2]):
-            close = re.compile(rf" {{0,3}}{fence[1][0]}{{{len(fence[1])},}}[ \t]*$")
-            pos = line.start()
-            if start < pos:
-                regions.append(Region(start, pos))
-            i += 1
-            while i < len(lines) and not close.fullmatch(lines[i][0].rstrip("\r\n")):
-                i += 1
-            start = lines[min(i, len(lines) - 1)].end()
-            regions.append(Region(pos, start, True))
+    """Collect character regions and ordered heading starts."""
+    blocks, hard = parse(text)
+    bounds, headings = [], []
+    start, owner, visible = 0, None, 0
+    for block in hard:
+        if block.start >= visible:
+            visible = WHITE.match(text, visible).end()
+        if block.start > start and visible < block.start:
+            bounds.append((start, block.start, owner))
+            start = block.start
+        owner = block
+        if block.kind == "heading":
+            headings.append((block.start, block.level, block.label))
         else:
-            heading = _ATX.fullmatch(body)
-            underline = (_SETEXT.fullmatch(lines[i + 1][0].rstrip("\r\n"))
-                         if i + 1 < len(lines) and body.strip() and not _LIST.match(body)
-                         and not _SETEXT.fullmatch(body) and not body.startswith(("    ", "\t")) else None)
-            if heading or underline:
-                pos = line.start()
-                if start < pos:
-                    regions.append(Region(start, pos))
-                start = pos
-                if heading:
-                    label = re.sub(r"[ \t]+#+[ \t]*$", "", heading[2] or "").strip()
-                    headings.append((pos, len(heading[1]), label))
-                else:
-                    # A setext heading covers the last text line above the underline.
-                    headings.append((pos, 1 if underline[1][0] == "=" else 2, body.strip()))
-                    i += 1
-        i += 1
+            stop = _through_blank_lines(text, block.end, len(text))
+            bounds.append((start, stop, block))
+            start, owner, visible = stop, None, stop
     if start < len(text):
-        regions.append(Region(start, len(text)))
+        bounds.append((start, len(text), owner))
+
+    regions, first = [], 0
+    for lo, hi, owner in bounds:
+        while first < len(blocks) and blocks[first].end <= lo:
+            first += 1
+        stop = first
+        while stop < len(blocks) and blocks[stop].start < hi:
+            stop += 1
+        regions.append(Region(lo, hi, owner is not None and owner.kind == "fence",
+                              owner, tuple(blocks[first:stop])))
     return regions, headings
 
 
@@ -116,9 +106,13 @@ def _sections(headings, byte_at):
 
 def _sentence_characters(text):
     """Apply UAX #29 SB5 with the Unicode 18.0.0 properties from pinned regex 2026.9.29."""
+    ignored_runs = _IGNORED.finditer(text)
+    first = next(ignored_runs, None)
+    if first is None:
+        return text, range(len(text) + 1)
     positions = []
     start = 0
-    for ignored in _IGNORED.finditer(text):
+    for ignored in chain((first,), ignored_runs):
         begin, end = ignored.span()
         positions.extend(range(start, begin))
         if begin == 0 or text[begin - 1] in _PARAGRAPH_CHARACTERS:
@@ -131,122 +125,256 @@ def _sentence_characters(text):
 def _sentences(text):
     """Unicode sentence boundaries with the specified Chinese terminal tailoring."""
     significant, offsets = _sentence_characters(text)
-    # SB3 keeps CRLF together. SB4 makes a single line wrap a boundary.
-    cuts = {match.end() for match in _PARAGRAPH_BREAK.finditer(significant)}
-    for match in _PUNCTUATION.finditer(significant):
-        begin, end = match.span()
-        mark = match[0]
-        cut = _TRAIL.match(significant, end).end()
-        if mark in "。！？；" or cut in cuts:
-            cuts.add(cut)
-            continue
-        at = regex.fullmatch(r"\p{Sentence_Break=ATerm}", mark)
-        if at and (_NUMBER.match(significant, end) or
-                   begin and _LETTER.fullmatch(significant[begin - 1]) and _UPPER.match(significant, end)):
-            continue
-        if _CONTINUE.match(significant, cut) or at and _LOWER_AHEAD.match(significant, cut):
-            continue
-        cuts.add(cut)
-    return [offsets[cut] for cut in sorted(cuts - {0, len(significant)})]
-
-
-def _blocks(text):
-    """Block extents follow list items, table rows as a group, and blank-line paragraphs."""
-    lines = _lines(text)
+    cuts = []
     start = 0
-    kind = None
-    gap = False
-    for i, line in enumerate(lines):
-        body = line[0].rstrip("\r\n")
-        list_item = _LIST.match(body)
-        table = ("|" in body and i + 1 < len(lines)
-                 and _TABLE.fullmatch(lines[i + 1][0].rstrip("\r\n")))
-        if not body.strip():
-            gap = kind is not None
+    for terminal in _CHINESE.finditer(significant):
+        if terminal.start() < start:
             continue
-        if kind == "table" and "|" in body and not gap:
+        end = _CHINESE_TRAIL.match(significant, terminal.end()).end()
+        cuts.extend(_uax_cuts(significant, start, terminal.start()))
+        cuts.append(end)
+        start = end
+    cuts.extend(_uax_cuts(significant, start, len(significant)))
+    return [offsets[cut] for cut in cuts if 0 < cut < len(significant)]
+
+
+def _uax_cuts(text, start, end):
+    """SB3–SB11 within a run between tailored breaks."""
+    pending = iter(_PARAGRAPH_BREAK.finditer(text, start, end))
+    para = next(pending, None)
+    previous = start
+    for match in _PUNCTUATION.finditer(text, start, end):
+        begin, after = match.span()
+        cut = _TRAIL.match(text, after, end).end()
+        while para and para.end() <= cut:
+            yield para.end()
+            previous = para.end()
+            para = next(pending, None)
+        if cut <= previous or cut == end:
             continue
-        if (gap or kind == "table" or list_item or table) and line.start() > start:
-            yield start, line.start(), kind == "table"
-            start = line.start()
-        if gap:
-            kind = None
-        gap = False
-        if table:
-            kind = "table"
-        elif list_item:
-            kind = "list"
-        elif kind != "list":
-            kind = "paragraph"
-    if start < len(text):
-        yield start, len(text), kind == "table"
+        if match[0] == "." or regex.fullmatch(r"\p{Sentence_Break=ATerm}", match[0]):
+            if (_NUMBER.match(text, after, end)
+                    or begin > start and _LETTER.fullmatch(text[begin - 1]) and _UPPER.match(text, after, end)
+                    or _LOWER_AHEAD.match(text, cut, end)):
+                continue
+        if not _CONTINUE.match(text, cut, end):
+            yield cut
+            previous = cut
+    while para:
+        yield para.end()
+        para = next(pending, None)
 
 
 def _windows(tokenizer, text, maximum, overlap):
-    offsets = tokenizer.offsets(text)
+    if not text:
+        return
+    starts = array("I")
+    ordered = True
+    previous = 0
+    for start, _ in tokenizer.offsets(text):
+        ordered &= previous <= start
+        starts.append(start)
+        previous = start
+    if not ordered:
+        starts = array("I", sorted(starts))
     start = 0
-    token = 0
-    while token + maximum < len(offsets):
-        stop = token + maximum
-        end = offsets[stop][0]
-        # Tokenizer offsets may share a code point or omit whitespace.
-        # Recheck the independently encoded slice at the byte boundary.
-        while end > start and tokenizer.count(text[start:end]) > maximum:
-            end -= 1
-        if end <= start:
-            raise ValueError("embedding tokenizer cannot window a code point")
+    while start < len(text):
+        first = bisect_left(starts, start)
+        stop = first + maximum
+        end = starts[stop] if stop < len(starts) else len(text)
+        before = bisect_left(starts, end, first)
+        while tokenizer.count(text[start:end]) > maximum:
+            end = starts[before - 1]
+            before = bisect_left(starts, end, first, before)
         yield start, end
-        token = stop - overlap
-        while token < stop and offsets[token][0] <= start:
-            token += 1
-        # Normalization can emit several tokens from one Unicode scalar.
-        # Keep the underlying scalar intact when the overlap lands inside it.
-        start = min(end, offsets[token][0])
-    if start < len(text):
-        if tokenizer.count(text[start:]) > maximum:
-            # A stand-alone slice may tokenize differently at its first word.
-            yield from ((start + a, start + b) for a, b in _windows(tokenizer, text[start:], maximum, overlap))
-        else:
-            yield start, len(text)
+        if end == len(text):
+            return
+        following = bisect_right(starts, start, first)
+        first_after = starts[following] if following < len(starts) else len(text)
+        restart = end if not overlap else starts[max(first, before - overlap)]
+        start = max(first_after, restart)
 
 
-def _units(tokenizer, text, version, fence):
-    maximum = version.maximum
-    blocks = [(0, len(text), True)] if fence else _blocks(text)
-    for start, end, line_units in blocks:
-        block = text[start:end]
-        if tokenizer.count(block) <= maximum:
-            yield start, end, False
+def _inside(blocks, start, end):
+    """Select only siblings that intersect a region cut through an item."""
+    first = bisect_right(blocks, start, key=attrgetter("end"))
+    last = bisect_left(blocks, end, first, key=attrgetter("start"))
+    return blocks[first:last]
+
+
+def _block_runs(blocks, start, end):
+    """Clip blocks to one region and attach the gaps to their predecessors."""
+    pending = None
+    for block in blocks:
+        if block.end <= start or block.start >= end:
             continue
-        cuts = [] if line_units else _sentences(block)
+        if pending is not None:
+            left, before = pending
+            if left < block.start:
+                yield left, block.start, before
+            start = block.start
+        pending = start, block
+    if pending is not None:
+        yield pending[0], end, pending[1]
+    elif start < end:
+        yield start, end, None
+
+
+def _through_blank_lines(text, start, end):
+    stop = WHITE.match(text, start, end).end()
+    if stop == end:
+        return end
+    return max(start, text.rfind("\n", start, stop) + 1, text.rfind("\r", start, stop) + 1)
+
+
+class _Counts:
+    """Exact E5 counts over source slices, reusing whole interior lines.
+
+    The pinned normalizer turns CR, LF and CRLF into a space and collapses
+    adjacent spaces. Metaspace splits there before the Unigram model. Count
+    each following line with that preceding newline, including when it starts
+    with an added token. The shared space is one token if encoded on its own.
+    """
+    def __init__(self, tokenizer, text, region):
+        self.count = tokenizer.count
+        self.text = text
+        self.region = region
+        self.starts = None
+        self.first_counts = {}
+
+    def __call__(self, start, end):
+        if end - start < 4096:
+            return self.count(self.text[start:end])
+        if self.starts is None:
+            self._prefix()
+        boundary = bisect_right(self.starts, start)
+        last = bisect_left(self.starts, end) - 1
+        if boundary > last:
+            return self.count(self.text[start:end])
+        first_end = self.starts[boundary]
+        first = self.first_counts.get(start)
+        if first is None:
+            first = self.count(self.text[start:first_end])
+            if start == self.starts[boundary - 1]:
+                self.first_counts[start] = first
+        final = (self.prefix[last + 1] - self.prefix[last] + 1
+                 if end == self.starts[last + 1]
+                 else self.count("\n" + self.text[self.starts[last]:end]))
+        return first + self.prefix[last] - self.prefix[boundary] + final - 1
+
+    def _prefix(self):
+        self.starts = [self.region.start]
+        self.prefix = [0]
+        source = self.text
+        previous, contribution = None, 0
+        for line in LINE.finditer(source, self.region.start, self.region.end):
+            if line.start() == line.end():
+                break
+            part = line[0]
+            if previous != part:
+                contribution = self.count("\n" + part) - 1
+            self.starts.append(line.end())
+            self.prefix.append(self.prefix[-1] + contribution)
+            previous = part
+
+
+def _units(tokenizer, text, version, region, count):
+    maximum = version.maximum
+    start = region.start
+    if region.block is not None:
+        block = region.block
+        stop = region.end if region.fence else _through_blank_lines(text, block.end, region.end)
+        if (not region.fence and stop > block.end and count(start, stop) > maximum
+                and count(start, block.end) <= maximum):
+            # SC-CH-01: a Unicode blank line can consume tokens. Preserve a
+            # fitting heading and the maximum when its following gap cannot join.
+            stop = block.end
+        runs = chain(((start, stop, block),), _block_runs(region.roots, stop, region.end))
+    else:
+        runs = _block_runs(region.roots, start, region.end)
+    stack = [iter(runs)]
+    oversized = region.start, region.end
+    while stack:
+        run = next(stack[-1], None)
+        if run is None:
+            stack.pop()
+            continue
+        lo, hi, block = run
+        if oversized != (lo, hi) and count(lo, hi) <= maximum:
+            yield lo, hi, False
+            continue
+        oversized = lo, hi
+        kind = block.kind if block else "paragraph"
+        if kind == "item":
+            children = _inside(block.children, lo, hi)
+            nested = [child for child in children if child.kind == "item"]
+            if nested:
+                stack.append(_item_runs(nested, lo, hi, children))
+                continue
+            if len(children) > 1 or (children and children[0].kind != "paragraph"):
+                stack.append(iter(_block_runs(children, lo, hi)))
+                continue
+        elif kind == "item_text" and block.children:
+            stack.append(iter(_block_runs(block.children, lo, hi)))
+            continue
+        piece = text[lo:hi]
+        cuts = _sentences(piece) if kind not in {"table", "fence", "code"} else []
         if not cuts:
-            cuts = [line.end() for line in _lines(block)[:-1]]
-        starts = [0, *cuts]
-        for lo, hi in zip(starts, [*cuts, len(block)]):
-            unit = block[lo:hi]
-            if tokenizer.count(unit) <= maximum:
-                yield start + lo, start + hi, False
+            cuts = [line.end() for line in LINE.finditer(piece) if line.end() < len(piece)]
+        # Empty runs between units are owned by the previous unit.
+        ends = [0]
+        leading = WHITE.match(piece).end()
+        for cut in cuts:
+            if cut > max(leading, ends[-1]):
+                ends.append(_through_blank_lines(piece, cut, len(piece)))
+        if len(piece) > ends[-1]:
+            ends.append(len(piece))
+        for a, b in zip(ends, ends[1:]):
+            if count(lo + a, lo + b) <= maximum:
+                yield lo + a, lo + b, False
             else:
-                for a, b in _windows(tokenizer, unit, maximum, version.overlap):
-                    yield start + lo + a, start + lo + b, True
+                for x, y in _windows(tokenizer, piece[a:b], maximum, version.overlap):
+                    yield lo + a + x, lo + a + y, True
+
+
+def _item_runs(nested, start, end, children):
+    own = iter(children)
+    child = next(own, None)
+    for item in nested:
+        edge = max(start, item.start)
+        blocks = []
+        while child is not None and child is not item:
+            if child.end > start:
+                blocks.append(child)
+            child = next(own, None)
+        if start < edge:
+            yield start, edge, Block("item_text", start, edge, blocks)
+        edge_end = min(item.end, end)
+        if edge < edge_end:
+            yield edge, edge_end, item
+        start = max(edge, edge_end)
+        child = next(own, None)
+    if start < end:
+        blocks = ([child] if child is not None else []) + list(own)
+        yield start, end, Block("item_text", start, end, blocks)
 
 
 def _pack(tokenizer, text, version, region):
-    piece = text[region.start:region.end]
-    if tokenizer.count(piece) <= version.maximum:
+    count = _Counts(tokenizer, text, region)
+    if count(region.start, region.end) <= version.maximum:
         yield region.start, region.end
         return
     pending = None
-    for start, end, window in _units(tokenizer, piece, version, region.fence):
-        if pending is not None and (window or tokenizer.count(piece[pending[0]:end]) > version.target):
-            yield region.start + pending[0], region.start + pending[1]
+    for start, end, window in _units(tokenizer, text, version, region, count):
+        if pending is not None and (window or count(pending[0], end) > version.target):
+            yield pending
             pending = None
         if window:
-            yield region.start + start, region.start + end
+            yield start, end
         else:
             pending = (start if pending is None else pending[0], end)
     if pending is not None:
-        yield region.start + pending[0], region.start + pending[1]
+        yield pending
 
 
 def split(tokenizer, raw: bytes, spans, version: Version):
@@ -254,21 +382,28 @@ def split(tokenizer, raw: bytes, spans, version: Version):
     if version.chunker != "span_windows" and regex.__version__ != _SENTENCE_REGEX_VERSION:
         raise UpmsError("processor_ineligible", reason="embedding_sentence_rules")
     text = raw.decode("utf-8")
-    byte_at = [0]
-    for char in text:
-        byte_at.append(byte_at[-1] + len(char.encode("utf-8")))
+    byte_at = _byte_offsets(text)
     regions, headings = _structure(text)
     sections = _sections(headings, byte_at)
     spans = tuple(spans)
     region_ends = [byte_at[r.end] for r in regions]
     if version.chunker == "span_windows":
-        ranges = ((begin + lo, begin + hi) for _, begin, end in spans if begin < end
-                  for lo, hi in byte_windows(tokenizer, raw[begin:end], version))
+        span_chars = ((bisect_left(byte_at, lo), bisect_left(byte_at, hi)) for _, lo, hi in spans)
+        ranges = ((begin + lo, begin + hi) for begin, end in span_chars if begin < end
+                  for lo, hi in _windows(tokenizer, text[begin:end], version.maximum, version.overlap))
     else:
-        ranges = ((byte_at[lo], byte_at[hi]) for region in regions
-                  for lo, hi in _pack(tokenizer, text, version, region))
+        ranges = (bounds for region in regions for bounds in _pack(tokenizer, text, version, region))
     ends = [span[2] for span in spans]
-    for number, (start, end) in enumerate(ranges):
+    path, next_heading = [], 0
+    for number, (lo_char, hi_char) in enumerate(ranges):
+        start, end = byte_at[lo_char], byte_at[hi_char]
+        visible = byte_at[WHITE.match(text, lo_char, hi_char).end()]
+        while next_heading < len(sections) and sections[next_heading].start <= visible:
+            section = sections[next_heading]
+            while path and path[-1].end <= section.start:
+                path.pop()
+            path.append(section)
+            next_heading += 1
         citations = []
         for i in range(bisect_right(ends, start), len(spans)):
             n, lo, hi = spans[i]
@@ -277,13 +412,22 @@ def split(tokenizer, raw: bytes, spans, version: Version):
             if lo < hi:
                 citations.append((n, max(lo, start), min(hi, end)))
         yield Chunk(number, start, end, tuple(citations), bisect_right(region_ends, start),
-                    tuple(h for h in sections if h.start <= start and end <= h.end))
+                    tuple(h for h in path if end <= h.end))
 
 
 def byte_windows(tokenizer, raw, version):
     text = raw.decode("utf-8")
-    byte_at = [0]
-    for char in text:
-        byte_at.append(byte_at[-1] + len(char.encode("utf-8")))
+    byte_at = _byte_offsets(text)
     for start, end in _windows(tokenizer, text, version.maximum, version.overlap):
         yield byte_at[start], byte_at[end]
+
+
+def _byte_offsets(text):
+    offsets = array("I", [0])
+    if text.isascii():
+        return array("I", range(len(text) + 1))
+    position = 0
+    for char in text:
+        position += len(char.encode("utf-8"))
+        offsets.append(position)
+    return offsets

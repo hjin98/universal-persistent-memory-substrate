@@ -728,93 +728,6 @@ class HostFindingsStayOwnerOnly(test_increment11e_db.RetrievalFixture):
         self.assertTrue(all(mark in status for mark in (marks[0], marks[1], marks[2], marks[3])))
 
 
-# CH-2's frozen exceptions (F-A16C8R-02): every stored window whose bounds, or whose heading chain,
-# differ from F-STRUCT's, adjudicated once on 6 December 2026 by fixture and byte interval. A new
-# disagreement is not admitted by the test; it fails until it is adjudicated here.
-LAYOUT = "v1 bounds differ from F-STRUCT (CH-1, OQ29); the vector is still recomputed from the stored bytes"
-INSIDE = ("v2 bounds differ from F-STRUCT but lie inside one region of the D4 0.79 reference structure;"
-          " the heading chain is derived from the source text over the stored interval")
-CROSSING = ("unqualified: the stored window crosses a region boundary of the D4 0.79 reference structure"
-            " (CH-1, OQ29); its chain is pinned as recorded, not derived")
-HEADING = ("unqualified: the D4 0.79 reference and production's earlier reading recognize different headings"
-           " over this interval (CH-1, OQ29); its chain is pinned as recorded, not derived")
-REFERENCE = "reference"
-CH2_EXCEPTIONS = {
-    ('section_with_fence', 2, 21, 56): (REFERENCE, INSIDE),
-    ('section_with_fence', 2, 56, 72): (('Setup',), CROSSING),
-    ('underlined_heading', 2, 0, 17): ((), CROSSING),
-    ('underlined_heading', 2, 17, 37): (('plan',), HEADING),
-    ('contained_fences', 2, 8, 36): (REFERENCE, INSIDE),
-    ('contained_fences', 2, 36, 87): ((), CROSSING),
-    ('space_before_heading', 2, 0, 3): ((), HEADING),
-    ('space_before_heading', 2, 3, 14): (REFERENCE, INSIDE),
-    ('invalid_definition', 2, 0, 10): ((), HEADING),
-    ('invalid_definition', 2, 10, 22): (('Heading',), HEADING),
-    ('list_after_quote', 2, 0, 16): ((), CROSSING),
-    ('next_item', 2, 0, 12): ((), CROSSING),
-    ('windows', 1, 447, 702): (None, LAYOUT),
-    ('windows', 1, 669, 900): (None, LAYOUT),
-    ('windows', 2, 447, 702): (REFERENCE, INSIDE),
-    ('windows', 2, 669, 900): (REFERENCE, INSIDE),
-    ('windows_after_spaces', 1, 450, 705): (None, LAYOUT),
-    ('windows_after_spaces', 1, 672, 903): (None, LAYOUT),
-    ('windows_after_spaces', 2, 450, 705): (REFERENCE, INSIDE),
-    ('windows_after_spaces', 2, 672, 903): (REFERENCE, INSIDE),
-    ('shortened_window', 1, 746, 865): (None, LAYOUT),
-    ('shortened_window', 2, 746, 865): (REFERENCE, INSIDE),
-    ('chinese_brackets', 2, 0, 786): (REFERENCE, INSIDE),
-    ('chinese_brackets', 2, 786, 1095): (REFERENCE, INSIDE),
-    ('list_before_table', 2, 0, 20): ((), CROSSING),
-    ('list_before_table_fence', 2, 0, 34): ((), CROSSING),
-    ('escaped_pipe_first', 2, 0, 18): (REFERENCE, INSIDE),
-    ('escaped_pipe_first', 2, 18, 36): (('pipe | either',), HEADING),
-    ('escaped_pipe_last', 2, 0, 17): (REFERENCE, INSIDE),
-    ('escaped_pipe_last', 2, 17, 35): (('pipe | either',), HEADING),
-    ('escaped_pipe_outside', 2, 0, 22): (REFERENCE, INSIDE),
-    ('escaped_pipe_outside', 2, 22, 40): (('pipe | either',), HEADING),
-    ('bare_header_english', 2, 0, 15): (REFERENCE, INSIDE),
-    ('bare_header_english', 2, 15, 25): (('Ready',), HEADING),
-    ('bare_header_chinese', 2, 0, 15): (REFERENCE, INSIDE),
-    ('bare_header_chinese', 2, 15, 26): (('就绪',), HEADING),
-    ('bare_header_aligned', 2, 0, 11): (REFERENCE, INSIDE),
-    ('bare_header_aligned', 2, 11, 21): (('Ready',), HEADING),
-    ('definition_before_signature', 2, 0, 26): (REFERENCE, INSIDE),
-    ('definition_before_signature', 2, 26, 47): (('[log]: /build/42',), CROSSING),
-    ('definition_before_signature', 2, 47, 84): (('CI bot',), HEADING),
-    ('definition_as_header_pipes', 2, 0, 16): (REFERENCE, INSIDE),
-    ('definition_as_header_pipes', 2, 16, 26): (('Ready',), HEADING),
-    ('definition_as_header_colon', 2, 0, 13): (REFERENCE, INSIDE),
-    ('definition_as_header_colon', 2, 13, 23): (('Ready',), HEADING),
-    ('definition_taken', 2, 0, 16): (('[r]: /u',), HEADING),
-    ('definition_then_item_text', 2, 0, 20): ((), CROSSING),
-    ('parsers_differ_0', 2, 0, 8): ((), CROSSING),
-    ('parsers_differ_2', 2, 0, 8): (REFERENCE, INSIDE),
-    ('parsers_differ_2', 2, 8, 22): (('--- | ---',), HEADING),
-    ('parsers_differ_5', 2, 0, 18): (REFERENCE, INSIDE),
-    ('parsers_differ_5', 2, 18, 32): (('--- | ---',), HEADING),
-}
-
-
-def reference_chain(text, start, end):
-    """The heading chain of the byte interval [start, end) of ``text`` from the reference structure
-    (D4 0.79 §9.7, `tests/reference_chunker.py`, which imports nothing from `upms`), or None when the
-    interval is not inside one of its regions."""
-    import regex
-
-    from . import reference_chunker as reference
-
-    byte_at = [0]
-    for char in text:
-        byte_at.append(byte_at[-1] + len(char.encode("utf-8")))
-    char_at = {byte: number for number, byte in enumerate(byte_at)}
-    low, high = char_at[start], char_at[end]
-    parsed = reference.structure(text)
-    if not any(left <= low and high <= right for left, right, _ in parsed.regions):
-        return None
-    visible = low + regex.match(r"\p{White_Space}*", text[low:high]).end()
-    return reference.heading_path(visible, high, parsed.headings, len(text))
-
-
 class FStructStorage(test_increment11e_db.RetrievalFixture):
     """CH-2 over every F-STRUCT fixture, in three parts reported separately: the storage format
     (chunk records of both versions hold numbers and identifiers only, no heading text), stored
@@ -862,36 +775,21 @@ class FStructStorage(test_increment11e_db.RetrievalFixture):
                 parts.pop(0)
             return "direct_entry"
 
-        def heading_path(fixture, loc):
-            # Never from production: F-STRUCT's hand-derived chunk with the stored bytes; else, for a
-            # frozen exception inside one reference region, the reference structure of the source
-            # text over the stored interval; else the frozen exception's recorded chain (unqualified).
-            key = (fixture.name, 2, loc.start, loc.end)
-            if key in CH2_EXCEPTIONS:
-                seen.add(key)
-                chain, reason = CH2_EXCEPTIONS[key]
-                if chain != REFERENCE:
-                    unqualified.append(reason)
-                    return chain, "unqualified"
-                chain = reference_chain(fixture.text, loc.start, loc.end)
-                self.assertIsNotNone(chain, ("not inside one reference region", key))
-                return chain, "reference"
-            chunk = [c for c in fixture.v2 if (c.byte_start, c.byte_end) == (loc.start, loc.end)]
-            self.assertEqual(len(chunk), 1, ("an unadjudicated v2 window", key))
-            return chunk[0].heading_path, "fstruct"
-
         headings = {h for fixture in fixtures for chunk in fixture.v2 for h in chunk.heading_path if len(h) >= 4}
         short = {h for fixture in fixtures for chunk in fixture.v2 for h in chunk.heading_path if len(h) < 4}
         self.assertGreaterEqual(len(headings), 8)
-        seen, unqualified = set(), []
-        checked, shapes, sources = {1: 0, 2: 0}, set(), {"fstruct": 0, "reference": 0, "unqualified": 0}
+        checked, shapes = {1: 0, 2: 0}, set()
+        expected = {1: {r: f.v1 for r, f in revisions.items()},
+                    2: {r: f.v2 for r, f in revisions.items()}}
         for version in (1, 2):
             with self.subTest(version=version):
                 self.build(tier="A", embedding_version=version)
                 rows = [(loc, vec) for loc, vec in self.rows(embedding.VERSIONS[version], physical=True)
                         if loc.revision in revisions]
-                self.assertEqual({loc.revision for loc, _ in rows}, {r for r, f in revisions.items()
-                                                                       if (f.v1 if version == 1 else f.v2)})
+                self.assertCountEqual(
+                    [(loc.revision, loc.chunk) for loc, _ in rows],
+                    [(r, number) for r, windows in expected[version].items()
+                     for number in range(len(windows))])
                 for loc, vector in rows:
                     # Storage format: no heading text, then only identifiers, numbers and the representation.
                     dumped = json.dumps(loc.data(), ensure_ascii=False)
@@ -908,33 +806,19 @@ class FStructStorage(test_increment11e_db.RetrievalFixture):
                                         f" heading text: {value in headings or value in short}")
                     fixture = revisions[loc.revision]
                     text = fixture.text.encode()[loc.start:loc.end].decode()
+                    chunk = expected[version][loc.revision][loc.chunk]
+                    self.assertEqual((loc.start, loc.end), (chunk.byte_start, chunk.byte_end), fixture.name)
+                    self.assertEqual(tuple(number for number, _, _ in loc.spans), chunk.spans, fixture.name)
                     if version == 1:
-                        # The model's output for "query: " and the stored window's own bytes. A
-                        # window layout that differs from F-STRUCT is CH-1's open question (OQ29).
-                        chunk = fixture.v1[loc.chunk]
-                        if (loc.start, loc.end) != (chunk.byte_start, chunk.byte_end):
-                            key = (fixture.name, 1, loc.start, loc.end)
-                            self.assertEqual(CH2_EXCEPTIONS.get(key), (None, LAYOUT), ("an unadjudicated v1 window", key))
-                            seen.add(key)
                         model_input = "query: " + text
                     else:
-                        path, source = heading_path(fixture, loc)
-                        sources[source] += 1
+                        self.assertEqual(loc.region, chunk.region, fixture.name)
+                        path = chunk.heading_path
                         shapes.add((len(path), loc.region > 0, len(loc.spans) > 1))
                         model_input = "passage: " + header(path) + "\n" + text
                     self.assertTrue(np.array_equal(vector, independent(model_input)), (fixture.name, version, loc.chunk))
                     checked[version] += 1
-        # Every frozen exception was met, so none is stale; the derived ones were the reference's.
-        self.assertEqual(seen, set(CH2_EXCEPTIONS))
-        self.assertEqual(sources["reference"], sum(1 for chain, _ in CH2_EXCEPTIONS.values() if chain == REFERENCE))
-        # Every stored window of both versions was recomputed, over more than one F-STRUCT shape.
-        self.assertGreaterEqual(checked[1], sum(1 for fixture in fixtures if fixture.v1))
-        self.assertGreaterEqual(checked[2], sum(1 for fixture in fixtures if fixture.v2))
         self.assertGreaterEqual(len(shapes), 4, shapes)
-        self.assertGreater(sources["fstruct"], 30)
-        print(f"CH-2 vectors checked: v1 {checked[1]} ({sum(1 for k in seen if k[1] == 1)} frozen layout exceptions);"
-              f" v2 {checked[2]}: {sources['fstruct']} with F-STRUCT's heading chain, {sources['reference']} with the"
-              f" chain derived from the reference structure over the stored interval, {sources['unqualified']}"
-              f" unqualified with a pinned recorded chain ({unqualified.count(CROSSING)} crossing a reference region,"
-              f" {unqualified.count(HEADING)} with headings the readings recognize differently); v2 shapes"
-              f" (path depth, region>0, spans>1) {sorted(shapes)}", flush=True)
+        print(f"CH-2 vectors checked against F-STRUCT: v1 {checked[1]}, v2 {checked[2]};"
+              f" v2 shapes (path depth, region>0, spans>1) {sorted(shapes)}", flush=True)
+

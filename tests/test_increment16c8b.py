@@ -62,7 +62,6 @@ class ChunkFixtures(unittest.TestCase):
                     if ordinal >= len(fstruct.FIXTURES):
                         self.assertEqual(reference_checks.violations(text, spans, version, actual), [])
 
-    @unittest.expectedFailure  # D4 §9.7 reference agreement awaits OQ29.
     def test_CH_1_seeded_environment_agrees_with_the_reference(self):
         mismatches = len(reference_checks.fstruct_disagreements())
         for _, raw in f_env(limit=1000):
