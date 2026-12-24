@@ -1,10 +1,12 @@
 """Run the suite: ``UPMS_PG_BIN=<env>/bin python -I -m tests`` from the repository root with src on the path."""
+import os
 import sys
 import unittest
 
 if __name__ == "__main__":
-    from . import FIXTURE_ROOT, base
+    from . import FIXTURE_ROOT, base, log_custody
 
+    logs = log_custody.start(os.environ["UPMS_FIXTURE_SITE"])
     try:
         argv = ([sys.argv[0], *sys.argv[1:]] if sys.argv[1:]
                 else [sys.argv[0], "discover", "-s", "tests", "-t", "."])
@@ -16,4 +18,6 @@ if __name__ == "__main__":
         print(violations.read_text(), end="", file=sys.stderr)
         sys.exit(1)
     print("Fixture sentinel: zero real-host probes")
-    sys.exit(0 if result.wasSuccessful() else 1)
+    custody = log_custody.Report(logs)
+    print(custody, file=sys.stderr if custody.hits else sys.stdout)
+    sys.exit(0 if result.wasSuccessful() and not custody.hits else 1)

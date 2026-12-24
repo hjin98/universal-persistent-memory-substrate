@@ -24,6 +24,9 @@ UPMS_PG_BIN=ENV/bin PYTHONPATH=src:. ENV/bin/python -m tests
 
 The cluster listens on a Unix-domain socket. In a sandbox that forbids creating Unix sockets, add `UPMS_PG_TCP=1` to listen on 127.0.0.1 at a free port instead. The claims these tests make do not depend on the transport; the profile's socket-only setting is exercised by `probes/gate0/p1_migrations.py`.
 
+Every `python -m tests` run ends with the content-free log scan of W-4 and S-6 (`log_custody.py`).
+It prints one summary line, and the run fails if a log holds payload. `python -m unittest` does not scan.
+
 `python -B tests/review_mutants.py --check-anchors` checks the full registry.
 Each mutant applies its edits in order, and each anchor must match exactly once.
 A named test must pass on the control and fail on the edit to show that the mutant is caught.
@@ -137,7 +140,7 @@ A named test must pass on the control and fail on the edit to show that the muta
 | Evidence | Test or mutant owner | Branch exercised and limits |
 | --- | --- | --- |
 | T153, C-12.6-6, X11, X30 | `test_deletion.DeletionCase.test_T153_*`, `test_X11_*`, `PureDeletion.test_X30_*`; `c14a_preview_*`, `c14a_r1_hidden_digest`, `c14a_r1_no_commit_recheck`, `c14a_cli_skips_confirmation` | Changed tag-selected targets, bounded and paged fresh previews, final token after a completed send, explicit CLI prompt. X11 covers grant narrowing, a newly readable citation, a hidden authored citation that leaves confirmation valid, and a readable citation arriving between log preparation and commit. The hidden byte-copy rendering signal remains with D4. |
-| BULK-1, V-57 | `PureDeletion.test_BULK1_*`, `DeletionCase.test_BULK1_*`; `c14a_bulk_*`, `c14a_r1_early_execute` | Classifier thresholds and whole readable population, a real schedule and restart, one deletion per preview even with distinct request IDs, direct-entry cancellation, early-controller and late-cancellation refusals, changed due plan and unchanged due execution. `test_BULK1_V57_*` covers cancellation by the requesting MCP session and refusal for a peer. The 1,000-target workload still needs a stimulus. |
+| BULK-1, V-57 | `PureDeletion.test_BULK1_*`, `DeletionCase.test_BULK1_*`; `c14a_bulk_*`, `c14a_r1_early_execute` | Classifier thresholds and whole readable population, a real schedule and restart, one deletion per preview even with distinct request IDs, direct-entry cancellation, early-controller and late-cancellation refusals, changed due plan and unchanged due execution. `test_BULK1_V57_*` covers cancellation by the requesting MCP session and refusal for a peer. The 1,000-event trajectory is in `test_bulk_delay_db` (closure tests, part 3). |
 | T02, GRANT-1, V-65 | `DeletionCase.test_T02_*`, `test_GRANT1_*`; `c14a_delete_skip_fence`, `c14a_delete_write_grant`, `c14a_status_other_session` | A committed right is fenced, a sending right holds acknowledgement until deadline and later closes, and its prior release remains visible. Own/direct/peer writes, grant widening and wrong-session status. `test_lifecycle.ReleaseBarrier` and `SocketBarrier` run the same delete path for process exit, uncertain send and prior exposure. |
 | T03(a), T150, OV2, T55 | `DeletionCase.test_T03_*`, `test_OV2_*`; `c14a_authored_*`, `c14a_lifecycle_erase_registry_hmac` | A cited authored note survives with an input-deleted evidence marker. A deleted registry digest leaves a readable attributed coordination line, which then disappears on deletion of the record itself. Tier A, learned label matching and Slice 2 review obligations are outside these branches. |
 | T04, I-131, BK-1 | `DeletionCase.test_T04_*`, `test_I131_*`, `ReplayDeletion.test_BK1_*`; `c14a_ingestion_identity_reused`, `c14a_replay_forgets_ingestion_binding` | Physical original purge and stable replacement, then a refused duplicate delivery. A library fixture distinguishes revisions of the same message before and after purge. A separate archive fixture replays a post-cut deletion where source identity survives only in the log. T04's old-backup redaction and restore over serving stay at 16. |
@@ -145,7 +148,7 @@ A named test must pass on the control and fail on the edit to show that the muta
 | T84, CH-3 | `DeletionCase.test_T84_checkpoint_*`, `test_CH3_*`; `c14a_r1_omit_checkpoint_edges` | Direct checkpoint citations in all four lists, preview and confirmation, and input-deleted markers on a surviving checkpoint. A link-only rendering survives with the marker. A hidden byte-copy rendering changes confirmation and is purged without disclosing its identity in preview rows. T84's archive branches move to 14b and Tier A's CH-3 vector branch to 10b. |
 | T155, V-6, CH-3, T168, P-9 | `DeletionCase.test_T155_*`, `test_T168_*`, `PureDeletion.test_T155_*`; `c14a_segment_*`, `c14a_e2_*`, `c14a_debt_*`, `c14a_overdue_*`, `c14a_ingestion_admission_off` | E1/E2 bodies are rewritten through the controller with real debt, survivor and locator checks and warm key-cache eviction. Clock-aged fixtures cover throttle expiry, retained deadline evidence and isolation of due-schedule failures. They are small fixtures. P-9 and T168 against 24 h under D-128 move to 14b and Tier A's V-6 branch to 10b. |
 | KMS-1, ENC-1(k), BK-8 | `DeletionCase.test_KMS1_*`, `test_ENC1k_*`, `test_unused_derived_key_cleanup_*`, `test_BK8_*`; `c14a_kms_required_for_barrier_receipt`, `c14a_ack_before_protected_receipt`, `c14a_key_wrap_retained`, `c14a_r1_ignore_index_dependencies`, `c14a_no_startup_destruction` | KMS refusal, barrier during outage, failed purge, protected acknowledgement on recovery, and startup finishing scope-key removal. The unused-key fixture clears seeded wraps and preserves the live sentinel. The index guard fixture isolates a real published E1 segment and a ready marker. Registry-backed retention, Tier A and persisted hubs are outside that fixture. |
-| BK-1, BK-2, BK-4, BK-7 | `DeletionCase.test_BK1_*`, `test_BK2_*`, `test_BK4_*`, `test_BK7_*`, `ReplayDeletion.test_BK2_*`; `c14a_pin_ignored`, `c14a_key_archive_ignored`, `c14a_r1_archive_stops_at_retirement` | Held archive pin, cut-bounded copy visibility and key hold, seeded exit and outside-copy attestation, purge under containment and a content-free deletion log. The two-archive test inspects the later archive's wrapped key and verifies retention after removing the earlier archive. Provider exits, backup triggers, reconciliation and BK-5's standing line move to 14b. |
+| BK-1, BK-2, BK-7 | `DeletionCase.test_BK1_*`, `test_BK2_*`, `test_BK7_*`, `ReplayDeletion.test_BK2_*`; `c14a_pin_ignored`, `c14a_key_archive_ignored`, `c14a_r1_archive_stops_at_retirement` | Held archive pin, cut-bounded copy visibility and key hold, seeded exit and outside-copy attestation, and a content-free deletion log. The two-archive test inspects the later archive's wrapped key and verifies retention after removing the earlier archive. Provider exits, backup triggers, reconciliation and BK-5's standing line move to 14b. |
 | Schema and anchors | `test_migrate.AppliedSchema`, `test_skeleton.McpServer`, `review_mutants.py` | Schema 17 inventories core-private checkpoint citation metadata. The 36 `c14a_` hand mutants name their intended tests. Run the PostgreSQL control and mutants with `UPMS_MUTANT_MODULES="tests.test_deletion tests.test_lifecycle tests.test_migrate"` and `UPMS_MUTANT_PREFIX=c14a_`. |
 | `test_lifecycle.SocketBarrier`, skip probe (Claude, 24 November 2026) | T02(c) and T02(d) now run whenever `upmsd` gets the kernel-bound peer handle (`SO_PEERPIDFD`, I-81). The earlier condition tested `os.pidfd_open`, the unbound fallback, so a Python built without it skipped both tests on a kernel that supports the bound handle. Found by the 12-to-14a mutant run (`c13b_uncertain_nonblocking`). | Unix sockets. Results: `review_mutants_result_increments_12_to_14a.md` (413 of 421), `_rerun.md` (6 TCP), `_unix.md` and `_unix2.md` (Unix). |
 | Replica handoff | PURGE-M, D2-status, BK-3, BK-6 and other replica stimuli | Increment 15 owns mirror/staging acknowledgement, standby replay and disable/resynchronization evidence. Those surfaces stay pending in 14a. |
@@ -354,14 +357,14 @@ Run the new host fixtures with `UPMS_PG_BIN=ENV/bin PYTHONPATH=src:. ENV/bin/pyt
 | BK-1 | Negatives, pinning and copies remain in earlier suites. The live and scratch paths need host execution. Post-restore retrieval checks need 10b and 11. |
 | BK-2 | Publication and discovery are covered by earlier tests. F-REMOTE transfer/load timing and final reconciliation remain. |
 | BK-3 | Library results for (i), (iv) and (viii) remain applicable. The continuity command and local-head variants are mapped above. Embedding, language-defer/review and processor-gate trajectories need complete fixtures and 10b/11 for retrieval. |
-| BK-4 | Earlier containment and direct-entry review tests remain. Full agent-facing serving coverage needs 11. |
+| BK-4 | Earlier containment and direct-entry review tests remain. The whole trajectory is in `test_contained_restore_db` (closure tests, part 3). |
 | BK-5 | Earlier lost-inventory, provider and replica exits remain. The new local, F-REMOTE and residual-boundary fixtures need host execution. Continuous physical-copy retirement stays SC-I15B-01. An adopted provider retention value is needed only for the corresponding value-bound run. |
 | BK-6 | Earlier mode, resync and protection fixtures remain. The recovered system stays degraded until the owner rebinds or disables its former standby. |
 | BK-7 | Existing trigger and privacy cases remain. The provider and service-manager interruption scan and qualification are pending. |
 | BK-8 | Earlier target configuration and mixed-mode coverage remain. Assembled reconciliation is pending. |
 | BK-9 | Earlier archive/none mode cases remain. Assembled reconciliation is pending. |
 | BK-10 | Previous resolution and replay cases remain. The owner socket command is available. Full fresh-preview/new-execute-at reissue for other operation kinds is pending. |
-| BK-11 | I-56 governs earlier library checkpoints. The new live and scratch fixtures need execution. Real search tokens and the serving-plane checkpoints need 11. Process-level hold and full secret scans still need evidence. |
+| BK-11 | See closure tests, part 4, for the branches and the secret scan. |
 
 ### Increment 16b command, resource and host branch inventory
 
@@ -1043,3 +1046,37 @@ postponement and loss of an oversized hit.
 - **Budgets.** T36 and T46 raise the overview's 200 ms limit to 30 s, so that a busy machine does not decide a comparison. T46 sets the commit limit to 2 for the stale page.
 - **Mutants.** `o1_` (overview) and `o2_` (W-18) in `review_mutants.py`. The `o2_` mutants name the short run.
 - **Sockets.** None of these classes needs a Unix socket. With `UPMS_PG_TCP=1` they run in a sandbox that refuses them.
+
+### Increment 16c, closure tests, part 3
+
+| Module | Cases | What it checks |
+| --- | --- | --- |
+| `test_bulk_delay_db.ThousandEvents` | BULK-1 | One deletion of 1,000 real events. All payloads stay readable until `execute_at`, through retries and a restart. Then cancellation, and a changed plan. About seven minutes. |
+| `test_bulk_delay_db.Classification`, `WholeScope` | BULK-1 | Both sides of each classification boundary, and the whole readable scope |
+| `test_contained_restore_db` | BK-4 | The trajectory after BK-3's acknowledged restore: reads by the second person and by the owner's sessions, the owner's capture and search, a purge, the review of one scope, and a scope that stays `restore_unresolved` |
+| `test_increment16c8d_db.Residue` | Q4-6 | Label and query text, and their vectors, searched for in every table, every file of the cluster and the instance, every open file, standard error and process memory |
+| `test_increment16c8d.NativeScanControls`, `TokenizerCache` | Q4-6 | The memory scan tells a live copy from freed memory |
+| `log_custody`, `test_log_custody` | W-4, S-6 | The log scan and its controls |
+
+- **Clock.** `dbclock.InjectedClock` moves the database clock. No test changes `execute_at` with SQL.
+- **Freed memory.** `with_freed_memory_overwritten` runs a test again in a child whose allocator overwrites freed memory. A copy found there is live. It relies on glibc's `GLIBC_TUNABLES`.
+- **One test is held back.** The last English word of a search stays in the stemmer's native buffer (product defect F-CT3-01). Its test fails today and goes in with the repair; its text is in the integration check of closure tests, part 3.
+- **The log scan.** It reads what UPMS code writes to standard error in any Python process of the run, and every PostgreSQL server log. It compares them with the strings that clients send and the daemon seals. A hit is a word or three words in a row that the product's source does not hold, or an unkeyed hash of a text or word. A word that the product's source also uses is found only as part of such a run. UPMS identities and plain numbers are not counted as payload.
+- **Not read by the log scan:** a child that does not load the fixture's `sitecustomize` (`python -I` without `isolated_entry`, or a stripped environment), what a native library writes to standard error, and the traceback of a thread that dies inside the test process.
+- **Mutants.** `o3_` in `review_mutants.py`, and `c16c8a_w4_log_query_text`.
+
+### Increment 16c, closure tests, part 4
+
+| Module | Cases | What it checks |
+| --- | --- | --- |
+| `child_environment` | BK-11 | Shims for Python, the PostgreSQL programs and rclone. Each saves the environment and arguments its process received, then becomes the real program. |
+| `test_credentials.Replacement` | BK-11 (a), scan | `pg_restore`, `pg_dump`, the transfer worker and rclone receive no secret. `ChildEnvironmentControls` shows that a planted value is found, also in a grandchild. |
+| `test_increment16c8b_db.ArchiveCases` | BK-11 (d), (e), (g) | The restore record in (d) and (e). Old, absent and new credentials at the running daemon. In (g): the live instance while the load runs, and the scratch secrets only in the scratch instance. |
+| `test_increment16c8b_db.RotatedSecrets` | BK-11, scan | Every child of the restore job and of the restored daemon, the restore command's output, the decrypted and decompressed archive, the decoded log, all files, and a database export |
+| `test_upgrade_matrix_db` | F-S16CM3-02, T16 (a) | A fresh install, four parents, an upgrade killed inside each open batch, 0043's refusal and repair, and records written by schema-40 code. All end in the same public turn and search. |
+
+- **Sockets.** `ArchiveCases` and `RotatedSecrets` need Unix sockets. The others do not.
+- **Predecessor code.** `UpgradeOfPredecessorRecordsDb` is skipped unless `UPMS_PREDECESSOR_TREE` names an export of schema-40 code: `git archive d623bf4 src tests tools`, unpacked in an empty directory. It runs that code's own fixture, so it also needs the E5 and tokenizer files.
+- **Not `0adc30c`.** That earlier schema-40 commit has another text of migration 39. The migrator refuses such a database by design.
+- **Unratified.** The operator's upgrade procedure is not ratified. The tests call the migrator directly, with no instance running.
+- **Mutants.** `o4_` in `review_mutants.py`.

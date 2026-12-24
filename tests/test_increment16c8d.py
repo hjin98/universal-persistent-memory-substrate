@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import errno
+import functools
 import os
 import resource
 import subprocess
@@ -157,6 +158,37 @@ def native_hits(keys, block=64 << 20, regions=None, memory=None, strict=True):
     return scan
 
 
+# glibc's own test aid: every freed block is overwritten, and no freed block is parked where that
+# is skipped. Python's small objects go through the same allocator. The heap is never given back
+# (trim_threshold), so it does not shrink while a scan reads it.
+ALLOCATOR = {"GLIBC_TUNABLES": "glibc.malloc.perturb=165:glibc.malloc.tcache_count=0"
+                               f":glibc.malloc.trim_threshold={1 << 40}", "PYTHONMALLOC": "malloc"}
+
+
+def with_freed_memory_overwritten(test):
+    """Run ``test`` in a process of its own under ``ALLOCATOR``. A copy that a scan finds there is
+    live: under the default allocator a scan cannot tell it from one in freed, not yet reused memory."""
+    @functools.wraps(test)
+    def run(self):
+        if ALLOCATOR.items() <= os.environ.items():
+            return test(self)
+        child = subprocess.run([sys.executable, "-W", "ignore", "-m", "unittest", self.id()],
+                               env={**os.environ, **ALLOCATOR}, capture_output=True, text=True, timeout=1200)
+        self.assertEqual(child.returncode, 0, child.stderr[-3000:])
+        self.assertRegex(child.stderr, r"Ran 1 test in .*\n\nOK\n")
+    return run
+
+
+def live_copies(keys):
+    """How many copies of each byte sequence the process holds (under ``ALLOCATOR``). A scan that the
+    heap shrank under is not a result; it is repeated."""
+    for _ in range(10):
+        scan = native_hits(keys, strict=False)
+        if scan.complete:
+            return [sum(count) for count in scan.counts]
+    raise AssertionError("incomplete native scan: " + scan.coverage())
+
+
 def fresh_key():
     import secrets
 
@@ -271,6 +303,21 @@ class NativeScanControls(unittest.TestCase):
         self.assertEqual(scan.counts[0], (0, 0))  # the key in the unread block: a negative would be false
 
 
+    @with_freed_memory_overwritten
+    def test_Q4_6_only_live_allocations_count_as_copies(self):
+        import ctypes
+
+        libc = ctypes.CDLL(None)
+        libc.malloc.restype, libc.free.argtypes = ctypes.c_void_p, [ctypes.c_void_p]
+        for size in (64, 1000, 100_000):             # a small, a middle and a large block
+            block, key = libc.malloc(size), fresh_key()
+            for index, code in enumerate(key):
+                ctypes.memset(block + 24 + index, code, 1)
+            self.assertEqual(live_copies([key]), [1])
+            libc.free(block)
+            self.assertEqual(live_copies([key]), [0])
+
+
 MODEL_DIR = os.environ.get("UPMS_E5_DIR")
 
 
@@ -287,6 +334,7 @@ class TokenizerCache(unittest.TestCase):
         texts += [word for text in texts[:20] for word in text.split()[:12]]
         return texts
 
+    @with_freed_memory_overwritten
     def test_Q4_6_serving_tokenizer_keeps_no_request_piece_and_encodes_as_the_default_model(self):
         from tokenizers import Tokenizer
 
@@ -322,27 +370,15 @@ class TokenizerCache(unittest.TestCase):
                  "offsets": lambda w: model.offsets("heading " + w),
                  "query": lambda w: model.query("searched " + w),
                  "passage": lambda w: model.passage("text " + w, "notes", (), embedding.VERSIONS[1])}
-        residue = {}
         for name, call in calls.items():
             with self.subTest(call=name):
                 word = fresh()
                 call(word)
-                scan = native_hits([unigram_key(word)])
-                ((standalone, embedded),) = scan.counts
-                self.assertGreater(scan.scanned, 1 << 20)
-                self.assertEqual(standalone, 0)
-                residue[name] = embedded
+                self.assertEqual(live_copies([unigram_key(word)]), [0])
         # Positive control: the same scan finds the piece the default model has cached.
         word = fresh()
         default.encode("label " + word, add_special_tokens=False)
-        ((standalone, _),) = native_hits([unigram_key(word)]).counts
-        self.assertGreaterEqual(standalone, 1)
-        # Embedded copies, in allocations whose ownership and liveness this scan does not resolve,
-        # are the open native-allocation limit: reported, not asserted (Q4-6 limits).
-        print(f"Q4-6 tokenizer: {compared} encodings ({len(corpus)} texts, two passes, with and without special"
-              f" tokens) equal to the default-cache model in ids, offsets and mask", flush=True)
-        print(f"Q4-6 native: no standalone cache key after {sorted(residue)}; embedded copies (ownership and liveness unresolved) {residue};"
-              f" default-cache control standalone {standalone}", flush=True)
+        self.assertGreaterEqual(live_copies([unigram_key(word)])[0], 1)
 
     def test_Q4_6_model_construction_fails_closed_and_publishes_nothing_without_working_cache_hooks(self):
         import types

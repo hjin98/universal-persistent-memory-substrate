@@ -1780,7 +1780,7 @@ import os
 import sys
 import psycopg
 
-component, socket_path, key_store, *arguments = sys.argv[1:]
+component, socket_path, key_store, log_scan, *arguments = sys.argv[1:]
 observed = dict(socket=0, key_store=0, writes=0)
 
 def audit(event, args):
@@ -1790,7 +1790,7 @@ def audit(event, args):
         path, _, flags = args
         if path == key_store:
             observed['key_store'] += 1
-        if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT):
+        if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT) and not str(path).startswith(log_scan):
             observed['writes'] += 1
 
 def database_is_forbidden(*args, **kwargs):
@@ -1803,6 +1803,8 @@ atexit.register(lambda: print('fixture-audit', observed['socket'], observed['key
                               file=sys.stderr))
 sys.exit(importlib.import_module('upms.' + component).main(arguments))
 """
+        # The suite's own log scan (``log_custody``) writes here from every child.
+        log_scan = str(Path(os.environ["UPMS_FIXTURE_SITE"]).parent / "logs") + os.sep
         for component, params, messages in (
                 ("cli", ["status"], ""),
                 ("mcp", [], "\n".join(json.dumps(message) for message in (
@@ -1817,7 +1819,7 @@ sys.exit(importlib.import_module('upms.' + component).main(arguments))
             with self.subTest(component=component):
                 run = subprocess.run(["strace", "-f", "-qq", "-e", "trace=bind,listen",
                                       sys.executable, "-c", source, component,
-                                      self.product_cfg.socket, self.product_cfg.key_store,
+                                      self.product_cfg.socket, self.product_cfg.key_store, log_scan,
                                       "--config", str(self.path), *params],
                                      input=messages, text=True, capture_output=True,
                                      env=self.child_env(), timeout=30)

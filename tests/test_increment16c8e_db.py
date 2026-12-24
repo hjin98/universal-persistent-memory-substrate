@@ -258,169 +258,6 @@ class CopiedLogCommand(test_restore_assembly.ProcessFixture, unittest.TestCase):
             self.assertTrue(any(rid in line for line in result["coverage"]["restore"]), result)
 
 
-class ContainedVisibility(test_restore.RestoreCase):
-    """BK-4: while a scope is contained, an agent session's unreadable target (a restriction tag, or a
-    post-restore grant without ``read``) and an absent identity are refused alike; only a readable
-    target names the containment."""
-    record = test_increment16c6b_db.Recovery.record
-    restored_jobs = test_increment16c6b_db.Recovery.restored_jobs
-    restored_reader = UnprovenCoverage.restored_reader
-
-    def expand(self, reader, caller, revision):
-        deliver, store, key = reader
-        try:
-            reads.expand(deliver, store, key, caller=caller, connection_id=new_id(), process_id="1",
-                         args={"revision": revision}, home_scope=self.ids["scope"])
-        except UpmsError as error:
-            return error.code, dict(error.fields)
-        return "served", {}
-
-    def test_BK4_tagged_and_grant_disabled_targets_are_refused_like_an_absent_identity(self):
-        readable = self.record(self.committer, self.store, "Synthetic readable record in the contained scope.")
-        tagged = self.record(self.committer, self.store, "Synthetic record the restored owner tags.")
-        out = self.restore(self.archive_cls())
-        rid = out["restore_id"]
-        jobs, ops = self.restored_jobs(out)
-        committer = jobs.committer
-        self.assertEqual(ops.run(principal=self.owner, request_id=new_id(), operation="restriction_tag",
-                                 args={"target": tagged, "tag": "embargo"}).outcome, "committed")
-
-        def opened():
-            return sessions.session_open(committer, owner=self.owner, transmitter=self.ids["services"]["mcp"],
-                                         request_id=new_id(), integration_name="fixture", integration_build="1",
-                                         binding="conservative").result["session_id"]
-
-        default, disabled = opened(), opened()
-        grant = {**sessions_grant(), "read": False}
-        granted = ops.run(principal=self.owner, request_id=new_id(), operation="session_grant",
-                          transmitter=self.ids["services"]["cli"],
-                          args={"session_id": disabled, "scope_id": self.ids["scope"], "expected_revision": 0,
-                                "grant": grant})
-        self.assertEqual(granted.outcome, "committed", granted.result)
-        reader = self.restored_reader(out, committer, jobs.store)
-        opaque = ("not_found_or_unauthorized", {})
-        contained = ("scope_contained", {"restore_id": rid})
-        cases = [
-            (default, tagged, opaque), (default, new_id(), opaque), (default, readable, contained),
-            (disabled, readable, opaque), (disabled, tagged, opaque), (disabled, new_id(), opaque),
-            (None, readable, ("served", {})),                 # the owner's direct entry
-        ]
-        for index, (session, target, expected) in enumerate(cases):
-            with self.subTest(case=index):
-                self.assertEqual(self.expand(reader, authz.Caller(self.owner, session), target), expected)
-        self.assertEqual(self.q(out["core"], "SELECT containment FROM canonical.scope WHERE scope_id = %s",
-                                (self.ids["scope"],)), [(rid,)])
-
-    def test_BK4_f_multi_review_opens_only_the_reviewed_personal_scope(self):
-        primary = self.ids["scope"]
-        kept = self.record(self.committer, self.store, "Synthetic primary-scope source.")
-        staged = self.restore(self.archive_cls(), acknowledge=False)
-        self.assertEqual(staged["state"], "restore_unproven")
-        rid = staged["restore_id"]
-        # F-MULTI permits two humans only in this dedicated restored database.
-        # Preserve the product's deterministic tenant-owner ordering in the fixture.
-        secondary, human = "z" * 26, new_id()
-        self.assertLess(primary, secondary)
-        import psycopg
-
-        with psycopg.connect(staged["admin"], autocommit=True) as admin:
-            admin.execute("DROP INDEX canonical.principal_one_human")
-        fixture, _, _, _ = restore.instance(staged["core"], staged["data"], self.tenant, restoring=True)
-        self.addCleanup(fixture.close)
-        key = fixture.kms.create_scope_key()
-
-        def provision(txn):
-            txn.insert("principal", {"principal_id": human, "principal_kind": "human", "credential_hmac": bytes(32)})
-            txn.insert("scope", {"scope_id": secondary, "scope_type": "personal", "owner": human,
-                                 "config_revision": 1, "scope_key_ref": key})
-            txn.insert("scope_key_version", {"scope_key_ref": key, "scope_id": secondary,
-                                             "version": 1, "state": "live"})
-            txn.insert("permission_revision", {"scope_id": secondary, "revision_no": 1,
-                                               "entries": [{"who": "owner", "rights": "rwcm"},
-                                                           {"who": "other", "rights": "----"}]})
-            txn.insert("scope_config", {"scope_id": secondary, "revision_no": 1, "eligible_processors": [],
-                                         "narrative_language": "en", "quota_bytes": 1 << 30,
-                                         "default_session_grant": sessions_grant()})
-            txn.insert("epoch", {"scope_id": secondary})
-
-        fixture.internal(provision)
-        fixture.close()
-        result = restore.acknowledge_unproven(rid, core_conninfo=staged["core"], data_dir=staged["data"],
-                                              confirm_warning=lambda _line: True, **self.entry(staged))
-        self.assertEqual(result["proof"], "unproven_acknowledged")
-        jobs, ops = self.restored_jobs(staged)
-        reader = self.restored_reader(staged, jobs.committer, jobs.store)
-        other = capture_direct(jobs.committer, jobs.store, principal=human, scope=secondary, request_id=new_id(),
-                               text=b"Synthetic second-scope source.")
-        self.assertEqual(other.outcome, "committed")
-
-        def session(owner):
-            return sessions.session_open(jobs.committer, owner=owner, transmitter=self.ids["services"]["mcp"],
-                                         request_id=new_id(), integration_name="fixture", integration_build="1",
-                                         binding="conservative").result["session_id"]
-
-        containment = "SELECT containment FROM canonical.scope ORDER BY scope_id"
-        self.assertTrue(self.q(staged["core"], containment) == [(rid,), (rid,)],
-                        "acknowledgment did not contain both personal scopes")
-        other_ref = other.result["revision_id"]
-        stranger = authz.Caller(human, session(human))
-        contained = ("scope_contained", {"restore_id": rid})
-        self.assertTrue(self.expand(reader, stranger, kept) == ("not_found_or_unauthorized", {}),
-                        "the other human learned the primary scope was contained")
-        self.assertTrue(self.expand(reader, stranger, other_ref) == contained, "the second scope was not contained")
-        items = restore.review_items(ops.committer._connection(), primary)
-        reviewed = restore.review(ops, **self.entry(staged), scope_id=primary, restore_id=rid,
-                                  eligible_processors=items["eligible_processors"], entries=items["permission_entries"],
-                                  default_session_grant=items["default_session_grant"])
-        self.assertEqual(reviewed.outcome, "committed")
-        self.assertTrue(self.q(staged["core"], containment) == [(None,), (rid,)],
-                        "review cleared containment outside the selected scope")
-        self.assertEqual(self.expand(reader, authz.Caller(self.owner, session(self.owner)), kept), ("served", {}))
-        self.assertTrue(self.expand(reader, stranger, other_ref) == contained,
-                        "the unreviewed scope served after the other scope's review")
-
-
-def sessions_grant():
-    from upms import bootstrap
-    return dict(bootstrap.DEFAULT_SESSION_GRANT)
-
-
-class UnresolvedReview(test_restore.RestoreCase):
-    """BK-4 with BK-10: the restore review of a ``restore_unresolved`` scope clears its §14.6
-    containment only; the scope stays contained by §14.4's rule until the entry is dispositioned."""
-
-    def test_BK4_review_leaves_a_restore_unresolved_scope_contained(self):
-        scope = self.ids["scope"]
-        path = self.archive_cls()
-        current = self.q(self.super_dsn, "SELECT max(revision_no) FROM canonical.permission_revision"
-                                         " WHERE scope_id = %s", (scope,))[0][0]
-        with mock.patch.object(self.committer, "commit_bound", side_effect=test_restore.Crash("before_commit")):
-            with self.assertRaises(test_restore.Crash):
-                self.ops.run(principal=self.owner, request_id=new_id(), operation="permission_revision",
-                             args=test_restore.perm_args(scope, current, "r---"))
-        pending = self.log.head
-        out = self.restore(path, surviving=self.local_log.raw(), in_place=False)   # a copy: unproven
-        self.assertEqual(out["first"]["state"], "restore_unproven")
-        self.assertEqual(out["unresolved_entries"], [pending])
-        rid = out["restore_id"]
-        _, ops = self.restored_jobs(out)
-        items = restore.review_items(ops.committer._connection(), scope)
-        reviewed = restore.review(ops, **self.entry(out), scope_id=scope, restore_id=rid,
-                                  eligible_processors=items["eligible_processors"],
-                                  entries=items["permission_entries"],
-                                  default_session_grant=items["default_session_grant"])
-        self.assertEqual(reviewed.outcome, "committed", reviewed.result)
-        self.assertEqual(self.q(out["core"], "SELECT containment FROM canonical.scope WHERE scope_id = %s",
-                                (scope,)), [(None,)])
-        self.assertEqual(ops.contained, {scope: pending})
-        with self.assertRaises(UpmsError) as error:
-            ops.run(principal=self.owner, request_id=new_id(), operation="permission_revision",
-                    args=test_restore.perm_args(scope, current + 1, "r---"))
-        self.assertEqual(error.exception.code, "restore_unresolved")
-
-    restored_jobs = test_increment16c6b_db.Recovery.restored_jobs
-
-
 @unittest.skipUnless(UNIX and PG_BIN, "requires real daemon and PostgreSQL Unix sockets")
 class RenameStopCommand(test_restore_assembly.ProcessFixture, unittest.TestCase):
     """BK-11 (d) on the archive CLI's path: ``upms restore`` leaves pending credentials and the
@@ -488,7 +325,7 @@ raise SystemExit(daemon.main(['--config', sys.argv[1]]))
         self.proc = self._launch_restore_fixture("restore.hold_startup_rename")
         self.await_line(self.proc, (b"name=restore.hold_startup_rename",))
         owner_two = credentials.read_credential(places.path("owner"))
-        self.assertNotEqual(owner_two, earlier["owner"])
+        self.assertFalse(owner_two == earlier["owner"], "the owner's credential was kept")
         for name in services:
             self.assertTrue(Path(credentials.pending_name(places.path(name), rid)).is_file(), name)
         self.assertEqual(self.sql_target("SELECT count(*) FROM canonical.restore_record"), [(0,)])
@@ -496,12 +333,12 @@ raise SystemExit(daemon.main(['--config', sys.argv[1]]))
         self.proc.wait(30)
         self.proc.stdin.close()
         self.stop()
-        self.assertEqual(credentials.read_credential(places.path("owner")), owner_two)
+        self.assertTrue(credentials.read_credential(places.path("owner")) == owner_two, "the stop changed the owner's file")
         self._start_with_environment_probe()
         for name in services:
             self.assertFalse(Path(credentials.pending_name(places.path(name), rid)).exists(), name)
-        self.assertEqual(credentials.read_credential(places.path("owner")), owner_two,
-                         "the second start-up renamed the owner's credential again")
+        self.assertTrue(credentials.read_credential(places.path("owner")) == owner_two,
+                        "the second start-up renamed the owner's credential again")
         with self.client() as client:
             self.assertEqual(client.call("restore_acknowledge", restore_id=rid, confirmed=True,
                                          **self.authorization())["proof"], "unproven_acknowledged")

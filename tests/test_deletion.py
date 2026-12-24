@@ -704,23 +704,6 @@ class DeletionCase(DeletionFixture):
         self.finish_purge(identity, states=("complete",))
         self.assertIsNone(self.status(identity)["outside_notice"])
 
-    def test_BK4_contained_scope_purges_without_processing(self):
-        target = self.direct("contained payload")
-        self.direct("still retained")
-        scope = self.ids["scope"]
-        self.addCleanup(self.sql, "UPDATE canonical.scope SET containment = NULL WHERE scope_id = %s", (scope,))
-        restore_id = new_id()
-        self.inst.committer.internal(lambda txn: txn.insert("restore_record", {
-            "restore_id": restore_id, "fault_class": "machine_loss", "log_position_applied": 0, "proof": "proven",
-        }))
-        self.sql("UPDATE canonical.scope SET containment = %s WHERE scope_id = %s", (restore_id, scope))
-        count = self.sql("SELECT count(*) FROM canonical.processing WHERE tenant_id = %s", (self.tenant,))
-        identity = self.drop([target], self.connection("cli"))["deletion_id"]
-        self.finish_purge(identity)
-        self.assertFalse(self.inst.store.exists(target))
-        self.assertEqual(self.sql("SELECT count(*) FROM canonical.processing WHERE tenant_id = %s", (self.tenant,)),
-                         count)
-
     def test_BK7_deletion_log_never_holds_source_identifiers_or_bytes(self):
         marker, message_id = "private deletion fixture marker", "fixture source identity"
         direct = self.connection("cli")

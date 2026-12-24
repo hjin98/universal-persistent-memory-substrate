@@ -24,6 +24,7 @@ from upms.errors import UpmsError
 from upms.ids import new_id
 
 from . import test_increment11e_db, test_increment16c6a_db, test_skeleton
+from .dbclock import InjectedClock
 from .test_increment11a_db import word
 from .test_overview import SCAN_CLOCK
 from .test_session_capture import NONE, fields
@@ -1402,29 +1403,7 @@ class SweepWindows(test_increment11e_db.RetrievalFixture):
         self.assertAlmostEqual(windows[1]["sweep_share"], windows[1]["sweep"] / capacity)
 
 
-# The injected database clock (F-A16C8-03). Every SQL time function a UPMS session calls without a
-# schema (now, clock_timestamp, statement_timestamp, transaction_timestamp) resolves through the
-# database's search_path to these, which add the test's shift to the server's own clock. The
-# owners then read the simulated time as they run; nothing is rewritten after the fact. Functions
-# that pin search_path to pg_catalog keep the real clock (none of them reads the time).
-CLOCK_SQL = """
-CREATE SCHEMA upms_testclock;
-CREATE TABLE upms_testclock.shift (one boolean PRIMARY KEY DEFAULT true CHECK (one), by interval NOT NULL);
-INSERT INTO upms_testclock.shift (by) VALUES (interval '0');
-GRANT USAGE ON SCHEMA upms_testclock TO PUBLIC;
-GRANT SELECT ON upms_testclock.shift TO PUBLIC;
-CREATE FUNCTION upms_testclock.clock_timestamp() RETURNS timestamptz LANGUAGE sql VOLATILE
-  AS $$ SELECT pg_catalog.clock_timestamp() + (SELECT by FROM upms_testclock.shift) $$;
-CREATE FUNCTION upms_testclock.statement_timestamp() RETURNS timestamptz LANGUAGE sql STABLE
-  AS $$ SELECT pg_catalog.statement_timestamp() + (SELECT by FROM upms_testclock.shift) $$;
-CREATE FUNCTION upms_testclock.transaction_timestamp() RETURNS timestamptz LANGUAGE sql STABLE
-  AS $$ SELECT pg_catalog.transaction_timestamp() + (SELECT by FROM upms_testclock.shift) $$;
-CREATE FUNCTION upms_testclock.now() RETURNS timestamptz LANGUAGE sql STABLE
-  AS $$ SELECT pg_catalog.now() + (SELECT by FROM upms_testclock.shift) $$;
-"""
-
-
-class PilotYear(test_increment11e_db.RetrievalFixture):
+class PilotYear(InjectedClock, test_increment11e_db.RetrievalFixture):
     """T97 (H1, TE-12). Time is injected into the owners before they run: the database clock every
     UPMS session reads (commit times, scheduled deletions, hub windows, leases) and the object
     store's and archive owner's wall clocks. The year runs month by month at D-128's lifecycle ratios,
@@ -1443,37 +1422,6 @@ class PilotYear(test_increment11e_db.RetrievalFixture):
         "ancestry": "SELECT child_revision, parent_ref, edge_kind FROM canonical.ancestry_edge WHERE tenant_id = %s",
         "tombstone": "SELECT logical_or_revision_id FROM canonical.tombstone WHERE tenant_id = %s",
     }
-
-    @classmethod
-    def setUpClass(cls):
-        from upms.db import migrate as migrations
-
-        real = migrations.migrate
-
-        def migrate_then_clock(dsn, *args, **kwargs):
-            report = real(dsn, *args, **kwargs)
-            with psycopg.connect(dsn, autocommit=True) as conn:
-                conn.execute(CLOCK_SQL)
-                name, = conn.execute("SELECT current_database()").fetchone()
-                conn.execute(f'ALTER DATABASE "{name}" SET search_path = upms_testclock, pg_catalog, "$user", public')
-            return report
-
-        # Before the instance opens its first connection, so every session reads the injected clock.
-        with patch.object(migrations, "migrate", migrate_then_clock):
-            super().setUpClass()
-
-    def at(self, when):
-        """Move the injected clocks to ``when``; from there they run at the real rate."""
-        # Seconds only: an interval with days would follow the session's daylight-saving shifts.
-        self.sql("UPDATE upms_testclock.shift SET by = make_interval(secs => extract(epoch FROM"
-                 " %s::timestamptz - pg_catalog.clock_timestamp()))", (when,))
-        self.origin = (when.timestamp(), time.time())
-        now, = self.sql("SELECT clock_timestamp()")[0]
-        self.assertLess(abs(now.timestamp() - when.timestamp()), 60)     # the shadowing is in force
-
-    def wall(self):
-        base, real = self.origin
-        return base + time.time() - real
 
     def maintained(self, mode, **kwargs):
         """An index job through the real worker; purge keeps priority, so a deferred job runs after it."""

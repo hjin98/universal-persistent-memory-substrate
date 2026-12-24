@@ -2451,13 +2451,13 @@ MUTANTS += [
      ["test_T153_confirmation_requires_the_completed_send"]),
     ("c14a_bulk_plan", "BULK-1: even a small plan is bulk", "upms/deletion.py",
      [(' or "revisions" not in selection', '')],
-     ["test_BULK1_classification_boundaries"]),
+     ["test_BULK1_classification_boundaries", "test_BULK1_plan_of_three_in_a_larger_scope_waits"]),
     ("c14a_bulk_whole_scope", "BULK-1: a small whole scope is still bulk", "upms/deletion.py",
      [('or len(targets) > 100 or targets == population)', 'or len(targets) > 100)')],
      ["test_BULK1_classification_boundaries"]),
     ("c14a_bulk_threshold", "BULK-1: exactly 100 partial-scope units are immediate", "upms/deletion.py",
      [('or len(targets) > 100 or targets == population)', 'or len(targets) >= 100 or targets == population)')],
-     ["test_BULK1_classification_boundaries"]),
+     ["test_BULK1_classification_boundaries", "test_BULK1_explicit_101_wait_and_100_proceed"]),
     ("c14a_bulk_cancel_late", "BULK-1: a due deletion is too late to cancel", "upms/deletion.py",
      [(' or (not changed and txn.committed_at >= row["execute_at"])', '')],
      ["test_BULK1_scheduled_restart_cancellation_changed_and_due"]),
@@ -6811,7 +6811,8 @@ MUTANTS += [
      [('        """``search`` (D4 §§10.1–10.5): eligibility first, every answer through §13."""',
        '        """``search`` (D4 §§10.1–10.5): eligibility first, every answer through §13."""\n'
        '        _log("fixture", query=args.get("query_text"))')],
-     ["test_S9_vector_and_hub_material_absent_from_relations_wal_files_and_logs"]),
+     ["test_S9_vector_and_hub_material_absent_from_relations_wal_files_and_logs",
+      "test_W4_S6_a_search_leaves_no_payload_in_any_log"]),
 ]
 
 # Increment 16c-8a Claude-review repairs.
@@ -6988,10 +6989,6 @@ MUTANTS += [
     ("c16c8b_overview_continuation_debit_lost", "Q3-9 continuation debit stays with its task", "upms/overview.py",
      [('    return delivery.read(', '    if page_token is not None:\n        task_ref = None\n    return delivery.read(')],
      ["test_Q3_9_overview_and_context_continuations_debit_the_originating_task"]),
-    ("c16c8b_bulk_early_barrier", "BULK-1 scheduled deletion cannot take effect early", "upms/deletion.py",
-     [('            if row["state"] != "scheduled" or txn.committed_at < row["execute_at"]:',
-       '            if row["state"] != "scheduled":')],
-     ["test_BULK_1_thousand_plan_retries_before_due_then_commits_one_barrier"]),
     ("c16c8b_restore_lexical_marks_complete", "T156 search reports unavailable E1 before rebuild", "upms/index.py",
      [('            return self._unavailable(out, spans, "e1_unbuilt")',
        '            out.delta = Part("evaluated", 0)\n            return out')],
@@ -7129,7 +7126,7 @@ MUTANTS += [
        '    bulk = False if "revisions" in selection else is_bulk(selection, targets, set(metadata))'),
       ('        bulk = not any("r" in rights(ref) for ref in metadata if ref not in targets)',
        '        bulk = False')],
-     ["test_BULK_1_explicit_whole_readable_scope_of_five_waits"]),
+     ["test_BULK1_explicit_whole_scope_of_five_waits"]),
 
     ("c16c8b_deferred_exclusion_missing_from_manifest", "F1-man persists tagged exclusions in the admitted job manifest",
      "upms/deferred_language.py",
@@ -7161,7 +7158,7 @@ MUTANTS += [
        '    if candidate and (restore_id := containment(conn, caller, candidate[0])):\n'
        '        raise UpmsError("scope_contained", restore_id=restore_id)\n'
        '    rights = rights_on(conn, caller, revision_id)\n    if "r" not in rights:')],
-     ["test_BK4_second_principal_is_refused_without_disclosing_containment"]),
+     ["test_BK4_contained_instance_serves_the_owner_only_purges_and_opens_one_reviewed_scope"]),
     ("c16c8b_keep_abandoned_label_vector", "Q4-6 abandoning a label leaves no reusable request vector", "upms/coordination.py",
      [('            source = (embedding.request_vector(model, processing, normalized(key["label"])),)',
        '            source = (embedding.request_vector(model, processing, normalized(key["label"])),)\n'
@@ -7348,16 +7345,6 @@ MUTANTS += [
      [('" WHERE tenant_id = %s AND gap_interval IS NOT NULL AND NOT isempty(gap_interval)"',
        '" WHERE tenant_id = %s AND gap_interval IS NOT NULL AND NOT isempty(gap_interval) AND false"')],
      ["test_BK3_unproven_interval_is_named_by_coverage_and_history_and_sessions_end"]),
-    ("c16c8e_contained_before_visibility", "BK-4: scope_contained only after the ordinary visibility check",
-     "upms/authz.py",
-     [('    rights = rights_on(conn, caller, revision_id)\n    if "r" not in rights:\n'
-       '        raise UpmsError("not_found_or_unauthorized")\n    scope = _target(conn, revision_id)[0]\n',
-       '    early = _target(conn, revision_id)\n'
-       '    early = containment(conn, caller, early[0]) if early is not None else None\n'
-       '    if early is not None:\n        raise UpmsError("scope_contained", restore_id=early)\n'
-       '    rights = rights_on(conn, caller, revision_id)\n    if "r" not in rights:\n'
-       '        raise UpmsError("not_found_or_unauthorized")\n    scope = _target(conn, revision_id)[0]\n')],
-     ["test_BK4_tagged_and_grant_disabled_targets_are_refused_like_an_absent_identity"]),
     ("c16c8e_review_resolves_unresolved", "BK-4: review leaves a restore_unresolved scope contained (D-150)",
      "upms/restore.py",
      [('    return ops.run(principal=owner, request_id=request_id or f"review:{restore_id}:{scope_id}",\n',
@@ -8682,14 +8669,6 @@ MUTANTS += [
        '        if WAL_NAME.fullmatch(source.name):\n            shutil.copyfileobj(file, output)\n'
        '        else:\n            pyrage.encrypt_io(file, output, [recipient])')],
      ["test_X18_WAL_and_archive_copy_do_not_hold_plaintext"]),
-    ("c16c8b_r3_bk4_mcp_containment_before_visibility", "F-09: the MCP refusal hides inaccessible target containment",
-     "upms/authz.py",
-     [('    rights = rights_on(conn, caller, revision_id)\n    if "r" not in rights:',
-       '    candidate = _target(conn, revision_id)\n'
-       '    if candidate and (restore_id := containment(conn, caller, candidate[0])):\n'
-       '        raise UpmsError("scope_contained", restore_id=restore_id)\n'
-       '    rights = rights_on(conn, caller, revision_id)\n    if "r" not in rights:')],
-     ["test_BK4_second_principal_is_refused_without_disclosing_containment"]),
     ("c16c8b_r3_x31_unavailable_total_estimated", "X31(k): unavailable statistics never imply an estimated total",
      "upms/search.py",
      [('"exact" if outcome.complete and not outcome.carried_unknown else "unknown")',
@@ -9063,7 +9042,7 @@ MUTANTS += [
      "upms/restore.py",
      [('                         " WHERE scope_id = %s AND containment = %s", (c["revision_no"], scope, rid))',
        '                         " WHERE containment = %s", (c["revision_no"], rid))')],
-     ["test_BK4_f_multi_review_opens_only_the_reviewed_personal_scope"]),
+     ["test_BK4_contained_instance_serves_the_owner_only_purges_and_opens_one_reviewed_scope"]),
     ("c16c8f_r3_bk6_status_drops_warnings", "BK-6 status carries the writer's protection warning",
      "upms/daemon.py",
      [('            result["protection"] = inst.protection(conn)\n',
@@ -10801,6 +10780,9 @@ W18_ADMISSION = [
     ('            if self.committer.disk is not None:\n                self.committer.disk.require()\n'
      '            if self._published_ids(', '            if self._published_ids('),
     ('            return self.committer.disk.staging(need)\n', '            return nullcontext()\n')]
+Q46_NOWHERE = ["test_Q4_6_B16_abandoned_label_and_query_text_have_no_copy_outside_their_sealed_records"]
+BK4_CONTAINED = ["test_BK4_contained_instance_serves_the_owner_only_purges_and_opens_one_reviewed_scope"]
+
 MUTANTS += [
     ("o2_w18_relies_on_a_host_quota", "W-18: the allocation holds only where the host limits the volume to it",
      "upms/resources.py",
@@ -10837,6 +10819,175 @@ MUTANTS += [
     ("o2_w18_reserve_without_floor", "W-18: a 2 GiB allocation keeps only a fifth in reserve", "upms/archive.py",
      [('return max(2 * GIB, (allocation_bytes or 0) // 5)', 'return (allocation_bytes or 0) // 5')],
      ["test_W18_two_gib_allocation_refuses_nonessential_ingestion_at_once"]),
+    # Closure tests, part 3.
+    ("o3_bulk_barrier_at_confirmation", "BULK-1: a bulk deletion's barrier commits at confirmation", "upms/deletion.py",
+     [('        if self.kind == "deletion_barrier" and (row is None or',
+       '        if self.kind in ("deletion_barrier", "deletion_schedule") and (row is None or')],
+     ["test_BULK1_plan_of_three_in_a_larger_scope_waits", "test_BULK1_explicit_101_wait_and_100_proceed",
+      "test_BULK1_explicit_whole_scope_of_five_waits"]),
+    ("o3_bulk_restart_executes_early", "BULK-1: a restarted scheduler takes every scheduled deletion as due",
+     "upms/purge.py",
+     [('        now = monotonic()\n        self._retry_after = {key',
+       '        now = monotonic()\n'
+       '        if not hasattr(self, "_recovered"):\n'
+       '            self._recovered = self.committer.internal(lambda txn: txn.conn.execute(\n'
+       '                "UPDATE canonical.deletion SET execute_at = clock_timestamp() WHERE state = \'scheduled\'"))\n'
+       '        self._retry_after = {key')],
+     ["test_BULK1_thousand_events_wait_for_their_hour_through_retry_restart_cancel_and_change"]),
+    ("o3_bulk_count_omitted", "BULK-1: the number of targets is not a condition", "upms/deletion.py",
+     [('or len(targets) > 100 or targets == population)', 'or targets == population)')],
+     ["test_BULK1_explicit_101_wait_and_100_proceed"]),
+    ("o3_bulk_direct_cancel_refused", "BULK-1, V-57: direct entry cannot cancel", "upms/deletion.py",
+     [('    if caller.session_id is not None and caller.session_id != row["actor_session"]:',
+       '    if (cancel and caller.session_id is None\n'
+       '            or caller.session_id is not None and caller.session_id != row["actor_session"]):')],
+     ["test_BULK1_plan_of_three_in_a_larger_scope_waits"]),
+    ("o3_bk4_reviewed_scope_opens_older_sessions", "BK-4: a session from before the review is served", "upms/authz.py",
+     [('    if review is None:\n        return None\n', '    return None\n')], BK4_CONTAINED),
+    ("o3_bk4_contained_capture_is_tagged", "BK-4: language identification runs in a contained scope", "upms/capture.py",
+     [('    if contained is not None and contained[0] is not None:\n        return False, row[1]', '    if False:\n        return False, row[1]')],
+     BK4_CONTAINED),
+    ("o3_bk4_contained_scope_is_embedded", "BK-4: the embedding processor is admitted in a contained scope",
+     "upms/embedding.py", [(' AND s.containment IS NULL"', '"')], BK4_CONTAINED),
+    ("o3_bk4_purge_waits_for_review", "BK-4: a contained scope is not purged", "upms/purge.py",
+     [('    if archive.pinned(conn, tenant):\n        return _DEFERRED\n    # No cleanup',
+       '    if archive.pinned(conn, tenant) or conn.execute(\n'
+       '            "SELECT 1 FROM canonical.scope WHERE containment IS NOT NULL").fetchone():\n'
+       '        return _DEFERRED\n    # No cleanup')], BK4_CONTAINED),
+    ("o3_bk4_purge_runs_a_processor", "BK-4: the purge calls a processor", "upms/purge.py",
+     [('    store.purge(set(refs))\n    _clean_fields', '    from . import lang\n    lang.tag("fixture")\n'
+       '    store.purge(set(refs))\n    _clean_fields')], BK4_CONTAINED),
+    ("o3_bk4_payload_left", "BK-4: the purge leaves the payload objects", "upms/purge.py",
+     [('    store.purge(set(refs))\n    _clean_fields', '    _clean_fields')], BK4_CONTAINED),
+    ("o3_q46_query_text_beside_its_plan", "Q4-6: the query text is stored in clear beside its encrypted plan",
+     "upms/search.py", [('        "escalation": None, "home_scope": home_scope,\n        # An ordering',
+                         '        "escalation": None, "home_scope": home_scope, "query": request.query_text,\n'
+                         '        # An ordering')], Q46_NOWHERE),
+    ("o3_q46_label_vector_in_a_file", "Q4-6: an abandoned label's vector stays in a file", "upms/coordination.py",
+     [('            source = (embedding.request_vector(model, processing, normalized(key["label"])),)\n',
+       '            source = (embedding.request_vector(model, processing, normalized(key["label"])),)\n'
+       '            with open(committer.data_dir + "/label.cache", "w") as kept:\n'
+       '                kept.write(str(source[0].tolist()))\n')], Q46_NOWHERE),
+    ("o3_w4_log_query_hash", "W-4: a log line holds an unkeyed hash of the query text", "upms/daemon.py",
+     [('        """``search`` (D4 §§10.1–10.5): eligibility first, every answer through §13."""',
+       '        """``search`` (D4 §§10.1–10.5): eligibility first, every answer through §13."""\n'
+       '        import hashlib\n'
+       '        _log("fixture", digest=hashlib.sha256(args.get("query_text", "").encode()).hexdigest())')],
+     ["test_W4_S6_a_search_leaves_no_payload_in_any_log"]),
+    # Closure tests, part 4. BK-11.
+    ("o4_bk11_transfer_worker_receives_server_key", "BK-11: the transfer worker's environment holds the server key",
+     "upms/backup_worker.py",
+     [('            env[egress.TELEMETRY] = "1"\n',
+       '            env[egress.TELEMETRY] = "1"\n            import glob\n            from . import credentials, crypto\n'
+       '            env["UPMS_FIXTURE"] = credentials.server_key(crypto.LocalKeyStore(\n'
+       '                glob.glob(os.path.join(data_dir, "keys", "*.json"))[0], create=False)).hex()\n')],
+     ["test_the_transfer_worker_and_rclone_receive_no_secret_of_the_restored_instance"]),
+    ("o4_bk11_archive_dump_receives_server_key", "BK-11: pg_dump's environment holds the server key", "upms/archive.py",
+     [('    try:\n        p = subprocess.run([os.path.join(pg_bin, "pg_dump"), "-d", conninfo, f"--snapshot={snapshot}",',
+       '    try:\n        p = subprocess.run(["/usr/bin/env", f"UPMS_FIXTURE={_FIXTURE_KEY}",\n'
+       '                            os.path.join(pg_bin, "pg_dump"), "-d", conninfo, f"--snapshot={snapshot}",'),
+      ('    signing_private = kms.get_secret(SIGNING_SECRET)\n    if signing_private is None:\n'
+       '        raise UpmsError("archive_failed", reason="incomplete", part="signing_key")\n',
+       '    signing_private = kms.get_secret(SIGNING_SECRET)\n    global _FIXTURE_KEY\n'
+       '    _FIXTURE_KEY = kms.get_secret("upms/server_key").hex()\n')],
+     ["test_a_archive_alone_replaces_every_credential_under_containment"]),
+    ("o4_bk11_secret_in_record", "BK-11: a new secret in the restore record", "upms/credentials.py",
+     [('return {"at": _now().isoformat(), "principals": sorted(by_place.values())}',
+       'return {"at": _now().isoformat() + " " + issued[OWNER].hex(), "principals": sorted(by_place.values())}')],
+     ["test_a_archive_alone_replaces_every_credential_under_containment",
+      "test_b_proven_restore_keeps_the_session_for_a_transmitter_with_its_new_secret"]),
+    ("o4_bk11_old_server_key_kept", "BK-11: a restored instance keeps the lost instance's server key",
+     "upms/credentials.py",
+     [('    key = secrets.token_bytes(SECRET_BYTES)\n    kms.put_secret(SERVER_KEY_SECRET, key)\n'
+       '    issued = {p: secrets.token_bytes(SECRET_BYTES) for p in places.places()}\n    for p, secret',
+       '    key = bytes([53]) * SECRET_BYTES\n    kms.put_secret(SERVER_KEY_SECRET, key)\n'
+       '    issued = {p: secrets.token_bytes(SECRET_BYTES) for p in places.places()}\n    for p, secret'),
+      ('    key = secrets.token_bytes(SECRET_BYTES)\n    kms.put_secret(SERVER_KEY_SECRET, key)\n'
+       '    issued = {p: secrets.token_bytes(SECRET_BYTES) for p in places.places()}\n    with admin_conn',
+       '    key = bytes([53]) * SECRET_BYTES\n    kms.put_secret(SERVER_KEY_SECRET, key)\n'
+       '    issued = {p: secrets.token_bytes(SECRET_BYTES) for p in places.places()}\n    with admin_conn')],
+     ["test_a_archive_alone_replaces_every_credential_under_containment"]),
+    # The next five need Unix sockets.
+    ("o4_bk11_token_under_old_server_key", "BK-11: the restored search accepts a token of the lost instance",
+     "upms/credentials.py",
+     [('    key = secrets.token_bytes(SECRET_BYTES)\n    kms.put_secret(SERVER_KEY_SECRET, key)\n'
+       '    issued = {p: secrets.token_bytes(SECRET_BYTES) for p in places.places()}\n    for p, secret',
+       '    key = bytes([53]) * SECRET_BYTES\n    kms.put_secret(SERVER_KEY_SECRET, key)\n'
+       '    issued = {p: secrets.token_bytes(SECRET_BYTES) for p in places.places()}\n    for p, secret'),
+      ('    key = secrets.token_bytes(SECRET_BYTES)\n    kms.put_secret(SERVER_KEY_SECRET, key)\n'
+       '    issued = {p: secrets.token_bytes(SECRET_BYTES) for p in places.places()}\n    with admin_conn',
+       '    key = bytes([53]) * SECRET_BYTES\n    kms.put_secret(SERVER_KEY_SECRET, key)\n'
+       '    issued = {p: secrets.token_bytes(SECRET_BYTES) for p in places.places()}\n    with admin_conn')],
+     ["test_BK11_archive_only_interrupted_then_repeated_restore_rotates_search_epochs"]),
+    ("o4_bk11_daemon_children_inherit_server_key", "BK-11: the daemon's children inherit the server key",
+     "upms/credentials.py",
+     [('                             trace=self.trace)\n        self._ready.set()',
+       '                             trace=self.trace)\n            os.environ["UPMS_FIXTURE"] = server_key(self._kms).hex()\n'
+       '        self._ready.set()')],
+     ["test_BK11_rotated_secrets_stay_out_of_live_storage_and_the_decrypted_archive"]),
+    ("o4_bk11_live_restore_keeps_service_hashes", "BK-11 (e): the live instance's service credentials still authenticate",
+     "upms/credentials.py",
+     [('        for p, pid in by_place.items():\n            admin_conn.execute',
+       '        for p, pid in by_place.items():\n            if p in ("capture", "indexer", "purge", "projection", "recovery"):\n'
+       '                continue\n            admin_conn.execute')],
+     ["test_T04_T156_BK11e_old_archive_search_respects_redaction_and_token_epoch"]),
+    ("o4_bk11_test_restore_renames_into_place", "BK-11 (g): a test restore renames its credentials into the provisioned places",
+     "upms/restore_command.py",
+     [('            if args.test:\n                with checked("load", "archive_validation"):\n',
+       '            if args.test:\n'
+       '                for p in credentials.CredentialPlaces(cfg.owner_dir, cfg.service_dir).places():\n'
+       '                    os.replace(credentials.pending_name(credentials.CredentialPlaces(\n'
+       '                        stage.owner_dir, stage.service_dir).path(p), result["restore_id"]),\n'
+       '                        credentials.CredentialPlaces(cfg.owner_dir, cfg.service_dir).path(p))\n'
+       '                with checked("load", "archive_validation"):\n')],
+     ["test_BK11g_scratch_restore_preserves_every_live_credential_during_load_and_after_rerun"]),
+    ("o4_bk11_scratch_secret_left_outside", "BK-11 (g): a scratch secret is left outside the scratch instance",
+     "upms/restore_command.py",
+     [('            if args.test:\n                with checked("load", "archive_validation"):\n',
+       '            if args.test:\n'
+       '                Path(cfg.owner_dir, "fixture").write_text(credentials.read_credential(credentials.pending_name(\n'
+       '                    credentials.CredentialPlaces(stage.owner_dir, stage.service_dir).path("mcp"),\n'
+       '                    result["restore_id"])).hex())\n'
+       '                with checked("load", "archive_validation"):\n')],
+     ["test_BK11g_scratch_restore_preserves_every_live_credential_during_load_and_after_rerun"]),
+    # Closure tests, part 4. The upgrade matrix (F-S16CM3-02).
+    ("o4_upgrade_step_outside_its_batch", "D4 5.4: a step commits before its record", "upms/db/migrate.py",
+     [("                    with conn.transaction():\n                        try:\n                            conn.execute(m.def",
+       "                    if True:\n                        try:\n                            conn.execute(m.def")],
+     ["test_an_upgrade_killed_inside_each_batch_resumes_and_serves",
+      "test_predecessor_records_stay_readable_through_an_interrupted_upgrade"]),
+    ("o4_upgrade_drops_tombstones", "T16 (a): a migration drops tombstones", "upms/db/migrations/0044_manifest_exclusions.sql",
+     [("SET LOCAL ROLE upms_owner;\n", "SET LOCAL ROLE upms_owner;\nDELETE FROM canonical.tombstone;\n")],
+     ["test_parent_refused_then_upgraded_serves_a_frame_less_turn",
+      "test_an_upgrade_killed_inside_each_batch_resumes_and_serves",
+      "test_predecessor_records_stay_readable_through_an_interrupted_upgrade"]),
+    ("o4_upgrade_drops_restrictions", "T16 (a): a migration drops restriction tags",
+     "upms/db/migrations/0044_manifest_exclusions.sql",
+     [("SET LOCAL ROLE upms_owner;\n",
+       "SET LOCAL ROLE upms_owner;\nUPDATE canonical.record SET restriction_tags = '{}' WHERE restriction_tags <> '{}';\n")],
+     ["test_an_upgrade_killed_inside_each_batch_resumes_and_serves",
+      "test_predecessor_records_stay_readable_through_an_interrupted_upgrade"]),
+    ("o4_upgrade_drops_barrier", "T16 (a): a migration resets a barrier",
+     "upms/db/migrations/0044_manifest_exclusions.sql",
+     [("SET LOCAL ROLE upms_owner;\n",
+       "SET LOCAL ROLE upms_owner;\nUPDATE canonical.epoch SET barrier_epoch = 0 WHERE barrier_epoch > 0;\n")],
+     ["test_an_upgrade_killed_inside_each_batch_resumes_and_serves"]),
+    ("o4_upgrade_skips_a_gap", "F-S16CM-01: a step below the recorded maximum is taken as applied", "upms/db/migrate.py",
+     [('            if state and state[1] == "applied":\n                continue',
+       '            if (state and state[1] == "applied") or m.version < max(recorded, default=0):\n                continue')],
+     ["test_parent_refused_then_upgraded_serves_a_frame_less_turn"]),
+    ("o4_upgrade_time_still_required", "F-S16CM3-02: a turn without a frame is refused after 41",
+     "upms/db/migrations/0041_unknown_observed_time.sql",
+     [("ALTER COLUMN observed_at DROP NOT NULL", "ALTER COLUMN observed_at SET NOT NULL")],
+     ["test_a_fresh_install_serves_a_frame_less_turn",
+      "test_an_upgrade_killed_inside_each_batch_resumes_and_serves"]),
+    ("o4_upgrade_43_admits_inconsistent_rows", "F-S16CM3-02: 0043 accepts the row it must refuse",
+     "upms/db/migrations/0043_observed_time_precision.sql",
+     [("(observed_precision = 'unknown'));", "(observed_precision = 'unknown')) NOT VALID;")],
+     ["test_a_refused_43_finishes_after_the_row_is_repaired"]),
+    ("o4_upgrade_other_key_binding", "D4 5.4: records of earlier code no longer open under their keys", "upms/crypto.py",
+     [('f"upms/v1|wrap|{tenant}', 'f"upms/v2|wrap|{tenant}')],
+     ["test_predecessor_records_stay_readable_through_an_interrupted_upgrade"]),
 ]
 
 if __name__ == "__main__":

@@ -164,43 +164,6 @@ class SmallDeletionControls(test_deletion.DeletionFixture):
         self.assertEqual(self.sql("SELECT count(*) FROM canonical.coordination WHERE revision_id = %s", (decision,)),
                          [(1,)])
 
-    def test_BULK1_explicit_boundaries_and_thousand_event_plan(self):
-        scope, owner = self.ids["scope"], self.ids["owner"]
-        refs = [new_id() for _ in range(1106)]
-
-        def seed(txn):
-            txn.conn.execute(
-                """INSERT INTO canonical.record (tenant_id, revision_id, logical_id, home_scope, kind,
-                      owner, commit_position, committed_at, schema_version, source_classes, restriction_tags)
-                   SELECT %s, ref, ref, %s, 'event', %s, %s, %s, 1, ARRAY['A'],
-                     CASE WHEN idx <= 1000 THEN ARRAY['fixture_plan'] ELSE ARRAY[]::text[] END
-                   FROM unnest(%s::text[]) WITH ORDINALITY AS refs(ref, idx)""",
-                (txn.tenant_id, scope, owner, txn.position, txn.committed_at, refs))
-
-        self.inst.committer.internal(seed)
-        direct = self.connection("cli")
-        with mock.patch.dict(authz.TAG_SEMANTICS, {"fixture_plan": lambda _: True}):
-            scheduled = self.drop(refs[:101], direct)
-            self.assertEqual(scheduled["status"], "scheduled")
-            cancelled = self.envelope(self.send(direct, "cancel_deletion",
-                                                deletion_id=scheduled["deletion_id"], request_id=new_id()))
-            self.assertEqual(cancelled["result"]["status"], "cancelled")
-            for targets in (refs[1000:1100], refs[995:1000]):
-                self.assertEqual(self.drop(targets, direct)["status"], "serving_blocked")
-            self.assertEqual(self.sql("SELECT count(*) FROM canonical.tombstone"), [(105,)])
-            self.sql("UPDATE canonical.record SET restriction_tags = ARRAY['fixture_plan'] WHERE revision_id = ANY(%s)",
-                     (refs[1100:1105],))
-            # The plan selector is bulk at any cardinality and its preview reflects the current selection.
-            token, items, _ = self.preview({"scope": scope, "tag": "fixture_plan"}, direct)
-            self.assertEqual(sum(item["effect"] == "target" for item in items), 1000)
-            selected = self.envelope(self.confirm(token, direct))["result"]
-            self.assertEqual(selected["status"], "scheduled")
-            self.sql("UPDATE canonical.deletion SET execute_at = clock_timestamp() - interval '1 minute'"
-                     " WHERE deletion_id = %s", (selected["deletion_id"],))
-            self.inst.purge._execute(selected["deletion_id"])
-            self.assertEqual(self.sql("SELECT count(*), count(DISTINCT commit_position) FROM canonical.tombstone"
-                                      " WHERE request_id = %s", (selected["deletion_id"],)), [(1000, 1)])
-
     def test_Q4_6_B7_capture_between_quota_check_and_reservation(self):
         from upms import lifecycle
 

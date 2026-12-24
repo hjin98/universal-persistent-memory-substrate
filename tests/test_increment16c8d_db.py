@@ -2,30 +2,39 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import io
 import json
 import subprocess
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import skipUnless
 from unittest.mock import patch
 
+import numpy
 import psycopg
 from psycopg import sql
 
-from upms import archive, backup, crypto, keys, overview, search, similarity
+from upms import archive, backup, crypto, embedding, keys, overview, search, similarity
 from upms.ids import new_id
 
 from . import key_cache_build, test_increment11e_db
 from .base import cluster
 from .test_backup import PG_BIN
 from .test_increment11a_db import SearchCase, word
+from .test_increment16c8d import live_copies, with_freed_memory_overwritten
 
 
-def table_values(dsn, schemas=("canonical", "serving", "upms_meta")):
-    """Every stored value of every table in ``schemas``, as bytes, with its table name."""
+def table_values(dsn):
+    """Every stored value of every table that is not PostgreSQL's own, as bytes, with its table
+    name; and what PostgreSQL itself keeps of values: statistics, statements and large objects."""
     with psycopg.connect(dsn, autocommit=True) as conn:
-        relations = list(conn.execute("SELECT schemaname, tablename FROM pg_tables WHERE schemaname = ANY(%s)",
-                                      (list(schemas),)))
+        for name in ("pg_stats", "pg_stat_activity", "pg_largeobject"):
+            for (row,) in conn.execute(sql.SQL("SELECT t::text FROM {} t").format(sql.Identifier(name))):
+                yield name, row.encode()
+        relations = list(conn.execute("SELECT schemaname, tablename FROM pg_tables"
+                                      " WHERE schemaname NOT IN ('pg_catalog', 'information_schema')"))
         for schema, name in relations:
             cursor = conn.execute(sql.SQL("SELECT to_jsonb(t) FROM {} t").format(sql.Identifier(schema, name)))
             for (row,) in cursor:
@@ -47,12 +56,13 @@ def table_values(dsn, schemas=("canonical", "serving", "upms_meta")):
 
 
 def file_hits(roots, markers):
-    """Paths under ``roots`` whose bytes contain any of ``markers`` (read in overlapping blocks)."""
+    """Paths under ``roots`` (or roots that are files) whose bytes contain any of ``markers``
+    (read in overlapping blocks)."""
     overlap = max(map(len, markers)) - 1
     hits, scanned = [], 0
     for root in roots:
-        for path in Path(root).rglob("*"):
-            if not path.is_file() or path.is_symlink():
+        for path in [Path(root)] if Path(root).is_file() else Path(root).rglob("*"):
+            if not path.is_file() or path.is_symlink() and path != Path(root):
                 continue
             tail = b""
             try:
@@ -70,9 +80,21 @@ def file_hits(roots, markers):
 
 
 def numpy_bytes(vector):
-    import numpy
-
     return numpy.asarray(vector, dtype=numpy.float32).tobytes()
+
+
+def open_files():
+    """The regular files this process holds open, deleted ones included."""
+    return [link for link in Path("/proc/self/fd").iterdir() if link.is_file()]
+
+
+def vector_forms(raw):
+    """The start of a float32 vector in the forms a column, file or log could hold it in."""
+    vector = numpy.frombuffer(raw, dtype="<f4")[:12]
+    forms = {vector.astype(kind).tobytes() for kind in ("<f2", "<f4", "<f8")}
+    forms |= {form.hex().encode() for form in forms} | {base64.b64encode(form) for form in forms}
+    pairs = [str(value) for value in vector[:2]], [repr(float(value)) for value in vector[:2]]
+    return forms | {between.join(pair).encode() for pair in pairs for between in (",", ", ")}
 
 
 def encodings(secret):
@@ -418,8 +440,6 @@ def resident_vectors(markers):
     buffers and float sequences, reached from every garbage-collected object."""
     import gc
 
-    import numpy
-
     gc.collect()
     excluded = {id(marker) for marker in markers} | {id(markers)}
     widths = {len(marker) // 4 for marker in markers}
@@ -447,63 +467,10 @@ def resident_vectors(markers):
     return found
 
 
-def resident_texts(roots, markers):
-    """Paths, from the serving owners ``roots`` (the instance, every ``upms`` module and the stack of
-    every thread other than the test's), to a string or buffer holding one of ``markers`` (text as
-    UTF-8 bytes). Objects of other packages are walked as data, but their modules and module globals
-    are not, so the walk does not reach the test case through ``sys.modules``; the test's own
-    references are therefore outside it without a list of exclusions."""
-    import gc
-    import sys
-    import threading
-    import types
-
-    texts = [marker.decode() for marker in markers]
-    foreign = {id(module.__dict__) for name, module in list(sys.modules.items())
-               if module is not None and name != "upms" and not name.startswith("upms.")}
-    foreign |= {id(module) for name, module in list(sys.modules.items())
-                if module is not None and name != "upms" and not name.startswith("upms.")}
-    main = threading.main_thread().ident
-    stack = [(root, name) for name, root in roots.items()]
-    stack += [(frame, f"thread {ident}") for ident, frame in sys._current_frames().items() if ident != main]
-    seen, found = set(), []
-    while stack:
-        obj, path = stack.pop()
-        if id(obj) in seen or id(obj) in foreign:
-            continue
-        seen.add(id(obj))
-        if isinstance(obj, str):
-            if any(text in obj for text in texts):
-                found.append(path)
-            continue
-        if isinstance(obj, (bytes, bytearray, memoryview)):
-            if any(marker in bytes(obj) for marker in markers):
-                found.append(path)
-            continue
-        if isinstance(obj, (int, float, bool, type(None), types.CodeType)):
-            continue
-        if isinstance(obj, types.FrameType):
-            children = [(value, f"{path}.{obj.f_code.co_name}.{key}") for key, value in obj.f_locals.items()]
-            if obj.f_back is not None:
-                children.append((obj.f_back, path))
-        elif isinstance(obj, dict):
-            # A key is named only when it is an attribute-like name holding no marker text.
-            children = [(value, f"{path}[{key}]" if isinstance(key, str) and key.isidentifier()
-                         and not any(text in key for text in texts) else f"{path}[<{type(key).__name__}>]")
-                        for key, value in obj.items()]
-            children += [(key, f"{path}<key>") for key in obj]
-        else:
-            children = [(child, f"{path}.{type(child).__name__}") for child in gc.get_referents(obj)]
-        stack.extend(children)
-    return found
-
-
 class Residue(test_increment11e_db.RetrievalFixture):
     """Request-local material: query and label vectors, their texts and the ordering keys."""
 
     def observed_vectors(self):
-        from upms import embedding
-
         captured = []
         compute = embedding.request_vector
 
@@ -517,7 +484,7 @@ class Residue(test_increment11e_db.RetrievalFixture):
         with psycopg.connect(self.super_dsn, autocommit=True) as conn:
             conn.execute("CHECKPOINT")
         tables = sorted({table for table, raw in table_values(self.super_dsn) if any(m in raw for m in markers)})
-        files, scanned = file_hits((cluster().root, self.inst.cfg.data_dir), markers)
+        files, scanned = file_hits((cluster().root, self.root, *open_files()), markers)
         self.assertGreater(scanned, 0)
         logged = any(m in logs for m in markers)
         return tables, files, logged
@@ -539,79 +506,71 @@ class Residue(test_increment11e_db.RetrievalFixture):
         self.assertEqual(resident_vectors(markers), [])
         self.assertEqual(self.stored_hits(markers), ([], [], False))
 
+    def offered(self):
+        """Offer a new label and leave it. Its distinctive word is returned as byte codes, so that
+        the test itself holds no copy of any text."""
+        w = word()
+        _, offered = self.offer(key=f"abandoned {w} label")
+        self.assertTrue(offered)
+        return [*w.encode()]
+
+    def searched(self, template):
+        """Search a new text; its distinctive word as byte codes, and its plan."""
+        w = word() + "k"            # no English suffix rule changes it, so its stem is the word itself
+        result, _ = self.visible_search(template.format(w), consequence_class="explanation")
+        return [*w.encode()], result["plan_ref"]
+
+    @with_freed_memory_overwritten
     def test_Q4_6_B16_abandoned_label_and_query_text_have_no_copy_outside_their_sealed_records(self):
-        import contextlib
-        import io
-        import re
-        import sys
+        """The scan of every table, file, log and cache. The search's last word is an ordinary one:
+        the test below this one is about the last word."""
+        vectors, compute, stderr = [], embedding.request_vector, io.StringIO()
 
-        from upms import analyzer
+        def observe(*args, **kwargs):
+            vector = compute(*args, **kwargs)
+            vectors.append([*numpy_bytes(vector)])
+            return vector
 
-        from .test_increment16c8d import native_hits, unigram_key
+        def assert_nowhere(stage, words):
+            vector = vectors[-1]
+            # Every cache, Python's or native: no live copy in the whole process, in either width
+            # a Python string has, and no vector kept as a list of numbers.
+            wide = [[code for byte in codes for code in (byte, 0)] for codes in words]
+            self.assertEqual(live_copies([*words, *wide, vector[:32]]), [0] * (2 * len(words) + 1), stage)
+            self.assertEqual(resident_vectors({bytes(vector)}), [], stage)
+            markers = {bytes(codes) for codes in words} | vector_forms(bytes(vector))
+            self.assertEqual(self.stored_hits(markers, stderr.getvalue().encode()), ([], [], False), stage)
 
-        label = "abandoned label " + word()
-        query = "searched text " + word()
-        captured, observing = self.observed_vectors()
-        stderr = io.StringIO()
-        roots = {"instance": self.inst, **{name: module for name, module in list(sys.modules.items())
-                                            if name == "upms" or name.startswith("upms.")},
-                 # The one standard-library cache a pattern built from request text would land in.
-                 "re._cache": re._cache, "re._cache2": re._cache2}
+        with patch.object(embedding, "request_vector", observe), contextlib.redirect_stderr(stderr):
+            label = self.offered()
+            assert_nowhere("offer", [label])
+            query, plan_ref = self.searched("searched {} text")
+            assert_nowhere("search", [query, label])
+        self.assertEqual(len(vectors), 2)
+        # The query text is in its encrypted plan.
+        (fields,), = self.sql("SELECT fields FROM canonical.plan WHERE plan_id = %s", (plan_ref,))
+        self.assertNotIn(bytes(query).decode(), json.dumps(fields))
+        plan = search.load_plan(*self.plan_reader(), plan_ref)
+        self.assertEqual(plan.request.query_text, f"searched {bytes(query).decode()} text")
 
-        def scan(stage, text, earlier=frozenset()):
-            """The Q4-6 scan after one operation: its own vector, its text and any earlier text."""
-            vectors = set(captured)
-            captured.clear()
-            self.assertEqual(len(vectors), 1, stage)
-            distinctive = text.split()[-1]
-            texts = {text.encode(), distinctive.encode()}
-            keys = [unigram_key(item.decode()) for item in texts | earlier if b" " not in item]
-            self.assertEqual(resident_vectors(vectors), [], stage)
-            # No live serving owner or cache keeps the text (F-A16C8-05) ...
-            self.assertEqual(resident_texts(roots, texts | earlier), [], stage)
-            # ... nor the E5 model's native piece cache, which the Python walk cannot reach
-            # (F-A16C8R-01): no writable mapping holds a standalone copy of its key for the
-            # distinctive word. The scan raises if any read failed or fell short.
-            scan = native_hits(keys)
-            hits = scan.counts
-            self.assertTrue(scan.complete, stage)
-            self.assertGreater(scan.scanned, 1 << 24, stage)
-            self.assertEqual([standalone for standalone, _ in hits], [0] * len(keys), stage)
-            # Embedded copies, in allocations whose ownership and liveness the scan does not
-            # resolve, are the open native-allocation limit: reported, not asserted.
-            print(f"Q4-6 {stage}: {len(keys)} cache keys, no standalone copy; embedded (ownership and liveness"
-                  f" unresolved) {[embedded for _, embedded in hits]}; expected {scan.expected >> 20} MiB,"
-                  f" scanned {scan.scanned >> 20} MiB, failed or short reads {len(scan.failures)}", flush=True)
-            logs = stderr.getvalue().encode()
-            self.assertEqual(self.stored_hits(vectors, logs), ([], [], False), stage)
-            self.assertEqual(self.stored_hits(texts | earlier, logs), ([], [], False), stage)
-            return texts
-
-        with observing, contextlib.redirect_stderr(stderr):
-            _, offered = self.offer(key=label)
-            self.assertTrue(offered)
-            label_texts = scan("offer", label)
-            result, _ = self.visible_search(query, consequence_class="explanation")
-            query_texts = scan("search", query, label_texts)
-        # Positive controls: the walk reaches the committer and the thread-local analyzer state,
-        # and the native scan finds a piece that a cache holds.
-        self.inst.committer.probe_text = "x " + query.split()[-1]
-        analyzer._LOCAL.probe_text = label.split()[-1].encode()
-        try:
-            self.assertEqual(len(resident_texts(roots, label_texts | query_texts)), 2)
-        finally:
-            del self.inst.committer.probe_text, analyzer._LOCAL.probe_text
-        from tokenizers import Tokenizer
-
-        control, distinctive = Tokenizer.from_file(str(Path(self.jobs.model_directory) / "tokenizer.json")), word()
-        control.encode("control " + distinctive)
-        self.assertGreaterEqual(native_hits([unigram_key(distinctive)]).counts[0][0], 1)
-        # The query text is in its encrypted plan, and the label at most in its offer's sealed record.
-        (fields, sealed), = self.sql("SELECT fields, sealed FROM canonical.plan WHERE plan_id=%s",
-                                     (result["plan_ref"],))
-        self.assertNotIn(query, json.dumps(fields))
-        plan = search.load_plan(*self.plan_reader(), result["plan_ref"])
-        self.assertEqual(plan.request.query_text, query)
+    def test_Q4_6_the_storage_scan_finds_a_copy_in_each_kind_of_place(self):
+        marker, vector = word().encode(), numpy_bytes([0.1234567 * (n + 1) for n in range(384)])
+        self.sql("CREATE TABLE public.residue_control (body bytea, vector real[], note text)")
+        self.addCleanup(self.sql, "DROP TABLE public.residue_control")
+        self.assertEqual(self.stored_hits({marker} | vector_forms(vector)), ([], [], False))
+        with tempfile.TemporaryFile() as deleted, tempfile.NamedTemporaryFile(dir=self.root) as named:
+            for file in (deleted, named):
+                file.write(b"x" * 5 + marker)
+                file.flush()
+            files = self.stored_hits({marker})[1]
+            self.assertIn(named.name, files)
+            self.assertIn(f"/proc/self/fd/{deleted.fileno()}", files)
+        self.sql("INSERT INTO public.residue_control VALUES (%s, NULL, NULL), (NULL, NULL, %s)",
+                 (vector, json.dumps([float(value) for value in numpy.frombuffer(vector, "<f4")])))
+        tables, files, _ = self.stored_hits(vector_forms(vector))
+        self.assertEqual(tables, ["public.residue_control"])
+        self.assertTrue([path for path in files if "pg_wal" in path])
+        self.assertTrue(self.stored_hits({marker}, b"log line " + marker)[2])
 
     def plan_reader(self):
         from upms import authz, reads

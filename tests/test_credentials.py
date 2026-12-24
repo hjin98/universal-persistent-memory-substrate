@@ -7,20 +7,27 @@ import base64
 import glob
 import json
 import os
+import shutil
 import subprocess
+import sys
+import tempfile
 import threading
 import unittest
+from contextlib import nullcontext
+from pathlib import Path
 from unittest import mock
 
 import psycopg
 
-from upms import archive, credentials as creds, crypto, recovery_log as rl, restore, sessions
+from upms import archive, backup_worker, credentials as creds, crypto, recovery_log as rl, restore, sessions
 from upms.backup import Writer
 from upms.bootstrap import SERVICES
 from upms.errors import UpmsError
 from upms.ids import new_id
 from upms.objectstore import ObjectStore
 
+from . import test_restore
+from .child_environment import ChildEnvironments
 from .test_backup import LOG_KEY, PG_BIN, Crash, crash_at
 from .test_restore import RestoreCase, perm_args
 
@@ -37,7 +44,9 @@ def raw(path: str) -> bytes:
 
 
 def encodings(secret: bytes) -> list[bytes]:
-    return [secret, secret.hex().encode(), base64.b64encode(secret), base64.urlsafe_b64encode(secret)]
+    # Without the padding, so that both the padded and the unpadded form are found.
+    return [secret, secret.hex().encode(), *(encode(secret).rstrip(b"=")
+                                             for encode in (base64.b64encode, base64.urlsafe_b64encode))]
 
 
 @unittest.skipUnless(PG_BIN, "UPMS_PG_BIN names the PostgreSQL binaries")
@@ -111,7 +120,7 @@ class Replacement(RestoreCase):
         self.assertEqual(len(restored), 1 + len(SERVICES))
         for pid, row in restored.items():
             self.assertEqual(row[:6], source[pid][:6])
-            self.assertNotEqual(bytes(row[6]), bytes(source[pid][6]))
+            self.assertFalse(row[6] == source[pid][6], "an archived credential hash was kept")
         for table, ex in PRESERVED:
             self.assertEqual(self.digest(dsn, table, cut, ex), self.digest(self.super_dsn, table, cut, ex), table)
         return restored
@@ -124,10 +133,10 @@ class Replacement(RestoreCase):
             self.refused(auth, old_services[s])
         self.refused(auth, os.urandom(32))
         new = self.secrets_at(places)
-        self.assertNotEqual(new["owner"], old_owner)
+        self.assertFalse(new["owner"] == old_owner, "the owner's credential was kept")
         self.assertEqual(auth.authenticate(new["owner"]), self.owner)
         for s in SERVICES:
-            self.assertNotEqual(new[s], old_services[s])
+            self.assertFalse(new[s] == old_services[s], "a service credential was kept")
             self.assertEqual(auth.authenticate(new[s]), self.ids["services"][s])
         for p in places.places():
             self.assertEqual(os.stat(places.path(p)).st_mode & 0o777, 0o600)
@@ -152,7 +161,7 @@ class Replacement(RestoreCase):
         text = json.dumps(rec).encode() + json.dumps(entries[0]).encode()
         for value in [*new.values(), *hashes]:
             for enc in encodings(value):
-                self.assertNotIn(enc, text)
+                self.assertFalse(enc in text, "a secret or a hash in the restore record or its log entry")
         with psycopg.connect(dsn, autocommit=True) as c:
             lines = restore.status(c, self.tenant)["restore_lines"]
         self.assertTrue(any(f"credentials replaced at {rec['at']}" in ln and f"(restore {rid})" in ln
@@ -186,6 +195,12 @@ class Replacement(RestoreCase):
     def setUp(self):
         self.data_of: dict = {}
 
+    def children(self) -> ChildEnvironments:
+        """From here to the test's end, the product's child programs save the environment they receive."""
+        children = ChildEnvironments(self.dir("children"), PG_BIN)
+        self.enterContext(children.observed(sys.modules[__name__], test_restore))
+        return children
+
     def scan(self, needles: list[bytes], allowed: set[str], roots: list[str], dsn: str) -> None:
         """No needle outside the allowed files: every file under the roots, a dump of the
         database and the process environment."""
@@ -198,12 +213,12 @@ class Replacement(RestoreCase):
                     with open(f, "rb") as fh:
                         data = fh.read()
                     for n in needles:
-                        self.assertNotIn(n, data, f)
+                        self.assertFalse(n in data, f"a secret in {f}")
         dump = subprocess.run([os.path.join(PG_BIN, "pg_dump"), "-d", dsn], capture_output=True, check=True).stdout
         env = "\0".join(f"{k}={v}" for k, v in os.environ.items()).encode()
         for n in needles:
-            self.assertNotIn(n, dump)
-            self.assertNotIn(n, env)
+            self.assertFalse(n in dump, "a secret in the database")
+            self.assertFalse(n in env, "a secret in the process environment")
 
     # ------------------------------------------------------------------ the archive
 
@@ -219,13 +234,14 @@ class Replacement(RestoreCase):
         self.assertEqual(set(keys), {"scope_keys", "log_key", "archive_signing_key"})
         text = json.dumps(keys).encode()
         for enc in encodings(self.old_server_key):
-            self.assertNotIn(enc, text)
+            self.assertFalse(enc in text, "the server key is in the archive's key part")
         workdir = os.path.dirname(v.part("manifest.json"))
         self.scan(encodings(self.old_server_key), set(), [workdir, self.target["locator"]["path"]], self.super_dsn)
 
     # ------------------------------------------------------------------ (a) the archive alone
 
     def test_a_archive_alone_replaces_every_credential_under_containment(self):
+        children = self.children()
         c1 = []
         trace = creds.Trace()
         out = self.run_restore(c1=c1, trace=trace)
@@ -253,7 +269,7 @@ class Replacement(RestoreCase):
         self.check_record(out["core"], rid, new, places)
         self.assertEqual(done["unresolved_entries"], [self.p_position])
         # The principal rows are still C1's after replay and the record.
-        self.assertEqual(self.principals(out["core"]), c1[0])
+        self.assertTrue(self.principals(out["core"]) == c1[0], "a principal row changed after the load")
         # The earlier session is ended (§14.6).
         self.assertEqual(self.q(out["core"], "SELECT ended_by_restore FROM canonical.session WHERE session_id = %s",
                                 (self.session_id,)), [(rid,)])
@@ -279,14 +295,36 @@ class Replacement(RestoreCase):
                                              " WHERE scope_id = %s AND restore_ref = %s", (self.scope, rid))[0][0], 1)
         # The scan: the new server key only in the instance's KMS, each new secret only in its file.
         key = kms.get_secret(creds.SERVER_KEY_SECRET)
-        self.assertNotEqual(key, self.old_server_key)
+        self.assertFalse(key == self.old_server_key, "the server key was kept")
         roots = [out["data"], places.owner_dir, places.service_dir, os.path.dirname(self.validated(self.path)
                                                                                     .part("manifest.json"))]
         self.scan(encodings(key), {os.path.abspath(restore.Places(out["data"]).keys)}, roots, out["admin"])
         for p, secret in new.items():
             self.scan(encodings(secret), {os.path.abspath(places.path(p))}, roots, out["admin"])
         # (f): an archive of the restored instance, the machine lost again, and a second restore.
-        self.second_restore(out, c, kms, log, ops, new)
+        third = self.second_restore(out, c, kms, log, ops, new)
+        self.check_children(children, [self.o1, *self.s1.values(), *new.values(), *third.values(),
+                                       self.old_server_key, key],
+                            [("pg_restore", "--single-transaction"), ("pg_dump", "--data-only")])
+
+    def check_children(self, children, secrets, expected) -> None:
+        children.check(self, [e for secret in secrets for e in encodings(secret)], expected)
+
+    @unittest.skipUnless(shutil.which("rclone"), "needs rclone's local backend")
+    def test_the_transfer_worker_and_rclone_receive_no_secret_of_the_restored_instance(self):
+        children = self.children()
+        out = self.run_restore()
+        os.mkdir(os.path.join(out["data"], "pg"), 0o700)
+        private = Path(self.dir("private"))
+        conf = private / "rclone.conf"
+        conf.touch(0o600)
+        conf.write_text("[fixture]\ntype = local\n")
+        with (private / "lock").open("ab") as lock, backup_worker.start(
+                str(conf), self.tenant, nullcontext(lock.fileno()), data_dir=out["data"]) as worker:
+            self.assertEqual(set(worker.config_dump()), {"fixture"})
+        key = crypto.LocalKeyStore(restore.Places(out["data"]).keys).get_secret(creds.SERVER_KEY_SECRET)
+        self.check_children(children, [key, *self.secrets_at(out["places"]).values()],
+                            [("python", "upms.backup_worker"), ("rclone", "config")])
 
     def second_restore(self, out, c, kms, log, ops, new):
         store = ObjectStore(restore.Places(out["data"]).objects)
@@ -311,7 +349,7 @@ class Replacement(RestoreCase):
         third = self.check_serving(auth2, places2, old_owner=new["owner"],
                                    old_services={s: new[s] for s in SERVICES})
         for p in places2.places():
-            self.assertNotEqual(third[p], new[p])
+            self.assertFalse(third[p] == new[p], "a credential was kept")
         self.refused(auth2, self.o1)
         self.assertEqual(second["state"], "restore_unproven")
         # Opened by the third owner credential, and C3 for the second restore (F-R6A6A-02): an archive
@@ -331,7 +369,8 @@ class Replacement(RestoreCase):
                             (second["restore_id"],))[0][0]
         self.assertNotEqual(first_rec["at"], second_rec["at"])
         self.assertEqual(sorted(first_rec["principals"]), sorted(second_rec["principals"]))
-        self.assertEqual(self.secrets_at(places2), third)
+        self.assertTrue(self.secrets_at(places2) == third, "a credential changed after the restore")
+        return third
 
     # ------------------------------------------------------------------ (b) proven
 
@@ -341,7 +380,7 @@ class Replacement(RestoreCase):
         self.assertEqual(out["state"], "open")
         self.assertEqual(out["proof"], "proven")
         # C2: the replayed revisions are the surviving log's, and the principals are still C1's.
-        self.assertEqual(self.principals(out["core"]), c1[0])
+        self.assertTrue(self.principals(out["core"]) == c1[0], "a principal row changed after the load")
         # P was released after the build and committed; the surviving log decides it.
         self.assertEqual(out["unresolved_entries"], [])
         rights = {e["who"]: e["rights"] for e in self.q(
@@ -379,7 +418,7 @@ class Replacement(RestoreCase):
         with self.assertRaises(Crash):
             self.run_restore(places=places, hook=hook)
         self.assertEqual(fired, ["restore.mid_load"])
-        self.assertEqual({p: raw(places.path(p)) for p in places.places()}, before)
+        self.assertTrue({p: raw(places.path(p)) for p in places.places()} == before, "a provisioned file changed")
         stale = {p: glob.glob(places.path(p) + ".pending-*") for p in places.places()}
         self.assertTrue(all(len(v) == 1 for v in stale.values()), stale)
         stale_secrets = {p: creds.read_credential(v[0]) for p, v in stale.items()}
@@ -608,7 +647,7 @@ class Replacement(RestoreCase):
         auth.start(live)
 
         def live_unchanged():
-            self.assertEqual({p: raw(live.path(p)) for p in live.places()}, before)
+            self.assertTrue({p: raw(live.path(p)) for p in live.places()} == before, "a live credential file changed")
             self.assertEqual({d: sorted(os.listdir(d)) for d in listing}, listing)
             self.assertEqual(auth.authenticate(self.o1), self.owner)
             for s in SERVICES:
@@ -617,7 +656,24 @@ class Replacement(RestoreCase):
         report = archive.test_restore(self.validated(self.path), scratch_conninfo=self.scratch_db(), pg_bin=PG_BIN)
         self.assertTrue(report["row_counts_match"], report)
         live_unchanged()
-        self.assertEqual(self.kms.get_secret(creds.SERVER_KEY_SECRET), self.old_server_key)
+        self.assertTrue(self.kms.get_secret(creds.SERVER_KEY_SECRET) == self.old_server_key, "the live server key changed")
+
+
+class ChildEnvironmentControls(unittest.TestCase):
+    def test_a_secret_given_to_a_child_or_grandchild_is_seen_and_a_clean_child_is_not_blamed(self):
+        secret = os.urandom(32)
+        grandchild = "import os, subprocess, sys; env = {**os.environ, 'FIXTURE': sys.stdin.read()};" \
+                     " subprocess.run([sys.executable, '-c', 'pass', 'inner'], env=env, check=True)"
+        for leaked in (None, *encodings(secret)[1:]):
+            with self.subTest(leaked=leaked is not None), tempfile.TemporaryDirectory() as folder:
+                children = ChildEnvironments(folder, PG_BIN or "/usr/bin")
+                with children.observed():
+                    subprocess.run([sys.executable, "-IB", "-c", grandchild, "outer"],
+                                   input=(leaked or b"none").decode(), text=True, check=True)
+                with self.assertRaisesRegex(AssertionError, "received a secret") if leaked else nullcontext():
+                    children.check(self, encodings(secret), [("python", "outer"), ("python", "inner")])
+                with self.assertRaisesRegex(AssertionError, "no rclone child"):
+                    children.check(self, [], [("rclone", "config")])
 
 
 class MutantStartup(creds.Authenticator):

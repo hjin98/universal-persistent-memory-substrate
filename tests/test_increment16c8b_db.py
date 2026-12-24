@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import json
+import shutil
+import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
+from time import monotonic
 from unittest.mock import patch
 
 from upms import delivery, search
@@ -12,6 +15,7 @@ from upms.ids import new_id
 
 from . import test_backup, test_deletion, test_increment11e_db, test_increment16c5_db, test_increment16c6a_db
 from . import test_increment16c6b_db, test_restore, test_restore_assembly
+from .child_environment import ChildEnvironments
 from .test_increment11a_db import word
 from .test_restore_assembly import released
 
@@ -1485,104 +1489,6 @@ class ContextCases(test_increment11e_db.RetrievalFixture):
         self.assertLessEqual(env["sizes"]["content_ref"], bound)
 
 
-
-class BulkCases(test_deletion.DeletionFixture):
-    def test_BULK_1_thousand_plan_retries_before_due_then_commits_one_barrier(self):
-        from upms import authz
-
-        scope, owner = self.ids["scope"], self.ids["owner"]
-        refs = [new_id() for _ in range(1000)]
-
-        def fixture(txn):
-            txn.conn.execute(
-                """INSERT INTO canonical.record (tenant_id, revision_id, logical_id, home_scope, kind,
-                         owner, commit_position, committed_at, schema_version, source_classes, restriction_tags)
-                   SELECT %s, ref, ref, %s, 'event', %s, %s, %s, 1, ARRAY['A'], ARRAY['bulk_fixture']
-                   FROM unnest(%s::text[]) AS ref""",
-                (txn.tenant_id, scope, owner, txn.position, txn.committed_at, refs))
-
-        self.inst.committer.internal(fixture)
-        with patch.dict(authz.TAG_SEMANTICS, {"bulk_fixture": lambda _: True}):
-            conn = self.connection("cli")
-            token, items, _ = self.preview({"scope": scope, "tag": "bulk_fixture"}, conn)
-            self.assertEqual({item["revision_id"] for item in items if item["effect"] == "target"}, set(refs))
-            request = new_id()
-            result = self.envelope(self.confirm(token, conn, request))["result"]
-            identity = result["deletion_id"]
-            self.assertEqual(result["status"], "scheduled")
-            self.restart()
-            self.inst.purge.tick()
-            self.inst.purge._execute(identity)
-            self.assertEqual(self.state_of(identity), "scheduled")
-            self.assertEqual(self.sql("SELECT count(*) FROM canonical.tombstone WHERE request_id=%s",
-                                      (identity,)), [(0,)])
-            again = self.envelope(self.confirm(token, self.connection("cli"), request))["result"]
-            self.assertEqual((again["deletion_id"], again["execute_at"]), (identity, result["execute_at"]))
-            self.sql("UPDATE canonical.deletion SET execute_at=clock_timestamp()-interval '1 minute'"
-                     " WHERE deletion_id=%s", (identity,))
-            self.inst.purge._execute(identity)
-            self.assertEqual(self.sql("SELECT count(*), count(DISTINCT commit_position) FROM canonical.tombstone"
-                                      " WHERE request_id=%s", (identity,)), [(1000, 1)])
-
-
-    def test_BULK_1_thousand_real_payloads_stay_served_through_retry_and_restart_until_due(self):
-        """Evidence 1.79 BULK-1's first deletion with 1,000 captured events (real payloads, sealed
-        and stored by capture): confirmed by plan selection, retried and restarted before it is
-        due, it stays scheduled and every target stays readable with its text; at execute_at one
-        barrier covers all 1,000. The plan selects by a fixture tag added to the captured rows."""
-        from upms import authz, capture
-
-        scope, owner = self.ids["scope"], self.ids["owner"]
-        texts = {}
-        for number in range(1000):
-            text = f"Bulk synthetic payload {number} {new_id()}."
-            receipt = capture.capture_direct(self.inst.committer, self.inst.store, principal=owner,
-                                             request_id=new_id(), scope=scope, text=text.encode())
-            self.assertEqual(receipt.outcome, "committed")
-            texts[receipt.result["revision_id"]] = text
-        refs = sorted(texts)
-        self.sql("UPDATE canonical.record SET restriction_tags = restriction_tags || ARRAY['bulk_payload']"
-                 " WHERE revision_id = ANY(%s)", (refs,))
-
-        def served(conn):
-            missing = []
-            for ref in refs:
-                out = self.expand(conn, revision=ref, detail="full")
-                if texts[ref] not in (out.get("content") or ""):
-                    missing.append(ref)
-            return missing
-
-        with patch.dict(authz.TAG_SEMANTICS, {"bulk_payload": lambda _: True}):
-            conn = self.connection("cli")
-            token, items, _ = self.preview({"scope": scope, "tag": "bulk_payload"}, conn)
-            self.assertEqual({item["revision_id"] for item in items if item["effect"] == "target"}, set(refs))
-            request = new_id()
-            result = self.envelope(self.confirm(token, conn, request))["result"]
-            identity = result["deletion_id"]
-            self.assertEqual(result["status"], "scheduled")
-            again = self.envelope(self.confirm(token, self.connection("cli"), request))["result"]
-            self.assertEqual((again["deletion_id"], again["execute_at"]), (identity, result["execute_at"]))
-            self.restart()
-            self.inst.purge.tick()
-            self.inst.purge._execute(identity)
-            self.assertEqual(self.state_of(identity), "scheduled")
-            self.assertEqual(self.sql("SELECT count(*) FROM canonical.tombstone WHERE request_id=%s",
-                                      (identity,)), [(0,)])
-            self.assertEqual(served(self.connection("cli")), [], "a scheduled bulk target was not served")
-            self.sql("UPDATE canonical.deletion SET execute_at=clock_timestamp()-interval '1 minute'"
-                     " WHERE deletion_id=%s", (identity,))
-            self.inst.purge._execute(identity)
-            self.assertEqual(self.sql("SELECT count(*), count(DISTINCT commit_position) FROM canonical.tombstone"
-                                      " WHERE request_id=%s", (identity,)), [(1000, 1)])
-
-    def test_BULK_1_explicit_whole_readable_scope_of_five_waits(self):
-        targets = [self.direct(f"Whole-scope synthetic fixture {index}.") for index in range(5)]
-        receipt = self.drop(targets, self.connection("cli"))
-        self.assertEqual(receipt["status"], "scheduled")
-        self.assertEqual(self.sql("SELECT count(*) FROM canonical.tombstone WHERE request_id=%s",
-                                  (receipt["deletion_id"],)), [(0,)])
-
-
 @unittest.skipUnless(test_restore_assembly.UNIX and test_restore_assembly.PG_BIN,
                      "requires real daemon and PostgreSQL Unix sockets")
 class CopyCustodyCases(test_deletion.DeletionFixture):
@@ -2330,6 +2236,7 @@ class ArchiveCases(test_restore_assembly.ProcessFixture, unittest.TestCase):
         from pathlib import Path
 
         from upms import credentials, crypto
+        from upms.client import Client, IndexClient
         from upms.errors import UpmsError
 
         cfg = self.product_cfg
@@ -2342,14 +2249,37 @@ class ArchiveCases(test_restore_assembly.ProcessFixture, unittest.TestCase):
         self.assertEqual(set(active), set(principals))
         for name in active:
             with self.subTest(place=name):
-                self.assertTrue(gate.authenticate(active[name]) == principals[name], "credential bound to the wrong principal")
                 for earlier in retired:
                     with self.assertRaises(UpmsError) as error:
                         gate.authenticate(earlier[name])
                     self.assertEqual((error.exception.code, error.exception.fields), ("unauthenticated", {}))
+                self.assertTrue(gate.authenticate(active[name]) == principals[name], "credential bound to the wrong principal")
         with self.assertRaises(UpmsError) as error:
             gate.authenticate(b"")
         self.assertEqual((error.exception.code, error.exception.fields), ("unauthenticated", {}))
+
+        # The same at the running daemon. A greeting carries the owner's credential and a transmitter's;
+        # the indexer greets alone. The other services open no connection of their own.
+        for service in ("cli", "mcp"):
+            with Client(cfg.socket, active["owner"], active[service]) as client:
+                self.assertEqual((client.hello["principal"], client.hello["transmitter"]),
+                                 (principals["owner"], service))
+        with IndexClient(cfg.socket, self.places()) as client:
+            self.assertEqual(client.hello, {"transmitter": "indexer"})
+
+        def refused(client, label):
+            with self.subTest(refused=label), self.assertRaises(UpmsError) as error:
+                with client:
+                    pass
+            self.assertEqual((error.exception.code, error.exception.fields), ("unauthenticated", {}))
+
+        for earlier in ({}, *retired):                          # {}: an absent credential
+            refused(Client(cfg.socket, earlier.get("owner", b""), active["cli"]), "owner")
+            for service in (name for name in active if name != "owner"):
+                refused(Client(cfg.socket, active["owner"], earlier.get(service, b"")), service)
+            indexer = IndexClient(cfg.socket, self.places())
+            indexer._transmitter = earlier.get("indexer", b"")
+            refused(indexer, "indexer")
 
     def _search_position(self, args, retired=()):
         with self.client() as client:
@@ -2419,6 +2349,40 @@ raise SystemExit(daemon.main(sys.argv[2:]))
         with self.client() as client:
             self.assertTrue(any(f"credentials replaced at {record['at']}" in line and rid in line
                                 for line in client.call("status")["restore_lines"]))
+
+    def _secret_scan(self, owned):
+        """``scan(data, label)`` and ``scan_files()`` for the fixture secrets in ``owned`` (path: secret).
+        Each secret may stand only in its own file, of mode 0600."""
+        import re
+
+        from .test_credentials import encodings
+
+        markers = {encoding: path for path, secret in owned.items() for encoding in encodings(secret)}
+        matcher = re.compile(b"|".join(re.escape(needle) for needle in markers))
+        overlap = max(map(len, markers)) - 1
+
+        def scan(data, label, allowed=None):
+            self.assertFalse(any(markers[match[0]] != allowed for match in matcher.finditer(data)),
+                             "fixture credential leaked to " + label)
+
+        def scan_files():
+            for path in self.root.rglob("*"):
+                if not path.is_file() or path.is_symlink():
+                    continue
+                if path in owned:
+                    self.assertTrue(matcher.search(path.read_bytes()) is not None, "allowed path lacked its fixture secret")
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                try:
+                    file = path.open("rb")
+                except FileNotFoundError:                 # a running cluster removed it
+                    continue
+                with file:
+                    remaining = b""
+                    for block in iter(lambda: file.read(1 << 20), b""):
+                        scan(remaining + block, "retained instance file", allowed=path if path in owned else None)
+                        remaining = block[-overlap:]
+
+        return scan, scan_files
 
     def test_BK11_archive_only_interrupted_then_repeated_restore_rotates_search_epochs(self):
         import shutil
@@ -2700,6 +2664,7 @@ raise SystemExit(daemon.main(sys.argv[2:]))
         with self.client() as client:
             self.assertEqual(client.call("restore_acknowledge", restore_id=rid, confirmed=True,
                                          **self.authorization())["proof"], "unproven_acknowledged")
+        self._credential_record(rid)
         self._credential_gate(self._fixture_credentials(), retired=[earlier])
         self._search_position(args, [token])
 
@@ -2737,6 +2702,7 @@ raise SystemExit(daemon.main(sys.argv[2:]))
 
         self.addCleanup(stop_scratch)
         live_unchanged()
+        owned = {}                                            # the scratch secrets of both runs
         for interrupted in (True, False):
             with self.subTest(interrupted=interrupted):
                 job = self._launch_restore_fixture("restore.mid_load", "--restore-job", "--test",
@@ -2756,6 +2722,9 @@ raise SystemExit(daemon.main(sys.argv[2:]))
                         self.assertEqual(len(pending), 1, "scratch must stage all fixture credentials")
                         self.assertEqual(pending[0].stat().st_mode & 0o777, 0o600)
                         self.assertFalse(path.exists())
+                        owned[pending[0]] = credentials.read_credential(pending[0])
+                    owned[scratch / "keys" / "kms.json"] = credentials.server_key(store)
+                    self._secret_scan(owned)[1]()
                     # PostgreSQL has its own scratch socket, never a UPMS listener.
                     self.assertFalse(any(path.name == Path(cfg.socket).name for path in scratch.parent.rglob("*")))
                     if interrupted:
@@ -2763,6 +2732,11 @@ raise SystemExit(daemon.main(sys.argv[2:]))
                         self.assertEqual(job.wait(30), -signal.SIGKILL)
                     else:
                         job.stdin.write(b"r")
+                        observed, deadline = 0, monotonic() + 60
+                        while job.poll() is None and monotonic() < deadline:
+                            live_unchanged()                      # while the load runs
+                            observed += 1
+                        self.assertGreater(observed, 0)
                         self.assertEqual(job.wait(30), 0, "scratch restore failed after the load checkpoint")
                 finally:
                     if job.poll() is None:
@@ -2771,73 +2745,9 @@ raise SystemExit(daemon.main(sys.argv[2:]))
                     job.stdin.close()
                     job.stderr.close()
                 live_unchanged()
+                if not interrupted:
+                    self._secret_scan(owned)[1]()                 # nothing of the scratch instance is left
         self.assertEqual([item.name for item in root.iterdir()], ["lock"])
-
-    def test_BK11_rotated_secrets_stay_out_of_live_storage_and_the_decrypted_archive(self):
-        import getpass
-        import os
-        import re
-        import selectors
-        import shutil
-        import subprocess
-        from pathlib import Path
-
-        from upms import archive, credentials, crypto
-
-        from .test_credentials import encodings
-
-        with self.client() as client:
-            self.capture(client)
-            source = self.backup(client)
-        self.stop()
-        shutil.rmtree(self.product_cfg.data_dir)
-        staged = self.result(self.archive_command(source, input_text="yes\n"))
-        self._start_manual_archive_fixture()
-        with self.client() as client:
-            self.assertEqual(client.call("restore_acknowledge", restore_id=staged["restore_id"], confirmed=True,
-                                         **self.authorization())["proof"], "unproven_acknowledged")
-            second = self.backup(client)
-        cfg = self.product_cfg
-        places = self.places()
-        allow = {Path(places.path(name)): secret for name, secret in self._fixture_credentials().items()}
-        kms_path = Path(cfg.key_store)
-        allow[kms_path] = credentials.server_key(crypto.LocalKeyStore(cfg.key_store, create=False))
-        markers = {encoding: path for path, secret in allow.items() for encoding in encodings(secret)}
-        matcher = re.compile(b"|".join(re.escape(needle) for needle in markers))
-        overlap = max(map(len, markers)) - 1
-
-        def scan(data, label, allowed=None):
-            self.assertFalse(any(markers[match[0]] != allowed for match in matcher.finditer(data)),
-                             "fixture credential leaked to " + label)
-
-        work = self.root / "decrypted"
-        validated = archive.validate(str(second), archive.Kit.parse(self.kit_file.read_text()), str(work),
-                                     pg_bin=cfg.pg_bin)
-        scan(json.dumps(validated.keys()).encode(), "decrypted archive key part")
-        for path in self.root.rglob("*"):
-            if not path.is_file() or path.is_symlink():
-                continue
-            if path in allow:
-                self.assertTrue(matcher.search(path.read_bytes()) is not None, "allowed path lacked its fixture secret")
-                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-            with path.open("rb") as file:
-                remaining = b""
-                for block in iter(lambda: file.read(1 << 20), b""):
-                    scan(remaining + block, "retained instance file", allowed=path if path in allow else None)
-                    remaining = block[-overlap:]
-        dump = subprocess.run([os.path.join(cfg.pg_bin, "pg_dump"), "-d", cfg.super_conninfo(getpass.getuser())],
-                              capture_output=True, timeout=30)
-        self.assertEqual(dump.returncode, 0, "retained cluster's database export failed")
-        scan(dump.stdout, "database export")
-        scan(dump.stderr, "database export diagnostics")
-        scan(b"\0".join(f"{k}={v}".encode() for k, v in self.child_env().items()), "daemon launch environment")
-        with selectors.DefaultSelector() as ready:
-            ready.register(self.proc.stderr, selectors.EVENT_READ)
-            while ready.select(0):
-                log = os.read(self.proc.stderr.fileno(), 1 << 20)
-                if not log:
-                    break
-                scan(log, "daemon diagnostics")
 
     def test_T04_T156_BK11e_old_archive_search_respects_redaction_and_token_epoch(self):
         retained = "s08retainedsource"
@@ -2855,11 +2765,15 @@ raise SystemExit(daemon.main(sys.argv[2:]))
             source = self.backup(client)
             self.assertFalse(removed.encode() in source.read_bytes(), "plaintext found in the archive")
             self.capture(client, "Later archive-boundary fixture.")
+        earlier = self._fixture_credentials()
+        self._credential_gate(earlier)
         proof = self.authorization()["credential"]
         report = self.result(self.archive_command(source, "--reason", "fixture", input_text="yes\n" + proof + "\n"))
         self.assertEqual(report["state"], "replaying")
         self.stop()
         self.start()
+        self._credential_record(report["restore_id"])
+        self._credential_gate(self._fixture_credentials(), retired=[earlier])
         with self.client() as client:
             stale = released(client, client.call("search", min_position=old_token, **search_args))
             self.assertEqual(stale["error"], "position_unsatisfied")
@@ -3055,6 +2969,106 @@ with worker.IndexClient(cfg.socket, worker.credentials.CredentialPlaces(cfg.owne
                         self.assertFalse(marker in previous + data, "rclone configuration copied into retained data")
                         previous = data[-len(marker):]
 
+
+
+@unittest.skipUnless(test_restore_assembly.UNIX and test_restore_assembly.PG_BIN and shutil.which("rclone"),
+                     "requires real daemon and PostgreSQL Unix sockets, and rclone's local backend")
+class RotatedSecrets(test_restore_assembly.ProcessFixture, unittest.TestCase):
+    """BK-11's scan. Every program of the instance is started through ``ChildEnvironments``."""
+    capture = test_restore_assembly.ArchiveRestoreCommands.capture
+    backup = test_restore_assembly.ArchiveRestoreCommands.backup
+    archive_command = test_restore_assembly.ArchiveRestoreCommands.archive_command
+    _fixture_credentials = ArchiveCases._fixture_credentials
+    _launch_restore_fixture = ArchiveCases._launch_restore_fixture
+    _start_manual_archive_fixture = ArchiveCases._start_manual_archive_fixture
+    _secret_scan = ArchiveCases._secret_scan
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(prefix="uce-")
+        self.addCleanup(folder.cleanup)
+        self.children = ChildEnvironments(folder.name, test_restore_assembly.PG_BIN)
+        self.enterContext(self.children.observed(test_restore_assembly))
+        test_restore_assembly.ArchiveRestoreCommands.setUp(self)
+
+    def test_BK11_rotated_secrets_stay_out_of_live_storage_and_the_decrypted_archive(self):
+        import getpass
+        import os
+        import selectors
+        import subprocess
+        from pathlib import Path
+
+        from upms import archive, credentials, crypto, recovery_log, restore
+
+        from .test_credentials import encodings
+
+        with self.client() as client:
+            self.capture(client)
+            source = self.backup(client)
+        self.stop()
+        shutil.rmtree(self.product_cfg.data_dir)
+        self.children.seen()                                      # only the restore's children count below
+        restored = self.archive_command(source, input_text="yes\n")
+        rid = self.result(restored)["restore_id"]
+        cfg = self.product_cfg
+        places = self.places()
+        issued = {name: credentials.read_credential(credentials.pending_name(places.path(name), rid))
+                  for name in places.places()}
+        kms = crypto.LocalKeyStore(cfg.key_store, create=False)
+        owned = {Path(places.path(name)): secret for name, secret in issued.items()}
+        owned[Path(cfg.key_store)] = credentials.server_key(kms)
+        needles = [encoding for secret in owned.values() for encoding in encodings(secret)]
+        self.children.check(self, needles, [
+            ("python", "--restore-job"), ("initdb", "--data-checksums"), ("pg_ctl", "start"),
+            ("pg_restore", "--single-transaction")])
+
+        self._start_manual_archive_fixture()
+        self.assertTrue(self._fixture_credentials() == issued, "start-up placed other secrets than the restore issued")
+        remote = self.root / "remote"
+        remote.mkdir()
+        archive._write_file(str(Path(cfg.owner_dir) / "backup" / "rclone.conf"), b"[fixture]\ntype = local\n")
+        with self.client() as client:
+            self.assertEqual(client.call("restore_acknowledge", restore_id=rid, confirmed=True,
+                                         **self.authorization())["proof"], "unproven_acknowledged")
+            client.call("backup_config_set", **self.authorization(), request_id=new_id(), targets=[
+                {"target_id": self.tid, "class": "local", "policy": "dated", "locator": {"path": str(self.target)}},
+                {"target_id": new_id(), "class": "remote", "policy": "dated",
+                 "locator": {"remote": "fixture", "path": str(remote), "backend": "local"}}])
+            outcomes = client.call("backup_run")["outcomes"]
+            self.assertEqual([item["state"] for item in outcomes], ["current", "current"])
+            client.call("hostcheck")
+        self.children.check(self, needles, [
+            ("python", "manual"), ("pg_ctl", "start"), ("python", "--serve"), ("pg_dump", "--data-only"),
+            ("python", "upms.backup_worker"), ("rclone", "copyto")])
+
+        scan, scan_files = self._secret_scan(owned)
+        for name, output in (("output", restored.stdout), ("diagnostics", restored.stderr)):
+            scan(output.encode(), "restore command " + name)
+        second = next(path for item in outcomes if (path := self.target / item["name"]).is_file())
+        validated = archive.validate(str(second), archive.Kit.parse(self.kit_file.read_text()),
+                                     str(self.root / "decrypted"), pg_bin=cfg.pg_bin)
+        scan(json.dumps(validated.keys()).encode(), "decrypted archive key part")
+        dumps = [part for part in validated.manifest["parts"] if part.endswith(".dump")]
+        self.assertIn("db/canonical.dump", dumps)
+        for part in dumps:                                        # its rows are compressed in the archive
+            text = subprocess.run([os.path.join(cfg.pg_bin, "pg_restore"), "-f", "-", validated.part(part)],
+                                  capture_output=True, timeout=30, check=True)
+            scan(text.stdout, "decrypted archive database part")
+        log = recovery_log.RecoveryLog(kms.get_secret(restore.LOG_KEY_SECRET),
+                                       recovery_log.FileLogCopy.open_local(cfg.local_log), None)
+        scan(json.dumps([entry.body for entry in log.entries()]).encode(), "recovery log entries")
+        scan_files()
+        dump = subprocess.run([os.path.join(cfg.pg_bin, "pg_dump"), "-d", cfg.super_conninfo(getpass.getuser())],
+                              capture_output=True, timeout=30)
+        self.assertEqual(dump.returncode, 0, "retained cluster's database export failed")
+        scan(dump.stdout, "database export")
+        scan(dump.stderr, "database export diagnostics")
+        with selectors.DefaultSelector() as ready:
+            ready.register(self.proc.stderr, selectors.EVENT_READ)
+            while ready.select(0):
+                log = os.read(self.proc.stderr.fileno(), 1 << 20)
+                if not log:
+                    break
+                scan(log, "daemon diagnostics")
 
 
 class RestoreIdentityCases(test_restore.RestoreCase):
@@ -3273,108 +3287,6 @@ class RestoreCases(test_restore.RestoreCase):
                          " FROM canonical.principal WHERE principal_id=%s", (new_id(), self.owner))
             self.fail("the same-tenant second human was accepted")
         self.assertEqual(denied.exception.diag.constraint_name, "principal_one_human")
-
-    def test_BK4_second_principal_is_refused_without_disclosing_containment(self):
-        from dataclasses import replace
-        import io
-        import os
-
-        from upms import bootstrap, capture, config, credentials, daemon, mcp, refsize
-        from . import test_daemon, test_skeleton
-
-        ref, = self.sql("SELECT revision_id FROM canonical.event WHERE tenant_id=%s ORDER BY commit_position LIMIT 1",
-                        (self.tenant,))[0]
-        out = self.restore(self.archive_cls())
-        jobs, ops = self.restored_jobs(out)
-        committer = jobs.committer
-        # F-MULTI's second scope is a fixture. Its distinct owner is an existing service
-        # principal, so the production one-human and one-personal-scope indexes stay intact.
-        peer = self.ids["services"]["cli"]
-        other = "z" * 25 + "y"
-        self.assertLess(self.ids["scope"], other)
-        wrapper = committer.kms.create_scope_key()
-
-        def fixture_scope(txn):
-            txn.insert("scope", {"scope_id": other, "scope_type": "personal", "owner": peer,
-                                 "config_revision": 1, "scope_key_ref": wrapper})
-            txn.insert("scope_key_version", {"scope_key_ref": wrapper, "scope_id": other,
-                                            "version": 1, "state": "live"})
-            txn.insert("permission_revision", {"scope_id": other, "revision_no": 1,
-                                               "entries": [{"who": "owner", "rights": "rwcm"},
-                                                           {"who": "other", "rights": "----"}]})
-            txn.insert("scope_config", {"scope_id": other, "revision_no": 1, "eligible_processors": ["upms.lang"],
-                                        "narrative_language": "en", "quota_bytes": 1 << 20,
-                                        "default_session_grant": bootstrap.DEFAULT_SESSION_GRANT})
-            txn.insert("epoch", {"scope_id": other})
-
-        committer.internal(fixture_scope)
-        kept = capture.capture_direct(committer, jobs.store, principal=self.owner, scope=self.ids["scope"],
-                                      request_id=new_id(), text=b"Second scope synthetic capture.")
-        self.assertEqual(kept.outcome, "committed")
-        peer_ref = kept.result["revision_id"]
-
-        def contain_peer(txn):
-            txn.conn.execute("UPDATE canonical.record SET owner=%s,home_scope=%s WHERE revision_id=%s",
-                             (peer, other, peer_ref))
-            txn.conn.execute("UPDATE canonical.scope SET containment=%s WHERE scope_id=%s",
-                             (out["restore_id"], other))
-
-        committer.internal(contain_peer)
-        tagged = self.record(committer, jobs.store, "Synthetic tagged record in the reviewed scope.")
-        self.assertEqual(ops.run(principal=self.owner, request_id=new_id(), operation="restriction_tag",
-                                 args={"target": tagged, "tag": "embargo"}).outcome, "committed")
-        committer.close()
-
-        cfg = replace(test_daemon.make_config(self.dir("agent"), self.tenant), data_dir=out["data"],
-                      owner_dir=out["places"].owner_dir, service_dir=out["places"].service_dir)
-        sizer = refsize.ReferenceTokens(refsize.default_path(os.environ["UPMS_TOKENIZER_DIR"]))
-        instance = daemon.Instance(cfg, core_conninfo=out["core"], kms=committer.kms, sizer=sizer)
-        self.addCleanup(instance.close)
-        instance.start()
-        test_daemon.use_synchronous_disk_sample(instance)
-        self.assertEqual(config.apply(instance.committer, cfg, owner=self.owner,
-                                      transmitter=peer, request_id=new_id()).outcome, "committed")
-        host = daemon.Daemon(instance)
-        host.recheck_configuration()
-
-        def mcp_session():
-            connection = daemon.Connection(host, daemon.Peer(os.getpid(), os.geteuid(), os.getegid()))
-            connection.hello({"op": "hello", **{
-                f"{role}_credential": credentials.read_credential(out["places"].path(place)).hex()
-                for role, place in (("owner", "owner"), ("transmitter", "mcp"))}})
-            wire = io.BytesIO()
-            server = mcp.Server(test_skeleton.FakeClient(self, connection), wire)
-            init = test_skeleton.McpServer.rpc(self, server, wire, "initialize", {
-                "protocolVersion": "2025-06-18", "clientInfo": {"name": "fixture", "version": "1"}})
-            self.assertIn("result", init)
-            return server, wire
-
-        def expand(session, revision):
-            answer = test_skeleton.McpServer.rpc(self, *session, "tools/call", {
-                "name": "upms_expand", "arguments": {"revision": revision, "detail": "full"}})
-            values = [part["text"] for part in answer["result"]["content"]]
-            return json.loads(values[0]), values[1:]
-
-        old = mcp_session()
-        opaque = {"error": "not_found_or_unauthorized"}
-        for target in (peer_ref, new_id()):
-            envelope, contents = expand(old, target)
-            self.assertEqual((envelope["error"], contents), (opaque, []))
-        envelope, contents = expand(old, ref)
-        self.assertEqual((envelope["error"]["error"], contents), ("scope_contained", []))
-        self.reviewed(out, instance.committer, instance.logged)
-        envelope, contents = expand(old, ref)
-        self.assertEqual((envelope["error"]["error"], contents), ("scope_contained", []))
-        new = mcp_session()
-        self.assertIsNone(expand(new, ref)[0]["error"])
-        for target in (peer_ref, tagged, new_id()):
-            envelope, contents = expand(new, target)
-            self.assertEqual((envelope["error"], contents), (opaque, []))
-        rows = self.q(out["core"], "SELECT scope_id,containment IS NULL FROM canonical.scope"
-                      " WHERE tenant_id=%s ORDER BY scope_id", (self.tenant,))
-        self.assertTrue(rows == [(self.ids["scope"], True), (other, False)])
-        self.assertEqual(self.q(out["core"], "SELECT count(*) FROM canonical.principal"
-                               " WHERE tenant_id=%s AND principal_kind='human'", (self.tenant,)), [(1,)])
 
     def test_Q4_1_restart_resolves_a_still_valid_operation_once(self):
         from upms import recovery_log
