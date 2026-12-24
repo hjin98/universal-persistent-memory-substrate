@@ -2190,24 +2190,23 @@ class Daemon:
 
     def _purge_deletions(self) -> None:
         prior_error = None
-        while not self._stop.wait(0.25):
+        while not self._stop.wait(purge.TICK_INTERVAL):
             try:
                 inst = self.instance
                 with (gateb_entry.admit(inst.cfg),
                       psycopg.connect(inst.core_conninfo, autocommit=True) as conn):
                     self.processing.purge_scopes(purge.held_scopes(conn, inst.cfg.tenant))
-                    retry = inst.purge.tick()
+                    inst.purge.tick(retry_delay=purge.RETRY_DELAY)
                     self.processing.purge_scopes(purge.held_scopes(conn, inst.cfg.tenant))
             except Exception as error:
-                kind = type(error).__name__
-                if kind != prior_error:
-                    _log("purge_retry", kind=kind)
-                prior_error = kind
-                retry = True
+                diagnostic = purge.error_diagnostic(error)
+                if diagnostic != prior_error:
+                    _log("purge_retry", **diagnostic)
+                prior_error = diagnostic
+                if self._stop.wait(1):
+                    return
             else:
                 prior_error = None
-            if retry and self._stop.wait(1):
-                return
 
     def _refresh_segments(self):
         while not self._stop.wait(1):

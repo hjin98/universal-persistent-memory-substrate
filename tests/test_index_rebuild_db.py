@@ -8,8 +8,8 @@ from unittest.mock import call, patch
 
 import psycopg
 
-from upms import (archive, capture, chunks, crypto, delivery, embedding, index, lang, lexical, purge, reads, search,
-                  similarity, worker)
+from upms import (archive, capture, chunks, crypto, deletion, delivery, embedding, index, lang, lexical, purge,
+                  reads, release, search, similarity, worker)
 from upms.errors import UpmsError
 from upms.ids import new_id
 from upms.index_jobs import APPEND, REBUILD, IndexJobs
@@ -869,7 +869,8 @@ class LostPurgeParts(WholeVectorStreams):
                 self.correct_in(scope, healthy)
             self.assertTrue(self.inst.purge.tick())  # the first item was tried again
         self.assertEqual(log.getvalue().splitlines(), [
-            f"upmsd: correction_rewrite_retry kind=UpmsError scope={self.b} tier=A segment={blocked.identity}"])
+            f"upmsd: correction_rewrite_retry kind=UpmsError scope={self.b} tier=A segment={blocked.identity}"
+            " code=payload_unavailable reason=key"])
         if other_scope:
             self.assertTrue(self.sql("SELECT 1 FROM serving.a_rewrite WHERE segment_id=%s", (built.identity,)))
         self.set_wrap(blocked, saved)
@@ -979,11 +980,215 @@ class LostPurgeParts(WholeVectorStreams):
         self.finish_purge()
         self.assert_target_purged(target, identity)
 
-    def daemon_retry_delay(self, _version):
-        with patch.object(self.d._stop, "wait", side_effect=[False, False, True]) as wait, \
-                patch.object(self.inst.purge, "tick", return_value=True):
+    def deferred_deletion(self, _version):
+        first, second = [self.add(f"Deferred order {i}.") for i in range(2)]
+        first_id, second_id = map(self.delete_target, (first, second))
+        self.sql("UPDATE canonical.deletion SET state='requested', barrier_ack_at=NULL WHERE deletion_id=%s",
+                 (first_id,))
+        with patch.object(release, "wait_for_senders", side_effect=UpmsError("barrier_deadline_failed")):
+            for _ in range(6):
+                self.inst.purge.tick()
+        self.assertEqual(self.state_of(first_id), "requested")
+        self.assert_target_purged(second, second_id)
+        self.finish_purge()
+        self.assert_target_purged(first, first_id)
+
+    def locked_deletion(self, _version):
+        first, second = [self.delete_target(self.add(f"Worker lock order {i}.")) for i in range(2)]
+        self.inst.purge.tick()
+        with psycopg.connect(self.core_dsn) as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(%s)", (purge.worker_lock(self.tenant, self.b, "A"),))
+            self.inst.purge.tick()
+            self.assertEqual(self.state_of(first), "purging")
+            self.inst.purge.tick()
+            self.assertEqual(self.state_of(second), "purging")
+        self.finish_purge()
+
+    def productive_deletion(self, _version):
+        first, second = [self.add(f"Productive order {i}.") for i in range(2)]
+        first_id, second_id = map(self.delete_target, (first, second))
+        self.inst.purge.tick()
+        self.assertEqual(self.state_of(first_id), "purging")
+        self.inst.purge.tick()
+        self.assert_target_purged(first, first_id)
+        self.assertEqual(self.state_of(second_id), "serving_blocked")
+        self.finish_purge()
+
+    def correction_waits_for_deletion(self, version):
+        target, _, part, _ = self.population(version, "A")
+        identity = self.delete_target(self.add("Deletion in the same scope."))
+        self.correct_in(self.b, target)
+        self.inst.purge.tick()
+        self.assertEqual(self.state_of(identity), "purging")
+        self.assertEqual(self.sql("SELECT segment_id FROM serving.a_rewrite"), [(part.identity,)])
+        self.finish_purge()
+        self.assert_part_discarded(part)
+
+    def correction_database_error(self, version):
+        target, _, part, _ = self.population(version, "A")
+        self.correct_in(self.b, target)
+        controller = self.inst.purge
+
+        def database_error(txn, *_):
+            txn.conn.execute("SELECT private_fixture_marker FROM absent_fixture_relation")
+
+        with (patch.object(purge, "_rewrite", side_effect=database_error),
+              patch.object(controller.outbox, "drain_ready", wraps=controller.outbox.drain_ready) as outbox,
+              redirect_stderr(io.StringIO()) as log):
+            self.assertTrue(controller.tick())
+        outbox.assert_called_once_with(128)
+        self.assertEqual(self.sql("SELECT segment_id FROM serving.a_rewrite"), [(part.identity,)])
+        self.assertEqual(log.getvalue().splitlines(), [
+            f"upmsd: correction_rewrite_retry kind=UndefinedTable scope={self.b} tier=A segment={part.identity}"])
+        self.finish_purge()
+
+    def failure_record_database_error(self, version):
+        target, _, part, _ = self.population(version, "E1")
+        identity = self.delete_target(target)
+        controller = self.inst.purge
+        controller.tick()
+        original = self.inst.committer.internal
+
+        def internal(operation):
+            if operation.__name__ == "failed":
+                return original(lambda txn: txn.conn.execute("SELECT 1 FROM absent_fixture_relation"))
+            return original(operation)
+
+        with (patch.object(purge, "_rewrite", side_effect=OSError("private_fixture_marker")),
+              patch.object(self.inst.committer, "internal", internal),
+              patch.object(controller.outbox, "drain_ready", wraps=controller.outbox.drain_ready) as outbox,
+              redirect_stderr(io.StringIO()) as log):
+            self.assertTrue(controller.tick())
+        outbox.assert_called_once_with(128)
+        self.assertEqual(self.state_of(identity), "purging")
+        self.assertTrue(self.body(part))
+        self.assertIn(f"deletion_failure_record_retry kind=UndefinedTable deletion={identity}", log.getvalue())
+        self.finish_purge()
+
+    def recurring_failure(self, version):
+        self.configure(version)
+        target = self.add("Deletion with two index surfaces.")
+        for tier in ("E1", "A"):
+            self.build_tier(APPEND, tier, version)
+        identity = self.delete_target(target)
+        self.inst.purge.tick()
+        with redirect_stderr(io.StringIO()) as log:
+            for i in range(2):
+                with patch.object(purge, "_rewrite", side_effect=OSError("private_fixture_marker")):
+                    self.assertTrue(self.inst.purge.tick())
+                if i == 0:
+                    self.inst.purge.tick()
+        self.assertEqual(log.getvalue().splitlines(), [
+            f"upmsd: deletion_rewrite_retry kind=OSError deletion={identity} reason=live_surface"] * 2)
+        self.finish_purge()
+
+    def controller_error_detail(self, version):
+        target, _, part, _ = self.population(version, "A")
+        self.correct_in(self.b, target)
+        saved = self.damage_wrap(part)
+        with redirect_stderr(io.StringIO()) as log:
+            self.assertTrue(self.inst.purge.tick())
+            self.set_wrap(part, saved)
+            with patch.object(self.inst.kms, "available", False):
+                self.assertTrue(self.inst.purge.tick())
+                self.assertTrue(self.inst.purge.tick())
+        prefix = f"upmsd: correction_rewrite_retry kind=UpmsError scope={self.b} tier=A segment={part.identity}"
+        self.assertEqual(log.getvalue().splitlines(), [
+            f"{prefix} code=payload_unavailable reason=key", f"{prefix} code=payload_unavailable reason=kms"])
+        self.finish_purge()
+
+    def daemon_error_detail(self, _version):
+        errors = [UpmsError("payload_unavailable", reason="key")] * 2 + [
+            UpmsError("payload_unavailable", reason="kms"), UpmsError("replica_unavailable", reason="kms"),
+            UpmsError("replica_unavailable", reason="private_fixture_marker"), None,
+            UpmsError("replica_unavailable", reason="private_fixture_marker")]
+        outcomes = iter(errors)
+
+        def tick(**_):
+            if error := next(outcomes):
+                raise error
+
+        waits = iter([False] * len(errors) + [True])
+        with (patch.object(self.d._stop, "wait", side_effect=lambda seconds: next(waits) if seconds == 0.25 else False),
+              patch.object(self.inst.purge, "tick", side_effect=tick), redirect_stderr(io.StringIO()) as log):
             self.d._purge_deletions()
-        self.assertEqual(wait.call_args_list, [call(0.25), call(1), call(0.25)])
+        prefix = "upmsd: purge_retry kind=UpmsError"
+        self.assertEqual(log.getvalue().splitlines(), [
+            f"{prefix} code=payload_unavailable reason=key", f"{prefix} code=payload_unavailable reason=kms",
+            f"{prefix} code=replica_unavailable reason=kms", f"{prefix} code=replica_unavailable",
+            f"{prefix} code=replica_unavailable"])
+
+    def daemon_retry_delay(self, version):
+        self.configure(version)
+        first = self.add("Purge keeps failing on this deletion.")
+        failed_deletion = self.build_tier(APPEND, "A", version)
+        self.damage_wrap(failed_deletion)
+        first_id = self.delete_target(first)
+        self.inst.purge.tick()
+        second = self.add("Fresh deletion behind a failed deletion.")
+        second_id = self.delete_target(second)
+        corrections = []
+        for i in range(2):
+            target = self.put_spans(self.a, 1, 21 + i, f"Correction turn {i}.")
+            part = self.builder().build(self.a, APPEND, tier="A", embedding_version=version)
+            corrections.append((target, part))
+        for target, _ in corrections:
+            self.correct_in(self.a, target)
+        failed, healthy = [part for _, part in corrections]
+        self.damage_wrap(failed)
+        now = 0
+        live_at, rewrite_at = [], []
+        live, rewrite = self.inst.purge._live, purge._rewrite
+
+        def wait(seconds):
+            nonlocal now
+            now += seconds
+            return now > 2
+
+        def observe_live(identity, *args):
+            live_at.append((identity, now))
+            return live(identity, *args)
+
+        def observe_rewrite(txn, jobs, identity):
+            rewrite_at.append((identity, now))
+            return rewrite(txn, jobs, identity)
+
+        with (patch.object(purge, "monotonic", lambda: now),
+              patch.object(self.d._stop, "wait", side_effect=wait) as waits,
+              patch.object(self.inst.purge, "_live", side_effect=observe_live),
+              patch.object(purge, "_rewrite", side_effect=observe_rewrite)):
+            self.d._purge_deletions()
+        self.assertEqual(waits.call_args_list, [call(0.25)] * 9)
+        self.assertEqual([t for ref, t in live_at if ref == first_id], [0.25, 1.5])
+        self.assertEqual([t for ref, t in live_at if ref == second_id], [0.5, 0.75])
+        self.assertEqual([t for ref, t in rewrite_at if ref == failed.identity], [0.25, 1.5])
+        self.assertEqual([t for ref, t in rewrite_at if ref == healthy.identity], [0.5])
+        self.assert_target_purged(second, second_id)
+        self.assert_part_discarded(healthy)
+
+    def scheduled_retry_delay(self, _version):
+        first, second = [self.add(f"Scheduled retry {i}.") for i in range(2)]
+        first_id, second_id = [self.drop({"plan": {"logical_id": self.logical(ref)}}, self.owner)["deletion_id"]
+                               for ref in (first, second)]
+        self.sql("UPDATE canonical.deletion SET execute_at=clock_timestamp() WHERE deletion_id=ANY(%s)",
+                 ([first_id, second_id],))
+        now = 0
+        attempts = []
+        controller = self.inst.purge
+        execute = controller._execute
+
+        def run(identity):
+            attempts.append((identity, now))
+            if identity == first_id:
+                raise UpmsError("restore_unresolved")
+            return execute(identity)
+
+        with patch.object(purge, "monotonic", lambda: now), patch.object(controller, "_execute", side_effect=run):
+            for now in (0.25, 0.5, 0.75, 1.0, 1.25, 1.5):
+                controller.tick(retry_delay=purge.RETRY_DELAY)
+        self.assertEqual([t for ref, t in attempts if ref == first_id], [0.25, 1.5])
+        self.assertEqual([t for ref, t in attempts if ref == second_id], [0.25])
+        self.assert_target_purged(second, second_id)
 
     def lost_rewrite_reply(self, version):
         self.configure(version)
@@ -1003,11 +1208,64 @@ class LostPurgeParts(WholeVectorStreams):
             return outcome
 
         with redirect_stderr(io.StringIO()) as log, patch.object(self.inst.committer, "internal", lose_reply):
-            self.assertTrue(self.inst.purge.tick())
+            self.inst.purge.tick()
         self.assertEqual(log.getvalue().splitlines(), [
             f"upmsd: deletion_rewrite_retry kind=OperationalError deletion={identity} reason=database"])
         self.assertEqual(self.sql("SELECT state,rewrite_segments FROM canonical.deletion WHERE deletion_id=%s", (identity,)),
                          [("purging", pending[1:])])
+        self.finish_purge()
+        self.assert_target_purged(target, identity)
+
+    def lost_batch_reply(self, _version):
+        targets = [self.add(f"Cleanup batch unit {i}.") for i in range(3)]
+        identity = self.drop(targets, self.owner)["deletion_id"]
+        self.inst.purge.tick()
+        original = self.inst.committer.internal
+
+        def lose_reply(operation):
+            outcome = original(operation)
+            if operation.__name__ == "step":
+                raise psycopg.OperationalError("private_fixture_marker")
+            return outcome
+
+        def pending_units():
+            return self.sql("SELECT count(*) FROM canonical.deletion_unit WHERE deletion_id=%s AND pending",
+                            (identity,))
+
+        self.assertEqual(pending_units(), [(3,)])
+        with (patch.object(purge, "CLEANUP_BATCH", 1),
+              patch.object(self.inst.committer, "internal", lose_reply), redirect_stderr(io.StringIO()) as log):
+            self.assertFalse(self.inst.purge.tick())
+        self.assertEqual(pending_units(), [(2,)])
+        self.assertEqual(self.state_of(identity), "purging")
+        self.assertEqual(log.getvalue().splitlines(), [
+            f"upmsd: deletion_rewrite_retry kind=OperationalError deletion={identity} reason=database"])
+        self.finish_purge()
+        for target in targets:
+            self.assert_target_purged(target, identity)
+
+    def preparation_error(self, _version, *, acknowledge):
+        target = self.add("Failure before the purge step.")
+        identity = self.delete_target(target)
+        if acknowledge:
+            self.sql("UPDATE canonical.deletion SET state='requested', barrier_ack_at=NULL WHERE deletion_id=%s",
+                     (identity,))
+            fault = patch.object(deletion, "finish", side_effect=psycopg.OperationalError("private_fixture_marker"))
+        else:
+            original = self.inst.committer.internal
+
+            def lose_reply(operation):
+                outcome = original(operation)
+                if operation.__name__ == "<lambda>":
+                    raise psycopg.OperationalError("private_fixture_marker")
+                return outcome
+
+            fault = patch.object(self.inst.committer, "internal", lose_reply)
+        with fault, redirect_stderr(io.StringIO()) as log:
+            self.assertTrue(self.inst.purge.tick())
+        self.assertEqual(self.state_of(identity), "requested" if acknowledge else "purging")
+        self.assertEqual(log.getvalue().splitlines(), [
+            f"upmsd: deletion_prepare_retry kind=OperationalError deletion={identity} reason=database"])
         self.finish_purge()
         self.assert_target_purged(target, identity)
 
@@ -1071,3 +1329,16 @@ add_lost_case("staged_correction", LostPurgeParts.rebuild_before_cleanup)
 add_lost_case("failure_log", LostPurgeParts.deletion_failure_log)
 add_lost_case("retry_delay", LostPurgeParts.daemon_retry_delay)
 add_lost_case("lost_rewrite_reply", LostPurgeParts.lost_rewrite_reply)
+add_lost_case("deferred_deletion", LostPurgeParts.deferred_deletion)
+add_lost_case("locked_deletion", LostPurgeParts.locked_deletion)
+add_lost_case("productive_deletion", LostPurgeParts.productive_deletion)
+add_lost_case("correction_waits_for_deletion", LostPurgeParts.correction_waits_for_deletion)
+add_lost_case("correction_database_error", LostPurgeParts.correction_database_error)
+add_lost_case("failure_record_database_error", LostPurgeParts.failure_record_database_error)
+add_lost_case("recurring_failure", LostPurgeParts.recurring_failure)
+add_lost_case("controller_error_detail", LostPurgeParts.controller_error_detail)
+add_lost_case("daemon_error_detail", LostPurgeParts.daemon_error_detail)
+add_lost_case("lost_batch_reply", LostPurgeParts.lost_batch_reply)
+add_lost_case("acknowledgement_error", LostPurgeParts.preparation_error, acknowledge=True)
+add_lost_case("start_reply_lost", LostPurgeParts.preparation_error, acknowledge=False)
+add_lost_case("scheduled_retry_delay", LostPurgeParts.scheduled_retry_delay)

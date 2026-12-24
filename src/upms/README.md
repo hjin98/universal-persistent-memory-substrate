@@ -227,11 +227,14 @@ and ordinary replica and backup completion rules still apply.
 
 Fresh deletions get the first step in each tick. Failed deletions and A
 corrections get independent turns. The controller passes over work it cannot
-finish and comes back on the next pass. A failed rewrite remains due. Indexing
-in a healthy scope can proceed after its own correction work clears. The daemon
-logs a failure's class and identifiers without content, suppresses unchanged
-repeats and pauses before retrying. Deletion status distinguishes database
-errors from live-surface failures.
+finish and comes back on a later pass. The daemon waits at least 1.25 seconds
+before retrying a failed item and keeps the 0.25-second wait between ordinary
+ticks. Indexing in a healthy scope can proceed after its own correction work
+clears. The daemon logs the exception class, the relevant identifiers and any
+fixed error code and reason. It suppresses unchanged repeats. Errors in barrier
+acknowledgement or in entering `purging` are reported without marking a failed
+surface. A committed batch of unit cleanup counts as progress after a lost
+reply. Deletion status distinguishes database errors from live-surface failures.
 
 | Owner | Contract | Files |
 | --- | --- | --- |

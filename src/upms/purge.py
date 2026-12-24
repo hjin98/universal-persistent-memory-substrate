@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import timedelta
+from time import monotonic
 
 import psycopg
 from cryptography.exceptions import InvalidTag
@@ -21,9 +22,33 @@ LIVE_STATES = ("requested", "serving_blocked", "purging", "purge_failed")
 CLEANUP_BATCH = 1024
 CUSTODY_BATCH = 16
 SCHEDULE_BATCH = 16
+TICK_INTERVAL = 0.25
+RETRY_DELAY = 1 + TICK_INTERVAL
 # Leave a full hour for maintenance before the oldest pending barrier's deadline.
 ADMISSION_MARGIN = timedelta(hours=1)
 _DEFERRED = object()
+_LOG_REASONS = frozenset({
+    "body_missing", "copy_pending", "decision_missing", "embedding_segment", "key", "key_deadline",
+    "key_statement_timeout", "kms", "payload_integrity", "payload_io",
+    "maintenance", "migration_pending", "registry_unreadable", "migration_definition_changed",
+    "upgrade_interrupted", "gate_b_observation_unproved", "mirror", "work_budget",
+})
+
+
+def error_diagnostic(error, **context):
+    fields = {"kind": type(error).__name__, **context}
+    if isinstance(error, UpmsError):
+        fields["code"] = error.code
+        reason = error.fields.get("reason")
+        if isinstance(reason, str) and reason in _LOG_REASONS:
+            fields["reason"] = reason
+    return fields
+
+
+@dataclass(frozen=True)
+class _CleanedBatch:
+    # One formerly pending unit witnesses the atomic update of this batch.
+    revision: str
 
 
 class DamagedPostings(Exception):
@@ -307,7 +332,7 @@ def _step(txn, jobs, store, row, hook):
     if conn.execute(
             "SELECT 1 FROM canonical.deletion_unit WHERE tenant_id = %s AND deletion_id = %s"
             " AND pending LIMIT 1", (tenant, identity)).fetchone():
-        return
+        return _CleanedBatch(refs[0]) if refs else None
     surfaces = [{"surface": s["surface"], "state": "complete", "committed_at": deletion._utc(txn.committed_at)}
                 for s in row["surfaces"] if s["surface"] != "keys"]
     if not any(s["surface"] == "result_records" for s in surfaces):
@@ -390,6 +415,7 @@ class Controller:
         self._key_cursor = ("", 0)
         self._attempts = {}     # (deletion, operation): the request whose result is still due
         self._work_cursors = {}
+        self._retry_after = {}
         self._failures = {}
         self._custody_cursor = ""
         self._due_cursor = (None, "")
@@ -411,18 +437,22 @@ class Controller:
             raise Unfinished
         return None
 
-    @gateb_entry.guarded(data_dir=lambda self: self.committer.data_dir)
-    def tick(self):
-        """Give fresh deletions the first step, with separate turns for retries and corrections."""
+    @gateb_entry.guarded(data_dir=lambda self, **_: self.committer.data_dir)
+    def tick(self, *, retry_delay=0):
+        """Give fresh deletions the first step. The daemon supplies the per-item retry delay."""
         from .reads import read_snapshot
 
         tenant = self.committer.tenant_id
+        now = monotonic()
+        self._retry_after = {key: end for key, end in self._retry_after.items() if end > now}
         with read_snapshot(self.committer.conninfo) as conn:
             due = conn.execute(
                 "SELECT execute_at, deletion_id FROM canonical.deletion WHERE tenant_id = %s AND state = 'scheduled'"
                 " AND execute_at <= clock_timestamp()"
+                " AND deletion_id <> ALL(%s)"
                 " AND (execute_at, deletion_id) > (coalesce(%s::timestamptz, '-infinity'), %s)"
-                " ORDER BY execute_at, deletion_id LIMIT %s", (tenant, *self._due_cursor, SCHEDULE_BATCH)).fetchall()
+                " ORDER BY execute_at, deletion_id LIMIT %s",
+                (tenant, self._cooling("scheduled"), *self._due_cursor, SCHEDULE_BATCH)).fetchall()
             fresh = self._next_deletion(conn, "deletion", LIVE_STATES[:-1])
             failed = self._next_deletion(conn, "retry", ("purge_failed",))
         self._due_cursor = due[-1] if len(due) == SCHEDULE_BATCH else (None, "")
@@ -434,6 +464,7 @@ class Controller:
                 reason = error.code if isinstance(error, UpmsError) else "controller_error"
                 self._report_failure("scheduled_deletion_retry", ref, error, deletion=ref)
                 retry = True
+                self._delay_retry("scheduled", ref, retry_delay)
                 self.committer.internal(lambda txn: txn.conn.execute(
                     "UPDATE canonical.deletion SET reason_class = %s"
                     " WHERE tenant_id = %s AND deletion_id = %s AND state = 'scheduled'",
@@ -447,11 +478,12 @@ class Controller:
                 outcome = self._live(*pending)
                 if outcome is True:
                     retry = True
+                    self._delay_retry("deletion", pending[0], retry_delay)
                 elif pending is fresh and outcome is not _DEFERRED:
                     # Finish productive fresh work in barrier order. A locked
                     # or otherwise deferred item yields its next turn.
                     self._work_cursors.pop("deletion", None)
-        if self._corrected_vectors():
+        if self._corrected_vectors(retry_delay):
             retry = True
         replica = self.committer.replica
         backups = replica.backups if replica is not None else None
@@ -460,7 +492,14 @@ class Controller:
         self.outbox.drain_ready(128)
         return retry
 
-    def _next_work(self, conn, queue, query, args):
+    def _delay_retry(self, queue, identity, delay):
+        if delay:
+            self._retry_after[queue, identity] = monotonic() + delay
+
+    def _cooling(self, queue):
+        return [identity for kind, identity in self._retry_after if kind == queue]
+
+    def _next_work(self, conn, queue, query, args, cooling):
         # Freeze the commit-position ceiling for one pass. New work above it
         # cannot postpone the wrap back to a failed item.
         cursor = self._work_cursors.get(queue)
@@ -470,7 +509,8 @@ class Controller:
                 (self.committer.tenant_id,)).fetchone()[0], -1, "")
             row = conn.execute(
                 f"SELECT * FROM ({query}) work WHERE position <= %s AND (position, identity) > (%s, %s)"
-                " ORDER BY position, identity LIMIT 1", (*args, ceiling, position, identity)).fetchone()
+                " AND identity <> ALL(%s) ORDER BY position, identity LIMIT 1",
+                (*args, ceiling, position, identity, cooling)).fetchone()
             if row is not None:
                 self._work_cursors[queue] = (ceiling, *row[:2])
                 return row[1:]
@@ -484,13 +524,13 @@ class Controller:
                                "SELECT coalesce(barrier_position, 0) AS position, deletion_id AS identity,"
                                " state, barrier_ack_at FROM canonical.deletion"
                                " WHERE tenant_id = %s AND state = ANY(%s)",
-                               (self.committer.tenant_id, list(states)))
+                               (self.committer.tenant_id, list(states)), self._cooling("deletion"))
 
     def _report_failure(self, event, identity, error, **fields):
         key = (event, identity)
-        signature = (type(error).__name__, *fields.values())
+        signature = error_diagnostic(error, **fields)
         if self._failures.get(key) != signature:
-            self.log(event, kind=signature[0], **fields)
+            self.log(event, **signature)
             self._failures[key] = signature
 
     def _log_discarded(self, result):
@@ -499,7 +539,7 @@ class Controller:
             for part in parts:
                 self.log("segment_discarded", kind=kind, scope=part.scope, tier=part.tier, segment=part.identity)
 
-    def _corrected_vectors(self):
+    def _corrected_vectors(self, retry_delay):
         tenant = self.committer.tenant_id
         from .reads import read_snapshot
 
@@ -513,7 +553,7 @@ class Controller:
                 FROM serving.a_cleanup c JOIN canonical.scope s USING (tenant_id, scope_id)
                 WHERE c.tenant_id = %s AND NOT EXISTS (SELECT 1 FROM serving.a_rewrite r
                     WHERE r.tenant_id = c.tenant_id AND r.scope_id = c.scope_id)
-                """, (tenant, tenant))
+                """, (tenant, tenant), self._cooling("correction"))
         if pending is None:
             return
         item, scope, identity = pending
@@ -547,6 +587,7 @@ class Controller:
             if isinstance(error, UpmsError) and error.code != "payload_unavailable":
                 raise
             self._report_failure("correction_rewrite_retry", item, error, scope=scope, tier="A", segment=identity)
+            self._delay_retry("correction", item, retry_delay)
             return True
         if result is not _DEFERRED:
             self._failures.pop(("correction_rewrite_retry", item), None)
@@ -610,12 +651,16 @@ class Controller:
         return self.committer.internal(step)
 
     def _live(self, identity, state, acknowledged):
-        before = None
+        before = batch = None
 
         def step(txn):
-            nonlocal before
+            nonlocal before, batch
             before = deletion.work_row(txn.conn, txn.tenant_id, identity)
-            return _step(txn, self.jobs, self.store, before, self.hook)
+            result = _step(txn, self.jobs, self.store, before, self.hook)
+            if isinstance(result, _CleanedBatch):
+                batch = result
+                return
+            return result
 
         try:
             result = self._live_step(identity, state, acknowledged, step)
@@ -626,16 +671,23 @@ class Controller:
             reason = ("database" if isinstance(error, psycopg.Error)
                       else "kms" if isinstance(error, crypto.KmsUnavailable) or detail == "kms"
                       else "mirror" if detail == "mirror" else "live_surface")
+            if before is None:
+                self._report_failure("deletion_prepare_retry", identity, error, deletion=identity, reason=reason)
+                return True
             self._report_failure("deletion_rewrite_retry", identity, error, deletion=identity, reason=reason)
 
             def failed(txn):
                 row = deletion.work_row(txn.conn, txn.tenant_id, identity)
                 # A lost commit reply can follow durable progress. Keep the
                 # remaining work and its evidence at the observed position.
-                if row["state"] not in LIVE_STATES or (before is not None and
+                if row["state"] not in LIVE_STATES or (
                         (row["rewrite_segments"], row["purged_position"]) !=
                         (before["rewrite_segments"], before["purged_position"])):
-                    return
+                    return True
+                if batch is not None and txn.conn.execute(
+                        "SELECT 1 FROM canonical.deletion_unit WHERE tenant_id = %s AND deletion_id = %s"
+                        " AND revision_id = %s AND NOT pending", (txn.tenant_id, identity, batch.revision)).fetchone():
+                    return True
                 surface = {"kms": "keys", "mirror": "mirror"}.get(reason, "payload")
                 if row["rewrite_segments"]:
                     found = txn.conn.execute("SELECT tier FROM canonical.segment WHERE tenant_id = %s AND segment_id = %s",
@@ -650,15 +702,19 @@ class Controller:
                                  " surfaces = %s WHERE tenant_id = %s AND deletion_id = %s",
                                  (reason, Jsonb(evidence), txn.tenant_id, identity))
             try:
-                self.committer.internal(failed)
+                progressed = self.committer.internal(failed)
             except psycopg.Error as error:
                 self._report_failure("deletion_failure_record_retry", identity, error, deletion=identity)
             else:
                 self._failures.pop(("deletion_failure_record_retry", identity), None)
+                if progressed:
+                    self._failures.pop(("deletion_rewrite_retry", identity), None)
+                    return
             return True
         if result is _DEFERRED:
             return _DEFERRED
         self._failures.pop(("deletion_rewrite_retry", identity), None)
+        self._failures.pop(("deletion_prepare_retry", identity), None)
         self._failures.pop(("deletion_failure_record_retry", identity), None)
         self._log_discarded(result)
 
