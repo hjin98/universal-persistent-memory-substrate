@@ -1,5 +1,4 @@
 """Increment 16c-8a cases through the canonical and send owners."""
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr
 import ctypes
 from datetime import datetime, timedelta, timezone
@@ -15,7 +14,6 @@ import sys
 from time import perf_counter_ns
 from pathlib import Path
 import unittest
-from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -26,7 +24,7 @@ from upms import archive, authz, capture, config, crypto, deletion, delivery, e2
 from upms import overview, release, search, sessions, tokens
 from upms.errors import UpmsError
 from upms.ids import new_id
-from upms.index_jobs import APPEND, REBUILD
+from upms.index_jobs import APPEND
 from upms.segment_cache import SegmentCache
 
 from . import write_tap
@@ -651,61 +649,6 @@ class RetiredNames(BatchFixture):
             self.assertFalse(any(needle in raw for needle in needles))
 
 
-class ProjectionReplay(BatchFixture):
-    """Independent replay for the coordination branches of §11 in the fixture scope."""
-
-    def reference(self):
-        changes = self.sql(
-            "SELECT commit_position,0 AS ordering,revision_id,key_ref,session_id,sealed"
-            " FROM canonical.coordination WHERE tenant_id=%s AND scope=%s AND coord_kind='commitment'"
-            " UNION ALL SELECT commit_position,1,target_ref,NULL,NULL,NULL"
-            " FROM canonical.coordination_action WHERE tenant_id=%s AND applied ORDER BY 1,2",
-            (self.tenant, self.scope, self.tenant))
-        active = {}
-        for _, action, revision, key, session, sealed in changes:
-            if action:
-                active.pop(revision, None)
-            else:
-                value = self.open_field(revision, "coordination", sealed)["value"]
-                active[revision] = key, value, "session:" + session
-        return {revision: (value, sorted((peer, other_author)
-                                        for peer, (other_key, other_value, other_author) in active.items()
-                                        if peer != revision and other_key == key and other_value != value))
-                for revision, (key, value, _) in active.items()}
-
-    def orientation(self):
-        # The scripted reader is given only what the released L0 pages contain.
-        lines = self.hub(level="L0", detail="excerpt")
-        return {line["revision_id"]: (line["value"], sorted((item["revision_id"], item["author"])
-                                                            for item in line["conflicts"]))
-                for line in lines if line["kind"] == "commitment"}
-
-    def test_T36_scripted_l0_reader_agrees_with_canonical_replay_after_correction(self):
-        revision = self.create(value="Review the timeline.")["revision_id"]
-        reference = self.reference()
-        self.assertEqual(self.orientation(), reference)
-        updated = self.applied("correct", revision, replacement="Review the corrected timeline.")["revision_id"]
-        expected = self.reference()
-        self.assertIn(updated, expected)
-        self.assertNotIn(revision, expected)
-        self.assertEqual(self.orientation(), expected)
-
-    def test_T46_paused_consumer_conflict_and_closures_match_complete_replay(self):
-        first = self.create(key="a replayed orientation obligation", value="Keep the first plan.")
-        self.assertEqual(self.orientation(), self.reference())
-        args, offer = self.offer(key="a replayed orientation obligation", value="Use the second plan.")
-        other = self.write(args, offer, {"reuse": first["key_id"]})["result"]["revision_id"]
-        before = self.reference()
-        self.assertTrue(before[other][1])
-        self.assertEqual(self.orientation(), before)
-        self.assertIsNone(self.close_record(first["revision_id"], "fulfilled")["error"])
-        self.assertIsNone(self.close_record(other, "released")["error"])
-        after = self.reference()
-        self.assertNotIn(other, after)
-        self.assertNotIn(first["revision_id"], after)
-        self.assertEqual(self.orientation(), after)
-
-
 @unittest.skipUnless(test_restore_assembly.UNIX and test_restore.PG_BIN, "requires a local daemon")
 class DaemonFencing(test_restore_assembly.ProcessFixture, unittest.TestCase):
     setUp = test_restore_assembly.ArchiveRestoreCommands.setUp
@@ -1179,67 +1122,6 @@ class DeliveryAndCoverage(MatchedWorlds):
 
 
 class StorageBoundaries(SearchCase):
-    def test_W18_real_measured_allocation_reserves_capacity_and_accounts_in_flight_capture(self):
-        gib = 1 << 30
-        disk = self.inst.committer.disk
-        owner = self.connection("cli")
-        victim = self.capture_text("A previously admitted payload for deletion.")
-        self.capture_text("A retained payload sharing the index and vector segments.")
-        self.build()
-        self.build(tier="A")
-        self.capture_text("A pending input for both index tiers.")
-        ballast = Path(disk.admission.data_dir) / "allocation-fixture"
-        self.addCleanup(ballast.unlink, missing_ok=True)
-        ballast.touch()
-        footprint = archive.tree_size(disk.admission.data_dir)
-        entered, resume = Event(), Event()
-        stage = self.inst.store.stage
-
-        def hold_stage(*args):
-            entered.set()
-            self.assertTrue(resume.wait(20))
-            return stage(*args)
-
-        with patch.object(disk.admission, "allocation_bytes", 12 * gib):
-            with ballast.open("r+b") as file:
-                file.truncate(8 * gib - footprint)
-            disk.refresh()
-            self.assertEqual(archive.tree_size(disk.admission.data_dir), 8 * gib)
-            with ThreadPoolExecutor(max_workers=1) as executor, patch.object(self.inst.store, "stage", hold_stage):
-                inflight = executor.submit(self.ok, owner, "capture_direct", request_id=new_id(),
-                                           text="Admitted while below the reserve.")
-                try:
-                    self.assertTrue(entered.wait(20))
-                    self.assertGreater(disk.in_flight, 0)
-                    self.assertIsNotNone(self.build(APPEND))
-                    self.assertIsNotNone(self.build(APPEND, tier="A", lane="sweep"))
-                    limit = disk.admission.allocation_bytes - archive.reserve_for(12 * gib)
-                    usage = archive.tree_size(disk.admission.data_dir) - ballast.stat().st_size
-                    with ballast.open("r+b") as file:
-                        file.truncate(limit - usage - 4096)
-                    disk.refresh()
-                    refuse = self.call(self.connection("cli"), "capture_direct", request_id=new_id(),
-                                       text="Must be refused at the allocation boundary. " * 128)
-                    error = refuse.get("error") or refuse["result"]["result"]["error"]
-                    self.assertEqual(error, "disk_reserve")
-                    identity = self.drop([victim])["deletion_id"]
-                    (rewrite_pending,), = self.sql("SELECT jsonb_array_length(rewrite_segments) > 0"
-                                                   " FROM canonical.deletion WHERE deletion_id=%s", (identity,))
-                    self.assertTrue(rewrite_pending)
-                    self.finish_purge(identity)
-                    self.assertLessEqual(archive.tree_size(disk.admission.data_dir), 12 * gib)
-                finally:
-                    resume.set()
-                self.assertEqual(inflight.result(20)["outcome"], "committed")
-            self.assertLessEqual(archive.tree_size(disk.admission.data_dir), 12 * gib)
-        ballast.unlink()
-        with patch.object(disk.admission, "allocation_bytes", 2 * gib):
-            disk.refresh()
-            denied = self.call(owner, "capture_direct", request_id=new_id(), text="Whole reserve refusal.")
-            error = denied.get("error") or denied["result"]["result"]["error"]
-            self.assertEqual(error, "disk_reserve")
-        disk.refresh()
-
     def test_S9_vector_and_hub_material_absent_from_relations_wal_files_and_logs(self):
         import numpy as np
 

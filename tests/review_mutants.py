@@ -6789,7 +6789,8 @@ MUTANTS += [('c16c8a_v3_commit_for_observed',
   'upms/resources.py',
   [('                           allocation - size - archive.reserve_for(allocation))',
     '                           allocation)')],
-  ['test_W18_real_measured_allocation_reserves_capacity_and_accounts_in_flight_capture']),
+  ['test_a_short_growth_stops_at_the_reserve_and_barriers_and_purge_continue',
+   'test_W18_two_gib_allocation_refuses_nonessential_ingestion_at_once']),
  ('c16c8a_s9_hub_plaintext',
   'S9 hub never persists raw excerpts',
   'upms/hub_storage.py',
@@ -10724,6 +10725,118 @@ MUTANTS += [
        '        raise ValueError("unsupported WAL archive name")',
        '        return')],
      ["test_V16_archive_acknowledges_only_postgresql_backup_history_without_spooling"]),
+]
+
+# Evidence 2.2, T36 and T46: the released overview against a complete replay of every fact of D4 11.
+REPLAY_T36 = ["test_T36_scripted_l0_reader_agrees_with_canonical_replay_after_correction"]
+REPLAY_T46 = ["test_T46_paused_consumer_conflict_and_closures_match_complete_replay"]
+MUTANTS += [
+    ("o1_corrections_wait_for_the_outbox", "T36: a correction or closure shows only after the outbox has delivered it",
+     "upms/coordination.py",
+     [('            " WHERE target_ref = c.revision_id AND tenant_id = c.tenant_id AND applied AND commit_position <= %s"\n'
+       '            " ORDER BY commit_position DESC LIMIT 1) a ON true"',
+       '            " WHERE target_ref = c.revision_id AND tenant_id = c.tenant_id AND applied AND commit_position <= %s"\n'
+       '            " AND commit_position <= (SELECT coalesce(max(commit_position),0) FROM serving.hub_change)"\n'
+       '            " ORDER BY commit_position DESC LIMIT 1) a ON true"')],
+     [*REPLAY_T36, *REPLAY_T46]),
+    ("o1_superseded_record_stays", "T46: a superseded record stays among the open ones", "upms/coordination.py",
+     [('            " AND (a.revision_id IS NULL OR c.revision_id = %s)"',
+       '            " AND (a.revision_id IS NULL OR c.revision_id = %s OR a.requested_status = \'superseded\')"')],
+     REPLAY_T46),
+    ("o1_equal_ownership_claims_agree", "T36: two ownership claims with equal text are no conflict", "upms/coordination.py",
+     [('        ownership = kind == "ownership_claim"\n', '        ownership = False\n')], REPLAY_T36),
+    ("o1_foreign_attempt_unmentioned", "T36: another session's attempt to close a record is not shown",
+     "upms/coordination.py",
+     [('            relations[target].conflict(act, attribution(owner, session), "unauthorized_" + status, (act,))\n',
+       '            pass\n')], REPLAY_T36),
+    ("o1_withdrawn_basis_unlabelled", "T36: a decision on a withdrawn record looks sound", "upms/coordination.py",
+     [('            labels.append("cites a withdrawn record")\n', '')], REPLAY_T36),
+    ("o1_decision_rendered_in_force", "T36: a decision is rendered as in force", "upms/coordination.py",
+     [('effective {effective}")\n', 'in force {effective}")\n')], REPLAY_T36),
+    ("o1_first_checkpoint_kept", "T36: the hub keeps a task's first checkpoint", "upms/checkpoint.py",
+     [('            " ORDER BY r.home_scope, e.checkpoint_task_key, e.commit_position DESC"',
+       '            " ORDER BY r.home_scope, e.checkpoint_task_key, e.commit_position"')], REPLAY_T36),
+    ("o1_closed_task_projected", "T36: the hub shows the checkpoint of a closed task", "upms/overview.py",
+     [('            if state == "open" or include_closed:\n', '            if True:\n')], REPLAY_T36),
+    ("o1_claim_shown_as_done", "T36: work without evidence is not marked as a claim", "upms/checkpoint.py",
+     [('            work["status"] = f"claimed by {author}"', '            work["status"] = "confirmed"')], REPLAY_T36),
+    ("o1_deletion_unlisted", "T36: deletions are missing among the controls", "upms/overview.py",
+     [('"redaction", "deletion_request", "permission_revision")', '"redaction", "permission_revision")')], REPLAY_T36),
+    ("o1_grant_change_unlisted", "T36: a change of the session grant is missing", "upms/overview.py",
+     [('            yield replace(line, sources=(Source(identity, ("A",), (), record_backed=False),))\n',
+       '            yield from ()\n')], REPLAY_T36),
+    ("o1_relayed_text_quoted", "T36: a relayed event is quoted", "upms/overview.py",
+     [('    if text is not None and set(classes) <= {"A", "M"}:\n', '    if text is not None:\n'),
+      ('                    quotes = set(classes) <= {"A", "M"}\n', '                    quotes = True\n')], REPLAY_T36),
+    ("o1_untimed_event_dropped", "T36: recent is judged by the observed time, so an event without one is lost",
+     "upms/overview.py",
+     [('                " AND e.commit_position <= %s AND e.committed_at >= %s"',
+       '                " AND e.commit_position <= %s AND e.observed_at >= %s"')], REPLAY_T36),
+    ("o1_overlay_ignores_the_checkpoint", "T36: the overlay does not start at the reader's checkpoint", "upms/overview.py",
+     [('    overlay, earlier = state.overlay(projected, position, cp_cut)\n',
+       '    overlay, earlier = state.overlay(projected, position, None)\n')], REPLAY_T36),
+    ("o1_earlier_changes_uncounted", "T36: changes before the seven days are cut without a count", "upms/overview.py",
+     [('                older += 1\n', '')], REPLAY_T36),
+    ("o1_overlay_without_closures", "T46: the overlay has no entry for a closed record", "upms/overview.py",
+     [('            for rev, scope in visible:\n                key = commit, scope\n',
+       '            for rev, scope in visible if kind != "coordination_closed" else ():\n                key = commit, scope\n')],
+     REPLAY_T46),
+    ("o1_gap_not_admitted", "T46: a hub beyond its scan budget is served as current", "upms/overview.py",
+     [('        stale = len(gap) > SCAN_COMMITS\n', '        stale = False\n')], REPLAY_T46),
+    ("o1_unprocessed_span_as_known", "W-9: an identifier in an unprocessed event becomes a known line", "upms/overview.py",
+     [('            yield self.line("Recent event", scope, fields, [rev])\n',
+       '            yield self.line("Recent event", scope, fields, [rev])\n'
+       '            if "#642" in fields.get("excerpt", ""):\n'
+       '                yield self.line("Extraction", scope, {"kind": "issue", "value": "#642"}, [rev], identity="x")\n')],
+     REPLAY_T46),
+]
+
+# W-18: growth by real work up to the reserve boundary. The short run names the same assertions as the full case.
+W18_GROWTH = ["test_a_short_growth_stops_at_the_reserve_and_barriers_and_purge_continue"]
+W18_ADMISSION = [
+    ('            if self.committer.disk is not None:\n                self.committer.disk.require()\n'
+     '            with self._snapshot() as c:\n', '            with self._snapshot() as c:\n'),
+    ('            if self.committer.disk is not None:\n                self.committer.disk.require()\n'
+     '            policy = embedding.policy(', '            policy = embedding.policy('),
+    ('            if self.committer.disk is not None:\n                self.committer.disk.require()\n'
+     '            if self._published_ids(', '            if self._published_ids('),
+    ('            return self.committer.disk.staging(need)\n', '            return nullcontext()\n')]
+MUTANTS += [
+    ("o2_w18_relies_on_a_host_quota", "W-18: the allocation holds only where the host limits the volume to it",
+     "upms/resources.py",
+     [('                           allocation - size - archive.reserve_for(allocation))\n',
+       '                           allocation - size - archive.reserve_for(allocation) if (\n'
+       '                               lambda v: v.f_blocks * v.f_frsize <= allocation)(\n'
+       '                               archive.os.statvfs(self.admission.data_dir)) else 2**63)\n')],
+     [*W18_GROWTH, "test_W18_two_gib_allocation_refuses_nonessential_ingestion_at_once"]),
+    ("o2_w18_admitted_work_uncounted", "W-18: admitted captures that are not written yet are not counted",
+     "upms/resources.py",
+     [('            if inside:\n                self.in_flight += need\n', ''),
+      ('                if inside:\n                    self.in_flight -= need\n', '                if inside:\n')],
+     W18_GROWTH),
+    ("o2_w18_captures_admitted", "W-18: captures go on at the boundary", "upms/capture.py",
+     [('            if committer.disk is not None:\n                committer.disk.require(2 * (len(minimum_bytes) + 64))\n', ''),
+      ('        if committer.disk is None:\n            staged = store.stage(run_id, rev, sealed)',
+       '        if True:\n            staged = store.stage(run_id, rev, sealed)'),
+      ('        if committer.disk is not None:\n'
+       '            disk_writes.enter_context(committer.disk.staging(len(payload) + 64))\n', '')], W18_GROWTH),
+    ("o2_w18_indexing_and_embedding_admitted", "W-18: indexing and embedding go on at the boundary",
+     "upms/index_jobs.py", W18_ADMISSION, W18_GROWTH),
+    ("o2_w18_embedding_admitted", "W-18: embedding alone goes on at the boundary", "upms/index_jobs.py",
+     [(old, old.replace("if self.committer.disk is not None:", "if self.committer.disk is not None and tier != \"A\":"))
+      for old, _ in W18_ADMISSION[:3]] + W18_ADMISSION[3:], W18_GROWTH),
+    ("o2_w18_purge_waits_for_room", "W-18: a purge waits until there is room again", "upms/purge.py",
+     [('        tenant = self.committer.tenant_id\n        now = monotonic()\n',
+       '        tenant = self.committer.tenant_id\n'
+       '        if self.committer.disk.status()["state"] == "disk_reserve":\n            return\n'
+       '        now = monotonic()\n')], W18_GROWTH),
+    ("o2_w18_barrier_refused", "W-18: a deletion barrier is refused at the boundary", "upms/daemon.py",
+     [('            if op in ("capture_direct", "capture_turn", "save_note", "save_checkpoint",',
+       '            if op == "delete_confirm":\n                inst.committer.disk.require()\n'
+       '            if op in ("capture_direct", "capture_turn", "save_note", "save_checkpoint",')], W18_GROWTH),
+    ("o2_w18_reserve_without_floor", "W-18: a 2 GiB allocation keeps only a fifth in reserve", "upms/archive.py",
+     [('return max(2 * GIB, (allocation_bytes or 0) // 5)', 'return (allocation_bytes or 0) // 5')],
+     ["test_W18_two_gib_allocation_refuses_nonessential_ingestion_at_once"]),
 ]
 
 if __name__ == "__main__":
