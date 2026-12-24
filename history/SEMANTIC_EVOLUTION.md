@@ -556,3 +556,11 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** F-S1-02 and F-S1-03. The criterion changed after a failed test; its new value comes from core 6.34 §14.2 and D4 §14.3.
 - **Affected:** evidence 1.89 V-16 and C-14.3-6. No change of the product.
 - **Disposition:** ratified by the owner on 24 December 2026 (`UPMS_Owner_Ratification_Evidence_1_89_Amendment_5_2026-12-24.md`). A target of 60 s with a 50 s timer was offered and not chosen. The new test is still to be run.
+
+## Open readings of the test cases are settled, and a search answer may be larger (24 December 2026)
+
+- **Previous:** D4 0.85 §13.2 bounded every sent answer to its content plus the envelope, while §10.10 also allowed a `search` answer a structure part. Several cases of evidence 1.89 passed only under a reading that an implementer had chosen, and W-23 contradicted the one-span rule of D4 §10.3.
+- **Replacement (D-216):** §13.2 counts content, structure and envelope, each within its bound of §10.10. Four reads count as recall; an answer without content states no layer; an unknown event time is null, and "recent" is by commit time, 168 hours. The cases T55, BK-2, W-23, V-3, V-60, CM-1, CM-6, Q4-1 and Q4-5 are changed.
+- **Trigger:** the closure status of increment 16c and Codex's finding F-A6-05.
+- **Affected:** D4 0.85 §§5.1, 5.2, 10.8, 10.10, 11.1, 13.2; evidence 1.89. No change of the product is intended.
+- **Disposition:** ratified by the owner on 24 December 2026 (`UPMS_Owner_Ratification_D4_0_85_Amendment_6_2026-12-24.md`). The changed tests are still to be written and run; the timing with larger answers is unmeasured.
