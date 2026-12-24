@@ -1470,25 +1470,28 @@ class PurgeWorkload(EnvironmentFixture):
         self.assertGreater(segments, 1)
         self.jobs.batch_spans = min(self.jobs.batch_spans, max(2, burst // 4))
         request = new_id()
-        self.jobs.queue(self.scope, request)          # a rebuild beside the first purges; it ends long before the last
+        self.jobs.queue(self.scope, request)          # a rebuild in progress until the last purge
         identities = {}
         with phase("request the burst"):
             asked = time.monotonic()
             for target in targets:                                   # a burst, one deletion per target
                 identities[self.drop([target], self.owner)["deletion_id"]] = target
             self.assertLess(time.monotonic() - asked, 3600)          # within an hour
-        simulated, reached, spent = 0.0, {}, Counter()
+        simulated, reached, spent, rebuilt = 0.0, {}, Counter(), []
         with phase("purge") as facts:
             for second in range(75 * burst):
                 began = time.monotonic()
                 self.put(f"Synthetic ingestion during purge {second}.")     # one event per simulated second
                 spent["ingestion"] += time.monotonic() - began
                 began = time.monotonic()
-                if self.jobs.request_status(self.scope, request) != "published":
-                    try:
-                        self.builder().run_scheduled(self.scope, REBUILD, tier="E1", lane="ordinary")
-                    except UpmsError as error:                         # purge has priority over the rebuild
-                        self.assertEqual(error.fields.get("reason"), "purge_priority", error)
+                if self.jobs.request_status(self.scope, request) == "published":
+                    request = new_id()
+                    self.jobs.queue(self.scope, request)
+                try:
+                    if self.builder().run_scheduled(self.scope, REBUILD, tier="E1", lane="ordinary") is not None:
+                        rebuilt.append(simulated)
+                except UpmsError as error:                             # purge has priority over the rebuild
+                    self.assertEqual(error.fields.get("reason"), "purge_priority", error)
                 spent["rebuild"] += time.monotonic() - began
                 step = self.tick()
                 spent["purge"] += step
@@ -1501,9 +1504,10 @@ class PurgeWorkload(EnvironmentFixture):
                     reached[identities.pop(identity)] = simulated
                 if not identities:
                     break
-            facts.update(steps=second + 1, simulated=round(simulated, 1),
+            facts.update(steps=second + 1, rebuild_jobs=len(rebuilt), simulated=round(simulated, 1),
                          **{name: round(value, 1) for name, value in spent.items()})
         self.assertEqual(set(reached), set(targets))
+        self.assertGreaterEqual(max(rebuilt), sorted(reached.values())[-2])   # rebuilding until the last purge
         self.assertTrue(all(when < TARGET for when in reached.values()), reached)
         self.assertEqual(self.sql("SELECT count(*) FROM canonical.deletion WHERE tenant_id = %s"
                                   " AND missed_target", (self.tenant,)), [(0,)])
