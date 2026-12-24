@@ -564,3 +564,11 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** the closure status of increment 16c and Codex's finding F-A6-05.
 - **Affected:** D4 0.85 §§5.1, 5.2, 10.8, 10.10, 11.1, 13.2; evidence 1.89. No change of the product is intended.
 - **Disposition:** ratified by the owner on 24 December 2026 (`UPMS_Owner_Ratification_D4_0_85_Amendment_6_2026-12-24.md`). The changed tests are still to be written and run; the timing with larger answers is unmeasured.
+
+## Some full-size test runs close at qualification (24 December 2026)
+
+- **Previous:** workplan candidate 4 (D-183) closed every deterministic case at increment 16, except W-27. The evidence sets the size of F-ENV to 100,000 records and 10 GiB.
+- **Replacement (D-217):** the full sizes of T159 and T145, and T155 and T168 beside 100,000 records, close at increment 20. Their small versions stay at 16. BK-1, T97, T168's burst on an empty store and X6 stay at 16 at full size.
+- **Trigger:** the scaling study of increment 16c. As written, T145 would run for about a year; T159 cannot pass at full size today.
+- **Affected:** workplan candidate 4, increments 16 and 20. No text of D4 or of the evidence changes.
+- **Disposition:** decided by the owner on 24 December 2026 (`UPMS_Owner_Decision_Full_Size_Runs_2026-12-24.md`). A new wording for T145 still needs an amendment, an outside review and ratification. A fault found only in a moved run would reopen the freeze.
