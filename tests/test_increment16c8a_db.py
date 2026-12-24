@@ -5,6 +5,7 @@ import ctypes
 from datetime import datetime, timedelta, timezone
 import hashlib
 import io
+from itertools import product
 import json
 import os
 import re
@@ -26,6 +27,7 @@ from upms import overview, release, search, sessions, tokens
 from upms.errors import UpmsError
 from upms.ids import new_id
 from upms.index_jobs import APPEND, REBUILD
+from upms.segment_cache import SegmentCache
 
 from . import write_tap
 from . import test_increment16c6c_db as prior
@@ -794,15 +796,17 @@ class MatchedWorlds(SearchCase):
 
     def observable(self, answer):
         """Everything the reader sees: the envelope, the result and the text. Only the values that are new in
-        every call are replaced: identities by one word, sealed tokens by what they say. The two sizes that
-        count those values are left out here; ``assert_sizes`` checks each of them."""
+        every call are replaced: identities by one word, sealed tokens by what they say, and the measured time
+        of opening segments (their number stays). The two sizes that count those values are left out here;
+        ``assert_sizes`` checks each of them."""
         envelope, result, text = answer[:3]
         plan = result["plan_ref"]
         fresh = {"plan_ref", "query_id", "release_record_ref", "task_ref"}
 
         def plain(value):
             if isinstance(value, dict):
-                return {key: "fresh" if key in fresh and item else plain(item) for key, item in value.items()}
+                return {key: "fresh" if key in fresh and item else "measured" if key == "segment_decryption_ms"
+                        else plain(item) for key, item in value.items()}
             if isinstance(value, list):
                 return [plain(item) for item in value]
             if isinstance(value, str) and re.fullmatch(r"v[12]\.[A-Za-z0-9_-]+", value):
@@ -816,9 +820,15 @@ class MatchedWorlds(SearchCase):
     def assert_sizes(self, answer, balance):
         """The sizes and the balance are what the reader can compute from the bytes received, so none of
         them can carry anything else. Returns the balance that the task has left."""
-        sizes, texts = answer[0]["sizes"], answer[3]
-        self.assertEqual(sizes["envelope_ref"], self.inst.delivery.sizer.count(texts[0]))
-        self.assertEqual(sizes["content_ref"] + sizes["structure_ref"], sum(map(self.inst.delivery.sizer.count, texts[1:])))
+        sizes, texts, count = answer[0]["sizes"], answer[3], self.inst.delivery.sizer.count
+        self.assertEqual(sizes["envelope_ref"], count(texts[0]))
+        # D4 10.10: the memory text is each excerpt, once as it is in the JSON and once as it is in the text;
+        # the structure is the rest of the two.
+        excerpts = [item[part] for item in answer[1]["items"] for part in ("excerpt", "original_excerpt") if item.get(part)]
+        for excerpt in excerpts:
+            self.assertIn(excerpt, answer[2])
+        memory = sum(count(excerpt) + count(json.dumps(excerpt, ensure_ascii=False)) for excerpt in excerpts)
+        self.assertEqual((sizes["content_ref"], sizes["structure_ref"]), (memory, sum(map(count, texts[1:])) - memory))
         self.assertEqual(answer[0]["bounds"]["task_remaining"], balance)
         return balance - sizes["content_ref"] - sizes["structure_ref"]
 
@@ -831,10 +841,27 @@ class MatchedWorlds(SearchCase):
                 self.assertGreater(conn.execute(f"UPDATE canonical.{table} SET {column}=%s WHERE {column}=%s",
                                                 (new_id(), key)).rowcount, 0)
 
-    def warm_world(self, **query):
-        """The answer once the segments are open, so that no answer states the cost of opening them."""
-        self.world(**query)
-        return self.world(**query)
+    def cold_and_warm(self, **query):
+        """The answer when no segment is open, which states how many it opened, and the one after it."""
+        with patch.object(self.jobs, "segment_cache", SegmentCache(self.jobs.segment_cache.clock)):
+            cold, warm = self.world(**query), self.world(**query)
+        self.assertGreater(cold[1]["plan"]["timing"]["segments_decrypted_on_demand"], 0)
+        self.assertNotIn("timing", warm[1]["plan"])
+        return {"cold": cold, "warm": warm}
+
+    def assert_only_echoed(self, answer, words):
+        """The submitted words come back once, where the plan repeats what the reader asked for."""
+        def places(value, path=()):
+            if isinstance(value, (dict, list)):
+                for key, item in value.items() if isinstance(value, dict) else enumerate(value):
+                    yield from places(key, (*path, key)) if isinstance(key, str) else ()
+                    yield from places(item, (*path, key))
+            elif isinstance(value, str) and words in value:
+                yield path
+
+        self.assertEqual(list(places(answer[1])), [("plan", "resolved", 0, "mention")])
+        self.assertNotIn(words, answer[3][0])
+        self.assertNotIn(words, answer[2])
 
     @contextmanager
     def one_evaluation_time(self):
@@ -859,6 +886,7 @@ class WithheldKeys(MatchedWorlds):
         first = self.create(key=label, value="Readable coordination data.")
         second = self.create(key={"key_id": first["key_id"]}, choice={"reuse": first["key_id"]},
                              value="More readable coordination data.")
+        self.put("A captured fixture, so that a search opens a segment.")
         for tier in ("E1", "E2", "A"):
             self.build(tier=tier)
         query = {"query_text": first["key_id"], "consequence_class": "explanation"}
@@ -866,15 +894,16 @@ class WithheldKeys(MatchedWorlds):
         with self.one_evaluation_time():
             self.assertEqual(set(self.world(**query)[1]["groups"]["exact"]), records)
             self.embargo(first["key_id"])
-            withheld = self.warm_world(**query)
+            withheld = self.cold_and_warm(**query)
             self.key_moved_away(first["key_id"], with_records=False)
-            absent = self.warm_world(**query)
+            absent = self.cold_and_warm(**query)
         caller = authz.Caller(self.ids["owner"], self.mcp.session_id)
         with psycopg.connect(self.core_dsn, autocommit=True) as conn:
             # The resolver itself, for the absent key.
             self.assertIsNone(coordination.load_key(conn, self.inst.committer, caller, first["key_id"]))
-        for world, answer in (("withheld", withheld), ("absent", absent)):
-            with self.subTest(world=world):
+        for world, state in product(("withheld", "absent"), ("cold", "warm")):
+            answer = {"withheld": withheld, "absent": absent}[world][state]
+            with self.subTest(world=world, segments=state):
                 self.assertEqual(answer[1]["groups"]["exact"], [])
                 self.assertIsNone(answer[1]["absence"])
                 self.assertEqual([{name: value for name, value in part.items() if value is not None}
@@ -882,10 +911,13 @@ class WithheldKeys(MatchedWorlds):
                                   if part["route"] in ("coordination", "identifier")],
                                  [{"route": "coordination", "part": "coordination records", "records": 2,
                                    "reason": "key_unavailable"}])
-                # The identifier itself comes back only as the reader's own words; the comparison below shows it.
                 for sign in (label, *records):
                     self.assertNotIn(sign, "".join(answer[3]))
-        self.assertEqual(self.observable(withheld), self.observable(absent))
+                self.assert_only_echoed(answer, first["key_id"])
+                self.assert_sizes(answer, self.inst.delivery.initial_allowance)
+        for state in ("cold", "warm"):
+            with self.subTest(segments=state):
+                self.assertEqual(self.observable(withheld[state]), self.observable(absent[state]))
 
 
 class DeliveryAndCoverage(MatchedWorlds):
@@ -1109,6 +1141,7 @@ class DeliveryAndCoverage(MatchedWorlds):
         """Amendment 4 point 9: one submitted identifier, a hidden key in one world and no key in the other."""
         self.create(key="readable " + word(), value="Readable coordination data.")
         hidden = self.create(key="private " + word(), value="Hidden coordination data.")
+        self.put("A captured fixture, so that a search opens a segment.")
         for tier in ("E1", "E2", "A"):
             self.build(tier=tier)
         query = {"query_text": hidden["key_id"], "consequence_class": "explanation"}
@@ -1118,16 +1151,19 @@ class DeliveryAndCoverage(MatchedWorlds):
             self.assertEqual(self.world(**query)[1]["groups"]["exact"], [hidden["revision_id"]])
             self.embargo(hidden["key_id"])
             self.embargo(hidden["revision_id"])
-            with_hidden = self.warm_world(**query)
+            with_hidden = self.cold_and_warm(**query)
             self.key_moved_away(hidden["key_id"], with_records=True)
-            absent = self.warm_world(**query)
-        self.assertEqual(with_hidden[0]["status"], "complete")
-        self.assertEqual(with_hidden[1]["groups"]["exact"], [])
-        self.assertIsNotNone(with_hidden[1]["absence"])         # stated, because the reader's own part is complete
-        # Results, coverage, explanations, offers and absence are all in here.
-        self.assertEqual(self.observable(with_hidden), self.observable(absent))
-        for answer in (with_hidden, absent):
-            self.assert_sizes(answer, allowance)
+            absent = self.cold_and_warm(**query)
+        for state in ("cold", "warm"):
+            with self.subTest(segments=state):
+                self.assertEqual(with_hidden[state][0]["status"], "complete")
+                self.assertEqual(with_hidden[state][1]["groups"]["exact"], [])
+                self.assertIsNotNone(with_hidden[state][1]["absence"])  # stated: the reader's own part is complete
+                # Results, coverage, explanations, offers and absence are all in here.
+                self.assertEqual(self.observable(with_hidden[state]), self.observable(absent[state]))
+                for answer in (with_hidden[state], absent[state]):
+                    self.assert_only_echoed(answer, hidden["key_id"])
+                    self.assert_sizes(answer, allowance)
 
     def record_residual(self, elapsed, complete, limited):
         """Case B: the status difference is recorded as the measured timing-and-resource residual."""

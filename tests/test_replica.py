@@ -7,8 +7,10 @@ import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -1830,51 +1832,69 @@ SITE_LOSS = 900         # seconds: V-16, from the accepted limit for the loss of
 
 
 class DurableNames:
-    """When each name of a watched directory became durable: the end of the first sync of the directory that
-    began with the name in place and the file itself synced. It watches this process's own ``os.fsync``."""
+    """When each file became durable under its name: the end of the first sync of its directory that began when
+    the file had the name and was itself synced. The time belongs to this one state of the file: a replacement
+    or a later write needs both syncs again. It watches this process's own ``os.fsync``, below ``roots``."""
 
-    def __init__(self, clock=time.monotonic):
-        self.clock, self.at = clock, {}             # {directory: {name: time}}
-        self._synced, self._lock, self._fsync = set(), threading.Lock(), os.fsync
+    def __init__(self, *roots, clock=time.monotonic):
+        self.clock, self.roots = clock, list(roots)
+        self._synced, self._named = set(), {}       # states of files; {path: (state, time)}
+        self._lock, self._fsync = threading.Lock(), os.fsync
 
     @staticmethod
     def _state(info):
         return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
     def fsync(self, fd):
-        info = os.fstat(fd)
-        found = []
-        for root in list(self.at):
-            if root.is_dir() and os.path.samestat(info, root.stat()):
-                for entry in os.scandir(root):
+        info, found = os.fstat(fd), {}
+        if stat.S_ISDIR(info.st_mode):
+            directory = Path(os.readlink(f"/proc/self/fd/{fd}"))
+            if any(directory.is_relative_to(root.resolve()) for root in self.roots):
+                for entry in os.scandir(directory):
                     with contextlib.suppress(FileNotFoundError):
-                        found.append((root, entry.name, self._state(entry.stat())))
+                        if (state := self._state(entry.stat())) in self._synced:
+                            found[directory / entry.name] = state
         self._fsync(fd)
         at = self.clock()
         with self._lock:
-            self._synced.add(self._state(info))
-            for root, name, state in found:
-                if state in self._synced:
-                    self.at[root].setdefault(name, at)
+            if not stat.S_ISDIR(info.st_mode):
+                self._synced.add(self._state(info))
+            for path, state in found.items():
+                if self._named.get(path, (None,))[0] != state:
+                    self._named[path] = state, at
+
+    def since(self, path, info=None):
+        """The time for the file that ``info`` describes, or for the one there now; None if it is not durable."""
+        state, at = self._named.get(path.resolve(), (None, None))
+        return at if state == self._state(info or path.stat()) else None
 
 
-def wal_outcome(required, dispatched, *, primary, secondary, spool, durable, identity):
-    """V-16 for one commit: the outcome, and the upper bound of its age where there is one."""
+def wal_outcome(required, dispatched, *, primary, secondary, spool, since, identity):
+    """V-16 for one commit: the outcome, and the upper bound of its age where there is one. ``since`` tells when
+    exactly the file whose bytes are compared here became durable."""
     ages = []
     for name in required:
         sealed = secondary / (name + ".age")
         if not sealed.is_file():
             return ("left in the spool" if (spool / name).is_file() else "missing"), None
+        with sealed.open("rb") as file:
+            info, data = os.fstat(file.fileno()), file.read()
         try:
-            same = pyrage.decrypt(sealed.read_bytes(), [identity]) == (primary / name).read_bytes()
+            same = pyrage.decrypt(data, [identity]) == (primary / name).read_bytes()
         except pyrage.DecryptError:
             same = False
         if not same:
             return "differs from the primary", None
-        if sealed.name not in durable:
+        at = since(sealed, info)
+        if at is None:
             return "publication not confirmed", None
-        ages.append(durable[sealed.name] - dispatched)
+        ages.append(at - dispatched)
     return ("late" if max(ages) > SITE_LOSS else "delivered"), max(ages)
+
+
+def segments_of(start, end, segment_bytes):
+    """The first and the last segment with a byte of [start, end)."""
+    return start // segment_bytes, (end - 1) // segment_bytes
 
 
 class WalOutcomes(unittest.TestCase):
@@ -1893,7 +1913,7 @@ class WalOutcomes(unittest.TestCase):
             def outcome(at):
                 durable = {first.name: 5.0} | ({} if at is None else {last.name: at})
                 return wal_outcome(names, 100.0, primary=primary, secondary=secondary, spool=spool,
-                                   durable=durable, identity=identity)
+                                   since=lambda path, _: durable.get(path.name), identity=identity)
 
             self.assertEqual(outcome(1000.0), ("delivered", 900.0))
             self.assertEqual(outcome(1000.001)[0], "late")
@@ -1907,24 +1927,58 @@ class WalOutcomes(unittest.TestCase):
             self.assertEqual(outcome(200.0)[0], "missing")
             (spool / names[1]).write_bytes((primary / names[1]).read_bytes())
             self.assertEqual(outcome(200.0)[0], "left in the spool")
+            # A record across the boundary needs both segments; the later one alone is a chain with a hole.
+            self.assertEqual([segments_of(start, end, 100) for start, end in ((190, 200), (190, 201), (200, 201))],
+                             [(1, 1), (1, 2), (2, 2)])
+            last.write_bytes(whole)
+            self.assertEqual(outcome(200.0)[0], "delivered")
+            first.unlink()
+            self.assertEqual(outcome(200.0)[0], "missing")
 
     def test_V16_a_name_is_durable_only_after_its_file_and_then_its_directory(self):
         now = [0.0]
-        watch = DurableNames(clock=lambda: now[0])
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
-            watch.at[root] = {}
+            watch, name = DurableNames(root, clock=lambda: now[0]), root / "name"
             with patch.object(os, "fsync", watch.fsync):
-                (root / "name").write_bytes(b"fixture")
+                name.write_bytes(b"fixture")
                 now[0] = 1.0
                 replica_backup._sync_dir(root)              # the file itself is not synced yet
-                self.assertEqual(watch.at[root], {})
-                with (root / "name").open("rb") as file:
+                self.assertIsNone(watch.since(name))
+                with name.open("rb") as file:
                     os.fsync(file.fileno())
-                self.assertEqual(watch.at[root], {})
+                self.assertIsNone(watch.since(name))
                 now[0] = 901.0                              # visible all the time, durable only now
                 replica_backup._sync_dir(root)
-                self.assertEqual(watch.at[root], {"name": 901.0})
+                self.assertEqual(watch.since(name), 901.0)
+
+    def test_V16_a_replacement_does_not_inherit_the_time_of_the_file_before_it(self):
+        """Wrong bytes durable at 10 s, the right ones visible at 899 s and durable at 901 s."""
+        identity, now = x25519.Identity.generate(), [10.0]
+        with tempfile.TemporaryDirectory() as root:
+            primary, secondary = Path(root) / "primary", Path(root) / "secondary"
+            for path in (primary, secondary):
+                path.mkdir()
+            segment = "000000010000000000000001"
+            (primary / segment).write_bytes(b"right" * 100)
+            (primary / "wrong").write_bytes(b"wrong" * 100)
+            watch = DurableNames(secondary, clock=lambda: now[0])
+
+            def outcome():
+                return wal_outcome([segment], 0.0, primary=primary, secondary=secondary, spool=secondary,
+                                   since=watch.since, identity=identity)
+
+            with patch.object(os, "fsync", watch.fsync):
+                replica_backup._seal(primary / "wrong", secondary / (segment + ".age"), identity.to_public())
+                replica_backup._sync_dir(secondary)
+                self.assertEqual(outcome(), ("differs from the primary", None))
+                now[0] = 899.0
+                replica_backup._seal(primary / segment, secondary / "new", identity.to_public())
+                os.replace(secondary / "new", secondary / (segment + ".age"))
+                self.assertEqual(outcome(), ("publication not confirmed", None))
+                now[0] = 901.0
+                replica_backup._sync_dir(secondary)
+                self.assertEqual(outcome(), ("late", 901.0))
 
 
 class SecondaryWal(ReplicaDeletionFixture):
@@ -1934,6 +1988,7 @@ class SecondaryWal(ReplicaDeletionFixture):
     watch = None
     POLL = 0.2              # seconds between two looks at the primary's position
     SETUP = 120             # seconds for the first base backup, with a switch by the fixture
+    STIMULI = 600           # seconds for the three switches of the steady case
 
     def setUp(self):
         super().setUp()
@@ -1941,20 +1996,28 @@ class SecondaryWal(ReplicaDeletionFixture):
         self.primary_sql("CREATE EXTENSION pg_walinspect")
         # Keeps the primary's segments for the comparison.
         self.primary_sql("SELECT pg_create_physical_replication_slot('fixture_wal', true)")
+        (self.wal_start,), = self.primary_sql("SELECT (restart_lsn - '0/0')::bigint FROM pg_replication_slots"
+                                              " WHERE slot_name = 'fixture_wal'")
+        # At this level PostgreSQL says of each switch by its timer that it was the timer.
+        self.primary_sql("ALTER SYSTEM SET log_min_messages = 'debug1'")
+        self.primary_sql("SELECT pg_reload_conf()")
         self.repository = replica_backup.Repository(
             root=Path(self.secondary.root) / "repository", spool_dir=self.primary.wal_spool,
             replication_dsn=self.primary.conninfo(self.dbname, "upms_backup"))
         self.inst.replica.backups = self.repository
-        self.settings = dict(self.primary_sql(
-            "SELECT name, current_setting(name) FROM pg_settings WHERE name IN ('server_version', 'wal_segment_size',"
-            " 'archive_mode', 'archive_timeout', 'archive_library', 'checkpoint_timeout', 'max_wal_size', 'fsync',"
-            " 'full_page_writes', 'synchronous_commit', 'synchronous_standby_names', 'wal_level')"))
+        self.settings = self.effective_settings()
         self.assertEqual((self.settings["archive_mode"], self.settings["archive_timeout"]), ("on", "1min"))
         self.assertEqual(self.primary_sql("SELECT pg_is_in_recovery()"), [(False,)])
-        (command,), = self.primary_sql("SHOW archive_command")
-        self.assertIn("-m upms.replica_backup '%p' '%f'", command)
+        self.assertIn("-m upms.replica_backup '%p' '%f'", self.settings["archive_command"])
         (self.segment_bytes,), = self.primary_sql("SELECT pg_size_bytes(current_setting('wal_segment_size'))")
-        self.stimuli, self.opened = [], []
+        self.stimuli, self.opened, self.passes = [], [], []
+
+    def effective_settings(self):
+        return dict(self.primary_sql(
+            "SELECT name, current_setting(name) FROM pg_settings WHERE name IN ('server_version', 'wal_segment_size',"
+            " 'archive_mode', 'archive_timeout', 'archive_command', 'archive_library', 'checkpoint_timeout',"
+            " 'max_wal_size', 'fsync', 'full_page_writes', 'synchronous_commit', 'synchronous_standby_names',"
+            " 'wal_level') UNION ALL SELECT 'build', version()"))
 
     def primary_sql(self, query, params=()):
         """On the primary, outside the product's database."""
@@ -1981,28 +2044,75 @@ class SecondaryWal(ReplicaDeletionFixture):
             " FROM pg_get_wal_records_info('0/0'::pg_lsn + %s::numeric, pg_current_wal_insert_lsn())"
             " WHERE resource_manager = 'Transaction' AND record_type = 'COMMIT' AND xid::text = %s",
             (before, transaction))
-        segments = start // self.segment_bytes, (end - 1) // self.segment_bytes
-        self.stimuli.append({"name": name, "dispatched": dispatched, "start": start, "segments": segments,
-                             "required": self.segment_names(self.first, segments[1])})
+        segments = segments_of(start, end, self.segment_bytes)
+        required = self.segment_names(self.first, segments[1])
+        self.stimuli.append({"name": name, "dispatched": dispatched, "before": before, "start": start, "end": end,
+                             "timeline": required[-1][:8], "segments": segments, "required": required})
+
+    def outcome(self, required, dispatched):
+        return wal_outcome(required, dispatched, primary=Path(self.primary.data) / "pg_wal",
+                           secondary=self.repository.root, spool=self.repository.spool, since=self.watch.since,
+                           identity=self.identity())
 
     def outcomes(self):
-        identity = x25519.Identity.from_str(self.kms.get_secret(replica_backup.SECRET).decode("ascii"))
-        return [wal_outcome(item["required"], item["dispatched"], primary=Path(self.primary.data) / "pg_wal",
-                            secondary=self.repository.root, spool=self.repository.spool,
-                            durable=self.watch.at[self.repository.root], identity=identity) for item in self.stimuli]
+        return [self.outcome(item["required"], item["dispatched"]) for item in self.stimuli]
+
+    def identity(self):
+        return x25519.Identity.from_str(self.kms.get_secret(replica_backup.SECRET).decode("ascii"))
+
+    def verified_start(self):
+        """The published base backup is whole and durable on the secondary, and so is every segment that it needs.
+        Each required chain starts at the first of them. The range comes from the primary's own log: from the end
+        of the base backup to the mark that the product writes at the recovery cut."""
+        ((location, cut),) = self.sql("SELECT location, upper(covered_positions) - 1 FROM canonical.backup_inventory"
+                                      " WHERE kind = 'base' AND state = 'current'")
+        bundle = self.repository.root / Path(location).parent
+        self.assertEqual({path.name: self.watch.since(path) is not None for path in bundle.iterdir()},
+                         dict.fromkeys(("base.age", "payloads.age", "keys.age", "cut.age"), True))
+        ((start, end),) = self.primary_sql(
+            "SELECT (max(end_lsn) FILTER (WHERE record_type = 'BACKUP_END') - '0/0')::bigint,"
+            " (max(end_lsn) FILTER (WHERE description LIKE '%%\"upms\\_recovery\\_cut\"%%') - '0/0')::bigint"
+            " FROM pg_get_wal_records_info('0/0'::pg_lsn + %s::numeric, pg_current_wal_insert_lsn())"
+            " WHERE resource_manager IN ('XLOG', 'LogicalMessage')", (self.wal_start,))
+        self.first, last = segments_of(start, end, self.segment_bytes)
+        needed = self.segment_names(self.first, last)
+        index = json.loads(pyrage.decrypt((bundle / "cut.age").read_bytes(), [self.identity()]))
+        self.assertEqual((index["cut"], replica_backup.lsn_bytes(index["wal_end"]), index["wal"]), (cut, end, needed))
+        self.assertEqual(self.outcome(needed, self.watch.clock())[0], "delivered")
+        with tempfile.TemporaryDirectory() as copy:
+            data = Path(copy) / "data"
+            data.mkdir()
+            with tarfile.open(fileobj=io.BytesIO(pyrage.decrypt((bundle / "base.age").read_bytes(),
+                                                                [self.identity()]))) as parts:
+                parts.extractall(copy, filter="data")
+            with tarfile.open(Path(copy) / "base.tar.gz") as files:
+                files.extractall(data, filter="data")
+            shutil.move(Path(copy) / "backup_manifest", data)
+            check = subprocess.run([os.path.join(self.primary.bin, "pg_verifybackup"), "--no-parse-wal", "--quiet", str(data)],
+                                   capture_output=True, text=True)
+            self.assertEqual((check.returncode, check.stderr), (0, ""))
 
     # ---- real time: only PostgreSQL's timer closes a segment
     def start_worker(self):
-        """The daemon's own loop around the backup worker."""
-        server = self.server
-        thread = threading.Thread(target=server._replica_backups)
+        """The daemon's own loop around the backup worker. The end of each of its passes is noted."""
+        server, work = self.server, self.repository._tick
 
-        def stop():
+        def noted(instance):
+            try:
+                work(instance)
+            finally:
+                self.passes.append(time.monotonic())
+
+        self.repository._tick = noted
+        self.worker = threading.Thread(target=server._replica_backups)
+
+        def stop(worker=self.worker):
             server._stop.set()
-            thread.join()
+            worker.join()
+            self.repository._tick = work
 
         self.addCleanup(stop)
-        thread.start()
+        self.worker.start()
         return stop
 
     def watch_primary(self, seconds, until=lambda: False):
@@ -2014,10 +2124,15 @@ class SecondaryWal(ReplicaDeletionFixture):
                 self.opened.append((number, time.monotonic()))
             time.sleep(self.POLL)
 
-    def begin(self):
-        """The day's base backup is on the secondary, so nothing but the timer is due. Its last segment is the
-        verified start."""
-        self.watch.at[self.repository.root] = {}
+    def begin(self, case, workload):
+        """Say what the run is bound to. Then the day's base backup reaches the secondary, so that nothing but the
+        timer is due."""
+        self.case = case
+        print("V-16 bound: " + json.dumps({
+            "case": case, "workload": workload, "limit_s": SITE_LOSS, "full_window": self.full_window,
+            "settings": self.settings, "secondary_target": str(self.repository.root),
+            "restart": "pg_ctl stop -m fast, then a start with the same settings"}, sort_keys=True), flush=True)
+        self.watch.roots.append(self.repository.root)
         self.stop_worker = self.start_worker()
         pending = Path(self.cfg.data_dir) / "replica-backup" / "pending"
         self.watch_primary(self.SETUP, pending.is_dir)
@@ -2029,9 +2144,23 @@ class SecondaryWal(ReplicaDeletionFixture):
         self.watch_primary(self.SETUP, lambda: bases() == [(1,)])
         self.assertEqual(bases(), [(1,)], "no verified start: the first base backup is not on the secondary; the primary"
                          f" says of its archive {self.primary_sql('SELECT * FROM pg_stat_archiver')}")
-        newest = max(path.stem for path in self.repository.root.glob("*.age"))
-        self.first = self.segment_names(0, self.position() // self.segment_bytes).index(newest)
-        self.log_start = os.path.getsize(os.path.join(self.primary.root, "log"))
+        self.verified_start()
+        self.log_start = self.log_end()
+
+    def log_end(self):
+        return os.path.getsize(os.path.join(self.primary.root, "log"))
+
+    def log_lines(self, words):
+        with open(os.path.join(self.primary.root, "log")) as log:
+            log.seek(self.log_start)
+            return [line.strip() for line in log if words in line]
+
+    def other_switches(self):
+        """How many switches since the first commit were not the timer's: PostgreSQL logs each of those."""
+        ((switches,),) = self.primary_sql(
+            "SELECT count(*) FROM pg_get_wal_records_info('0/0'::pg_lsn + %s::numeric, pg_current_wal_insert_lsn())"
+            " WHERE resource_manager = 'XLOG' AND record_type = 'SWITCH'", (self.stimuli[0]["before"],))
+        return switches - len(self.log_lines("write-ahead log switch forced (archive_timeout=60)"))
 
     def masks(self):
         """Every cause but the timer that closed a segment of a timed commit. Only what the log holds after the
@@ -2048,54 +2177,67 @@ class SecondaryWal(ReplicaDeletionFixture):
             # PostgreSQL counts whole seconds, and this test looks every POLL seconds.
             if opened[number + 1] - opened[number] < 59:
                 found.append((number, f"closed after {opened[number + 1] - opened[number]:.1f} s"))
-        with open(os.path.join(self.primary.root, "log")) as log:
-            log.seek(self.log_start)
-            found += [line.strip() for line in log
-                      if "checkpoint starting:" in line and line.split("checkpoint starting:")[1].split() != ["time"]]
+        if others := self.other_switches():
+            found.append(f"{others} switches were not the timer's")
+        found += [line for line in self.log_lines("checkpoint starting:")
+                  if line.split("checkpoint starting:")[1].split() != ["time"]]
         return found
 
-    def settle(self, case):
-        """No further commit by the test. The worker runs until every outcome is known, 900 s at the most. With
-        UPMS_V16_FULL_WINDOW=1 it runs through the final deadline, as V-16 asks of a run that is kept as evidence."""
-        full = os.environ.get("UPMS_V16_FULL_WINDOW") == "1"
-        names = {name + ".age" for name in self.stimuli[-1]["required"]}
-        durable = self.watch.at[self.repository.root]
-        self.watch_primary(self.stimuli[-1]["dispatched"] + SITE_LOSS - time.monotonic(),
-                           lambda: not full and names <= durable.keys())
-        outcomes, masks = self.outcomes(), self.masks() if names <= durable.keys() else []
-        last = self.stimuli[-1]["segments"][1] + 1
-        others = dict(self.primary_sql(
+    @property
+    def full_window(self):
+        """V-16 asks that the worker runs through the final deadline: only such a run can be kept as evidence."""
+        return os.environ.get("UPMS_V16_FULL_WINDOW") == "1"
+
+    def settle(self):
+        """No further commit by the test. The worker runs until every outcome is known, 900 s at the most; with
+        UPMS_V16_FULL_WINDOW=1 it runs through the final deadline."""
+        last = self.stimuli[-1]
+
+        def published():
+            paths = [self.repository.root / (name + ".age") for name in last["required"]]
+            return all(path.is_file() and self.watch.since(path) is not None for path in paths)
+
+        self.watch_primary(last["dispatched"] + SITE_LOSS - time.monotonic(),
+                           lambda: not self.full_window and published())
+        working, ended, passes = self.worker.is_alive(), time.monotonic(), list(self.passes)
+        outcomes, masks = self.outcomes(), self.masks() if published() else []
+        activity = dict(self.primary_sql(
             "SELECT resource_manager || ' ' || record_type, count(*) FROM pg_get_wal_records_info("
-            "'0/0'::pg_lsn + %s::numeric, least('0/0'::pg_lsn + %s::numeric, pg_current_wal_insert_lsn()))"
-            " WHERE resource_manager IN ('Transaction', 'XLOG') GROUP BY 1",
-            (self.stimuli[0]["segments"][0] * self.segment_bytes, last * self.segment_bytes)))
+            "'0/0'::pg_lsn + %s::numeric, pg_current_wal_insert_lsn())"
+            " WHERE resource_manager IN ('Transaction', 'XLOG') GROUP BY 1", (self.stimuli[0]["before"],)))
         ages = [age for _, age in outcomes if age is not None]
-        record = {"case": case, "commits": len(self.stimuli), "limit_s": SITE_LOSS, "full_window": full, "settings": self.settings,
+        record = {"case": self.case, "commits": len(self.stimuli), "limit_s": SITE_LOSS, "full_window": self.full_window,
                   "max_age_s": round(max(ages), 1) if ages else None, "outcomes": sorted({word for word, _ in outcomes}),
-                  "ages_s": [[item["name"], None if age is None else round(age, 1)]
-                             for item, (_, age) in zip(self.stimuli, outcomes)],
-                  "segments_required": len(self.stimuli[-1]["required"]), "masks": masks,
+                  "ages_s": [[item["name"], None if age is None else round(age, 1), item["timeline"],
+                              f"{item['start']:X}-{item['end']:X}"] for item, (_, age) in zip(self.stimuli, outcomes)],
+                  "segments_required": len(last["required"]), "masks": masks,
                   "open_segment_s": [round(b[1] - a[1], 1) for a, b in zip(self.opened, self.opened[1:])],
-                  "records_in_the_log": others}
+                  "observed_after_the_last_commit_s": round(ended - last["dispatched"], 1),
+                  "worker": {"alive": working, "passes": len(passes), "last_failure": self.repository.last_failure,
+                             "last_pass_before_the_end_s": round(ended - passes[-1], 1)},
+                  "records_to_the_end": activity}
         print("V-16 record: " + json.dumps(record, sort_keys=True, default=str), flush=True)
         self.assertEqual([(item["name"], word) for item, (word, _) in zip(self.stimuli, outcomes)],
                          [(item["name"], "delivered") for item in self.stimuli])
+        # The loop waits 15 s between two passes.
+        self.assertTrue(working and ended - passes[-1] < 60, "the backup worker stopped before the end")
+        self.assertEqual(self.effective_settings(), self.settings)
         self.assertEqual(masks, [], "INCONCLUSIVE: something other than the timer closed a segment")
 
     def case_steady(self):
-        self.begin()
+        self.begin("steady", "one capture about every 10 s, and one just after each of three timer switches")
         self.commit("first")
-        switches = 0
-        while switches < 3:
+        switches, end = 0, time.monotonic() + self.STIMULI
+        while switches < 3 and time.monotonic() < end:
             count = len(self.opened)
             self.watch_primary(10, lambda: len(self.opened) > count)
             switches += len(self.opened) - count
             self.commit("steady" if len(self.opened) == count else "just after a switch")
+        self.settle()
         self.assertEqual(sum(item["name"] == "just after a switch" for item in self.stimuli), 3)
-        self.settle("steady")
 
     def case_after_restart(self):
-        self.begin()
+        self.begin("after a restart", "one capture, the first after a normal restart of the primary")
         self.stop_worker()
         self.close_instance()
         self.primary._run("pg_ctl", "-D", self.primary.data, "-w", "-m", "fast", "stop")
@@ -2105,16 +2247,16 @@ class SecondaryWal(ReplicaDeletionFixture):
         self.inst.replica.backups = self.repository
         self.watch_primary(1)
         self.stop_worker = self.start_worker()
-        self.log_start = os.path.getsize(os.path.join(self.primary.root, "log"))
+        self.log_start = self.log_end()
         self.commit("first after a restart")
-        self.settle("after a restart")
+        self.settle()
 
     def case_after_idle(self):
-        self.begin()
+        self.begin("last commit after idle", "one capture, 150 s without any, one last capture")
         self.commit("before the idle time")
         self.watch_primary(150)
         self.commit("last, after idle")
-        self.settle("last commit after idle")
+        self.settle()
 
 
 @unittest.skipUnless(UNIX, "the replica needs the log-copy Unix socket; PostgreSQL may use TCP or Unix")
@@ -2145,24 +2287,39 @@ class SecondaryWalPath(SecondaryWal):
         """The same path and the same judgement without the timer: the fixture closes the segments and moves the
         clock past the deadline. This is no evidence about timing."""
         skipped = [0.0]
-        self.watch = DurableNames(clock=lambda: time.monotonic() + skipped[0])
-        self.watch.at[self.repository.root] = {}
+        self.watch = DurableNames(self.repository.root, clock=lambda: time.monotonic() + skipped[0])
         with patch.object(os, "fsync", self.watch.fsync):
             for _ in range(2):                                  # the first base backup, and its publication
                 self.repository.tick(self.inst)
                 self.close_segment()
             self.repository.tick(self.inst)
-            self.first = self.position() // self.segment_bytes
+            self.verified_start()
+            self.log_start = self.log_end()
             for name in ("one", "two"):
                 self.commit(name)
                 self.close_segment()
             self.assertEqual(self.stimuli[1]["segments"][0], self.stimuli[0]["segments"][1] + 1)
+            # The rest of the segment is filled but for 2 kB, so this commit begins in one and ends in the next.
+            self.fill_segment(2048)
+            self.commit("across a boundary")
+            crossing = self.stimuli[2]
+            self.assertEqual(segments_of(crossing["before"], crossing["end"], self.segment_bytes)[0] + 1,
+                             crossing["segments"][1])
+            self.close_segment()
             self.repository.tick(self.inst)
             skipped[0] = SITE_LOSS + 1.0                        # what is not durable by now is late
             self.commit("later")
             self.close_segment()
             self.repository.tick(self.inst)
-        self.assertEqual([outcome for outcome, _ in self.outcomes()[:2]], ["delivered", "delivered"])
+        self.assertEqual([outcome for outcome, _ in self.outcomes()[:3]], ["delivered"] * 3)
+        # The recognition of the timed cases sees that these four switches were not the timer's.
+        self.assertEqual(self.other_switches(), 4)
+
+    def fill_segment(self, left):
+        room = self.segment_bytes - self.position() % self.segment_bytes - left
+        self.primary_sql("SELECT pg_logical_emit_message(false, 'fixture', repeat('x', %s))", (room - room // 100,))
+        room = self.segment_bytes - self.position() % self.segment_bytes - left
+        self.primary_sql("SELECT pg_logical_emit_message(false, 'fixture', repeat('x', %s))", (max(room, 0),))
 
     def close_segment(self):
         """Switch, and wait until the archive command has acknowledged the segment."""
@@ -2183,35 +2340,45 @@ class ReplicaDailyBases(ReplicaDeletionFixture):
     archive_wal = True
 
     def test_V16_one_base_a_day_with_its_snapshots_and_expiry_at_seven_days(self):
-        """V-16 over 8 simulated days: several passes of the worker a day, with the repository's clock."""
+        """V-16 over 8 simulated days: several passes of the worker a day, with the repository's clock. Each day
+        has a new capture before its base, so that a snapshot of another day does not fit."""
         from datetime import timedelta
 
         week = timedelta(days=7)
         self.enable()
-        self.capture()
         start = replica_backup.now().replace(hour=0, minute=30, second=0, microsecond=0)
         at = start
         repository = self.physical_repository(clock=lambda: at)
-        taken, bases = {}, {}
+        taken, bases, captured = {}, {}, []
 
         def live():
-            return self.sql("SELECT backup_id, kind, location, lower(covered_positions), upper(covered_positions) - 1"
+            return self.sql("SELECT backup_id, kind, location, lower(covered_positions), upper(covered_positions) - 1, state"
                             " FROM canonical.backup_inventory WHERE target = 'secondary' AND exit_basis IS NULL")
+
+        def files():
+            return {str(path.relative_to(repository.root)) for path in repository.root.rglob("*") if path.is_file()}
+
+        def listed_files(rows):
+            """The files of these copies; a base has its descriptor beside it."""
+            return {place for _, _, location, *_ in rows
+                    for place in (location, location.replace("base.age", "cut.age"))}
 
         def worker_pass():
             self.finish_physical_cut(repository)
             rows = live()
-            for identity, kind, location, low, cut in rows:
+            for identity, kind, location, low, cut, _ in rows:
                 if taken.setdefault(identity, at) == at and kind == "base":
                     bases.setdefault(at.date(), []).append(location)
+                    bundle = location.split("/")[0]
                     # Payloads and keys are of the base's own position.
-                    self.assertEqual({(k, first, last) for _, k, place, first, last in rows
-                                      if place.split("/")[0] == location.split("/")[0]},
-                                     {("base", 0, cut), ("payload_snapshot", cut, cut), ("key_inventory_snapshot", cut, cut)})
+                    self.assertEqual({row[1:] for row in rows if row[2].split("/")[0] == bundle},
+                                     {("base", f"{bundle}/base.age", 0, cut, "current"),
+                                      ("payload_snapshot", f"{bundle}/payloads.age", cut, cut, "current"),
+                                      ("key_inventory_snapshot", f"{bundle}/keys.age", cut, cut, "current")})
+                    self.assert_contents(repository.root, bundle, cut, captured)
             # Nothing is older than seven days, in the inventory and on the secondary.
             self.assertEqual([location for identity, _, location, *_ in rows if taken[identity] <= at - week], [])
-            self.assertEqual({str(path.relative_to(repository.root)) for path in repository.root.rglob("*.age")
-                              if path.name != "cut.age"}, {location for _, _, location, *_ in rows})
+            self.assertEqual(files(), listed_files(rows))
 
         for day in range(8):
             times = [timedelta(0), timedelta(hours=11), timedelta(hours=23)]
@@ -2219,18 +2386,43 @@ class ReplicaDailyBases(ReplicaDeletionFixture):
                 times.insert(0, timedelta(seconds=-1))      # just before the first copies are seven days old
             for passed in times:
                 at = start + timedelta(days=day) + passed
+                if passed == timedelta(0):
+                    captured.append(self.capture()["result"]["result"]["revision_id"])
                 worker_pass()
                 if at == start:
-                    first = {identity for identity, *_ in live()}
+                    first = live()
                     self.assertGreater(len(first), 3)
                 elif at == start + week - timedelta(seconds=1):
-                    self.assertLessEqual(first, {identity for identity, *_ in live()})
+                    self.assertLessEqual(set(first), set(live()))
+                    self.assertLessEqual(listed_files(first), files())
                 elif at == start + week:
-                    self.assertEqual(self.sql("SELECT DISTINCT state, exit_basis FROM canonical.backup_inventory"
-                                              " WHERE backup_id = ANY(%s)", (list(first),)),
-                                     [("removed", "verified_removal")])
+                    # Each copy of the first day is out of the inventory's live part, and none of its files is left.
+                    self.assertEqual(sorted(self.sql("SELECT backup_id, state, exit_basis FROM canonical.backup_inventory"
+                                                     " WHERE backup_id = ANY(%s)", ([row[0] for row in first],))),
+                                     sorted((row[0], "removed", "verified_removal") for row in first))
+                    self.assertEqual(listed_files(first) & files(), set())
             self.assertEqual(len(bases.get(at.date(), [])), 1, f"bases of simulated day {day}")
         self.assertEqual(self.sql("SELECT count(*) FROM canonical.backup_inventory WHERE kind = 'base'"), [(8,)])
+
+    def assert_contents(self, root, bundle, cut, captured):
+        """The descriptor and both snapshots, opened, are those of this cut."""
+        identity = x25519.Identity.from_str(self.kms.get_secret(replica_backup.SECRET).decode("ascii"))
+        descriptor, held, payloads = (pyrage.decrypt((root / bundle / name).read_bytes(), [identity])
+                                      for name in ("cut.age", "keys.age", "payloads.age"))
+        descriptor = json.loads(descriptor)
+        self.assertEqual((descriptor["id"], descriptor["cut"]), (bundle, cut))
+        for name in descriptor["wal"]:
+            self.assertTrue((root / (name + ".age")).is_file())
+        # Nothing was deleted, so the cut holds every key version and every capture up to its position.
+        self.assertEqual({(row["key_id"], row["key_version"], row["wrapped_key"]) for row in json.loads(held)["inventory"]},
+                         set(self.sql("SELECT key_id, key_version, to_jsonb(wrapped_key) #>> '{}' FROM canonical.key_inventory"
+                                      " WHERE commit_position <= %s", (cut,))))
+        units = dict(self.sql("SELECT revision_id, e.payload_ref FROM canonical.event e JOIN canonical.record r"
+                              " USING (revision_id) WHERE e.payload_ref IS NOT NULL AND r.commit_position <= %s", (cut,)))
+        self.assertLessEqual(set(captured), set(units))
+        with tarfile.open(fileobj=io.BytesIO(payloads)) as members:
+            self.assertEqual({name: members.extractfile(name).read() for name in members.getnames()},
+                             {unit: self.mirror.get(unit, ref.split(":")[1]) for unit, ref in units.items()})
 
 
 @unittest.skipUnless(UNIX, "replica backup test requires the log-copy Unix socket; PostgreSQL may use TCP or Unix")
