@@ -1,0 +1,54 @@
+# Amendment 5, draft 3 · Independent Sol review
+
+**Overall NO-PASS for owner ratification.** The evidence-only approach is supported by accepted authority. The draft needs a timing oracle that rejects late or unusable WAL, and a corrected account of what the measurements and the strict alternative establish.
+
+24 December 2026 · SSDP 7.2.1 · D4 · Reviewer GPT-6.2 Sol (OpenAI AI) · Author Claude Opus 5.6. Subject `UPMS_D4_0_85_Amendment_5_Draft_3_2026-12-24.md`, SHA-256 `93231d96a7ef3a1903e492dc1e2dae632ef28f877ff6fd7f072d821f26e9dd0f`, supplied alongside export `72e9cdf`.
+
+| Point | Verdict |
+| --- | --- |
+| Authority for a post-failure evidence change | **PASS.** Core 6.34 §14.2 and D4 §14.3 bind the replica-mode site-loss targets. D4 and profile §3.5 bind the 60 s setting. The 60 s file-gap criterion is in accepted evidence 1.89 and remains binding until the owner replaces it. |
+| Draft rationale and treatment of prior failures | **NO-PASS.** F-A5-08. |
+| V-16 structural branch | **PASS.** The eight days, daily inventory, two snapshots at each cut, seven-day rotation and structural mutants carry forward. |
+| V-16 real-time branch | **PASS** for a 15 min secondary-WAL test bound and a conservative transaction-start clock in principle. **NO-PASS** for the stimulus, completion and deadline oracles. F-A5-09–10. |
+| C-14.3-6 and recovery scope | **PASS** for retaining T13(d), T84 and X18. **NO-PASS** for the row’s conflation of delivery with the site-loss RPO and the claimed effect of the probes. F-A5-11. |
+| Strict alternative | **NO-PASS.** F-A5-12. |
+
+## Required replacements
+
+**F-A5-08 · D4/evidence · Rationale.** The old criterion genuinely failed. The timer governs switches after qualifying activity. File-publication gaps also reflect copy time, and a full segment can switch earlier. The traces cannot establish a universal failure or its startup cause. The 15 min budget comes from accepted authority, while its use for secondary WAL is a proposed evidence design. Replace “Why” with:
+
+> Evidence 1.89 V-16 requires WAL file gaps of at most 60 s. At the required `archive_timeout = 60 s`, the supplied local traces show steady file gaps of 59.92–60.49 s and first-segment oldest-commit ages near 300 s in two startup probes. The switch setting provides no file-publication deadline. Keep the old failures as results under the old oracle. Core 6.34 §14.2 and D4 §14.3 set a replica-mode site-loss canonical RPO of at most 15 min, log RPO of zero and RTO of at most 4 h. D4 and profile 0.60 §3.5 specify the 60 s switch setting. This amendment proposes a 15 min deadline for a component test of secondary WAL delivery, based on the governing recovery requirement. The replacement requires owner ratification and fresh execution.
+
+**F-A5-09 · D4/evidence · Stimulus that can pass for the wrong reason.** The base-backup path can force a switch. A fixture checkpoint can mask the startup delay. The publication service itself writes inventory. Replace the real-time portion of the V-16 cell with this paragraph followed by the paragraph in F-A5-10:
+
+> Real-time replica branch. Bind the PostgreSQL build, WAL segment size, effective settings, secondary target, restart procedure and workload before the run. Assert `archive_mode = on`, `archive_timeout = 60 s` and the product archive command on the writable primary. Use the normal backup worker and its secondary publication path. Exercise low-volume WAL-logged commits over at least three verified timer switches, including a commit just after a switch. Exercise the first workload commit after a normal primary restart and a final isolated commit after idle. Keep the worker running and issue no further stimulus writes through the final deadline. Record intervening activity. If a fixture switch, forced checkpoint, base backup or segment fill masks a timed case, that case is inconclusive.
+
+**F-A5-10 · SERIOUS CHALLENGE · D4 evidence oracle.** A correct file visible at 899 s can become durable at 901 s. A commit can straddle segments, or its segment can arrive while an earlier required segment is still missing. Use these assertions and mutants after the F-A5-09 stimulus:
+
+> From primary WAL, bind each stimulus transaction to its timeline and full commit-record byte range. Independently enumerate every segment from a verified contiguous starting archive position through the end of that record, including boundary crossings. On the secondary, verify that each required final segment decrypts to the complete corresponding primary segment. On one monotonic timebase, bound elapsed time from before dispatching the transaction’s first command to confirmed durable secondary publication of its required chain, including file and directory sync or equivalent. Require the upper bound to be at most 900 s for every commit, including the final one. Missing, corrupt, late or indeterminate publication cannot pass. Report the count, maximum upper-bound age and outcome per case. Reject separately an acknowledged but omitted segment, a truncated file under the right name, a segment left in the spool, and a correct file visible before the deadline whose durable publication completes after it.
+
+In “Choices, proposed,” replace the clock rationale with **“A timestamp before transaction dispatch gives a conservative elapsed-time upper bound when paired with confirmed durable publication on the same timebase.”**
+
+**F-A5-11 · D4/evidence · Mapping and effect.** D4 §14.4 promotes the standby for site loss and uses the archive and matching snapshots for corruption restore. Archive delivery can pass while promotion, the matching cut or recovery-log proof fails. The startup probes timed local archival age. Appendix B’s `covered` describes designed coverage. Replace its row and the X18 paragraph with:
+
+> `| C-14.3-6 | Daily base backups, continuous WAL archiving, matching payload and key-inventory snapshots, rotation within 7 days | T13(d), T84, V-16 | covered | V-16 checks the effective archive setting, structural backup duties and durable secondary WAL continuity within 900 s in the declared workload. Revised timing evidence pending. |`
+>
+> X18 still measures end-to-end site-loss recovery against core §14.2 and D4 §§14.3–14.4, including canonical RPO, log RPO and RTO. V-16 supplies evidence about the WAL archive leg only.
+
+Replace “What is given up” with **“The accepted 60 s file-gap test is superseded on ratification. The startup probes characterize local archival age. Revised secondary timing and site-loss recovery remain to be demonstrated.”**
+
+**F-A5-12 · D4 · Strict comparison.** The four-minute claim subtracts a proposed primary-spool target from an observed startup age and calls the difference avoided site loss. No paired recovery evidence supports it. Replace “The strict alternative” paragraph with:
+
+> Draft 2 with Review 2’s F-A5-05–07 would add a separate 60 s durable primary-spool target. It needs a 50 s setting and corresponding configuration check, startup and live-enablement initialization, and qualification of those paths and local timing. A qualified target would bound local staging delay and expose local misses earlier, including during steady running. Its effect on secondary delivery and site-loss recovery is unmeasured. At 16 MiB per segment and one timer switch every 50 s or 60 s, seven days produce about 189 or 157.5 GiB per retained stream, respectively. Size-driven or forced switches and backlog require separate capacity evidence.
+
+**Optional wording.** In the structural branch, say “exactly one base per simulated day” and “verify expiry at the seven-day boundary.” In “What would reopen it,” add “a missing or late segment, or a failed recovery exercise.”
+
+## Examination and limits
+
+Read drafts 1–3 and both prior reviews, V-16 as introduced in evidence 1.3 and as ratified in 1.89, Appendix B and X18, D4 §§14.2–14.4, core 6.34 §§12.4, 12.7 and 14.2, annex 6.32 R11–R12 and profile §3.5. Checked owner bindings D-206 and D-208–D-212 and D-214, profile and D1 ratifications, the hash-bound texts, and `replica_backup.py`, `daemon.py` and `test_replica.py` statically. F-A5-08–12 are all material findings, including tool-assisted findings. No agents were used. [PostgreSQL 16 archive setting](https://www.postgresql.org/docs/16/runtime-config-wal.html#GUC-ARCHIVE-TIMEOUT) · [Continuous archiving](https://www.postgresql.org/docs/16/continuous-archiving.html)
+
+**Realized results and null envelope.** Read all six supplied logs in `measurements/`: `walgap_{plain,probe,wake}.log` and `v16_{steady,restart,repaired_copy}.log`. Produced no realized results and ran no tests or mutants. The old steady fixture failed three comparisons and the restart fixture saw no segment in 90 s. The two-test repaired-copy pass has no bound diff or configuration. F-S1-02/03 source records, run build and probe source, WAL identity and durability traces, production restart, load/backlog, secondary delivery and recovery measurements were unavailable or unexamined. Review is limited to documentary ratification readiness.
+
+**Variants.** Compared three text revisions in one lineage. Draft 2 incorporates Review 1 and Review 2 proposes further strict-path repairs. Draft 3 takes the evidence-only approach. Compared the resulting two proposed policy choices against governing authority using the traces only to assess the old misses. The supplied probe lineage shows at least two nominal-60 s regimes, with and without a checkpoint request. The repaired-copy run’s relation to them and earlier selection history are unknown. No executable variant or held-out data were used for selection.
+
+**Recorded D1/D2 tensions.** Searched local active and archived workplan paths, history and the D-206/D-208 authority branch by current and predecessor identities, D1 1.22 F-31/F-46.3 (restore gaps, latestness, dissent, coverage), D2 1.18 §§3.4, 5, 10.8, 11 and 13 (tier recovery, footprint, comparative evidence), and prior review locators. Fable’s F62-07 and the Claude/Fable R-14 lineage flagged silent loss and lost restrictions in older core recovery. Codex recorded residuals, and Astra’s 6.25 ledger recorded closure under synchronous recovery, also recording the TE-R09/TE-R20/R-03 dispositions. Astra’s 6.28 review records Codex’s R64-04 as previously closed and applicable to added archive surfaces. D-65/D-84/D-163 and current restore rules carry the proof, disclosure and containment conditions. D-209 resolves Sol’s SC-16C8C-01 at the text level for unprocessed spans. Astra’s SC-D205-R3-01 study suspension in D-206 was lifted prospectively by D-208, which retains Astra’s D2 §10.8 editorial F-D207-R3-01. These records supply no WAL deadline. No new D1/D2 contradiction surfaced. Hosted issue records, private discussions and exhaustive predecessor history were outside reach.
