@@ -28,6 +28,7 @@ from .test_daemon import use_synchronous_disk_sample
 from .test_increment11a_db import word
 from .test_increment11e_db import RetrievalFixture
 from .test_restore import perm_args
+from .test_session_capture import NONE, fields
 
 OPAQUE = {"error": "not_found_or_unauthorized"}
 # D4 §12.6 "Surfaces": what a deletion on one node without a replica has to clean.
@@ -305,6 +306,10 @@ class AcknowledgedRestore(ContainedRestore):
         contained = {"error": "scope_contained", "restore_id": self.restore_id}
         self.assertEqual(self.tool_expand(older, readable)[0]["error"], contained)
         self.assertEqual(self.tool_expand(other, others_own)[0]["error"], contained)
+        # The review lets the waiting language detection run. Its barrier revokes an unsent answer (§13.2).
+        self.eventually(lambda: not self.sql("SELECT 1 FROM canonical.span WHERE revision_id = ANY(%s)"
+                                             " AND language_deferred IS NOT NULL", ([early, late],)),
+                        "the waiting language detection did not finish")
         envelope, content = self.tool_expand(self.mcp_server()[:2], readable)
         self.assertIsNone(envelope["error"])
         self.assertIn(subject, "".join(content))
@@ -381,3 +386,108 @@ class UnresolvedReview(ContainedRestore):
         self.assertEqual((refused["error"], refused["scope"]), ("restore_unresolved", self.scope))
         envelope, content = self.tool_expand(self.mcp_server()[:2], self.archived_note)
         self.assertEqual((envelope["error"], content), ({"error": "restore_unresolved", "scope": self.scope}, []))
+
+
+@unittest.skipUnless(PG_BIN, "UPMS_PG_BIN names the PostgreSQL binaries")
+class ArchiveRoundTrip(ContainedRestore):
+    """TE-02 with Amendment 4 point 8 (D-214): a real archive, a lost machine and the restored instance."""
+
+    def assert_marks(self):
+        server, out = self.reader
+        env, body, text = self.tool(server, out, "search", query_text=self.needle)
+        self.assertIsNone(env["error"])
+        items = {item["revision_ref"]: item for item in body["items"]}
+        item = items[self.commitment]
+        self.assertEqual((item["modality"], item["act_state"]), ("commitment", "fulfilled"))
+        self.assertIn(f"[record {self.commitment} commitment fulfilled", text)
+        item = items[self.rendered]
+        self.assertEqual((item["modality"], item["interpretation"]), ("interpretation", "interpretation, unconfirmed"))
+        header, = [row for row in text.splitlines() if "via rendering_insertion" in row]
+        self.assertTrue(header.startswith(f"[record {self.source} span 0;"), header)
+        self.assertTrue(header.endswith("; interpretation unconfirmed]"), header)
+        item = items[self.decided]
+        self.assertEqual((item["modality"], item["act_state"], item["decision"]["status"]),
+                         ("decision", "open", "recorded"))
+        self.assertIn(f"[record {self.decided} decision open", text)
+        self.assertIn("Decision status: recorded.", text)
+        for operation, args in (("expand", {"revision": self.decided}), ("get_overview", {"level": "L1"})):
+            with self.subTest(operation=operation):
+                _, body, text = self.tool(server, out, operation, **args)
+                line, = [line for line in body["lines"] if line.get("revision_id") == self.decided]
+                self.assertEqual((line["kind"], line["status"], line["recorded"], line["decision"]["status"]),
+                                 ("decision", "open", True, "recorded"))
+                self.assertIn(self.author, line["author"])
+                rendered, = [row for row in text.splitlines() if f"[{line['handle']}]" in row]
+                self.assertIn("] recorded · decided by " + self.ids["owner"], rendered)
+                self.assertIn('"kind":"decision"', rendered)
+                self.assertIn(self.author, rendered)
+        _, body, text = self.tool(server, out, "get_context", task_ref=self.task)
+        line, = [line for line in body["lines"] if line["title"] == "Task checkpoint"]
+        work, = line["checkpoint"]["confirmed_work"]
+        self.assertIn(self.author, json.dumps(work))
+        self.assertIn("claimed by", json.dumps(work))
+
+    def test_TE_02_every_mark_survives_an_archive_and_its_restore_at_two_bounds(self):
+        self.needle, self.task = word(), word("task")
+        self.author = self.mcp.session_id
+        self.source = self.own("He fixed it yesterday.")
+        out = self.ok(self.mcp, "add_rendering", request_id=new_id(), of_revision=self.source, of_span=0,
+                      declarations=NONE, edits=[{"insert_at": 0, "text": self.needle + " ", "link_ref": self.source,
+                                                 "basis": "Synthetic interpretation."}])
+        self.rendered = self.envelope(out)["result"]["revision_id"]
+        self.commitment = self.create(value=self.needle + " delivery")["revision_id"]
+        self.assertIsNone(self.close_record(self.commitment)["error"])
+        self.expand(revision=self.source)                          # what the decider saw (check 4)
+        self.decided = self.create(kind="decision", value=self.needle + " chosen",
+                                   decision=self.decision([self.source], status="recorded"))["revision_id"]
+        saved = self.checkpoint({**fields(self.task), "confirmed_work": [{"text": "reported progress"}],
+                                 "decision_refs": [], "obligation_refs": [], "artifact_refs": []}, declarations=NONE)
+        self.assertIsNone(saved["error"])
+
+        for restored in (False, True):
+            if restored:
+                self.lose_and_restore(self.archived(self.enable_archives()))
+                self.start_restored()
+                self.acknowledge()
+                self.review(self.scope)
+            for tier in ("E1", "E2"):
+                self.build(REBUILD, tier=tier)
+            self.inst.projection.run()
+            self.reader = self.mcp_server()[:2]
+            with self.subTest(restored=restored):
+                self.assert_marks()
+        self.assert_bounds()
+
+    def assert_bounds(self):
+        """On the restored instance: the bound that fits, and one just too small."""
+        server, out = self.reader
+        marks = {self.commitment: ("commitment", "fulfilled"), self.decided: ("decision", "open"),
+                 self.rendered: ("interpretation", "unconfirmed")}
+        env, _, _ = self.tool(server, out, "search", query_text=self.needle)
+        for bound in (env["sizes"]["content_ref"], env["sizes"]["content_ref"] - 1):
+            fits, found, args = bound == env["sizes"]["content_ref"], [], {"query_text": self.needle}
+            with self.subTest(operation="search", fits=fits):
+                while args:                                        # its rule: a smaller page and a continuation
+                    self.assertLess(len(found), 4, "the search does not end")
+                    page, body, _ = self.tool(server, out, "search", max_content=bound, **args)
+                    self.assertLessEqual(page["sizes"]["content_ref"], bound)
+                    found.append({item["revision_ref"]: (item["modality"], item["act_state"]) for item in body["items"]})
+                    args = {"continuation_token": body["continuation_token"]} if body["continuation_token"] else None
+                self.assertEqual((found[0] == marks, len(found) == 1), (fits, fits))
+                self.assertEqual({ref: mark for page in found for ref, mark in page.items()}, marks)
+        # An answer's tokens are random, so its size varies by a few. One line has no smaller form.
+        env, _, _ = self.tool(server, out, "expand", revision=self.decided)
+        for change in (64, -64):
+            with self.subTest(operation="expand", change=change):
+                page, body, text = self.tool(server, out, "expand", revision=self.decided,
+                                             max_content=env["sizes"]["content_ref"] + change)
+                self.assertIsNone(page["error"])
+                if change > 0:
+                    line, = body["lines"]
+                    self.assertEqual((line["status"], line["recorded"], line["decision"]["status"]),
+                                     ("open", True, "recorded"))
+                    self.assertIn("] recorded · decided by", text)
+                else:
+                    self.assertEqual((page["status"], body, text), ("budget_limited", None, None))
+                    call, = page["next_calls"]
+                    self.assertEqual((call["tool"], call["args"]["revision"]), ("upms_expand", self.decided))

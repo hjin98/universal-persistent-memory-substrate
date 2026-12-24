@@ -24,6 +24,7 @@ from .base import cluster
 from .test_backup import PG_BIN
 from .test_increment11a_db import SearchCase, word
 from .test_increment16c8d import live_copies, with_freed_memory_overwritten
+from .test_session_capture import NONE
 
 
 def table_values(dsn):
@@ -627,7 +628,6 @@ class StatusSurvives(test_increment11e_db.RetrievalFixture):
 
     def test_TE_02_kind_status_and_interpretation_survive_json_and_text_of_every_surface(self):
         from upms.ids import new_id
-        from .test_session_capture import NONE
 
         term = word()
         commitment = self.create(kind="commitment", value=f"{term} open commitment fixture.")["revision_id"]
@@ -677,6 +677,76 @@ class StatusSurvives(test_increment11e_db.RetrievalFixture):
         self.assertEqual(item["act_state"], "fulfilled")
         self.assertIn(f"[record {commitment} commitment fulfilled", text)
 
+    def retried_offer(self):
+        """A key offer over six records, one of which is hidden before the exact retry."""
+        label = word("ledger")
+        server, wire, conn = self.mcp_server()
+        owned = {self.create(author, key=f"{label} {n}")["revision_id"]: who for n, (author, who) in enumerate(
+            ((conn, conn.session_id), (self.owner, self.ids["owner"])) * 2 + ((conn, conn.session_id),))}
+        hidden = self.create(conn, key=f"{label} 5")["revision_id"]
+        request = {"request_id": new_id(), "kind": "commitment", "key": label, "value": "Synthetic second record.",
+                   "declarations": NONE}
+        first = self.tool(server, wire, "record_coordination", **request)[1]["key_offer"]
+        self.assertEqual({row["revision_id"] for row in first["similar_open_records"]}, {*owned, hidden})
+        self.embargo(hidden)
+
+        def retry(bound=None):
+            answer = self.tool(server, wire, "record_coordination", max_content=bound, **request)
+            self.assertIsNone(answer[0]["error"])
+            self.assertEqual(answer[1]["key_offer"]["offer_id"], first["offer_id"])
+            return answer
+
+        return server, wire, owned, retry()[0]["sizes"]["content_ref"], retry
+
+    def test_TE_02_a_retried_key_offer_keeps_its_marks_at_a_bound_that_fits_and_one_token_below(self):
+        server, wire, owned, size, retry = self.retried_offer()
+        for bound in (size, size - 1):
+            with self.subTest(bound="fits" if bound == size else "one token too small"):
+                pages = [retry(bound)]
+                while pages[-1][0]["status"] == "cut":
+                    self.assertLess(len(pages), 8, "the offer does not end")
+                    pages.append(self.tool(server, wire, "record_coordination", max_content=bound,
+                                           continuation_token=pages[-1][1]["key_offer"]["continuation_token"]))
+                self.assertEqual(len(pages) == 1, bound == size)
+                self.assertTrue(all(0 < env["sizes"]["content_ref"] <= bound for env, _, _ in pages))
+                offers, rows = [body["key_offer"] for _, body, _ in pages], []
+                for offer in offers:
+                    rows += offer["similar_open_records"]
+                    # The hidden record is neither shown nor counted.
+                    self.assertEqual((offer["total"], offer["remaining"]), (len(owned), len(owned) - len(rows)))
+                self.assertEqual(len(rows), len(owned))
+                self.assertEqual({row["revision_id"]: (row["kind"], row["status"]) for row in rows},
+                                 dict.fromkeys(owned, ("commitment", "open")))
+                for row in rows:
+                    self.assertIn(owned[row["revision_id"]], row["author"])
+
+    def test_TE_02_a_retried_fresh_preview_keeps_each_kind_at_a_bound_that_fits_and_one_token_below(self):
+        server, wire, conn = self.mcp_server()
+        source = self.own("Synthetic source of an interpretation.", conn)
+        commitment = self.create(conn)["revision_id"]
+        token, _, _ = self.preview([source, commitment], conn)
+        rendering = self.applied_rendering(source, conn)                         # the confirmation is now void
+        request = {"request_id": new_id(), "confirmation_token": token}
+        env, fresh, _ = self.tool(server, wire, "delete_confirm", **request)
+        self.assertEqual((env["error"], fresh["status"]), ({"error": "preview_changed"}, "preview_changed"))
+        size = env["sizes"]["content_ref"]
+        for bound in (size, size - 1):
+            with self.subTest(bound="fits" if bound == size else "one token too small"):
+                pages, args = [], {}
+                while not pages or "confirmation_token" not in pages[-1]:
+                    self.assertLess(len(pages), 8, "the preview does not end")
+                    env, body, _ = self.tool(server, wire, "delete_confirm", max_content=bound, **request, **args)
+                    self.assertLessEqual(env["sizes"]["content_ref"], bound)
+                    pages.append(body)
+                    args = {"continuation_token": body.get("continuation_token")}
+                self.assertEqual(len(pages) == 1, bound == size)
+                self.assertEqual({(body["result_id"], body["status"], body["total"]) for body in pages},
+                                 {(fresh["result_id"], "preview_changed", 3)})
+                self.assertEqual({item["revision_id"]: (item["effect"], item["kind_or_label"])
+                                  for body in pages for item in body["items"]},
+                                 {source: ("target", "event"), commitment: ("target", "coordination"),
+                                  rendering: ("derived", "rendering")})
+
 
 class ContextStatus(test_increment11e_db.RetrievalFixture):
     """TE-02 (F-A16C8-02): get_context's retrieval text keeps a commitment's kind and status at
@@ -687,7 +757,7 @@ class ContextStatus(test_increment11e_db.RetrievalFixture):
 
         from .test_increment11e_repair2_db import ProjectionMatrix
         from .test_overview import SCAN_CLOCK
-        from .test_session_capture import NONE, fields
+        from .test_session_capture import fields
 
         needle = word("subject")
         filler = " ".join("weekly import checks need a reviewer before the migration window closes".split() * 3)
@@ -791,7 +861,7 @@ class HostFindingsStayOwnerOnly(test_increment11e_db.RetrievalFixture):
 
     def test_HC_1_f_no_agent_facing_tool_result_carries_a_host_finding(self):
         from upms import hostcheck
-        from .test_session_capture import NONE, fields
+        from .test_session_capture import fields
 
         marks = ("hcfixturewarnsummary", "hcfixturewarnaction", "hcfixtureunknownsummary", "hcfixtureunknownaction",
                  "hcfixturedetail")

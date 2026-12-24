@@ -4,13 +4,14 @@ from __future__ import annotations
 import json
 from concurrent.futures import ThreadPoolExecutor
 from itertools import chain
+from pathlib import Path
 from threading import Barrier, Event
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from psycopg.errors import InsufficientPrivilege
 
-from upms import authz, bootstrap, capture, config, delivery, embedding, lang, overview, search, tokens
+from upms import authz, bootstrap, capture, config, delivery, embedding, graph, lang, overview, search, tokens
 from upms.ids import new_id
 
 from . import test_deletion, test_increment11e_db
@@ -515,6 +516,122 @@ class AuditSearch(test_increment11e_db.RetrievalFixture):
                          {"value": 1, "unit": "part", "status": "lower_bound"})
         self.assertIn("(source unavailable)", text)
         self.assertIsNone(result["absence"])
+
+
+class CoverageConditions(test_increment11e_db.RetrievalFixture):
+    """O4 (core 6.34 §15; evidence 1.89): the whole set of incomplete states in one instance. Each stands
+    under its own dimension and none is stated as absence. A record is never archived in this slice (D4 §10.1)."""
+
+    def asked(self, text, **options):
+        """What the answer says of absence, of what it found, and of each dimension of coverage."""
+        result, rendering = self.visible_search(text, consequence_class="explanation", **options)
+        self.assertEqual(result["absence"] is not None, search.ABSENCE in rendering)
+        coverage = result["coverage"]
+        self.assertIs(coverage["archive_included"], False)
+        waiting = coverage["processing"]["unprocessed"]
+        self.assertEqual({waiting[kind]["status"] for kind in ("indexing", "embedding")}, {"exact"})
+        return SimpleNamespace(
+            absent=result["absence"] is not None, found=result["groups"]["exact"], text=rendering, result=result,
+            waiting=(waiting["indexing"]["total"], waiting["embedding"]["total"]),
+            n_gram_only=waiting["n_gram_only_spans"],
+            unavailable=coverage["availability"]["unavailable_parts"]["value"],
+            skipped={(part["part"], part["reason"]) for part in coverage["execution"]["skipped"]})
+
+    def index_everything(self):
+        for tier in ("E1", "E2", "A"):
+            self.build(tier=tier)
+
+    def test_O4_each_incomplete_state_has_its_own_dimension_and_none_is_absence(self):
+        missing = word("missing")
+        self.put("The first synthetic fixture names issue #101.")
+        self.index_everything()
+
+        # Not found: everything was evaluated. Every state below is compared with this answer.
+        control = self.asked(missing)
+        self.assertEqual((control.absent, control.found, control.waiting, control.n_gram_only, control.unavailable,
+                          control.skipped), (True, [], (0, 0), 0, 0, set()))
+        self.assertTrue(self.asked(missing, routes={"lexical": "issue:#4711"}).absent)
+
+        # Unprocessed: the record exists, and nothing has extracted its issue yet.
+        with self.subTest(state="unprocessed"):
+            late = self.put("The second synthetic fixture names issue #4711.")
+            answer = self.asked(missing, routes={"lexical": "issue:#4711"})
+            self.assertEqual((answer.absent, answer.found, answer.waiting, answer.unavailable),
+                             (False, [], (1, 1), 0))
+            self.assertEqual({part for part, _ in answer.skipped}, {"E2 delta"})
+            self.assertIn("Waiting spans — indexing: 1 spans", answer.text)
+            self.index_everything()
+            self.assertEqual(self.asked(missing, routes={"lexical": "issue:#4711"}).found, [late])
+
+        # Unindexed beyond the cap: the time for the delta ends before the record is read.
+        with self.subTest(state="unindexed"):
+            needle = word("needle")
+            self.put("The third synthetic fixture is read first.")
+            unread = self.put(f"The fourth synthetic fixture holds {needle}.")
+            clock, read, reached = [0.0], self.jobs.read, set()
+
+            def slow(conn, span):
+                clock[0] = 10.0 ** 6
+                reached.add(span.revision)
+                return read(conn, span)
+
+            with patch.object(search, "time", SimpleNamespace(monotonic=lambda: clock[0])), \
+                    patch.object(self.jobs, "read", slow):
+                answer = self.asked(needle)
+            self.assertEqual((answer.absent, answer.found, answer.waiting, answer.unavailable),
+                             (False, [], (2, 2), 0))
+            self.assertIn(("E1 delta", "work_budget"), answer.skipped)
+            self.assertNotIn(unread, reached)
+            self.assertEqual(self.asked(needle).found, [unread])
+
+        # Unavailable: the record's stored text is gone, and no index holds it.
+        with self.subTest(state="unavailable"):
+            stored = Path(self.inst.store._committed_path(unread))
+            aside = stored.rename(stored.with_name("aside"))
+            answer = self.asked(needle)
+            aside.rename(stored)
+            self.assertEqual((answer.absent, answer.found, answer.unavailable), (False, [], 1))
+            self.assertIn("E1 delta", {part for part, _ in answer.skipped})
+            self.index_everything()
+            self.assertEqual(self.asked(needle).found, [unread])
+
+        # Unstructured: a language without an analyzer of its own is served by n-grams, and found.
+        with self.subTest(state="unstructured"):
+            korean = "설명을 확인합니다"
+            fallback = self.put(korean, ((korean, "ko", "Hang"),))
+            self.index_everything()
+            answer = self.asked("확인합니다")
+            self.assertEqual((answer.absent, answer.found, answer.n_gram_only, answer.waiting, answer.skipped),
+                             (False, [fallback], 1, (0, 0), set()))
+
+        # Untraversed: the walk over a record's relations ends at its bound (core §14.2), and says so.
+        with self.subTest(state="untraversed"):
+            derived = {self.applied_rendering(late) for _ in range(5)}
+            with patch.object(graph, "NODES", 4):
+                rows = self.inspect("get_evidence", self.owner, item=late)["evidence"]
+            self.assertLess(len({row["endpoint"] for row in rows if row["kind"] == "rendering"}), len(derived))
+            self.assertIn({"kind": "ancestry_coverage", "state": "truncated"}, rows)
+            rows = self.inspect("get_evidence", self.owner, item=late)["evidence"]
+            self.assertEqual({row["endpoint"] for row in rows if row["kind"] == "rendering"}, derived)
+            self.assertNotIn("ancestry_coverage", {row["kind"] for row in rows})
+
+        # Unscreened: two opposite commitments under different keys. The overview reports no conflict
+        # between them, and says that it looked for none.
+        with self.subTest(state="unscreened"):
+            pair = {self.create(key=word("key"), value=f"The fixture {verb} be shipped.")["revision_id"]
+                    for verb in ("must", "must not")}
+            self.inst.projection.run()
+            view = self.inspect("get_overview", self.owner, level="L0")
+            lines = [line for line in view["lines"] if pair & {source["revision_id"] for source in line["sources"]}]
+            self.assertEqual([line["conflicts"] for line in lines], [[], []])
+            self.assertEqual(view["coverage"], "Conflict detection covers identical coordination keys only;"
+                             " the rest of memory is unscreened in Slice 1.")
+
+        # Archived: the slice keeps no archived record, so a request for them is refused, not answered.
+        with self.subTest(state="archived"):
+            self.assertEqual(self.refusal(query_text=missing, filters={"archive_included": True})["error"],
+                             "plan_invalid")
+
 
 
 class AuditProjection(test_increment11e_db.RetrievalFixture):

@@ -1,12 +1,15 @@
 """Socket-bound 16c-8f checks through production process entry points."""
 from __future__ import annotations
 
+import getpass
 import unittest
+from datetime import timedelta
 
 from upms import bootstrap, crypto, daemon, recovery_log, restore
 from upms.ids import new_id
 
 from . import test_increment16c5_db, test_increment16c8b_db, test_restore, test_restore_assembly
+from .dbclock import install
 from .test_restore_assembly import released
 from .test_session_capture import NONE
 
@@ -51,11 +54,15 @@ class RecoveryProcesses(test_restore_assembly.ProcessFixture, unittest.TestCase)
             self.assertEqual(receipt["status"], "scheduled")
         return session, revisions, scope, receipt["deletion_id"]
 
-    def _make_due_with_daemon_stopped(self, identity):
+    def _reach_execute_at_with_daemon_stopped(self, identity):
         self.stop()
         daemon.pg_start(self.product_cfg)
-        self.sql_target("UPDATE canonical.deletion SET execute_at=clock_timestamp() - interval '1 minute'"
-                        " WHERE deletion_id=%s RETURNING state", (identity,))
+        (state, execute_at, due), = self.sql_target("SELECT state, execute_at, execute_at <= clock_timestamp()"
+                                                    " FROM canonical.deletion WHERE deletion_id=%s", (identity,))
+        self.assertEqual((state, due), ("scheduled", False))
+        install(self.product_cfg.super_conninfo(getpass.getuser()), execute_at + timedelta(seconds=1))
+        self.assertEqual(self.sql_target("SELECT execute_at, execute_at <= clock_timestamp() FROM canonical.deletion"
+                                         " WHERE deletion_id=%s", (identity,)), [(execute_at, True)])
 
     def _pending_barrier(self, identity):
         self.proc = self._launch_restore_fixture("log.after_local_append", manual_archive=True)
@@ -74,7 +81,7 @@ class RecoveryProcesses(test_restore_assembly.ProcessFixture, unittest.TestCase)
 
     def test_Q4_1_c_startup_voids_a_pending_barrier_after_its_session_grant_is_withdrawn(self):
         session, (revision,), scope, identity = self._scheduled()
-        self._make_due_with_daemon_stopped(identity)
+        self._reach_execute_at_with_daemon_stopped(identity)
         position = self._pending_barrier(identity)
         self._revise_grant(session, scope, write_own=False)
         self._start_manual_archive_fixture()
@@ -91,7 +98,7 @@ class RecoveryProcesses(test_restore_assembly.ProcessFixture, unittest.TestCase)
 
     def test_Q4_1_c_startup_commits_a_still_authorized_pending_barrier_once(self):
         session, (revision,), scope, identity = self._scheduled()
-        self._make_due_with_daemon_stopped(identity)
+        self._reach_execute_at_with_daemon_stopped(identity)
         position = self._pending_barrier(identity)
         self._revise_grant(session, scope, write_own=True)              # the twin: a later grant, the same right
         for _ in range(2):
@@ -141,7 +148,7 @@ raise SystemExit(daemon.main(sys.argv[1:]))
 
     def test_Q4_1_multipart_daemon_restart_ignores_orphan_and_decides_one_whole_barrier(self):
         _, revisions, _, identity = self._scheduled(count=6)
-        self._make_due_with_daemon_stopped(identity)
+        self._reach_execute_at_with_daemon_stopped(identity)
         self._launch_multipart_daemon("recovery_log.after_operation_part")
         chain = self._log()
         orphan = chain.entry(chain.head)

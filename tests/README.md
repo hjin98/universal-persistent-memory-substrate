@@ -1058,7 +1058,7 @@ postponement and loss of an oversized hit.
 | `test_increment16c8d.NativeScanControls`, `TokenizerCache` | Q4-6 | The memory scan tells a live copy from freed memory |
 | `log_custody`, `test_log_custody` | W-4, S-6 | The log scan and its controls |
 
-- **Clock.** `dbclock.InjectedClock` moves the database clock. No test changes `execute_at` with SQL.
+- **Clock.** `dbclock.InjectedClock` moves the database clock. These tests and all branches of Q4-1 let `execute_at` pass that way. Tests of other cases still change `execute_at` with SQL; part 6 names them.
 - **Freed memory.** `with_freed_memory_overwritten` runs a test again in a child whose allocator overwrites freed memory. A copy found there is live. It relies on glibc's `GLIBC_TUNABLES`.
 - **One test is held back.** The last English word of a search stays in the stemmer's native buffer (product defect F-CT3-01). Its test fails today and goes in with the repair; its text is in the integration check of closure tests, part 3.
 - **The log scan.** It reads what UPMS code writes to standard error in any Python process of the run, and every PostgreSQL server log. It compares them with the strings that clients send and the daemon seals. A hit is a word or three words in a row that the product's source does not hold, or an unkeyed hash of a text or word. A word that the product's source also uses is found only as part of such a run. UPMS identities and plain numbers are not counted as payload.
@@ -1113,3 +1113,24 @@ Amendment 6 of D4 0.85 and evidence 1.89 (D-216), points 5 and 6.
 - **Moved clocks.** `test_BK2_ten_minute_upload_stall_with_one_capture_per_second_and_maintenance` moves a clock and issues each capture after the last answer. It stays as a regression and does not count for BK-2.
 - **Sockets.** These classes run with `UPMS_PG_TCP=1` in a sandbox that refuses Unix sockets. The process twins of Q4-1 (c) in `test_increment16c8f_db.RecoveryProcesses` need them.
 - **Mutants.** `o5_q41_`, `o5_q45_` and `o5_bk2_` in `review_mutants.py`.
+
+### Increment 16c, closure tests, part 6
+
+D4 0.85 and evidence 1.89 with Amendments 1 to 6 (the last is D-216).
+
+| Test | Cases | What it checks |
+| --- | --- | --- |
+| `test_increment16c8d_db.StatusSurvives.test_TE_02_*` | TE-02, retried results | A retried key offer keeps kind, status and author; a retried fresh deletion preview keeps what each unit is. Each runs at a bound that fits and at one token less, where it pages. A record of the offer that the reader may no longer see is not shown or counted. |
+| `test_contained_restore_db.ArchiveRoundTrip` | TE-02, archive round trip | A decision, a closed commitment, an interpretation and a checkpoint, read before an archive and after its restore, in JSON and in text. Then `search` and `expand` at a bound that fits and at one just too small. |
+| `test_increment16c6a_db.CoverageConditions` | O4, T60 | One instance goes through every incomplete state. Each stands in its own field, and no answer states absence. A complete search that finds nothing is the control. |
+| `test_increment16c8b_db.RetrievalCases.test_T149_*` | T149 | `search`, `expand` and `get_history` send the source again: later in the same session, and after a resume on a new connection. |
+| `test_increment16c5_db.LargeDeletion`, `RestoreParts`; `test_increment16c8f_db.RecoveryProcesses` | Q4-1 | The database clock passes `execute_at`. No test of Q4-1 rewrites it. |
+| `test_increment16c8a.Structural.test_S8_W26_*` | S-8, W-26 | The names of the MCP tools and their arguments, the commands and options, the daemon operations, the tables, columns and allowed values, and the configuration keys, against the surfaces of D1 §11. The tools, the commands and the coordination kinds are closed lists. |
+
+- **Two tests are held back.** The text of a key offer names neither kind nor status (product defect F-CT6-01), and the coverage of an answer gives only the number of spans that n-grams alone serve, not their languages (F-CT6-02; D4 §10.5). Their tests fail today and go in with the repairs; their texts are in the integration check of closure tests, part 6. Until then TE-02 and T60 are not met.
+- **Compaction.** A client that compacts tells UPMS nothing, so the product sees one more call in the same session. That the real client keeps its session key is I-1.
+- **Archived records.** This slice archives none (D4 §10.1), so O4 cannot build that state. The test checks that a request for archived records is refused.
+- **W-26, open.** The test does not decide whether the status `deleted` in a history is one of D1's "deletion and withdrawal markers" (F-W26-01).
+- **`execute_at` still set with SQL,** outside Q4-1: `test_deletion.due`, and one place each in `test_increment11c_db`, `test_increment16c5_round1`, `test_increment16c6c_db` (W-8) and `test_index_rebuild_db`.
+- **Sockets.** `test_increment16c8f_db.RecoveryProcesses` needs Unix sockets. The others do not.
+- **Mutants.** `o6_` in `review_mutants.py`.

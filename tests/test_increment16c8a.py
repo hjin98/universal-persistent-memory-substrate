@@ -1,10 +1,11 @@
 """Deterministic structural and inventory probes for increment 16c-8a."""
-import ast
+import argparse
 from contextlib import nullcontext, redirect_stderr
 import io
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -16,7 +17,8 @@ import unittest
 from unittest.mock import patch
 
 from tools import dependency_gate
-from upms import archive_ops, crypto, daemon, e2, embedding, eq, index, lexical, objectstore, worker
+from upms import archive_ops, cli, config, crypto, daemon, e2, embedding, eq, index, lexical, mcp, objectstore
+from upms import worker
 from upms.lexical import Lease
 
 from .test_daemon import make_config
@@ -87,6 +89,67 @@ def _worker_lease_probe(mode):
     assert len(index_deadlines) > 1 and monotonic() > index_deadlines[0], "r2_reason=original_lease_not_crossed"
 
 
+def _command_tree():
+    """The commands of ``upms`` as its own parser holds them: name to subparser."""
+    class Built(Exception):
+        pass
+
+    def built(parser, *_):
+        raise Built(parser)
+
+    with patch.object(argparse.ArgumentParser, "parse_args", built), patch.object(cli, "disable_dumps"):
+        try:
+            cli.main([])
+        except Built as stopped:
+            return _subcommands(stopped.args[0])
+    raise AssertionError("upms built no parser")
+
+
+def _subcommands(parser):
+    return {name: child for action in parser._actions if isinstance(action.choices, dict)
+            for name, child in action.choices.items()}
+
+
+def _command_names(parser):
+    for action in parser._actions:
+        yield from action.option_strings or [action.dest]
+        yield from map(str, action.choices or ())
+    for child in _subcommands(parser).values():
+        yield from _command_names(child)
+
+
+def _schema_names(schema):
+    if isinstance(schema, dict):
+        yield from schema.get("properties", ())
+        yield from schema.get("enum", ())
+    for value in schema.values() if isinstance(schema, dict) else schema if isinstance(schema, list) else ():
+        yield from _schema_names(value)
+
+
+def _migrations():
+    root = Path(worker.__file__).parent / "db" / "migrations"
+    return "\n".join(re.sub(r"--[^\n]*", "", path.read_text()) for path in sorted(root.glob("*.sql")))
+
+
+def _allowed_values(column):
+    return {value for values in re.findall(rf"\b{column}\s+IN\s*\(([^)]*)\)", _migrations())
+            for value in re.findall(r"'([^']*)'", values)}
+
+
+def _offered_names():
+    """Every name through which the product offers something, by place (D1 §11's "product surfaces")."""
+    commands = _command_tree()
+    return {
+        "tools": {tool["name"] for tool in mcp.TOOLS}
+                 | {name for tool in mcp.TOOLS for name in _schema_names(tool["inputSchema"])},
+        "commands": set(commands) | {name for child in commands.values() for name in _command_names(child)},
+        "daemon operations": set(daemon.OPERATIONS),
+        # Tables, columns and the values that their checks allow.
+        "stored names": set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", _migrations())),
+        "configuration keys": set(config._TOP),
+    }
+
+
 class Structural(unittest.TestCase):
     def lease_process(self, mode, expected, checkpoint=None):
         program = "import sys; from tests.test_increment16c8a import _worker_lease_probe; _worker_lease_probe(sys.argv[1])"
@@ -129,24 +192,47 @@ class Structural(unittest.TestCase):
         wait.assert_called_once_with(60.0)
         terminate.assert_called_once_with(124)
 
-    def test_S8_W26_unaccepted_d1_inspection_surfaces_have_no_product_fields(self):
-        # D1 1.22 §11, D4 §21 and D-123. Inspect executable string literals so
-        # comments describing excluded capabilities cannot satisfy or fail the probe.
-        unsupported = {
-            "question_page", "understanding_section", "standing_report", "fact_check_results",
-            "retraction_impact_view", "retention_recommendation_queue", "masked_review_package",
-            "block_and_return", "late_objection_delta", "withdrawal_marker",
-            "target withdrawn, not re-examined", "resolved by assessment at",
-            "appointment_refusal_warning", "objection_coverage_statement",
+    def test_S8_W26_the_product_offers_no_unaccepted_surface_of_d1_section_11(self):
+        """D1 1.22 §11 names 16 surfaces beyond the deliverable. D-123 accepts the restore coverage line, the
+        "cites a withdrawn record" label, and of the decision status only `reported` and `recorded`. This looks
+        for the others in every name that the product offers. Open point F-W26-01, not decided here: whether the
+        `deleted` status of a history is the surface "deletion and withdrawal markers"."""
+        surfaces = {
+            "question pages and the understanding section": "question|understanding",
+            "standing report": "standing", "fact-check results": "(?<!arti)fact|assess|verdict|judg",
+            "retraction impact view": "impact|obligation", "retention recommendation queue": "recommend|retention",
+            "masked review packages, block and return": "mask|blind|package|block_and",
+            "decision status beyond D-123": "validated|awaiting|signature|sign_?off|late_|dissent",
+            "fields of anonymous-review records": "anonym|pseudonym|participant",
+            "target withdrawn, not re-examined": "re_?examin", "objection coverage": "objection",
+            "its shared-copy form": "shared|sharing", "resolved by assessment at": "resolved_by|disput",
+            "appointment-refusal warning": "appoint|critic|critique",
         }
-        enabled = {"cites a withdrawn record", "reported", "recorded"}
-        executable = set()
-        for path in Path(worker.__file__).parent.glob("*.py"):
-            tree = ast.parse(path.read_text())
-            executable.update(node.value for node in ast.walk(tree)
-                              if isinstance(node, ast.Constant) and isinstance(node.value, str))
-        self.assertEqual(unsupported & executable, set())
-        self.assertTrue(enabled <= executable)
+        # D4 §5.2 gives a checkpoint these two lists, in its writer's own words.
+        checkpoint_lists = {"open_questions", "obligation_refs"}
+        offered = _offered_names()
+        for place, names in offered.items():
+            for surface, words in surfaces.items():
+                with self.subTest(place=place, surface=surface):
+                    self.assertEqual({name for name in names - checkpoint_lists
+                                      if re.search(words, name.lower().replace("-", "_"))}, set())
+        # A surface under any other name would need a tool, a command or a kind of record that D4 does not name.
+        self.assertEqual({name.removeprefix("upms_") for name in offered["tools"] if name.startswith("upms_")}, {
+            "search", "discover", "get_context", "get_overview", "expand", "get_evidence", "get_history", "save_note",
+            "save_checkpoint", "record_coordination", "close_coordination", "add_rendering", "correct", "suppress",
+            "lift_suppression", "redact", "delete_preview", "delete_confirm", "cancel_deletion", "deletion_status",
+            "explain_access"})                                                                      # D4 §19
+        self.assertEqual(set(_command_tree()) - {
+            "init", "add", "search", "discover", "overview", "context", "history", "correct", "suppress", "redact",
+            "delete", "cancel-deletion", "deletion-status", "explain-access", "explain-capture", "approve",
+            "set-permissions", "set-session-grant", "config", "backup", "restore", "deletion", "rebuild", "status",
+            "hostcheck"}, {                                                                         # D4 §20
+            # Commands that §20 does not list; each enters an operation that D4 names in another section.
+            "save-checkpoint", "record-coordination", "close-coordination", "lift-suppression", "evidence", "expand",
+            "set-scope-config", "add-restriction-tag", "keys", "ping", "upgrade"})
+        self.assertEqual(_allowed_values("coord_kind"), {"decision", "commitment", "blocker", "ownership_claim",
+                                                         "interface_agreement"})                    # D4 §5.2
+        self.assertEqual(_allowed_values("decision_status"), {"reported", "recorded"})              # D-123
 
     def test_V68_wrong_owner_object_store_rejected_before_chmod(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -11125,6 +11125,111 @@ MUTANTS += [
      ["test_a_short_stall_that_does_not_count_for_BK2"]),
 ]
 
+# Closure tests, part 6 (Claude, 24 December 2026): D4 0.85 and evidence 1.89 with Amendments 1 to 6.
+MUTANTS += [
+    ("o6_te02_offer_drops_status", "TE-02: a retried key offer keeps the kind and the status", "upms/coordination.py",
+     [('               "kind": kind, "status": "open"}, [revision, key.revision], scope',
+       '               "kind": kind, "status": None}, [revision, key.revision], scope')],
+     ["test_TE_02_a_retried_key_offer_keeps_its_marks_at_a_bound_that_fits_and_one_token_below"]),
+    ("o6_te02_offer_counts_hidden", "TE-02: a retried offer counts no record the reader may not see",
+     "upms/coordination.py",
+     [('        total = len(items)\n\n        def page(end, first=start):\n            last = end == total',
+       '        total = len(offer["similar_open_records"])\n\n        def page(end, first=start):\n'
+       '            last = end >= len(items)')],
+     ["test_TE_02_a_retried_key_offer_keeps_its_marks_at_a_bound_that_fits_and_one_token_below"]),
+    ("o6_te02_preview_drops_kind", "TE-02: a retried fresh preview keeps what each unit is", "upms/deletion.py",
+     [('"kind_or_label": label}\n', '"kind_or_label": effect}\n')],
+     ["test_TE_02_a_retried_fresh_preview_keeps_each_kind_at_a_bound_that_fits_and_one_token_below"]),
+    ("o6_te02_restore_loses_status", "TE-02: an archive round trip keeps the status of a commitment", "upms/restore.py",
+     [('        c.execute("SELECT upms_meta.index_deletion_units(tenant_id, deletion_id) FROM canonical.deletion"\n',
+       '        c.execute("SET session_replication_role = replica")\n'
+       '        c.execute("UPDATE canonical.coordination SET status = \'open\' WHERE status = \'fulfilled\'")\n'
+       '        c.execute("SELECT upms_meta.index_deletion_units(tenant_id, deletion_id) FROM canonical.deletion"\n')],
+     ["test_TE_02_every_mark_survives_an_archive_and_its_restore_at_two_bounds"]),
+    ("o6_te02_restore_loses_recorded", "TE-02: an archive round trip keeps `recorded`", "upms/restore.py",
+     [('        c.execute("SELECT upms_meta.index_deletion_units(tenant_id, deletion_id) FROM canonical.deletion"\n',
+       '        c.execute("SET session_replication_role = replica")\n'
+       '        c.execute("UPDATE canonical.coordination SET decision_status = \'reported\'"\n'
+       '                  " WHERE decision_status IS NOT NULL")\n'
+       '        c.execute("SELECT upms_meta.index_deletion_units(tenant_id, deletion_id) FROM canonical.deletion"\n')],
+     ["test_TE_02_every_mark_survives_an_archive_and_its_restore_at_two_bounds"]),
+    ("o6_te02_search_interpretation_unmarked", "TE-02: a rendering stays an unconfirmed interpretation", "upms/search.py",
+     [('"interpretation": "interpretation, unconfirmed" if rendering_row else None,', '"interpretation": None,')],
+     ["test_TE_02_every_mark_survives_an_archive_and_its_restore_at_two_bounds"]),
+    ("o6_o4_delta_stop_is_absence", "O4: an unindexed delta beyond the cap is merged into not found", "upms/search.py",
+     [('    absent = (exact_routes and not ordered and cursor is None and outcome.complete and not outcome.events\n',
+       '    absent = (exact_routes and not ordered\n'),
+      ('              and outcome.similarity.get("status") == "evaluated")\n    total',
+       '              and not outcome.unavailable_parts and not any(p["part"] == "E2 delta" for p in outcome.skipped))\n'
+       '    total')],
+     ["test_O4_each_incomplete_state_has_its_own_dimension_and_none_is_absence"]),
+    ("o6_o4_unextracted_is_absence", "O4: work not yet extracted is merged into not found", "upms/search.py",
+     [('    absent = (exact_routes and not ordered and cursor is None and outcome.complete and not outcome.events\n',
+       '    absent = (exact_routes and not ordered and cursor is None and not outcome.events\n'
+       '              and not outcome.unavailable_parts\n')],
+     ["test_O4_each_incomplete_state_has_its_own_dimension_and_none_is_absence"]),
+    ("o6_o4_unavailable_is_absence", "O4: a lost payload is merged into not found", "upms/search.py",
+     [('    absent = (exact_routes and not ordered and cursor is None and outcome.complete and not outcome.events\n',
+       '    absent = (exact_routes and not ordered and cursor is None and not outcome.events\n'
+       '              and not any(p["part"] == "E2 delta" for p in outcome.skipped)\n')],
+     ["test_O4_each_incomplete_state_has_its_own_dimension_and_none_is_absence"]),
+    ("o6_o4_n_gram_language_unreported", "O4: a language served by n-grams only is not reported", "upms/search.py",
+     [('        out.degraded += sum(', '        out.degraded += 0 * sum(')],
+     ["test_O4_each_incomplete_state_has_its_own_dimension_and_none_is_absence"]),
+    ("o6_o4_cut_walk_unreported", "O4: a cut walk over relations is not reported", "upms/history.py",
+     [('    if truncated:\n        rows.append(({"kind": "ancestry_coverage"',
+       '    if False:\n        rows.append(({"kind": "ancestry_coverage"')],
+     ["test_O4_each_incomplete_state_has_its_own_dimension_and_none_is_absence"]),
+    ("o6_o4_unscreened_unreported", "O4: the overview does not say that the rest is unscreened", "upms/overview.py",
+     [(' the rest of memory is unscreened in Slice 1.', '')],
+     ["test_O4_each_incomplete_state_has_its_own_dimension_and_none_is_absence"]),
+    ("o6_t149_reference_within_session", "T149: a source this session received is replaced by its release reference",
+     "upms/delivery.py",
+     [('            whole = self.sizer.count(content.text or "") + (',
+       '            with psycopg.connect(self.committer.conninfo) as conn:\n'
+       '                known = conn.execute("SELECT release_id FROM canonical.release WHERE tenant_id = %s"\n'
+       '                                     " AND session_id = %s AND released_revisions ?& %s LIMIT 1",\n'
+       '                                     (self.committer.tenant_id, caller.session_id, content.items)).fetchone()\n'
+       '            if known is not None and content.items:\n'
+       '                content.text = "Already released: " + known[0]\n'
+       '            whole = self.sizer.count(content.text or "") + (')],
+     ["test_T149_a_source_is_sent_again_by_every_read_after_a_compaction_and_after_a_resume"]),
+    ("o6_q41_due_by_another_clock", "Q4-1: the barrier compares execute_at with the database's time",
+     "upms/deletion.py",
+     [('            if row["state"] != "scheduled" or txn.committed_at < row["execute_at"]:',
+       '            if row["state"] != "scheduled" or datetime.now(timezone.utc) < row["execute_at"]:')],
+     ["test_BULK1_T84_Q4_1_whole_scope_one_barrier_over_envelope",
+      "test_Q4_1_restore_part_prefix_undecided_commit_and_corruption"]),
+    ("o6_w26_tool_under_another_name", "W-26: a tool shows what rests on a retracted item", "upms/mcp.py",
+     [('_INSPECTION_FIELDS = {"get_history": "logical_id", "get_evidence": "item"}',
+       '_INSPECTION_FIELDS = {"get_history": "logical_id", "get_evidence": "item", "get_dependents": "item"}')],
+     ["test_S8_W26_the_product_offers_no_unaccepted_surface_of_d1_section_11"]),
+    ("o6_w26_tool_argument", "W-26: a history can be asked for its standing", "upms/mcp.py",
+     [('"properties": {field: {}, "min_position": {}, **_APPROVABLE_READ}}})',
+       '"properties": {field: {}, "min_position": {}, "with_standing": {}, **_APPROVABLE_READ}}})')],
+     ["test_S8_W26_the_product_offers_no_unaccepted_surface_of_d1_section_11"]),
+    ("o6_w26_command", "W-26: a command lists what to archive", "upms/cli.py",
+     [('    sub.add_parser("ping")\n', '    sub.add_parser("ping")\n    sub.add_parser("archive-advice")\n')],
+     ["test_S8_W26_the_product_offers_no_unaccepted_surface_of_d1_section_11"]),
+    ("o6_w26_daemon_operation", "W-26: upmsd answers a fact check", "upms/daemon.py",
+     [('    "ping": (TRANSMITTERS, Connection.op_ping),\n',
+       '    "ping": (TRANSMITTERS, Connection.op_ping),\n    "check_facts": (TRANSMITTERS, Connection.op_ping),\n')],
+     ["test_S8_W26_the_product_offers_no_unaccepted_surface_of_d1_section_11"]),
+    ("o6_w26_validated_status", "W-26, D-123: a decision can be stored as validated",
+     "upms/db/migrations/0001_canonical.sql",
+     [("decision_status IN ('reported', 'recorded')", "decision_status IN ('reported', 'recorded', 'validated')")],
+     ["test_S8_W26_the_product_offers_no_unaccepted_surface_of_d1_section_11"]),
+    ("o6_w26_coordination_kind", "W-26: a record of a kind that carries a question can be stored",
+     "upms/db/migrations/0001_canonical.sql",
+     [("'interface_agreement')", "'interface_agreement', 'inquiry')")],
+     ["test_S8_W26_the_product_offers_no_unaccepted_surface_of_d1_section_11"]),
+    ("o6_w26_configuration_key", "W-26: a configuration key turns on review by unnamed people", "upms/config.py",
+     [('"retrieval_configuration", "retrieval_ordering", "task_engine_ms", "task_content_ref"}',
+       '"retrieval_configuration", "retrieval_ordering", "task_engine_ms", "task_content_ref",\n'
+       '        "anonymous_review"}')],
+     ["test_S8_W26_the_product_offers_no_unaccepted_surface_of_d1_section_11"]),
+]
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check-anchors"]:
         sys.exit(0 if check_anchors(Path(ROOT) / "src") else 2)

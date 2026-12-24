@@ -30,6 +30,22 @@ CREATE FUNCTION upms_testclock.now() RETURNS timestamptz LANGUAGE sql STABLE
 """
 
 
+# To a given time; the clock then runs at the real rate.
+# Seconds only: an interval with days would follow the session's daylight-saving shifts.
+MOVE_SQL = ("UPDATE upms_testclock.shift SET held = NULL, by = make_interval(secs => extract(epoch FROM"
+            " %s::timestamptz - pg_catalog.clock_timestamp()))")
+
+
+def install(superuser_dsn, when=None):
+    """Every session that connects to this database from now on reads the injected clock, moved to ``when``."""
+    with psycopg.connect(superuser_dsn, autocommit=True) as conn:
+        conn.execute(CLOCK_SQL)
+        if when is not None:
+            conn.execute(MOVE_SQL, (when,))
+        name, = conn.execute("SELECT current_database()").fetchone()
+        conn.execute(f'ALTER DATABASE "{name}" SET search_path = upms_testclock, pg_catalog, "$user", public')
+
+
 class InjectedClock:
     """Mix in before a ``DbCase``: its database reads the injected clock."""
 
@@ -41,10 +57,7 @@ class InjectedClock:
 
         def migrate_then_clock(dsn, *args, **kwargs):
             report = real(dsn, *args, **kwargs)
-            with psycopg.connect(dsn, autocommit=True) as conn:
-                conn.execute(CLOCK_SQL)
-                name, = conn.execute("SELECT current_database()").fetchone()
-                conn.execute(f'ALTER DATABASE "{name}" SET search_path = upms_testclock, pg_catalog, "$user", public')
+            install(dsn)
             return report
 
         # Before the instance opens its first connection, so every session reads the injected clock.
@@ -53,9 +66,7 @@ class InjectedClock:
 
     def at(self, when):
         """Move the injected clocks to ``when``; from there they run at the real rate."""
-        # Seconds only: an interval with days would follow the session's daylight-saving shifts.
-        self.sql("UPDATE upms_testclock.shift SET held = NULL, by = make_interval(secs => extract(epoch FROM"
-                 " %s::timestamptz - pg_catalog.clock_timestamp()))", (when,))
+        self.sql(MOVE_SQL, (when,))
         self.origin = (when.timestamp(), time.time())
         now, = self.sql("SELECT clock_timestamp()")[0]
         self.assertLess(abs(now.timestamp() - when.timestamp()), 60)     # the shadowing is in force

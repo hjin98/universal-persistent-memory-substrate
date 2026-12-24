@@ -16,6 +16,7 @@ from upms.ids import new_id
 from . import test_backup, test_deletion, test_increment11e_db, test_increment16c5_db, test_increment16c6a_db
 from . import test_increment16c6b_db, test_restore, test_restore_assembly
 from .child_environment import ChildEnvironments
+from .dbclock import InjectedClock
 from .test_increment11a_db import word
 from .test_restore_assembly import released
 
@@ -888,6 +889,47 @@ class RetrievalCases(test_increment11e_db.RetrievalFixture):
         self.assertNotIn(marker, rendered)
 
 
+
+    def test_T149_a_source_is_sent_again_by_every_read_after_a_compaction_and_after_a_resume(self):
+        """D4 §10.9, annex R9 item 4. A client that compacts its context tells UPMS nothing: to the product a
+        compaction is the next call of the same session (D4 §4.3), and a resume is a new connection that gives
+        the same session key. That the real client keeps its key when it compacts is I-1, not shown here."""
+        import io
+        from dataclasses import replace
+
+        from upms import mcp
+
+        from .test_skeleton import FakeClient
+
+        source = f"Exact source {word()}: the fixture was moved on Tuesday."
+        revision = self.put(source)
+        self.build()
+        opened = {"integration": {"name": "codex", "build": "fixture"}, "session_key": "t149-" + word()}
+
+        def connect():
+            conn, wire = self.connection("mcp"), io.BytesIO()
+            with patch.object(self.inst, "cfg", replace(self.inst.cfg, binding="per_session")):
+                self.ok(conn, "session_open", request_id=new_id(), **opened)
+            server = mcp.Server(FakeClient(self, conn), wire)
+            server.session_id = conn.session_id
+            return server, wire, conn.session_id
+
+        reads = {("search", "index"): {"query_text": source}, ("expand", "excerpt"): {"revision": revision},
+                 ("expand", "full"): {"revision": revision},
+                 ("get_history", "full"): {"logical_id": self.logical(revision)}}
+        live, sent = connect(), set()
+        for moment, (server, wire, session) in (("first", live), ("compacted", live), ("resumed", connect())):
+            for (operation, detail), args in reads.items():
+                with self.subTest(moment=moment, operation=operation, detail=detail):
+                    self.assertEqual(session, live[2])
+                    env, _, text = self.tool(server, wire, operation, detail=detail, task_ref="t149", **args)
+                    self.assertEqual((env["error"], env["status"], env["detail"]), (None, "complete", detail))
+                    self.assertIn(source, text)
+                    self.assertNotIn(env["release_record_ref"], sent)
+                    self.assertFalse([ref for ref in sent if ref in text], "an earlier release stands in the answer")
+                    self.assertGreaterEqual(env["sizes"]["content_ref"], self.sizer.count(source))
+                    self.assertIn(revision, self.release_row(env["release_record_ref"])[5])
+                    sent.add(env["release_record_ref"])
 
     def test_X24_search_uses_the_memory_result_shape_and_resolvable_records(self):
         from .test_skeleton import COVERAGE_R4, EXACT_FACTS, ITEM_FIELDS, MEMORY_RESULT_TOP
@@ -3093,7 +3135,7 @@ class RotatedSecrets(test_restore_assembly.ProcessFixture, unittest.TestCase):
                 scan(log, "daemon diagnostics")
 
 
-class RestoreIdentityCases(test_restore.RestoreCase):
+class RestoreIdentityCases(InjectedClock, test_restore.RestoreCase):
     record = test_increment16c6b_db.Recovery.record
     restored_jobs = test_increment16c6b_db.Recovery.restored_jobs
     _due = test_increment16c5_db.RestoreParts._due
@@ -3127,7 +3169,7 @@ class RestoreIdentityCases(test_restore.RestoreCase):
             self.assertTrue(reads._text(jobs.committer, jobs.store, target) == payload.encode())
 
 
-class RestoreRestrictionCases(test_restore.RestoreCase):
+class RestoreRestrictionCases(InjectedClock, test_restore.RestoreCase):
     record = test_increment16c6b_db.Recovery.record
     restored_jobs = test_increment16c6b_db.Recovery.restored_jobs
     _due = test_increment16c5_db.RestoreParts._due
@@ -3203,7 +3245,7 @@ class RestoreRestrictionCases(test_restore.RestoreCase):
                          [("und",)])
 
 
-class RestoreCases(test_restore.RestoreCase):
+class RestoreCases(InjectedClock, test_restore.RestoreCase):
     record = test_increment16c6b_db.Recovery.record
     reviewed = test_increment16c6b_db.Recovery.reviewed
     restored_jobs = test_increment16c6b_db.Recovery.restored_jobs

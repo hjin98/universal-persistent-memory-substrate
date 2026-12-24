@@ -88,7 +88,7 @@ class PartWireTests(TestCase):
 
 
 @skipUnless(PG_BIN, "requires PostgreSQL")
-class LargeDeletion(test_deletion.DeletionFixture):
+class LargeDeletion(InjectedClock, test_deletion.DeletionFixture):
     def test_BULK1_T84_Q4_1_whole_scope_one_barrier_over_envelope(self):
         count = 100_000
         scope = self.ids["scope"]
@@ -123,8 +123,7 @@ class LargeDeletion(test_deletion.DeletionFixture):
         self.assertEqual(result["result"]["status"], "scheduled")
         identity = result["result"]["deletion_id"]
         self.assertEqual(self.sql("SELECT count(*) FROM canonical.tombstone"), [(0,)])
-        self.sql("UPDATE canonical.deletion SET execute_at = clock_timestamp() - interval '1 minute'"
-                 " WHERE deletion_id = %s", (identity,))
+        self.at(datetime.fromisoformat(result["result"]["execute_at"]) + timedelta(seconds=1))
         self.inst.purge._execute(identity)
         self.assertEqual(self.sql(
             "SELECT count(*), count(DISTINCT commit_position), count(DISTINCT request_id)"
@@ -328,7 +327,7 @@ class WithdrawnRight(InjectedClock, test_deletion.DeletionFixture):
 
 
 @skipUnless(PG_BIN, "requires PostgreSQL")
-class RestoreParts(test_restore.RestoreCase):
+class RestoreParts(InjectedClock, test_restore.RestoreCase):
     def _due(self, ops, targets, *, force_due=True):
         scope = self.ids["scope"]
         caller = authz.Caller(self.owner, None, "inspection")
@@ -342,8 +341,8 @@ class RestoreParts(test_restore.RestoreCase):
                            args={"preview_id": draft.result_id, "scope_id": scope, "actor_session": None})
         identity = schedule.result["deletion_id"]
         if force_due:
-            self.sql("UPDATE canonical.deletion SET execute_at = clock_timestamp() - interval '1 minute'"
-                     " WHERE deletion_id = %s", (identity,))
+            (execute_at,), = self.sql("SELECT execute_at FROM canonical.deletion WHERE deletion_id = %s", (identity,))
+            self.at(execute_at + timedelta(seconds=1))
         return {"deletion_id": identity, "actor_session": None}
 
     def _operations(self, log=None):

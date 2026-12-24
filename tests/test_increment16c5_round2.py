@@ -18,13 +18,14 @@ from upms.logged import LoggedOperations
 from upms.objectstore import ObjectStore
 
 from . import base, test_deletion, test_increment16c5_db, test_increment16c5_round1, test_restore
+from .dbclock import InjectedClock, install
 from .pgcluster import Cluster
 from .test_backup import Crash, PG_BIN
 from .test_recovery_log import Unavailable
 
 
 @skipUnless(PG_BIN, "requires PostgreSQL")
-class ScheduledDeletion(test_restore.RestoreCase):
+class ScheduledDeletion(InjectedClock, test_restore.RestoreCase):
     _due = test_increment16c5_db.RestoreParts._due
     _operations = test_increment16c5_db.RestoreParts._operations
 
@@ -43,6 +44,7 @@ class ScheduledDeletion(test_restore.RestoreCase):
         self.log._reload()
 
         loaded = self.restore(source, surviving=surviving, in_place=True)
+        install(loaded["admin"], self.sql("SELECT clock_timestamp()")[0][0])      # the source's time goes on
         committer, _, log, _ = self.opened(loaded)
         with closing(ObjectStore(restore.Places(loaded["data"]).objects)) as store:
             restored = LoggedOperations(committer, log, restore.handlers(
