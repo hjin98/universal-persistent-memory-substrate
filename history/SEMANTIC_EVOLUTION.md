@@ -540,3 +540,11 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** a SERIOUS CHALLENGE by Codex, and F-A3C-01 of the code review.
 - **Affected:** D4 0.85 §§9.3 and 12.7; evidence 1.89 C-9.3-7, C-12.7-1, X32 and C-12.7-11.
 - **Disposition:** ratified by the owner on 23 December 2026 (`UPMS_Owner_Ratification_D4_0_85_Amendment_3_2026-12-23.md`). Damaged hub lines and registry entries during a key rotation stay open for the next revision of D4.
+
+## A worker's keys are revoked when a deletion or correction commits (24 December 2026)
+
+- **Previous:** D4 0.85 §13.2 fenced senders at a barrier. It did not say what happens to a key that a worker already holds, although core §14.2 asks for it. At a restore over an existing instance, §14.4 did not ask whether the surviving log had been put back from a copy.
+- **Replacement (D-214):** affected releases stay blocked until each worker has dropped the affected keys, confirmed for that worker and that barrier, or has exited; one deadline of 2 s covers workers and senders. A surviving log proves completeness only on a clear statement that it was never put back from a copy. Seven other points repair wording or test cases.
+- **Trigger:** SC-16C7-01, and cases of evidence 1.89 that did not agree with D4 or could not be tested.
+- **Affected:** D4 0.85 §§3.2, 6.2, 9.2, 11.2, 13.2, 14.4, 15 and 19; the evidence rows named in the amendment.
+- **Disposition:** ratified by the owner on 24 December 2026 (`UPMS_Owner_Ratification_D4_0_85_Amendment_4_2026-12-24.md`). The code for the first two changes is still to be written.
