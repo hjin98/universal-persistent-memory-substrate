@@ -532,3 +532,11 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** F-CTF-03. A test had fixed the product's behavior without support in the contract.
 - **Affected:** D4 0.85 §10.8; evidence 1.89 X21, CM-6 and C-10.8-1. No change of the product is intended.
 - **Disposition:** ratified by the owner on 23 December 2026 (`UPMS_Owner_Ratification_D4_0_85_Amendment_2_2026-12-23.md`). F-A2-12 (§10.10) stays open for the next revision of D4.
+
+## A deletion discards a damaged index part instead of trying without end (23 December 2026)
+
+- **Previous:** D4 0.85 §12.7 made a deletion rewrite every index part that holds the note. It did not say what happens when the stored bytes of such a part are damaged; the deletion then never finished.
+- **Replacement (D-212):** a deletion, or a rewrite of A after a correction, discards such a part, and the notes left uncovered are offered to later indexing. A key that cannot be obtained, or an interrupted step, keeps the part and the work. A failed item does not hold later ones.
+- **Trigger:** a SERIOUS CHALLENGE by Codex, and F-A3C-01 of the code review.
+- **Affected:** D4 0.85 §§9.3 and 12.7; evidence 1.89 C-9.3-7, C-12.7-1, X32 and C-12.7-11.
+- **Disposition:** ratified by the owner on 23 December 2026 (`UPMS_Owner_Ratification_D4_0_85_Amendment_3_2026-12-23.md`). Damaged hub lines and registry entries during a key rotation stay open for the next revision of D4.
