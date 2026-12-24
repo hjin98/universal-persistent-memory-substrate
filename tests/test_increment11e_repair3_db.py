@@ -1,6 +1,8 @@
 """F-11E-R3-01 at the registered PostgreSQL/MCP release boundary."""
+import base64
 from collections import Counter
 import os
+import random
 from unittest.mock import patch
 
 from upms import overview, search, tokens
@@ -122,6 +124,30 @@ class ContextPaging(ReviewFixture):
                 with self.assertRaises(UpmsError):
                     tokens.verify(key, token, **{"now": 1001, **options, **changed})
 
+    def structure_size(self, fixed, text_tokens):
+        """The mean size over 16 seeded sets of opaque tokens. Their random text alone moves one page by 20 tokens."""
+        rng, sizes = random.Random("F-11E-R3-01"), []
+        for _ in range(16):
+            stand_in = dict(fixed)
+            for name in ("checkpoint_watermark", "consistency_token", "continuation_token"):
+                prefix, raw = fixed[name].split(".")
+                stand_in[name] = prefix + "." + base64.urlsafe_b64encode(rng.randbytes(len(raw) * 3 // 4)).decode().rstrip("=")
+                self.assertEqual(len(stand_in[name]), len(fixed[name]))
+            sizes.append(self.sizer.count(overview._render(stand_in, None)))
+        return sum(sizes) / len(sizes) + text_tokens
+
+    def check_structure(self, fixed, text_tokens):
+        self.assertLessEqual(self.structure_size(fixed, text_tokens), 500,
+                             "fixed structure is over a third of the default content bound")
+
+    def test_R3_01_the_structure_check_counts_the_whole_page(self):
+        opaque = {"checkpoint_watermark": "v2." + "A" * 86, "consistency_token": "v2." + "A" * 86,
+                  "continuation_token": "v2." + "A" * 155}
+        self.check_structure({**opaque, "text": "word " * 200}, 20)
+        for words, text_tokens in ((300, 20), (200, 120)):
+            with self.subTest(words=words), self.assertRaises(self.failureException):
+                self.check_structure({**opaque, "text": "word " * words}, text_tokens)
+
     def measure(self, detail, body, rendered):
         fixed = {**body, "lines": [], "retrieval": {**body["retrieval"], "items": []}}
         encode = lambda value: overview._render(value, None)
@@ -145,10 +171,4 @@ class ContextPaging(ReviewFixture):
             for line, name in fixed_lines:
                 print(f"R3 field text {detail} {name} {self.sizer.count(line)}", flush=True)
             print(f"R3 fixed {detail} text {text_tokens}", flush=True)
-        # The three opaque tokens are random text: together 228 to 248 reference tokens in 56 measurements.
-        # Count them at their mean, so that only the structure itself can fail this check.
-        opaque = ("checkpoint_watermark", "consistency_token", "continuation_token")
-        self.assertTrue(all(fixed.get(name) for name in opaque))
-        plain = self.sizer.count(encode({key: value for key, value in fixed.items() if key not in opaque}))
-        self.assertLessEqual(plain + 240 + text_tokens, 500,
-                             "fixed structure is over a third of the default content bound")
+        self.check_structure(fixed, text_tokens)
