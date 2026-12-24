@@ -2512,7 +2512,7 @@ MUTANTS += [
        '            raise')],
      ["test_KMS1_outage_does_not_prevent_the_barrier"]),
     ("c14a_pin_ignored", "BK-1: defer purge while the archive build pin holds", "upms/purge.py",
-     [('    if archive.pinned(conn, tenant):\n        return\n', '')],
+     [('    if archive.pinned(conn, tenant):\n        return _DEFERRED\n    # No cleanup', '    # No cleanup')],
      ["test_BK1_pin_defers_payload_purge_and_key_destruction"]),
     ("c14a_key_archive_ignored", "BK-2: archive inventory holds retired key versions", "upms/keys.py",
      [('if (_staging_holding(conn, tenant, created, destroyed)\n'
@@ -5261,11 +5261,11 @@ MUTANTS += [
                        '        " wrapped_removed_position = %s"')],
      ["test_Q4_2_stalls_keep_wrapped_key_and_later_archives_rotate"]),
     ("c16c5_key_exits_under_pin", "Q4-2 archive pins hold live material until purge can run",
-     "upms/purge.py", [('    if archive.pinned(conn, tenant):\n        return\n    # No cleanup',
+     "upms/purge.py", [('    if archive.pinned(conn, tenant):\n        return _DEFERRED\n    # No cleanup',
                        "    if archive.pinned(conn, tenant):\n"
                        "        conn.execute(\"UPDATE canonical.key_inventory SET wrapped_key = ''::bytea\"\n"
                        "                     \" WHERE subject_ref = ANY(%s)\", ([u[\"ref\"] for u in row[\"units\"]],))\n"
-                       "        return\n    # No cleanup")],
+                       "        return _DEFERRED\n    # No cleanup")],
      ["test_Q4_2_stalls_keep_wrapped_key_and_later_archives_rotate"]),
     ("c16c5_physical_rewrite_omitted", "Q4-2 physical base pages exclude removed wrapped forms",
      "upms/db/migrations/0032_physical_custody.sql",
@@ -5578,7 +5578,8 @@ MUTANTS += [
      [('            building = [seg for seg in building if seg.version not in shadow]', '            pass')],
      ["test_F12_shadow_A_build_does_not_enqueue_rebuild_of_served_version"]),
     ("c16c_r1_purge_state_ignored", "F-09: capacity under purge comes from deletion state", "upms/purge.py",
-     [(" WHERE tenant_id = %s AND state = 'purging'", " WHERE tenant_id = %s AND state = 'purging' AND FALSE")],
+     [(" WHERE tenant_id = %s AND state = 'purging'\", (tenant,))}",
+       " WHERE tenant_id = %s AND state = 'purging' AND FALSE\", (tenant,))}")],
      ["test_F04_and_F09_real_sweep_favors_uncovered_and_counts_window"]),
     ("c16c_r1_append_discards_rebuild", "F-05: append publishes without discarding the staged set", "upms/index_jobs.py",
      [('            self._clean_orphans(c, seg)\n            if tier == "A":',
@@ -9368,13 +9369,13 @@ MUTANTS += [
     ("c16cm_key_exits_under_pin_fixed", "Q4-2 archive pins hold live material until purge can run (the"
      " deletion's units lose their wrapped key while the archive is pinned)",
      "upms/purge.py",
-     [("    if archive.pinned(conn, tenant):\n        return\n    # No cleanup",
+     [("    if archive.pinned(conn, tenant):\n        return _DEFERRED\n    # No cleanup",
        "    if archive.pinned(conn, tenant):\n"
        "        conn.execute(\"UPDATE canonical.key_inventory SET wrapped_key = ''::bytea WHERE tenant_id = %s\"\n"
        "                     \" AND key_kind = 'unit_data' AND subject_ref IN (SELECT revision_id FROM\"\n"
        "                     \" canonical.deletion_unit WHERE tenant_id = %s AND deletion_id = %s)\",\n"
        "                     (tenant, tenant, identity))\n"
-       "        return\n    # No cleanup")],
+       "        return _DEFERRED\n    # No cleanup")],
      ["test_Q4_2_stalls_keep_wrapped_key_and_later_archives_rotate"]),
     ("c16cm_v15_ignores_embedding_binding_fixed", "V-15 unbound embedder gets no input (typed parameter)",
      "upms/embedding.py",
@@ -10221,7 +10222,7 @@ MUTANTS += [
 
 MUTANTS += [
     ("a3_retry_damaged_body", "X32: damage does not stall a deletion", "upms/purge.py",
-     [("        except (DamagedPostings, similarity.DamagedBody):\n            pass\n",
+     [("        except (DamagedPostings, similarity.DamagedBody) as error:\n            kind = type(error).__name__\n",
        '        except (DamagedPostings, similarity.DamagedBody):\n'
        '            raise UpmsError("payload_unavailable", reason="segment_format") from None\n')],
      ["test_X32_E1_authentication", "test_X32_E2_authentication", "test_X32_A_authentication"]),
@@ -10233,8 +10234,8 @@ MUTANTS += [
      [("            lost = similarity.stream_closure(catalog, {identity})", "            lost = {identity}")],
      ["test_X32_A_authentication"]),
     ("a3_discard_on_key_refusal", "X32: refused keys do not authorize dropping bodies", "upms/purge.py",
-     [('        except (DamagedPostings, similarity.DamagedBody):\n            pass\n',
-       '        except (DamagedPostings, similarity.DamagedBody):\n            pass\n'
+     [('        except (DamagedPostings, similarity.DamagedBody) as error:\n            kind = type(error).__name__\n',
+       '        except (DamagedPostings, similarity.DamagedBody) as error:\n            kind = type(error).__name__\n'
        '        except UpmsError as error:\n'
        '            if error.fields.get("reason") != "kms":\n                raise\n')],
      ["test_X32_E1_key_refused", "test_X32_E2_key_refused", "test_X32_A_key_refused"]),
@@ -10242,6 +10243,77 @@ MUTANTS += [
      [('            if identity is not None:\n                discarded = _rewrite(txn, self.jobs, identity)',
        '            if identity is not None:\n                return\n                discarded = _rewrite(txn, self.jobs, identity)')],
      ["test_X32_correction_damage"]),
+    ("a3r3_rewind_to_end", "X32(a): rewind also reaches survivors before the target", "upms/purge.py",
+     [("min(part.first for part in pieces)", "previous.last")],
+     ["test_X32_E1_format", "test_X32_E2_format", "test_X32_A_format"]),
+    ("a3r3_expired_postings_discard", "X32(b): check the exact key lease after a failed read", "upms/purge.py",
+     [("    except (InvalidTag, ValueError, RecursionError):\n        lease.use(clock)\n",
+       "    except (InvalidTag, ValueError, RecursionError):\n")],
+     ["test_X32_E1_lease_expired", "test_X32_E2_lease_expired"]),
+    ("a3r3_expired_vectors_discard", "X32(b): check the A lease after a failed read", "upms/similarity.py",
+     [("        lease.use(clock)\n        raise DamagedBody() from None", "        raise DamagedBody() from None")],
+     ["test_X32_A_lease_expired"]),
+    ("a3r3_leaked_replacement_key", "X32(a): a discarded rewrite leaves no unbound live segment key", "upms/purge.py",
+     [("                with conn.transaction():\n                    rewritten = similarity.rewrite(jobs, txn, previous, old)",
+       "                rewritten = similarity.rewrite(jobs, txn, previous, old)")],
+     ["test_X32_A_authentication"]),
+    ("a3r3_correction_head_again", "X32(f): a failed correction yields to the next correction", "upms/purge.py",
+     [("            self._report_failure(\"correction_rewrite_retry\", item, error,",
+       "            self._work_cursors.pop('correction', None)\n"
+       "            self._report_failure(\"correction_rewrite_retry\", item, error,")],
+     ["test_X32_correction_turns", "test_X32_correction_turns_same_scope"]),
+    ("a3r3_no_round_ceiling", "X32(f): fresh arrivals cannot postpone a retry at the round boundary", "upms/purge.py",
+     [("WHERE position <= %s AND (position, identity) > (%s, %s)",
+       "WHERE (position <= %s OR true) AND (position, identity) > (%s, %s)")],
+     ["test_X32_correction_turns"]),
+    ("a3r3_no_wrap", "X32(f): a pass comes back to work that failed", "upms/purge.py",
+     [("            if cursor is None:\n                return\n            cursor = None",
+       "            return")],
+     ["test_X32_correction_turns_same_scope"]),
+    ("a3r3_failed_deletion_blocks_corrections", "X32(f): a failed deletion leaves a turn for correction", "upms/purge.py",
+     [("        if self._corrected_vectors():", "        if failed is None and self._corrected_vectors():")],
+     ["test_X32_deletion_turns"]),
+    ("a3r3_failed_deletion_head_again", "X32(f): a failed deletion yields to the next failed deletion", "upms/purge.py",
+     [("            failed = self._next_deletion(conn, \"retry\", (\"purge_failed\",))",
+       "            self._work_cursors.pop('retry', None)\n"
+       "            failed = self._next_deletion(conn, \"retry\", (\"purge_failed\",))")],
+     ["test_X32_deletion_turns"]),
+    ("a3r3_fresh_deletion_goes_last", "X32(f): fresh deletions keep first turn", "upms/purge.py",
+     [("        for pending in (fresh, failed):", "        for pending in (failed, fresh):")],
+     ["test_X32_deletion_turns"]),
+    ("a3r3_reuse_corrected_stage", "X32(g): a requested rebuild cannot publish a queued staged part", "upms/index_jobs.py",
+     [("                    used = self._backed_stage(c, used, exclude=queued)",
+       "                    used = self._backed_stage(c, used)")],
+     ["test_X32_staged_correction"]),
+    ("a3r3_reuse_stage_dependent", "X32(g): a requested rebuild also drops the staged dependent", "upms/index_jobs.py",
+     [("        lost = similarity.stream_closure(parts, similarity.unbacked_parts(conn, self.tenant, parts) | set(exclude))",
+       "        lost = similarity.stream_closure(parts, similarity.unbacked_parts(conn, self.tenant, parts)) | set(exclude)")],
+     ["test_X32_staged_correction"]),
+    ("a3r3_repeat_log", "F-A3C-03: unchanged failures produce one line", "upms/purge.py",
+     [("        if self._failures.get(key) != signature:", "        if True:")],
+     ["test_X32_failure_log", "test_X32_correction_turns_same_scope"]),
+    ("a3r3_suppress_changed_failure", "F-A3C-03: a changed error still produces a line", "upms/purge.py",
+     [("        if self._failures.get(key) != signature:", "        if key not in self._failures:")],
+     ["test_X32_failure_log"]),
+    ("a3r3_hide_database_class", "F-A3C-03: a deletion database fault stays identifiable", "upms/purge.py",
+     [("            reason = (\"database\" if isinstance(error, psycopg.Error)",
+       "            reason = (\"live_surface\" if isinstance(error, psycopg.Error)")],
+     ["test_X32_failure_log"]),
+    ("a3r3_skip_deletion_report", "F-A3C-03: failed deletions reach the daemon log", "upms/purge.py",
+     [("            self._report_failure(\"deletion_rewrite_retry\", identity, error, deletion=identity, reason=reason)\n", "")],
+     ["test_X32_failure_log"]),
+    ("a3r3_fail_next_after_lost_reply", "F-A3C-03: a lost commit reply does not mark the next rewrite failed", "upms/purge.py",
+     [('                if row["state"] not in LIVE_STATES or (before is not None and\n'
+       '                        (row["rewrite_segments"], row["purged_position"]) !=\n'
+       '                        (before["rewrite_segments"], before["purged_position"])):',
+       '                if row["state"] not in LIVE_STATES:')],
+     ["test_X32_lost_rewrite_reply"]),
+    ("a3r3_skip_discard_log", "F-A3C-03: a committed discard reaches the daemon log", "upms/purge.py",
+     [("    def _log_discarded(self, result):\n", "    def _log_discarded(self, result):\n        return\n")],
+     ["test_X32_A_authentication"]),
+    ("a3r3_fast_retry", "F-A3C-03: handled failures still pause the daemon", "upms/daemon.py",
+     [("            if retry and self._stop.wait(1):", "            if prior_error and self._stop.wait(1):")],
+     ["test_X32_retry_delay"]),
 ]
 
 MUTANTS += [

@@ -355,8 +355,7 @@ class Instance:
             except UpmsError as error:
                 if not self.replica.active or error.code not in ("replica_unavailable", "recovery_log_unavailable"):
                     raise
-        self.purge = purge.Controller(self.logged, self.index_jobs, self.store,
-                                     report_error=lambda error: _log("purge_retry", kind=type(error).__name__),
+        self.purge = purge.Controller(self.logged, self.index_jobs, self.store, log=_log,
                                      hook=lambda name: self.failpoints.hit(name))
         if self.replica is None:
             self.recover_payloads()
@@ -2190,18 +2189,25 @@ class Daemon:
             self._processing_windows()
 
     def _purge_deletions(self) -> None:
+        prior_error = None
         while not self._stop.wait(0.25):
             try:
                 inst = self.instance
                 with (gateb_entry.admit(inst.cfg),
                       psycopg.connect(inst.core_conninfo, autocommit=True) as conn):
                     self.processing.purge_scopes(purge.held_scopes(conn, inst.cfg.tenant))
-                    inst.purge.tick()
+                    retry = inst.purge.tick()
                     self.processing.purge_scopes(purge.held_scopes(conn, inst.cfg.tenant))
             except Exception as error:
-                _log("purge_retry", kind=type(error).__name__)
-                if self._stop.wait(1):
-                    return
+                kind = type(error).__name__
+                if kind != prior_error:
+                    _log("purge_retry", kind=kind)
+                prior_error = kind
+                retry = True
+            else:
+                prior_error = None
+            if retry and self._stop.wait(1):
+                return
 
     def _refresh_segments(self):
         while not self._stop.wait(1):

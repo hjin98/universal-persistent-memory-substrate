@@ -4,7 +4,6 @@ from __future__ import annotations
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import timedelta
-import logging
 
 import psycopg
 from cryptography.exceptions import InvalidTag
@@ -24,7 +23,7 @@ CUSTODY_BATCH = 16
 SCHEDULE_BATCH = 16
 # Leave a full hour for maintenance before the oldest pending barrier's deadline.
 ADMISSION_MARGIN = timedelta(hours=1)
-LOG = logging.getLogger(__name__)
+_DEFERRED = object()
 
 
 class DamagedPostings(Exception):
@@ -126,6 +125,7 @@ def _rewrite(txn, jobs, identity):
         f"SELECT postings, summary, statistics FROM {relation} WHERE tenant_id = %s AND segment_id = %s",
         (tenant, identity)).fetchone()
     rewritten = None
+    kind = "missing_body_or_wrap" if unbacked else "missing_body"
     if old is not None:
         try:
             if previous.tier == "A":
@@ -134,8 +134,8 @@ def _rewrite(txn, jobs, identity):
                     rewritten = similarity.rewrite(jobs, txn, previous, old)
             else:
                 rewritten = _rewrite_exact(txn, jobs, previous, old)
-        except (DamagedPostings, similarity.DamagedBody):
-            pass
+        except (DamagedPostings, similarity.DamagedBody) as error:
+            kind = type(error).__name__
     if rewritten is None:
         # A part with no usable body has no replacement. Reoffer its inputs.
         pieces = (previous,)
@@ -146,7 +146,7 @@ def _rewrite(txn, jobs, identity):
         jobs.discard_pieces(txn, previous.scope, previous.tier, pieces)
         if not building:
             jobs.rewind_scan(txn, previous.scope, previous.tier, previous.version, min(part.first for part in pieces))
-        return pieces if not building else ()
+        return (pieces, kind) if not building else None
     replacement, bodies = rewritten
     spans = lexical.spans(conn, tenant, previous.scope, previous.first, previous.last)
     survivors = index.coverage(spans, (previous,))[0][previous.identity]
@@ -211,11 +211,6 @@ def _rewrite_exact(txn, jobs, previous, old):
     return replacement, bodies
 
 
-def _log_discarded(parts):
-    for part in parts or ():
-        LOG.warning("segment_discarded scope=%s tier=%s segment=%s", part.scope, part.tier, part.identity)
-
-
 def _clean_fields(txn, refs):
     conn, tenant = txn.conn, txn.tenant_id
     results = [result for result, in conn.execute(
@@ -246,13 +241,13 @@ def _step(txn, jobs, store, row, hook):
     conn, tenant = txn.conn, txn.tenant_id
     identity = row["deletion_id"]
     if archive.pinned(conn, tenant):
-        return
+        return _DEFERRED
     # No cleanup may claim replica completion before the mirror/replay owners exist.
     config = conn.execute("SELECT replica_enabled FROM canonical.backup_config WHERE tenant_id = %s"
                           " ORDER BY revision_no DESC LIMIT 1", (tenant,)).fetchone()
     secondary = mirror.pending_copy(txn._committer)
     if config == (True,) and secondary is None:
-        return
+        return _DEFERRED
     if row["purged_position"] is not None:
         # The committer's transaction admission has checked replay of the
         # earlier purge commit. Publish that evidence in a separate commit.
@@ -268,7 +263,7 @@ def _step(txn, jobs, store, row, hook):
         for tier in VERSION_FIELD:
             if not conn.execute("SELECT pg_try_advisory_xact_lock(%s)",
                                 (worker_lock(tenant, scope, tier),)).fetchone()[0]:
-                return
+                return _DEFERRED
     if row["rewrite_segments"]:
         segment, *rest = row["rewrite_segments"]
         discarded = _rewrite(txn, jobs, segment)
@@ -388,12 +383,14 @@ def resynchronized(committer, *, verify):
 
 
 class Controller:
-    def __init__(self, ops, jobs, store, *, report_error=None, hook=lambda _: None):
+    def __init__(self, ops, jobs, store, *, log=lambda event, **fields: None, hook=lambda _: None):
         self.ops, self.committer, self.jobs, self.store = ops, ops.committer, jobs, store
-        self.report_error = report_error
+        self.log = log
         self.hook = hook
         self._key_cursor = ("", 0)
         self._attempts = {}     # (deletion, operation): the request whose result is still due
+        self._work_cursors = {}
+        self._failures = {}
         self._custody_cursor = ""
         self._due_cursor = (None, "")
         self.outbox = Consumer(self.committer.conninfo, self.committer.tenant_id,
@@ -416,7 +413,7 @@ class Controller:
 
     @gateb_entry.guarded(data_dir=lambda self: self.committer.data_dir)
     def tick(self):
-        """Process schedules and at most one catalogued segment per tick."""
+        """Give fresh deletions the first step, with separate turns for retries and corrections."""
         from .reads import read_snapshot
 
         tenant = self.committer.tenant_id
@@ -426,51 +423,111 @@ class Controller:
                 " AND execute_at <= clock_timestamp()"
                 " AND (execute_at, deletion_id) > (coalesce(%s::timestamptz, '-infinity'), %s)"
                 " ORDER BY execute_at, deletion_id LIMIT %s", (tenant, *self._due_cursor, SCHEDULE_BATCH)).fetchall()
-            pending = conn.execute(
-                "SELECT deletion_id, state, barrier_ack_at FROM canonical.deletion"
-                " WHERE tenant_id = %s AND state IN ('requested', 'serving_blocked', 'purging', 'purge_failed')"
-                " ORDER BY (state = 'purge_failed'), barrier_at, deletion_id LIMIT 1", (tenant,)).fetchone()
+            fresh = self._next_deletion(conn, "deletion", LIVE_STATES[:-1])
+            failed = self._next_deletion(conn, "retry", ("purge_failed",))
         self._due_cursor = due[-1] if len(due) == SCHEDULE_BATCH else (None, "")
+        retry = False
         for _, ref in due:
             try:
                 self._execute(ref)
             except Exception as error:
                 reason = error.code if isinstance(error, UpmsError) else "controller_error"
-                if self.report_error is not None:
-                    self.report_error(error)
+                self._report_failure("scheduled_deletion_retry", ref, error, deletion=ref)
+                retry = True
                 self.committer.internal(lambda txn: txn.conn.execute(
                     "UPDATE canonical.deletion SET reason_class = %s"
                     " WHERE tenant_id = %s AND deletion_id = %s AND state = 'scheduled'",
                     (reason, tenant, ref)))
-        if pending is not None:
-            self._live(*pending)
-        else:
-            self._corrected_vectors()
+            else:
+                self._failures.pop(("scheduled_deletion_retry", ref), None)
+        if fresh is not None or failed is not None:
+            self.committer.internal(self._mark_missed)
+        for pending in (fresh, failed):
+            if pending is not None:
+                outcome = self._live(*pending)
+                if outcome is True:
+                    retry = True
+                elif pending is fresh and outcome is not _DEFERRED:
+                    # Finish productive fresh work in barrier order. A locked
+                    # or otherwise deferred item yields its next turn.
+                    self._work_cursors.pop("deletion", None)
+        if self._corrected_vectors():
+            retry = True
         replica = self.committer.replica
         backups = replica.backups if replica is not None else None
         with backups.spool_custody(self.committer) if backups is not None else nullcontext():
             self._retire()
         self.outbox.drain_ready(128)
+        return retry
+
+    def _next_work(self, conn, queue, query, args):
+        # Freeze the commit-position ceiling for one pass. New work above it
+        # cannot postpone the wrap back to a failed item.
+        cursor = self._work_cursors.get(queue)
+        for _ in range(2):
+            ceiling, position, identity = cursor or (conn.execute(
+                "SELECT last_position FROM upms_meta.tenant WHERE tenant_id = %s",
+                (self.committer.tenant_id,)).fetchone()[0], -1, "")
+            row = conn.execute(
+                f"SELECT * FROM ({query}) work WHERE position <= %s AND (position, identity) > (%s, %s)"
+                " ORDER BY position, identity LIMIT 1", (*args, ceiling, position, identity)).fetchone()
+            if row is not None:
+                self._work_cursors[queue] = (ceiling, *row[:2])
+                return row[1:]
+            self._work_cursors.pop(queue, None)
+            if cursor is None:
+                return
+            cursor = None
+
+    def _next_deletion(self, conn, queue, states):
+        return self._next_work(conn, queue,
+                               "SELECT coalesce(barrier_position, 0) AS position, deletion_id AS identity,"
+                               " state, barrier_ack_at FROM canonical.deletion"
+                               " WHERE tenant_id = %s AND state = ANY(%s)",
+                               (self.committer.tenant_id, list(states)))
+
+    def _report_failure(self, event, identity, error, **fields):
+        key = (event, identity)
+        signature = (type(error).__name__, *fields.values())
+        if self._failures.get(key) != signature:
+            self.log(event, kind=signature[0], **fields)
+            self._failures[key] = signature
+
+    def _log_discarded(self, result):
+        if result is not None and result is not _DEFERRED:
+            parts, kind = result
+            for part in parts:
+                self.log("segment_discarded", kind=kind, scope=part.scope, tier=part.tier, segment=part.identity)
 
     def _corrected_vectors(self):
         tenant = self.committer.tenant_id
-        with psycopg.connect(self.committer.conninfo, autocommit=True) as conn:
-            pending = conn.execute(
-                "SELECT scope_id, segment_id FROM serving.a_rewrite WHERE tenant_id = %s"
-                " ORDER BY segment_id LIMIT 1", (tenant,)).fetchone()
-            if pending is None:
-                pending = conn.execute("SELECT scope_id, NULL FROM serving.a_cleanup WHERE tenant_id = %s"
-                                       " ORDER BY scope_id LIMIT 1", (tenant,)).fetchone()
+        from .reads import read_snapshot
+
+        with read_snapshot(self.committer.conninfo) as conn:
+            pending = self._next_work(conn, "correction", """
+                SELECT coalesce(s.commit_position, 0) AS position, r.segment_id AS identity, r.scope_id, r.segment_id
+                FROM serving.a_rewrite r LEFT JOIN canonical.segment s USING (tenant_id, segment_id)
+                WHERE r.tenant_id = %s
+                UNION ALL
+                SELECT s.commit_position, c.scope_id, c.scope_id, NULL
+                FROM serving.a_cleanup c JOIN canonical.scope s USING (tenant_id, scope_id)
+                WHERE c.tenant_id = %s AND NOT EXISTS (SELECT 1 FROM serving.a_rewrite r
+                    WHERE r.tenant_id = c.tenant_id AND r.scope_id = c.scope_id)
+                """, (tenant, tenant))
         if pending is None:
             return
-        scope, identity = pending
+        item, scope, identity = pending
 
         def rewrite(txn):
             if archive.pinned(txn.conn, tenant):
-                return
+                return _DEFERRED
+            if txn.conn.execute(
+                    "SELECT 1 FROM canonical.deletion WHERE tenant_id = %s AND state = 'purging'"
+                    " AND barrier_cutoff ? %s LIMIT 1", (tenant, scope)).fetchone():
+                return _DEFERRED
             if not txn.conn.execute("SELECT pg_try_advisory_xact_lock(%s)",
                                     (worker_lock(tenant, scope, "A"),)).fetchone()[0]:
-                return
+                return _DEFERRED
             txn.conn.execute("DELETE FROM serving.a_body b WHERE b.tenant_id = %s AND b.scope_id = %s"
                              " AND NOT EXISTS (SELECT 1 FROM canonical.segment s"
                              " WHERE s.tenant_id = b.tenant_id AND s.segment_id = b.segment_id"
@@ -485,12 +542,15 @@ class Controller:
                 return discarded
 
         try:
-            _log_discarded(self.committer.internal(rewrite))
+            result = self.committer.internal(rewrite)
         except (crypto.KmsUnavailable, OSError, psycopg.Error, UpmsError) as error:
             if isinstance(error, UpmsError) and error.code != "payload_unavailable":
                 raise
-            LOG.warning("correction_rewrite_retry scope=%s tier=A segment=%s error=%s",
-                        scope, identity, type(error).__name__)
+            self._report_failure("correction_rewrite_retry", item, error, scope=scope, tier="A", segment=identity)
+            return True
+        if result is not _DEFERRED:
+            self._failures.pop(("correction_rewrite_retry", item), None)
+            self._log_discarded(result)
 
     def _retire(self):
         from .reads import read_snapshot
@@ -525,19 +585,21 @@ class Controller:
         if result.outcome == "void" and result.result.get("error") not in ("preview_changed", "revision_conflict"):
             raise UpmsError(result.result["error"])
 
-    def _live(self, identity, state, acknowledged):
-        def missed(txn):
-            txn.conn.execute("UPDATE canonical.deletion SET missed_target = true, state = 'purge_failed'"
-                             " WHERE tenant_id = %s AND state = ANY(%s) AND NOT missed_target"
-                             " AND barrier_at + %s < %s",
-                             (txn.tenant_id, list(LIVE_STATES), deletion.LIVE_TARGET, txn.committed_at))
-        self.committer.internal(missed)
+    @staticmethod
+    def _mark_missed(txn):
+        txn.conn.execute("UPDATE canonical.deletion SET missed_target = true, state = 'purge_failed'"
+                         " WHERE tenant_id = %s AND state = ANY(%s) AND NOT missed_target"
+                         " AND barrier_at + %s < %s",
+                         (txn.tenant_id, list(LIVE_STATES), deletion.LIVE_TARGET, txn.committed_at))
+
+    def _live_step(self, identity, state, acknowledged, step):
         if acknowledged is None:
             try:
                 deletion.finish(self.ops, identity, timeout=0)
             except UpmsError as error:
                 if error.code not in ("barrier_deadline_failed", "recovery_log_unavailable"):
                     raise
+                return _DEFERRED
             return
         if state == "serving_blocked":
             self.committer.internal(lambda txn: txn.conn.execute(
@@ -545,19 +607,35 @@ class Controller:
                 " AND state = 'serving_blocked'", (txn.tenant_id, identity)))
             return
 
+        return self.committer.internal(step)
+
+    def _live(self, identity, state, acknowledged):
+        before = None
+
         def step(txn):
-            return _step(txn, self.jobs, self.store, deletion.work_row(txn.conn, txn.tenant_id, identity), self.hook)
+            nonlocal before
+            before = deletion.work_row(txn.conn, txn.tenant_id, identity)
+            return _step(txn, self.jobs, self.store, before, self.hook)
 
         try:
-            _log_discarded(self.committer.internal(step))
+            result = self._live_step(identity, state, acknowledged, step)
         except (crypto.KmsUnavailable, InvalidTag, ObjectUnavailable, OSError, ValueError, psycopg.Error, UpmsError) as error:
             if isinstance(error, UpmsError) and error.code != "payload_unavailable":
                 raise
             detail = getattr(error, "fields", {}).get("reason")
-            reason = ("kms" if isinstance(error, crypto.KmsUnavailable) or detail == "kms"
+            reason = ("database" if isinstance(error, psycopg.Error)
+                      else "kms" if isinstance(error, crypto.KmsUnavailable) or detail == "kms"
                       else "mirror" if detail == "mirror" else "live_surface")
+            self._report_failure("deletion_rewrite_retry", identity, error, deletion=identity, reason=reason)
+
             def failed(txn):
                 row = deletion.work_row(txn.conn, txn.tenant_id, identity)
+                # A lost commit reply can follow durable progress. Keep the
+                # remaining work and its evidence at the observed position.
+                if row["state"] not in LIVE_STATES or (before is not None and
+                        (row["rewrite_segments"], row["purged_position"]) !=
+                        (before["rewrite_segments"], before["purged_position"])):
+                    return
                 surface = {"kms": "keys", "mirror": "mirror"}.get(reason, "payload")
                 if row["rewrite_segments"]:
                     found = txn.conn.execute("SELECT tier FROM canonical.segment WHERE tenant_id = %s AND segment_id = %s",
@@ -571,7 +649,18 @@ class Controller:
                 txn.conn.execute("UPDATE canonical.deletion SET state = 'purge_failed', reason_class = %s,"
                                  " surfaces = %s WHERE tenant_id = %s AND deletion_id = %s",
                                  (reason, Jsonb(evidence), txn.tenant_id, identity))
-            self.committer.internal(failed)
+            try:
+                self.committer.internal(failed)
+            except psycopg.Error as error:
+                self._report_failure("deletion_failure_record_retry", identity, error, deletion=identity)
+            else:
+                self._failures.pop(("deletion_failure_record_retry", identity), None)
+            return True
+        if result is _DEFERRED:
+            return _DEFERRED
+        self._failures.pop(("deletion_rewrite_retry", identity), None)
+        self._failures.pop(("deletion_failure_record_retry", identity), None)
+        self._log_discarded(result)
 
     def _completion(self):
         from .reads import read_snapshot

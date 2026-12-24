@@ -1,10 +1,15 @@
 """A rebuild owns the coverage proof for the parts it will publish."""
 from collections import Counter
+from contextlib import redirect_stderr
 from dataclasses import replace
+import io
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
-from upms import archive, capture, chunks, crypto, delivery, embedding, index, lang, lexical, reads, search, similarity, worker
+import psycopg
+
+from upms import (archive, capture, chunks, crypto, delivery, embedding, index, lang, lexical, purge, reads, search,
+                  similarity, worker)
 from upms.errors import UpmsError
 from upms.ids import new_id
 from upms.index_jobs import APPEND, REBUILD, IndexJobs
@@ -573,13 +578,14 @@ class LostPurgeParts(WholeVectorStreams):
         else:
             self.grant(False)
             self.jobs.batch_spans = 1000
+        before = self.add("Healthy cinnamon witness on issue #7002.")
         target = self.add("Private zircon deletion witness #7001.")
-        survivor = self.add("Healthy neighbour on issue #7002.")
+        after = self.add("Healthy thyme witness on issue #7004.")
         if split:
             long = self.add("garden bread water " * 450)
-            self.jobs.body_cap = 6000
+            self.jobs.body_cap = 8200
         part = self.build_tier(APPEND, tier, version)
-        self.assertTrue({target, survivor} <= part.span_ranges.keys())
+        self.assertTrue({before, target, after} <= part.span_ranges.keys())
         tail = None
         if split:
             self.assertEqual(self.sql("SELECT continuation->>0 FROM canonical.segment WHERE segment_id=%s",
@@ -588,7 +594,7 @@ class LostPurgeParts(WholeVectorStreams):
             tail = self.build_tier(APPEND, tier, version)
             self.assertIn(long, tail.span_ranges)
             self.assertEqual(*self.vectors_for(long, version))
-        return target, survivor, part, tail
+        return target, {before, after}, part, tail
 
     def body(self, part):
         return self.sql(f"SELECT postings,summary,statistics FROM serving.{part.tier.lower()}_body"
@@ -601,6 +607,16 @@ class LostPurgeParts(WholeVectorStreams):
         value = f"get_byte(postings,{byte}) # 1" if damage == "authentication" else "255"
         self.sql(f"UPDATE serving.{part.tier.lower()}_body SET postings=set_byte(postings,{byte},{value})"
                  " WHERE segment_id=%s", (part.identity,))
+
+    def damage_wrap(self, part):
+        wrapped, = self.sql("SELECT wrapped_key FROM canonical.key_inventory"
+                            " WHERE key_kind='segment' AND subject_ref=%s", (part.identity,))[0]
+        self.set_wrap(part, bytes([wrapped[0] ^ 1]) + wrapped[1:])
+        return wrapped
+
+    def set_wrap(self, part, wrapped):
+        self.sql("UPDATE canonical.key_inventory SET wrapped_key=%s"
+                 " WHERE key_kind='segment' AND subject_ref=%s", (wrapped, part.identity))
 
     def delete_target(self, ref):
         return self.drop([ref], self.owner)["deletion_id"]
@@ -628,44 +644,62 @@ class LostPurgeParts(WholeVectorStreams):
             self.assertIn(state, ("retired", "destroyed"))
             self.assertIsNotNone(at)
 
+    def assert_no_orphan_keys(self):
+        self.assertEqual(self.sql(
+            "SELECT k.subject_ref FROM canonical.key_inventory k WHERE key_kind='segment' AND state='live'"
+            " AND NOT EXISTS (SELECT 1 FROM canonical.segment s WHERE s.tenant_id=k.tenant_id"
+            " AND s.segment_id=k.subject_ref AND s.state IN ('building','published'))"), [])
+
     def lost_bytes(self, version, tier, damage):
-        target, survivor, part, tail = self.population(version, tier, split=tier == "A")
+        target, survivors, part, tail = self.population(version, tier, split=tier == "A")
         self.break_body(part, damage)
         identity = self.delete_target(target)
         # A later successful append certifies a scan point past the lost
         # spans at this barrier epoch. Removing the body alone is insufficient.
         later = self.add("Unrelated later note on issue #7003.")
         self.assertIn(later, self.build_tier(APPEND, tier, version).span_ranges)
-        with self.assertLogs("upms.purge", "WARNING") as log:
+        with redirect_stderr(io.StringIO()) as log:
+            if tier == "A":
+                for _ in range(8):
+                    self.inst.purge.tick()
+                    if not self.body(part):
+                        self.assert_no_orphan_keys()
+                        break
             self.finish_purge()
-        self.assertIn(f"segment_discarded scope={self.b} tier={tier} segment={part.identity}",
-                      "\n".join(log.output))
+        kind = "DamagedBody" if tier == "A" else "DamagedPostings"
+        self.assertIn(f"upmsd: segment_discarded kind={kind} scope={self.b} tier={tier} segment={part.identity}",
+                      log.getvalue())
         self.assert_target_purged(target, identity)
         self.assert_part_discarded(part)
         if tail is not None:
             self.assert_part_discarded(tail)
-        self.assertNotIn(survivor, self.published(self.b, tier))
+        self.assertFalse(survivors & self.published(self.b, tier))
         if tier == "A":
             with patch.object(search, "_query_vector", return_value=waiting.NO_VECTOR):
                 _, page, _ = self.answer(filters={})
-            self.assertIn([survivor, 0], self.summary(page)["embedding"]["spans"])
+            self.assertTrue({(ref, 0) for ref in survivors} <=
+                            set(map(tuple, self.summary(page)["embedding"]["spans"])))
         elif tier == "E1":
-            _, page, _ = self.answer(query_text="healthy neighbour")
-            self.assertIn(survivor, page["groups"]["exact"])
+            found = set()
+            for term in ("cinnamon", "thyme"):
+                _, page, _ = self.answer(query_text=term)
+                found.update(page["groups"]["exact"])
+            self.assertEqual(found, survivors)
         else:
-            _, page, _ = self.answer(query_text="issue:#7002", routes={"structural": ["issue:#7002"]})
-            self.assertIn("rule_extraction_pending_or_unavailable", str(page["coverage"]["execution"]))
+            for term in ("issue:#7002", "issue:#7004"):
+                _, page, _ = self.answer(query_text=term, routes={"structural": [term]})
+                self.assertIn("rule_extraction_pending_or_unavailable", str(page["coverage"]["execution"]))
         self.assertIn(APPEND, {job["mode"] for job in self.jobs.schedule(tier=tier) if job["scope"] == self.b})
-        self.assertIn(survivor, self.build_tier(APPEND, tier, version).span_ranges)
-        self.assertIn(survivor, self.published(self.b, tier))
+        self.assertTrue(survivors <= self.build_tier(APPEND, tier, version).span_ranges.keys())
+        self.assertTrue(survivors <= self.published(self.b, tier))
         if tail is not None:
-            self.assertEqual(*self.vectors_for(survivor, version))
-            for long in tail.span_ranges:
-                self.assertEqual(*self.vectors_for(long, version))
+            self.assert_no_orphan_keys()
+            for ref in survivors | tail.span_ranges.keys():
+                self.assertEqual(*self.vectors_for(ref, version))
         self.assert_target_purged(target, identity)
 
     def refused_key(self, version, tier):
-        target, survivor, part, _ = self.population(version, tier)
+        target, survivors, part, _ = self.population(version, tier)
         sealed = self.body(part)
         identity = self.delete_target(target)
         native = self.inst.kms.unwrap
@@ -690,10 +724,50 @@ class LostPurgeParts(WholeVectorStreams):
         self.finish_purge()
         self.assert_target_purged(target, identity)
         self.assert_part_discarded(part)
-        self.assertIn(survivor, self.published(self.b, tier))
+        self.assertTrue(survivors <= self.published(self.b, tier))
+
+    def expired_key(self, version, tier):
+        target, survivors, part, _ = self.population(version, tier)
+        self.break_body(part, "authentication")
+        sealed = self.body(part)
+        identity = self.delete_target(target)
+        self.inst.purge.tick()
+        clock, decode, digest = self.jobs.clock, index.decode, index.digest
+        expired = False
+
+        def read_exact(tenant, segment, name, key, body):
+            nonlocal expired
+            try:
+                return decode(tenant, segment, name, key, body)
+            finally:
+                if segment.identity == part.identity and name == index.POSTINGS:
+                    expired = True
+
+        def read_vector_body(body):
+            nonlocal expired
+            if body == sealed[0][0]:
+                expired = True
+            return digest(body)
+
+        read = (patch.object(index, "digest", read_vector_body) if tier == "A"
+                else patch.object(index, "decode", read_exact))
+        with read, patch.object(self.jobs, "clock", lambda: clock() + (3600 if expired else 0)):
+            self.inst.purge.tick()
+        self.assertTrue(expired)
+        self.assertEqual(self.body(part), sealed)
+        self.assertEqual(self.state_of(identity), "purge_failed")
+        failed = {surface["surface"]: surface for surface in self.status(identity, self.owner)["surfaces"]}
+        self.assertEqual(failed[tier]["state"], "failed")
+        self.finish_purge()
+        self.assert_target_purged(target, identity)
+        self.assert_part_discarded(part)
+        if tier == "A":
+            self.assert_no_orphan_keys()
+        self.assertTrue(survivors <= self.build_tier(APPEND, tier, version).span_ranges.keys())
+        self.assertTrue(survivors <= self.published(self.b, tier))
 
     def damaged_correction(self, version):
-        target, survivor, part, _ = self.population(version, "A")
+        target, survivors, part, _ = self.population(version, "A")
         self.applied("correct", target, conn=self.owner, replacement="Corrected note about an ocean.")
         self.break_body(part, "authentication")
         other = self.add("Separate deletion witness.")
@@ -704,18 +778,17 @@ class LostPurgeParts(WholeVectorStreams):
         self.assert_part_discarded(part)
         self.assertTrue(self.inst.store.exists(target))  # correction retains historical fidelity
         self.drain_append(version)
-        self.assertIn(survivor, self.published(self.b, "A"))
+        self.assertTrue(survivors <= self.published(self.b, "A"))
         self.assertNotIn(target, self.published(self.b, "A"))
 
     def damaged_wrap(self, version, *, correction):
-        target, survivor, part, _ = self.population(version, "A")
+        target, survivors, part, _ = self.population(version, "A")
         if correction:
             self.applied("correct", target, conn=self.owner, replacement="Corrected note about an ocean.")
         else:
             identity = self.delete_target(target)
             self.inst.purge.tick()
-        self.sql("UPDATE canonical.key_inventory SET wrapped_key=set_byte(wrapped_key,0,255)"
-                 " WHERE key_kind='segment' AND subject_ref=%s", (part.identity,))
+        self.damage_wrap(part)
         sealed = self.body(part)
         self.inst.purge.tick()
         self.assertEqual(self.body(part), sealed)
@@ -732,13 +805,13 @@ class LostPurgeParts(WholeVectorStreams):
         self.assertEqual(self.ok(self.owner, "rebuild", tier="A", request_id=request, status=True)["state"], "published")
         self.finish_purge()
         self.assert_part_discarded(part)
-        self.assertIn(survivor, self.published(self.b, "A"))
+        self.assertTrue(survivors <= self.published(self.b, "A"))
         self.assertNotIn(target, self.published(self.b, "A"))
         if not correction:
             self.assert_target_purged(target, identity)
 
     def pinned_rollback(self, version):
-        target, survivor, part, _ = self.population(version, "A")
+        target, survivors, part, _ = self.population(version, "A")
         self.break_body(part, "authentication")
         sealed = self.body(part)
         identity = self.delete_target(target)
@@ -761,7 +834,182 @@ class LostPurgeParts(WholeVectorStreams):
         self.assert_part_discarded(part)
         self.assert_target_purged(target, identity)
         self.drain_append(version)
-        self.assertIn(survivor, self.published(self.b, "A"))
+        self.assertTrue(survivors <= self.published(self.b, "A"))
+
+    def correct_in(self, scope, target):
+        caller = self.peer if scope == self.a else self.ids["owner"]
+        result = self.inst.logged.run(principal=caller, request_id=new_id(), operation="correction",
+                                     args={"target_revision": target, "replacement": "Corrected inventory note.",
+                                           "actor_session": None})
+        self.assertEqual(result.outcome, "committed", result)
+        self.inst.logged.handlers["correction"].finish(result)
+
+    def correction_turns(self, version, *, other_scope):
+        self.configure(version)
+        first = self.add("First correction with an unreadable wrap.")
+        blocked = self.build_tier(APPEND, "A", version)
+        saved = self.damage_wrap(blocked)
+        scope = self.a if other_scope else self.b
+        second = self.put_spans(scope, 1, 21, "Second correction with a sound wrap.")
+        following = self.builder().build(scope, APPEND, tier="A", embedding_version=version)
+        self.correct_in(self.b, first)
+        self.correct_in(scope, second)
+        self.assertEqual(set(self.sql("SELECT segment_id FROM serving.a_rewrite")),
+                         {(blocked.identity,), (following.identity,)})
+        with redirect_stderr(io.StringIO()) as log:
+            self.assertTrue(self.inst.purge.tick())
+            self.assertEqual(self.sql("SELECT count(*) FROM serving.a_rewrite"), [(2,)])
+            self.inst.purge.tick()
+            self.assert_part_discarded(following)
+            self.assertEqual(self.sql("SELECT segment_id FROM serving.a_rewrite"), [(blocked.identity,)])
+            if other_scope:
+                healthy = self.put_spans(scope, 1, 22, "Healthy scope can still index this note.")
+                built = self.builder().build(scope, APPEND, tier="A", embedding_version=version)
+                self.assertIn(healthy, built.span_ranges)
+                self.correct_in(scope, healthy)
+            self.assertTrue(self.inst.purge.tick())  # the first item was tried again
+        self.assertEqual(log.getvalue().splitlines(), [
+            f"upmsd: correction_rewrite_retry kind=UpmsError scope={self.b} tier=A segment={blocked.identity}"])
+        if other_scope:
+            self.assertTrue(self.sql("SELECT 1 FROM serving.a_rewrite WHERE segment_id=%s", (built.identity,)))
+        self.set_wrap(blocked, saved)
+        self.finish_purge()
+        self.assert_part_discarded(blocked)
+
+    def deletion_turns(self, version):
+        self.configure(version)
+        first = self.add("First deletion with a lasting key failure.")
+        blocked = self.build_tier(APPEND, "A", version)
+        first_wrap = self.damage_wrap(blocked)
+        second = self.add("Second deletion with a transient key failure.")
+        following = self.build_tier(APPEND, "A", version)
+        second_wrap = self.damage_wrap(following)
+        first_id = self.delete_target(first)
+        controller = self.inst.purge
+        controller.tick()
+        controller.tick()
+        self.assertEqual(self.state_of(first_id), "purge_failed")
+        second_id = self.delete_target(second)
+        with patch.object(controller, "_live", wraps=controller._live) as work:
+            controller.tick()
+        self.assertEqual(work.call_args_list[0].args[0], second_id)
+        controller.tick()
+        self.assertEqual(self.state_of(second_id), "purge_failed")
+
+        target = self.put_spans(self.a, 1, 21, "Correction after both deletion failures.")
+        corrected = self.builder().build(self.a, APPEND, tier="A", embedding_version=version)
+        self.correct_in(self.a, target)
+        self.set_wrap(following, second_wrap)
+        for _ in range(3):
+            self.delete_target(self.add("Fresh deletion arrives while failed work is due."))
+        for _ in range(6):
+            controller.tick()
+        self.assert_target_purged(second, second_id)
+        self.assert_part_discarded(corrected)
+        self.assertEqual(self.state_of(first_id), "purge_failed")
+        self.assertTrue(self.body(blocked))
+        healthy = self.put_spans(self.a, 1, 22, "A can still index the healthy scope.")
+        self.assertIn(healthy, self.builder().build(self.a, APPEND, tier="A", embedding_version=version).span_ranges)
+
+        self.set_wrap(blocked, first_wrap)
+        self.finish_purge()
+        self.assert_target_purged(first, first_id)
+
+    def rebuild_before_cleanup(self, version):
+        self.configure(version)
+        target = self.add("Private staged note that will be corrected.")
+        long = self.add("garden bread water " * 450)
+        self.add("Unstaged surviving note.")
+        prefix, = self.sql(
+            "SELECT count(*) FROM canonical.span WHERE revision_id IN"
+            " (SELECT revision_id FROM canonical.record WHERE home_scope=%s AND"
+            " commit_position < (SELECT commit_position FROM canonical.record WHERE revision_id=%s))",
+            (self.b, target))[0]
+        request = new_id()
+        self.assertEqual(self.ok(self.owner, "rebuild", tier="A", request_id=request)["state"], "pending")
+        if prefix:
+            self.jobs.batch_spans = prefix
+            self.build_tier(REBUILD, "A", version)
+        self.jobs.batch_spans, self.jobs.body_cap = 2, 6000
+        first = self.build_tier(REBUILD, "A", version)
+        self.assertIn(target, first.span_ranges)
+        self.assertEqual(self.sql("SELECT continuation->>0, continuation->>1 FROM canonical.segment"
+                                  " WHERE segment_id=%s", (first.identity,)), [(long, "0")])
+        self.jobs.batch_spans, self.jobs.body_cap = 1, None
+        tail = self.build_tier(REBUILD, "A", version)
+        self.assertIn(long, tail.span_ranges)
+        self.correct_in(self.b, target)
+        staged = self.sql("SELECT s.segment_id FROM serving.a_rewrite r JOIN canonical.segment s USING (segment_id)"
+                          " WHERE s.state='building'")
+        self.assertEqual(staged, [(first.identity,)])
+        self.jobs.batch_spans = 1000
+        self.resume("A", version)
+        self.assertEqual(self.ok(self.owner, "rebuild", tier="A", request_id=request, status=True)["state"], "published")
+        with reads.read_snapshot(self.core_dsn) as conn:
+            refs = {loc.revision for part in index.published(conn, self.tenant, self.b, "A")
+                    for loc, _ in similarity.vectors(self.tenant, part, similarity.segment_body(conn, self.tenant, part),
+                                                     self.jobs.segment_key(conn, part), self.jobs.clock)}
+        self.assertNotIn(target, refs)
+        self.assert_part_discarded(first)
+        self.assert_part_discarded(tail)
+        self.assertEqual(*self.vectors_for(long, version))
+        self.assertEqual(self.sql("SELECT segment_id FROM serving.a_rewrite"), [(first.identity,)])
+        self.finish_purge()
+
+    def deletion_failure_log(self, version):
+        target, _, part, _ = self.population(version, "E1")
+        identity = self.delete_target(target)
+        sealed = self.body(part)
+        self.inst.purge.tick()
+
+        def database_error(txn, *_):
+            txn.conn.execute("SELECT private_fixture_marker FROM absent_fixture_relation")
+
+        with redirect_stderr(io.StringIO()) as log:
+            with patch.object(purge, "_rewrite", side_effect=database_error):
+                for _ in range(3):
+                    self.assertTrue(self.inst.purge.tick())
+            self.assertEqual((self.status(identity, self.owner)["reason"], self.body(part)), ("database", sealed))
+            with patch.object(purge, "_rewrite", side_effect=OSError("private_fixture_marker")):
+                for _ in range(2):
+                    self.assertTrue(self.inst.purge.tick())
+        self.assertEqual(log.getvalue().splitlines(), [
+            f"upmsd: deletion_rewrite_retry kind=UndefinedTable deletion={identity} reason=database",
+            f"upmsd: deletion_rewrite_retry kind=OSError deletion={identity} reason=live_surface"])
+        self.finish_purge()
+        self.assert_target_purged(target, identity)
+
+    def daemon_retry_delay(self, _version):
+        with patch.object(self.d._stop, "wait", side_effect=[False, False, True]) as wait, \
+                patch.object(self.inst.purge, "tick", return_value=True):
+            self.d._purge_deletions()
+        self.assertEqual(wait.call_args_list, [call(0.25), call(1), call(0.25)])
+
+    def lost_rewrite_reply(self, version):
+        self.configure(version)
+        target = self.add("One deletion behind a lost commit reply.")
+        self.build_tier(APPEND, "E1", version)
+        self.build_tier(APPEND, "A", version)
+        identity = self.delete_target(target)
+        self.inst.purge.tick()
+        pending, = self.sql("SELECT rewrite_segments FROM canonical.deletion WHERE deletion_id=%s", (identity,))[0]
+        self.assertEqual(len(pending), 2)
+        original = self.inst.committer.internal
+
+        def lose_reply(operation):
+            outcome = original(operation)
+            if operation.__name__ == "step":
+                raise psycopg.OperationalError("private_fixture_marker")
+            return outcome
+
+        with redirect_stderr(io.StringIO()) as log, patch.object(self.inst.committer, "internal", lose_reply):
+            self.assertTrue(self.inst.purge.tick())
+        self.assertEqual(log.getvalue().splitlines(), [
+            f"upmsd: deletion_rewrite_retry kind=OperationalError deletion={identity} reason=database"])
+        self.assertEqual(self.sql("SELECT state,rewrite_segments FROM canonical.deletion WHERE deletion_id=%s", (identity,)),
+                         [("purging", pending[1:])])
+        self.finish_purge()
+        self.assert_target_purged(target, identity)
 
 
 def add_vector_case(method, name, version, *args):
@@ -811,7 +1059,15 @@ for tier in ("E1", "E2", "A"):
     for damage in ("authentication", "format"):
         add_lost_case(f"{tier}_{damage}", LostPurgeParts.lost_bytes, tier, damage)
     add_lost_case(f"{tier}_key_refused", LostPurgeParts.refused_key, tier)
+    add_lost_case(f"{tier}_lease_expired", LostPurgeParts.expired_key, tier)
 add_lost_case("correction_damage", LostPurgeParts.damaged_correction)
 add_lost_case("deletion_wrap", LostPurgeParts.damaged_wrap, correction=False)
 add_lost_case("correction_wrap", LostPurgeParts.damaged_wrap, correction=True)
 add_lost_case("pinned_rollback", LostPurgeParts.pinned_rollback)
+add_lost_case("correction_turns", LostPurgeParts.correction_turns, other_scope=True)
+add_lost_case("correction_turns_same_scope", LostPurgeParts.correction_turns, other_scope=False)
+add_lost_case("deletion_turns", LostPurgeParts.deletion_turns)
+add_lost_case("staged_correction", LostPurgeParts.rebuild_before_cleanup)
+add_lost_case("failure_log", LostPurgeParts.deletion_failure_log)
+add_lost_case("retry_delay", LostPurgeParts.daemon_retry_delay)
+add_lost_case("lost_rewrite_reply", LostPurgeParts.lost_rewrite_reply)

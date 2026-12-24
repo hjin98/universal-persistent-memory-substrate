@@ -214,14 +214,24 @@ postings. An A segment with no recorded live wrap uses the missing-body path.
 A refused unwrap, even for a damaged wrap, and lease or database failures leave
 the old body in place for retry. A complete explicit rebuild of the served A
 version can replace a part whose wrap cannot be opened, including during pending
-correction cleanup. Processing eligibility and restore containment still apply.
+correction cleanup. It leaves out staged parts queued for correction and the
+staged parts that depend on them. Processing eligibility and restore containment
+still apply.
 
 Purge retires a lost part, removes its body and retires its A key in one
 transaction with the scan rewind and the removal of the rewrite entry. Dependent
-A parts follow the same disposition. After commit, the worker logs scope, tier
-and segment IDs. Eligible survivors enter the delta and are picked up by later
-index work. Corrections use the same path for A. Archive pins and ordinary
-replica and backup completion rules still apply.
+A parts follow the same disposition. After commit, the daemon logs the scope,
+tier, segment ID and discard cause. Eligible survivors enter the delta and are
+picked up by later index work. Corrections use the same path for A. Archive pins
+and ordinary replica and backup completion rules still apply.
+
+Fresh deletions get the first step in each tick. Failed deletions and A
+corrections get independent turns. The controller passes over work it cannot
+finish and comes back on the next pass. A failed rewrite remains due. Indexing
+in a healthy scope can proceed after its own correction work clears. The daemon
+logs a failure's class and identifiers without content, suppresses unchanged
+repeats and pauses before retrying. Deletion status distinguishes database
+errors from live-surface failures.
 
 | Owner | Contract | Files |
 | --- | --- | --- |
@@ -438,7 +448,7 @@ Each is a D4 concretization choice. If a reviewer finds that one changes the spe
 | I-132 | **Preview binding.** Explicit revision IDs and exact metadata selectors over scope, known restriction tag and logical ID use the canonical catalogue. A preview's protected result is paged and revalidated at release. A page token binds the prior sent release and its offset. Confirmation binds the final sent page, scope and original protected result. The token uses the instance token key and has no separate expiration. Under the visible-effects reading, the digest binds targets, units acted on, visible rows, bulk and the caller's rights on the target scope and the scopes of visible rows. It omits unreadable authored descendants that survive and rights on scopes reached only through them. Preparation and commit both re-evaluate it. Replay uses the freshly prepared units. Direct entry uses the same release path with an unrestricted content bound. Claude submitted this reading to the owner for ratification under D-147. | Core §12.3, D4 §§6.2, 10.10, 12.6, 13.1, Annex R8, T153, X11, F-1 |
 | I-133 | **Schedule and barrier.** A schedule stores its UTC execution time one hour from log-first preparation of the confirmation. The controller alone starts due schedules. A changed due preview is recorded as a cancellation and its protected fresh preview can be opened through deletion status. Typed deletion and redaction operations carry enough opaque unit metadata in their authenticated log entries to reconstruct their tombstones on replay. The fence acknowledgement also requires a durable commit decision and resolution of older send rights. The original of a redaction enters deletion in the same transaction as the replacement. | §§12.5–12.7, 13.2, 14.1–14.2, BULK-1, T02, T04 |
 | I-134 | **Retained identity.** The tombstone retains a keyed digest of the full ingestion identity, derived independently of byte equality. Purge removes the event row and its content HMAC. Capture's lookup uses the same tenant/source namespace/message/revision tuple for the live event and tombstone, including nullable `source_revision`. Revision-bearing capture is available at library level. The registry row retains its opaque identity for authored coordination references and drops its identifier HMAC, system and sealed fields. Readable surviving authored references project an input-deleted marker. | §§5.2, 9.6, 12.6, 15, I-131, F-11, SC-I13A-A01 |
-| I-135 | **Bounded purge steps.** Deletion records the overlapping published segment IDs at its barrier. The controller processes one per tick, filters surviving locators, remakes dictionary and statistics, and publishes the replacement and removes the old encrypted body in one transaction. Worker scope locks prevent a stale staging write racing with cleanup. E2 also removes the locators of deleted referents from surviving authored declarations; rebuild inputs exclude those referents. Hub bodies are built at read time against live eligibility. | §§9.3, 9.5, 12.7, 13.2, V-6, OV2, CH-3 |
+| I-135 | **Bounded purge steps.** Deletion records the overlapping published segment IDs at its barrier. Each deletion step processes at most one queued segment. A tick gives fresh deletions the first step and failed deletions a separate step. An ordinary rewrite filters surviving locators, remakes dictionary and statistics, and publishes the replacement and removes the old encrypted body in one transaction. Worker scope locks prevent a stale staging write racing with cleanup. E2 also removes the locators of deleted referents from surviving authored declarations. Rebuild inputs exclude those referents. Hub bodies are built at read time against live eligibility. | §§9.3, 9.5, 12.7, 13.2, V-6, OV2, CH-3 |
 | I-136 | **Debt and deadline.** Status counts pending payload bytes and the physical bytes and segments still queued for rewrite. The local controller avoids claiming live purge in replica mode. The age-based throttle returns `capture_rejected` with reason `purge_backpressure` for pending, nonfailed work in its last hour before the 24 h deadline. Late work records `purge_failed` and a persistent missed-target indication. The one-hour safety margin is an implementation default. Processing one segment per step establishes no size or duration bound. Bounded index segments, reserved I/O and aggregate deadline evidence remain open under D-128 and D-179. | §§12.7, 16, 18, core §14.2, R11, T155, T168, F-2, L-I14A-A04 |
 | I-137 | **Copies and key destruction.** The archive pin gates purge. Cut ranges, staging and open unresolved-copy entries hold destruction. Status derives copies and exit bases from the inventory. Key copy checks use the interval through `destroyed_position`. An archive cut after `unused_position` can still contain the wrapped key and hold its destruction. A retired index version remains in use while a published segment, ready marker or registry digest needs it. Segment and hub inventory guards have the coverage stated in the test inventory. Startup calls `complete_destructions` for interrupted scope-key removals and abandoned rotation candidates. Logical destruction clears the canonical wrapped form. Earlier on-disk forms, host residuals and untracked copies preclude an erasure claim. | §§12.6–12.7, 14.5, 15, R11, BK-1/BK-2/BK-8, F-I14A-A01 |
 | I-138 | **KMS outage.** The daemon holds the instance token key from start. A KMS-unavailable barrier can commit with an interim payload-free receipt. Its protected result remains pending. The same request seals the result when the KMS returns and can then acknowledge. Status reports failed or pending cleanup independently of the mutation acknowledgement. | §§6.2, 12.6, 13.2, 15, KMS-1 |

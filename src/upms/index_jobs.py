@@ -496,8 +496,8 @@ class IndexJobs:
     def cap(self):
         return self.body_cap or similarity.MAX_BODY_BYTES
 
-    def _backed_stage(self, conn, parts):
-        lost = similarity.stream_closure(parts, similarity.unbacked_parts(conn, self.tenant, parts))
+    def _backed_stage(self, conn, parts, *, exclude=()):
+        lost = similarity.stream_closure(parts, similarity.unbacked_parts(conn, self.tenant, parts) | set(exclude))
         return [part for part in parts if part.identity not in lost]
 
     def _work(self, conn, scope, tier, program):
@@ -786,7 +786,13 @@ class IndexJobs:
                         (self.tenant, [s.identity for s in used]))}
                     used = [s for s in used if s.identity in backed]
                 if tier == "A":
-                    used = self._backed_stage(c, used)
+                    queued = ()
+                    if used and mode == REBUILD and program == self.served.identity:
+                        queued = [identity for identity, in c.execute(
+                            "SELECT segment_id FROM serving.a_rewrite"
+                            " WHERE tenant_id = %s AND scope_id = %s AND segment_id = ANY(%s)",
+                            (self.tenant, scope, [part.identity for part in used]))]
+                    used = self._backed_stage(c, used, exclude=queued)
                     if mode != REBUILD and similarity.unbacked_parts(c, self.tenant, serving):
                         raise UpmsError("processing_deferred", reason="index_not_due")
                 carry = ()
