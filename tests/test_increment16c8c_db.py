@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import io
 import json
-import sys
 import tempfile
 import time
 import unittest
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
@@ -23,7 +23,7 @@ from upms import archive, authz, capture, delivery, overview, release, search, t
 from upms.errors import UpmsError
 from upms.ids import new_id
 
-from . import test_increment11e_db, test_increment16c6a_db, test_skeleton
+from . import base, sizing, test_increment11e_db, test_increment16c6a_db, test_skeleton
 from .dbclock import InjectedClock
 from .test_increment11a_db import word
 from .test_overview import SCAN_CLOCK
@@ -1324,7 +1324,49 @@ DONE = ("purged_live", "managed_complete", "complete")
 TARGET = 24 * 3600
 
 
-class PurgeWorkload(test_increment11e_db.RetrievalFixture):
+class EnvironmentFixture(test_increment11e_db.RetrievalFixture):
+    quota_bytes = 64 << 30          # F-ENV holds 10 GiB
+
+    def catch_up(self):
+        """Run the indexer until no tier has work due (BATCH_SPANS spans per job); the time per tier."""
+        from upms.index_jobs import APPEND
+
+        due = {"E1", "E2", "A"}
+        jobs, spent = Counter(), Counter()
+        spans, = self.sql("SELECT count(*) FROM canonical.span WHERE tenant_id = %s", (self.tenant,))[0]
+        for _ in range(60 + 2 * spans // self.jobs.batch_spans):
+            if not due:
+                return {tier: f"{jobs[tier]}jobs/{spent[tier]:.1f}s" for tier in sorted(jobs)}
+            for tier in sorted(due):
+                started = time.monotonic()
+                try:
+                    self.build(APPEND, tier=tier)
+                    jobs[tier] += 1
+                    spent[tier] += time.monotonic() - started
+                except UpmsError as error:
+                    reason = error.fields.get("reason")
+                    self.assertIn(reason, ("purge_priority", "index_not_due"), error)
+                    if reason == "index_not_due":
+                        due.discard(tier)
+                    else:
+                        self.inst.purge.tick()            # an embargo's vector cleanup goes first
+        self.fail(f"the indexer did not catch up: {due}")
+
+    def environment(self, name, phase):
+        """A store of F-ENV records beside the case's own (none by default), indexed in every tier."""
+        from .fenv8c import f_env
+
+        part = sizing.f_env_part(name, 0)
+        if part["limit"]:
+            with phase("build the store", records=part["limit"]):
+                for _, payload in f_env(**part):
+                    self.put(payload.decode())
+            with phase("index the store") as facts:
+                facts.update(self.catch_up())
+        return part["limit"]
+
+
+class PurgeWorkload(EnvironmentFixture):
     """T155, T168: purge under sustained ingestion with an accelerated clock. The controller's clock
     is the database's; a simulated interval is applied by moving every live barrier back by it, and
     the time a purge step takes is measured, never simulated."""
@@ -1364,33 +1406,38 @@ class PurgeWorkload(test_increment11e_db.RetrievalFixture):
         return perf_counter() - started
 
     def test_T155_term_leaves_every_live_tier_under_one_event_per_second(self):
-        from upms.index_jobs import APPEND
+        from upms.index_jobs import APPEND, REBUILD
 
+        phase = sizing.Phases("T155", base.cluster(), self.root)
+        store = self.environment("UPMS_T155_F_ENV_LIMIT", phase)
         term = word()
         # Issue numbers and paths are structural atoms, so E2 holds the term's records too.
         target = self.put(f"Synthetic {term} deletion target, issue #48151 in src/{term}.py.")
         keep = self.put(f"Synthetic {term} survivor, issue #62342 in src/{term}.py.")
         for tier in ("E1", "E2", "A"):
-            self.build(tier=tier)
+            self.build(APPEND if store else REBUILD, tier=tier)
         self.put(f"Synthetic {term} second segment.")
         for tier in ("E1", "E2", "A"):
             self.build(APPEND, tier=tier)
-        before = self.live_members()
-        self.assertTrue(all({target, keep} <= found for found in before.values()), before)
+        with phase("read every segment"):
+            before = self.live_members()
+        self.assertTrue(all({target, keep} <= found for found in before.values()))
         owner = self.connection("cli")
-        identity = self.drop([target], self.owner)["deletion_id"]
         simulated, trajectory = 0.0, []
-        for second in range(900):
-            self.put(f"Synthetic sustained capture {second}.")      # one event per simulated second
-            if second % 60 == 59:
-                self.build(APPEND)                                   # indexing keeps pace; no merge runs
-            elapsed = max(1.0, self.tick())                          # the step's own time is measured
-            simulated += elapsed
-            self.advance(elapsed)
-            state = self.state_of(identity)
-            trajectory.append((state, self.ok(owner, "status")["purge_debt"]))
-            if state in DONE:
-                break
+        with phase("delete and purge") as facts:
+            identity = self.drop([target], self.owner)["deletion_id"]
+            for second in range(900):
+                self.put(f"Synthetic sustained capture {second}.")  # one event per simulated second
+                if second % 60 == 59:
+                    self.build(APPEND)                               # indexing keeps pace; no merge runs
+                elapsed = max(1.0, self.tick())                      # the step's own time is measured
+                simulated += elapsed
+                self.advance(elapsed)
+                state = self.state_of(identity)
+                trajectory.append((state, self.ok(owner, "status")["purge_debt"]))
+                if state in DONE:
+                    break
+            facts.update(steps=len(trajectory), simulated=round(simulated, 1))
         self.assertIn(trajectory[-1][0], DONE)
         self.assertLess(simulated, TARGET)
         # Purge debt is reported throughout: positive while work remains, zero once done.
@@ -1407,43 +1454,61 @@ class PurgeWorkload(test_increment11e_db.RetrievalFixture):
     def test_T168_many_deletions_during_ingestion_and_a_rebuild_each_reach_purged_live(self):
         from upms.index_jobs import APPEND, REBUILD
 
+        phase = sizing.Phases("T168", base.cluster(), self.root)
+        store = self.environment("UPMS_T168_F_ENV_LIMIT", phase)
+        burst = sizing.size("UPMS_T168_BURST", 8, 1000)              # D-128, profile 0.60 §3.7
         targets, keep = [], []
-        for batch in range(4):
-            targets += [self.put(f"Synthetic workload target {batch}.{k} {word()} issue #{batch}{k}1.")
-                        for k in range(2)]
-            keep.append(self.put(f"Synthetic workload survivor {batch} {word()} issue #{batch}99."))
-            for tier in ("E1", "E2", "A"):
-                self.build(APPEND if batch else REBUILD, tier=tier)
+        with phase("capture and index the targets", burst=burst):
+            for batch in range(burst // 2):
+                targets += [self.put(f"Synthetic workload target {batch}.{k} {word()} issue #{batch}{k}1.")
+                            for k in range(2)]
+                keep.append(self.put(f"Synthetic workload survivor {batch} {word()} issue #{batch}99."))
+                for tier in ("E1", "E2", "A"):
+                    self.build(APPEND if batch or store else REBUILD, tier=tier)
         segments = self.sql("SELECT count(*) FROM canonical.segment WHERE tenant_id = %s AND state = 'published'"
                             " AND tier = 'E1'", (self.tenant,))[0][0]
         self.assertGreater(segments, 1)
-        self.jobs.batch_spans = 2
+        self.jobs.batch_spans = min(self.jobs.batch_spans, max(2, burst // 4))
         request = new_id()
-        self.jobs.queue(self.scope, request)                         # a rebuild in progress throughout
+        self.jobs.queue(self.scope, request)          # a rebuild beside the first purges; it ends long before the last
         identities = {}
-        for target in targets:                                       # a burst, one deletion per target
-            identities[target] = self.drop([target], self.owner)["deletion_id"]
-        simulated, reached = 0.0, {}
-        for minute in range(600):
-            self.put(f"Synthetic ingestion during purge {minute}.")
-            if self.jobs.request_status(self.scope, request) != "published":
-                try:
-                    self.builder().run_scheduled(self.scope, REBUILD, tier="E1", lane="ordinary")
-                except UpmsError as error:                             # purge has priority over the rebuild
-                    self.assertEqual(error.fields.get("reason"), "purge_priority", error)
-            elapsed = max(60.0, self.tick())
-            simulated += elapsed
-            self.advance(elapsed)
-            for target, identity in identities.items():
-                if target not in reached and self.state_of(identity) in DONE:
-                    reached[target] = simulated
-            if len(reached) == len(targets):
-                break
+        with phase("request the burst"):
+            asked = time.monotonic()
+            for target in targets:                                   # a burst, one deletion per target
+                identities[self.drop([target], self.owner)["deletion_id"]] = target
+            self.assertLess(time.monotonic() - asked, 3600)          # within an hour
+        simulated, reached, spent = 0.0, {}, Counter()
+        with phase("purge") as facts:
+            for second in range(75 * burst):
+                began = time.monotonic()
+                self.put(f"Synthetic ingestion during purge {second}.")     # one event per simulated second
+                spent["ingestion"] += time.monotonic() - began
+                began = time.monotonic()
+                if self.jobs.request_status(self.scope, request) != "published":
+                    try:
+                        self.builder().run_scheduled(self.scope, REBUILD, tier="E1", lane="ordinary")
+                    except UpmsError as error:                         # purge has priority over the rebuild
+                        self.assertEqual(error.fields.get("reason"), "purge_priority", error)
+                spent["rebuild"] += time.monotonic() - began
+                step = self.tick()
+                spent["purge"] += step
+                elapsed = max(1.0, step)
+                simulated += elapsed
+                self.advance(elapsed)
+                for identity, in self.sql("SELECT deletion_id FROM canonical.deletion WHERE tenant_id = %s"
+                                          " AND deletion_id = ANY(%s) AND state = ANY(%s)",
+                                          (self.tenant, list(identities), list(DONE))):
+                    reached[identities.pop(identity)] = simulated
+                if not identities:
+                    break
+            facts.update(steps=second + 1, simulated=round(simulated, 1),
+                         **{name: round(value, 1) for name, value in spent.items()})
         self.assertEqual(set(reached), set(targets))
         self.assertTrue(all(when < TARGET for when in reached.values()), reached)
         self.assertEqual(self.sql("SELECT count(*) FROM canonical.deletion WHERE tenant_id = %s"
                                   " AND missed_target", (self.tenant,)), [(0,)])
-        found = self.live_members()
+        with phase("read every segment"):
+            found = self.live_members()
         for tier, members in found.items():
             self.assertFalse(members & set(targets), tier)
             self.assertTrue(set(keep) <= members, tier)
@@ -1515,6 +1580,8 @@ class SweepWindows(test_increment11e_db.RetrievalFixture):
         from .test_index import LocalIndexer
 
         now = [0.0]
+        captures = sizing.size("UPMS_X6_CAPTURES", 0, 60)    # real captures in a minute; core §14.2: 1 event/s
+        phase = sizing.Phases("X6", base.cluster(), self.root)
         processing = resources.Processing(clock=lambda: now[0])
         for index in range(6):
             self.put(f"Synthetic aged unprocessed span {index}.")
@@ -1535,40 +1602,45 @@ class SweepWindows(test_increment11e_db.RetrievalFixture):
         with patch.object(self.d, "processing", processing):
             ordinary, sweeper = LocalIndexer(self), LocalIndexer(self)
             windows, refused = [], []
-            for window in range(3):
-                for minute in range(10):
-                    purging = window == 1 and minute in (3, 4)
-                    if window == 1 and minute == 3:
-                        # A barrier commits while the age sweep runs; purge then holds the scope.
-                        self.assertNotIn(start(sweeper, "sweep"), (None, "capture_priority"))
-                        identity = self.drop([victim], self.owner)["deletion_id"]
-                        sweeper.call("index_abort")
-                        for _ in range(4):
-                            self.inst.purge.tick()
-                            if self.state_of(identity) == "purging":
-                                break
-                        self.assertEqual(self.state_of(identity), "purging")
-                    with processing.capture():                      # capture in flight for 20 s
-                        swept = start(sweeper, "sweep")
-                        busy = start(ordinary, "ordinary")
-                        if not purging:
-                            self.assertIsInstance(swept, dict)          # capture never defers the sweep
-                            self.assertEqual(busy, "capture_priority")  # but defers ordinary indexing
-                        now[0] += 20
-                    busy = start(ordinary, "ordinary")                  # then ordinary indexing runs
-                    if purging:
-                        refused.append((swept, busy))
-                    else:
-                        self.assertIsInstance(busy, dict)
-                    now[0] += 40
-                    for conn, job in ((sweeper, swept), (ordinary, busy)):
-                        if isinstance(job, dict):
-                            conn.call("index_abort")
-                    if window == 1 and minute == 4:
-                        self.finish_purge(identity)
-                        with psycopg.connect(self.core_dsn, autocommit=True) as conn:
-                            processing.purge_scopes(purge.held_scopes(conn, self.tenant))
-                windows.append(processing.window(end=now[0]))
+            with phase("three windows", captures=captures):
+                for window in range(3):
+                    for minute in range(10):
+                        purging = window == 1 and minute in (3, 4)
+                        if window == 1 and minute == 3:
+                            # A barrier commits while the age sweep runs; purge then holds the scope.
+                            self.assertNotIn(start(sweeper, "sweep"), (None, "capture_priority"))
+                            identity = self.drop([victim], self.owner)["deletion_id"]
+                            sweeper.call("index_abort")
+                            for _ in range(4):
+                                self.inst.purge.tick()
+                                if self.state_of(identity) == "purging":
+                                    break
+                            self.assertEqual(self.state_of(identity), "purging")
+                        with processing.capture():                      # capture in flight for 20 s
+                            for number in range(captures):
+                                taken = self.call(self.owner, "capture_direct", request_id=new_id(),
+                                                  text=f"Synthetic sustained capture {window}.{minute}.{number}.")
+                                self.assertEqual(taken["result"]["outcome"], "committed")
+                            swept = start(sweeper, "sweep")
+                            busy = start(ordinary, "ordinary")
+                            if not purging:
+                                self.assertIsInstance(swept, dict)          # capture never defers the sweep
+                                self.assertEqual(busy, "capture_priority")  # but defers ordinary indexing
+                            now[0] += 20
+                        busy = start(ordinary, "ordinary")                  # then ordinary indexing runs
+                        if purging:
+                            refused.append((swept, busy))
+                        else:
+                            self.assertIsInstance(busy, dict)
+                        now[0] += 40
+                        for conn, job in ((sweeper, swept), (ordinary, busy)):
+                            if isinstance(job, dict):
+                                conn.call("index_abort")
+                        if window == 1 and minute == 4:
+                            self.finish_purge(identity)
+                            with psycopg.connect(self.core_dsn, autocommit=True) as conn:
+                                processing.purge_scopes(purge.held_scopes(conn, self.tenant))
+                    windows.append(processing.window(end=now[0]))
         self.assertEqual([w["end"] - w["start"] for w in windows], [600, 600, 600])
         for number, window in enumerate(windows):
             with self.subTest(window=number):
@@ -1587,16 +1659,11 @@ class SweepWindows(test_increment11e_db.RetrievalFixture):
 class PilotYear(InjectedClock, test_increment11e_db.RetrievalFixture):
     """T97 (H1, TE-12). Time is injected into the owners before they run: the database clock every
     UPMS session reads (commit times, scheduled deletions, hub windows, leases) and the object
-    store's and archive owner's wall clocks. The year runs month by month at D-128's lifecycle ratios,
-    scaled to EVENTS events a month, optionally with one burst of BURST deletions inside one simulated
-    hour."""
+    store's and archive owner's wall clocks. The year runs month by month at D-128's lifecycle ratios.
+    Amendment 4 point 6 (D-214) sets its size: 100,000 new event revisions in the year (UPMS_T97_EVENTS)
+    and, in month 7, a burst of 1,000 deletions in one simulated hour (UPMS_T97_BURST)."""
 
-    EVENTS = 200            # 1% deleted = 2, 0.5% corrected or redacted = 1 (D-128 ratios)
-    # Profile 0.60 §3.7's burst is 1,000 deletions in an hour. With it the test passed once in
-    # 987 s, 524 s of them the burst (capture 90 s, 1,000 preview-and-confirm requests 326 s inside
-    # one simulated hour, purge 108 s); that is past this suite's few-minute budget, so it is off
-    # here. Set BURST = 1000 to run it.
-    BURST = 0
+    quota_bytes = 64 << 30
     LEDGER = {
         "release": "SELECT release_id FROM canonical.release WHERE tenant_id = %s",
         "processing": "SELECT revision_id FROM canonical.processing WHERE tenant_id = %s",
@@ -1620,11 +1687,28 @@ class PilotYear(InjectedClock, test_increment11e_db.RetrievalFixture):
                 self.inst.purge.tick()
         self.fail("purge never released the scope")
 
+    def keep_up(self):
+        """Append until no tier has work due: one job takes at most BATCH_SPANS spans."""
+        from upms.index_jobs import APPEND
+
+        for tier in ("E1", "E2", "A"):
+            while self.maintained(APPEND, tier=tier) is not None:
+                pass
+
+    def rebuilt(self, tier, **kwargs):
+        """A whole rebuild: its parts wait in state ``building`` until the last one is ready."""
+        from upms.index_jobs import REBUILD
+
+        self.maintained(REBUILD, tier=tier, **kwargs)
+        while self.sql("SELECT 1 FROM canonical.segment WHERE tenant_id = %s AND tier = %s AND state = 'building'"
+                       " LIMIT 1", (self.tenant, tier)):
+            self.assertIsNotNone(self.maintained(REBUILD, tier=tier, **kwargs), "the rebuild made no progress")
+
     def maintenance(self, month):
         """Every periodic owner the daemon runs, at the simulated time (daemon._purge_deletions,
         _project_hubs, _expire_staging, _maintenance), then the month's index work."""
         from upms import capture, lifecycle
-        from upms.index_jobs import APPEND, MERGE, REBUILD
+        from upms.index_jobs import MERGE
 
         for _ in range(4):
             self.inst.purge.tick()
@@ -1633,13 +1717,12 @@ class PilotYear(InjectedClock, test_increment11e_db.RetrievalFixture):
         capture.expire_uncommitted(self.inst.committer, self.inst.store)
         lifecycle.expire_stages(self.inst.logged)
         self.inst.archives.tick()
-        for tier in ("E1", "E2", "A"):
-            self.maintained(APPEND, tier=tier)
+        self.keep_up()
         if month == 6:
             for tier in ("E1", "E2", "A"):
-                self.maintained(REBUILD, tier=tier)               # the year's full re-index
+                self.rebuilt(tier)                                # the year's full re-index
         if month == 9:
-            self.maintained(REBUILD, tier="A", embedding_version=2)   # the year's embedding change
+            self.rebuilt("A", embedding_version=2)                # the year's embedding change
         try:
             self.maintained(MERGE)
         except UpmsError as error:
@@ -1670,87 +1753,106 @@ class PilotYear(InjectedClock, test_increment11e_db.RetrievalFixture):
     def test_T97_accelerated_pilot_year_removes_nothing_unrequested_and_reports_growth_by_month(self):
         """A year at an injected clock: each month's workload and maintenance run at that month's
         simulated time, so records made in January are eleven months old to every December owner.
-        Partial for T97: EVENTS events a month is a ratio-faithful scaling that no accepted text
-        binds as the pilot workload (an owner question); the burst, when on, is added to month 7."""
+        The default is a year of 2,400 events without the burst, so partial for T97."""
         from upms import backup
-        from upms.index_jobs import APPEND
 
+        year = sizing.size("UPMS_T97_EVENTS", 2_400, 100_000)
+        burst = sizing.size("UPMS_T97_BURST", 0, 1_000)
+        phase = sizing.Phases("T97", base.cluster(), self.root)
         self.built = set()
         expected = {"release": set(), "processing": self.built, "ancestry": set(), "tombstone": set()}
         owner = self.connection("cli")
         seen = self.ledger()
         growth = {}
-        timing = {}
+        requested = 0
         store_clock = patch.object(self.inst.store, "clock", self.wall)
         archive_clock = patch.object(backup, "_now", lambda: datetime.fromtimestamp(self.wall(), timezone.utc))
         with store_clock, archive_clock:
             for month in range(1, 13):
-                started = time.monotonic()
-                self.at(datetime(2031, month, 1, tzinfo=timezone.utc))
-                start = self.sql("SELECT coalesce(max(commit_position), 0) FROM canonical.record"
-                                 " WHERE tenant_id = %s", (self.tenant,))[0][0]
-                texts = [f"Synthetic pilot month {month} event {k} {word()}." for k in range(self.EVENTS)]
-                events = [self.put(text) for text in texts]
-                for tier in ("E1", "E2", "A"):   # indexing and embedding keep up within the month (D4 §9.2)
-                    self.maintained(APPEND, tier=tier)
-                rendering = self.applied_rendering(events[0])
-                expected["ancestry"].add((rendering, events[0]))      # its edit links the source
-                self.own(f"Synthetic month {month} note citing an event.",
-                         declarations=[{"kind": "referent", "mention": "event", "referent_ref": events[1]}])
-                reply = self.send(self.mcp, "expand", revision=events[2], task_ref=f"pilot-{month}")
-                expected["release"].add(json.loads(reply["result"])["release_record_ref"])
-                envelope, result, _ = self.search(query_text=texts[2].split()[6].rstrip("."), task_ref=f"pilot-{month}")
-                self.assertIsNotNone(result, (month, envelope["status"], envelope.get("recovery_unavailable"),
-                                              envelope["bounds"], envelope["error"]))
-                expected["release"].add(result["release_record_ref"])
-                self.at(datetime(2031, month, 8, tzinfo=timezone.utc))
-                if month % 2:
-                    self.applied("correct", events[4], conn=self.owner, replacement=f"Synthetic correction {month}.")
-                else:
-                    self.applied("redact", events[4], conn=self.owner, remove_spans=[{"byte_start": 0, "byte_end": 9}])
-                deleted = [3, 5]
-                for day, k in zip((10, 20), deleted):          # 1% of the month's events, spread out
-                    self.at(datetime(2031, month, day, tzinfo=timezone.utc))
-                    identity = self.drop([events[k]], self.owner)["deletion_id"]
-                    expected["tombstone"].add(identity)
-                    self.finish_purge(identity)
-                if month == 7 and self.BURST:
-                    timing["burst"] = self.burst(expected)
-                self.at(datetime(2031, month, 28, tzinfo=timezone.utc))
-                self.maintenance(month)
-                end = self.sql("SELECT coalesce(max(commit_position), 0) FROM canonical.record"
-                               " WHERE tenant_id = %s", (self.tenant,))[0][0]
-                # Expected growth by commit position, not by the time the report groups on.
-                growth[f"2031-{month:02d}"] = self.sql(
-                    "SELECT count(*), coalesce(sum(e.payload_bytes), 0) FROM canonical.record r"
-                    " LEFT JOIN canonical.event e USING (tenant_id, revision_id)"
-                    " WHERE r.tenant_id = %s AND r.commit_position > %s AND r.commit_position <= %s",
-                    (self.tenant, start, end))[0]
-                live = sum(len(text.encode()) for k, text in enumerate(texts) if k not in (4, *deleted))
-                self.assertGreaterEqual(growth[f"2031-{month:02d}"][1], live)
-                seen = self.retained(seen, expected, month)
-                timing[month] = round(time.monotonic() - started, 1)
+                arrivals = year // 12 + (month <= year % 12)
+                # D-128: 1% deleted, 0.5% corrected or redacted in turn, each rounded down. The first
+                # three events serve the citing, reading and searching below.
+                changed = range(3, 3 + arrivals // 200)
+                deleted = range(changed.stop, changed.stop + arrivals // 100)
+                burst_events = range(deleted.stop, deleted.stop + (burst if month == 7 else 0))
+                self.assertLessEqual(burst_events.stop, arrivals, "the burst needs that many other events")
+                requested += len(deleted) + len(burst_events)
+                with phase(f"month {month}", arrivals=arrivals) as facts:
+                    clock = time.monotonic()
+
+                    def lap(name):
+                        nonlocal clock
+                        facts[name], clock = round(time.monotonic() - clock, 1), time.monotonic()
+
+                    self.at(datetime(2031, month, 1, tzinfo=timezone.utc))
+                    start = self.sql("SELECT coalesce(max(commit_position), 0) FROM canonical.record"
+                                     " WHERE tenant_id = %s", (self.tenant,))[0][0]
+                    texts = [f"Synthetic pilot month {month} event {k} {word()}." for k in range(arrivals)]
+                    events = [self.put(text) for text in texts]
+                    lap("capture")
+                    self.keep_up()           # indexing and embedding keep up within the month (D4 §9.2)
+                    lap("index")
+                    rendering = self.applied_rendering(events[0])
+                    expected["ancestry"].add((rendering, events[0]))      # its edit links the source
+                    self.own(f"Synthetic month {month} note citing an event.",
+                             declarations=[{"kind": "referent", "mention": "event", "referent_ref": events[1]}])
+                    reply = self.send(self.mcp, "expand", revision=events[2], task_ref=f"pilot-{month}")
+                    expected["release"].add(json.loads(reply["result"])["release_record_ref"])
+                    envelope, result, _ = self.search(query_text=texts[2].split()[6].rstrip("."),
+                                                      task_ref=f"pilot-{month}")
+                    self.assertIsNotNone(result, (month, envelope["status"], envelope.get("recovery_unavailable"),
+                                                  envelope["bounds"], envelope["error"]))
+                    expected["release"].add(result["release_record_ref"])
+                    lap("read")
+                    self.at(datetime(2031, month, 8, tzinfo=timezone.utc))
+                    for turn, k in enumerate(changed, month):
+                        if turn % 2:
+                            self.applied("correct", events[k], conn=self.owner,
+                                         replacement=f"Synthetic correction {month}.")
+                        else:
+                            self.applied("redact", events[k], conn=self.owner,
+                                         remove_spans=[{"byte_start": 0, "byte_end": 9}])
+                    for number, k in enumerate(deleted, 1):       # spread over the days 8 to 20
+                        self.at(datetime(2031, month, 8, tzinfo=timezone.utc)
+                                + timedelta(days=12) * number / len(deleted))
+                        identity = self.drop([events[k]], self.owner)["deletion_id"]
+                        expected["tombstone"].add(identity)
+                        self.finish_purge(identity)
+                    lap("lifecycle")
+                    if burst_events:
+                        facts["burst"] = self.burst([events[k] for k in burst_events], expected)
+                        lap("burst_total")
+                    self.at(datetime(2031, month, 28, tzinfo=timezone.utc))
+                    self.maintenance(month)
+                    lap("maintenance")
+                    end = self.sql("SELECT coalesce(max(commit_position), 0) FROM canonical.record"
+                                   " WHERE tenant_id = %s", (self.tenant,))[0][0]
+                    # Expected growth by commit position, not by the time the report groups on.
+                    growth[f"2031-{month:02d}"] = self.sql(
+                        "SELECT count(*), coalesce(sum(e.payload_bytes), 0) FROM canonical.record r"
+                        " LEFT JOIN canonical.event e USING (tenant_id, revision_id)"
+                        " WHERE r.tenant_id = %s AND r.commit_position > %s AND r.commit_position <= %s",
+                        (self.tenant, start, end))[0]
+                    gone = {*changed, *deleted, *burst_events}
+                    live = sum(len(text.encode()) for k, text in enumerate(texts) if k not in gone)
+                    self.assertGreaterEqual(growth[f"2031-{month:02d}"][1], live)
+                    seen = self.retained(seen, expected, month)
+                    lap("check")
             # The year has passed for every owner: one more round of maintenance in the next January.
             self.at(datetime(2032, 1, 15, tzinfo=timezone.utc))
             self.maintenance(13)
             seen = self.retained(seen, expected, 13)
-        print(f"\nT97 seconds by month {timing}", file=sys.stderr)
         self.assertTrue(all(seen.values()))
-        self.assertEqual(len(expected["tombstone"]), 24 + self.BURST)
+        self.assertEqual(len(expected["tombstone"]), requested)
         reported = {row["month"]: (row["records"], row["retained_payload_bytes"])
                     for row in self.ok(owner, "status")["storage_growth_by_month"]}
         self.assertEqual({month: reported.get(month) for month in growth}, growth)
 
-    def burst(self, expected):
-        """BURST deletion requests inside one simulated hour, of events indexed earlier that month;
-        every one reaches purged_live."""
+    def burst(self, targets, expected):
+        """Deletion requests inside one simulated hour, of events indexed earlier that month; every one
+        reaches purged_live."""
         started = time.monotonic()
-        self.at(datetime(2031, 7, 14, tzinfo=timezone.utc))
-        targets = [self.put(f"Synthetic burst event {k} {word()}.") for k in range(self.BURST)]
-        from upms.index_jobs import APPEND
-        self.maintained(APPEND)
-        captured = time.monotonic()
-        hour = datetime(2031, 7, 15, 9, tzinfo=timezone.utc)
+        hour = datetime(2031, 7, 22, 9, tzinfo=timezone.utc)
         self.at(hour)
         identities = [self.drop([target], self.owner)["deletion_id"] for target in targets]
         requested = time.monotonic()
@@ -1761,11 +1863,10 @@ class PilotYear(InjectedClock, test_increment11e_db.RetrievalFixture):
         for identity in identities:
             self.finish_purge(identity)
         expected["tombstone"].update(identities)
-        return {"capture": round(captured - started, 1), "requests": round(requested - captured, 1),
-                "purge": round(time.monotonic() - requested, 1)}
+        return {"requests": round(requested - started, 1), "purge": round(time.monotonic() - requested, 1)}
 
 
-class DiscoverEnvironment(test_increment11e_db.RetrievalFixture):
+class DiscoverEnvironment(EnvironmentFixture):
     PREFIX = 240
 
     def capture(self, payload):
@@ -1776,26 +1877,6 @@ class DiscoverEnvironment(test_increment11e_db.RetrievalFixture):
         self.assertEqual(out.outcome, "committed")
         return out.result["revision_id"]
 
-    def catch_up(self):
-        """Run the indexer until no tier has work due (BATCH_SPANS spans per job)."""
-        from upms.index_jobs import APPEND
-
-        due = {"E1", "E2", "A"}
-        for _ in range(60):
-            if not due:
-                return
-            for tier in sorted(due):
-                try:
-                    self.build(APPEND, tier=tier)
-                except UpmsError as error:
-                    reason = error.fields.get("reason")
-                    self.assertIn(reason, ("purge_priority", "index_not_due"), error)
-                    if reason == "index_not_due":
-                        due.discard(tier)
-                    else:
-                        self.inst.purge.tick()            # an embargo's vector cleanup goes first
-        self.fail(f"the indexer did not catch up: {due}")
-
     def discover(self, **args):
         out = self.send(self.mcp, "discover", **args)
         env = self.envelope(out)
@@ -1803,35 +1884,36 @@ class DiscoverEnvironment(test_increment11e_db.RetrievalFixture):
         return env, json.loads(out["result"]), out["content"]
 
     def test_T159_discover_over_the_seeded_environment_prefix_then_narrow_twice(self):
-        """T159 over F-ENV's first records (the seeded generator, its 512-byte part), each placed in
-        one of six months; every seventh is embargoed, so it must not be counted."""
+        """T159 over F-ENV (the seeded generator), each record placed in one of six months; every seventh
+        is embargoed, so it must not be counted. The default takes the first 240 of the 100,000 records."""
         from datetime import datetime, timezone
         from .fenv8c import f_env
 
-        oracle, topics = {}, {}
-        for ordinal, payload in f_env(limit=self.PREFIX):
-            revision = self.capture(payload)
-            month = 1 + ordinal % 6
-            for table in ("record", "span"):
-                self.sql(f"UPDATE canonical.{table} SET committed_at = %s WHERE revision_id = %s",
-                         (datetime(2030, month, 10, tzinfo=timezone.utc), revision))
-            if ordinal % 7 == 6:
-                self.embargo(revision)
-                continue
-            key = f"2030-{month:02d}"
-            oracle[key] = oracle.get(key, 0) + 1
-            topic = payload.split(b"\n", 1)[0].decode().split()[-1]
-            topics.setdefault(topic, {}).setdefault(key, 0)
-            topics[topic][key] += 1
+        part = sizing.f_env_part("UPMS_T159_F_ENV_LIMIT", self.PREFIX)
+        phase = sizing.Phases("T159", base.cluster(), self.root)
+        oracle = {}
+        with phase("build the store", records=part["limit"]):
+            for ordinal, payload in f_env(**part):
+                revision = self.capture(payload)
+                month = 1 + ordinal % 6
+                for table in ("record", "span"):
+                    self.sql(f"UPDATE canonical.{table} SET committed_at = %s WHERE revision_id = %s",
+                             (datetime(2030, month, 10, tzinfo=timezone.utc), revision))
+                if ordinal % 7 == 6:
+                    self.embargo(revision)
+                    continue
+                key = f"2030-{month:02d}"
+                oracle[key] = oracle.get(key, 0) + 1
         self.build()
         window = {"time": {"from": "2030-01-01T00:00:00+00:00", "to": "2030-12-31T00:00:00+00:00"}}
-        self.window = window
-        env, found, text = self.discover(filters=window)
-        cells = list(found["counts"])
-        page = found
-        while page["continuation_token"]:
-            _, page, _ = self.discover(continuation_token=page["continuation_token"])
-            cells.extend(page["counts"])
+        with phase("discover") as facts:
+            env, found, text = self.discover(filters=window)
+            cells = list(found["counts"])
+            page, facts["pages"] = found, 1
+            while page["continuation_token"]:
+                _, page, _ = self.discover(continuation_token=page["continuation_token"])
+                cells.extend(page["counts"])
+                facts["pages"] += 1
         self.assertEqual({cell["month"]: cell["count"]["value"] for cell in cells if cell["kind"] == "event"}, oracle)
         for cell in cells:
             self.assertEqual((cell["scope"], cell["count"]["unit"], cell["count"]["status"]),
@@ -1844,12 +1926,15 @@ class DiscoverEnvironment(test_increment11e_db.RetrievalFixture):
         self.assertEqual(found["hub_orientation"], {"served_by": "upms_get_overview"})
         self.assertIn("upms_get_overview", text)
         # Narrow twice: a topic, then its first quarter.
-        self.catch_up()
-        env, first, _ = self.search(query_text="alpha", filters=window, refines_plan=found["plan_ref"])
+        with phase("index") as facts:
+            facts.update(self.catch_up())
+        with phase("narrow once"):
+            env, first, _ = self.search(query_text="alpha", filters=window, refines_plan=found["plan_ref"])
         self.assertIsNone(env["error"])
         self.assertEqual(first["coverage"]["execution"]["refines_plan"], found["plan_ref"])
         quarter = {"time": {"from": "2030-01-01T00:00:00+00:00", "to": "2030-03-31T00:00:00+00:00"}}
-        _, second, _ = self.search(query_text="alpha", filters=quarter, refines_plan=first["plan_ref"])
+        with phase("narrow twice"):
+            _, second, _ = self.search(query_text="alpha", filters=quarter, refines_plan=first["plan_ref"])
         execution = second["coverage"]["execution"]
         self.assertEqual(execution["refines_plan"], first["plan_ref"])
         unexplored = execution["unexplored"]

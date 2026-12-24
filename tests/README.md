@@ -1134,3 +1134,25 @@ D4 0.85 and evidence 1.89 with Amendments 1 to 6 (the last is D-216).
 - **`execute_at` still set with SQL,** outside Q4-1: `test_deletion.due`, and one place each in `test_increment11c_db`, `test_increment16c5_round1`, `test_increment16c6c_db` (W-8) and `test_index_rebuild_db`.
 - **Sockets.** `test_increment16c8f_db.RecoveryProcesses` needs Unix sockets. The others do not.
 - **Mutants.** `o6_` in `review_mutants.py`.
+
+### Increment 16c, size switches of the large cases
+
+Seven acceptance cases run in the suite at a small size. Each now has a switch for the size. `tests/sizing.py` reads
+them and prints whether the run is the full one. A run below the full size is no evidence for the full case.
+
+| Case | Test | Switch (default, full size) |
+| --- | --- | --- |
+| T159 | `test_increment16c8c_db.DiscoverEnvironment.test_T159_discover_*` | `UPMS_T159_F_ENV_LIMIT` (240, 100,000 records) |
+| T145 | `test_increment16c8b_db.IndexSequenceCases.test_T145_small_*` | `UPMS_T145_F_ENV_LIMIT` (12, 100,000 records). `UPMS_T145_PLANS` (1,000, 1,000) goes lower for probes only. |
+| T168 | `test_increment16c8c_db.PurgeWorkload.test_T168_many_*` | `UPMS_T168_BURST` (8, 1,000 deletions), `UPMS_T168_F_ENV_LIMIT` (0, 100,000 background records; no text fixes the store) |
+| T97 | `test_increment16c8c_db.PilotYear` | `UPMS_T97_EVENTS` (2,400, 100,000 in the year), `UPMS_T97_BURST` (0, 1,000 deletions) |
+| T155 | `test_increment16c8c_db.PurgeWorkload.test_T155_*` | `UPMS_T155_F_ENV_LIMIT` (0, 100,000 background records; no text fixes the store) |
+| X6 | `test_increment16c8c_db.SweepWindows` | `UPMS_X6_CAPTURES` (0, 60 real captures in each simulated minute) |
+| BK-1 | `test_increment16c8f_db.EnvelopeArchive` | `UPMS_BK1_F_ENV_LIMIT` (24, 100,000 records) |
+
+- **`UPMS_F_ENV_FIRST`.** F-ENV holds 10,000 records of 512 bytes, then 90,000 of 119 KB. With 10000 a run takes large
+  records only. A prefix alone says nothing about them.
+- **Phase lines.** Wall time, processor time of the test process, peak memory of the test and its database server,
+  and disk use. They are measurements, not assertions.
+- **Limits.** Some full sizes cannot finish as the test and the product stand. The scaling report of increment 16c
+  (`workplans/active/UPMS_Increment_16c_Full_Size_Scaling_2026-12-24.md`) gives the numbers.

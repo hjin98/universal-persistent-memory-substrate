@@ -1300,6 +1300,8 @@ class ScopeKeyCases(test_increment11e_db.RetrievalFixture):
 
 
 class IndexSequenceCases(test_deletion.DeletionFixture):
+    quota_bytes = 64 << 30          # F-ENV holds 10 GiB
+
     def test_T145_e2_issue_agrees_with_a_nearly_expired_index_lease(self):
         from contextlib import contextmanager
 
@@ -1480,53 +1482,76 @@ class IndexSequenceCases(test_deletion.DeletionFixture):
 
     def test_T145_small_seeded_sequence_compares_deletions_merges_and_renderings_with_reference(self):
         from collections import Counter
+        from itertools import islice
         from random import Random
 
         from upms import analyzer, eq, index, lexical
+        from upms.errors import UpmsError
         from upms.index_jobs import APPEND, MERGE, REBUILD
+        from . import base, sizing
         from .fretrieval import F_ENV_SEED, f_env
 
-        refs = [self.put(raw.decode()) for _, raw in f_env(limit=6)]
-        self.build()
-        appended = [self.put(raw.decode()) for _, raw in list(f_env(limit=12))[6:]]
+        part = sizing.f_env_part("UPMS_T145_F_ENV_LIMIT", 12)
+        plans = sizing.size("UPMS_T145_PLANS", 1000, 1000)
+        phase = sizing.Phases("T145", base.cluster(), self.root)
+
+        def whole(mode, tier="E1"):
+            """One job takes at most BATCH_SPANS spans; repeat it until the mode has nothing left to do."""
+            self.assertIsNotNone(self.build(mode, tier=tier))
+            while mode == APPEND or self.sql("SELECT 1 FROM canonical.segment WHERE tenant_id = %s AND tier = %s"
+                                             " AND state = 'building' LIMIT 1", (self.tenant, tier)):
+                try:
+                    self.assertIsNotNone(self.build(mode, tier=tier))
+                except UpmsError as error:
+                    self.assertEqual((mode, error.fields.get("reason")), (APPEND, "index_not_due"), error)
+                    return
+
+        records = f_env(**part)
+        with phase("build the store", records=part["limit"]):
+            refs = [self.put(raw.decode()) for _, raw in islice(records, part["limit"] - 6)]
+        with phase("index the store"):
+            whole(REBUILD)
+        appended = [self.put(raw.decode()) for _, raw in records]    # the last six
         derived = self.applied_rendering(appended[0])
-        self.build(APPEND)
+        whole(APPEND)
         removed = self.drop([refs[0]], self.connection("cli"))["deletion_id"]
         self.finish_purge(removed)
         rng = Random(F_ENV_SEED)
         vocabulary = ("alpha", "bravo", "charlie", "delta", "fixture", "checked", "topic", "absent")
         predicates = []
-        for _ in range(1000):
+        for _ in range(plans):
             left, right = rng.sample(vocabulary, 2)
             predicates.append(rng.choice((lexical.Term(left), lexical.Phrase(left + " " + right),
                                           lexical.Or((lexical.Term(left), lexical.Not(lexical.Term(right)))),
-                                          eq.Structural("issue", f"#{rng.randrange(1, 15)}"))))
+                                          eq.Structural("issue", f"#{part['first'] + rng.randrange(1, part['limit'] + 3)}"))))
         disagreements = Counter()
         examples = []
         for publish in (MERGE, REBUILD):
-            self.build(publish)
-            self.build(tier="E2")
+            with phase(f"{publish} and rebuild E2"):
+                self.build(MERGE) if publish == MERGE else whole(REBUILD)
+                whole(REBUILD, tier="E2")
             snapshot = self.snap()
             self.assertNotIn(refs[0], {span.revision for span in snapshot.spans})
             self.assertIn(derived, {span.revision for span in snapshot.spans})
             _, delta = index.coverage(snapshot.spans, snapshot.segments, analyzer.VERSION)
-            for number, predicate in enumerate(predicates):
-                check = self.jobs.verify_against_reference(snapshot, predicate, "en")
-                if check.outcome != "agreement":
-                    disagreements[publish, check.outcome] += 1
-                    if len(examples) < 8:
-                        result = check.execution
-                        if hasattr(result, "e2"):
-                            coverage = Counter((part.status, part.reason) for route in result.e2.values()
-                                               for part in route.parts.values())
-                            coverage.update(("unavailable", route.unavailable) for route in result.e2.values()
-                                            if route.unavailable)
-                        else:
-                            routes = (result,) if result.rendering is None else (result, result.rendering)
-                            coverage = Counter((part.status, part.reason) for route in routes
-                                               for part in (*route.segments.values(), route.delta))
-                        examples.append((publish, number, type(predicate).__name__, check.outcome,
-                                         len(check.expected), len(result.matches), dict(coverage)))
+            with phase(f"compare after {publish}", plans=plans):
+                for number, predicate in enumerate(predicates):
+                    check = self.jobs.verify_against_reference(snapshot, predicate, "en")
+                    if check.outcome != "agreement":
+                        disagreements[publish, check.outcome] += 1
+                        if len(examples) < 8:
+                            result = check.execution
+                            if hasattr(result, "e2"):
+                                coverage = Counter((part.status, part.reason) for route in result.e2.values()
+                                                   for part in route.parts.values())
+                                coverage.update(("unavailable", route.unavailable) for route in result.e2.values()
+                                                if route.unavailable)
+                            else:
+                                routes = (result,) if result.rendering is None else (result, result.rendering)
+                                coverage = Counter((part.status, part.reason) for route in routes
+                                                   for part in (*route.segments.values(), route.delta))
+                            examples.append((publish, number, type(predicate).__name__, check.outcome,
+                                             len(check.expected), len(result.matches), dict(coverage)))
             if delta:
                 disagreements[publish, "unpublished"] += len(delta)
         self.assertFalse(disagreements, f"Counts: {dict(disagreements)}. Examples: {examples}")

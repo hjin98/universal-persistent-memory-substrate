@@ -1356,9 +1356,8 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
 
 
 class EnvelopeArchive(test_restore.RestoreCase):
-    def _seed_envelope(self, scope, limit, began):
+    def _seed_envelope(self, scope, part):
         import os
-        from time import monotonic
 
         from .fretrieval import f_env
 
@@ -1396,7 +1395,7 @@ class EnvelopeArchive(test_restore.RestoreCase):
 
         # Populate only the synthetic cut. The post-cut writes and the entire
         # archive/restore trajectory below still use their production owners.
-        for _, payload in f_env(limit=limit):
+        for _, payload in f_env(**part):
             unit, identity = new_id(), new_id()
             key = os.urandom(crypto.KEY_BYTES)
             staged = self.store.stage(run, unit, crypto.seal(key, self.tenant, unit, "payload", payload))
@@ -1405,26 +1404,24 @@ class EnvelopeArchive(test_restore.RestoreCase):
             batch.append((unit, f"{unit}:{staged.digest}:{run}", len(payload), identity, wrapped))
             identities.add(unit)
             total += len(payload)
-            if len(batch) == 2000 or len(identities) == limit:
+            if len(batch) == 2000 or len(identities) == part["limit"]:
                 self.committer.internal(persist)
                 batch.clear()
-            if len(identities) % 10000 == 0:
-                print(f"BK-1 seeded {len(identities)} events in {monotonic() - began:.3f} s", flush=True)
         return identities, total
 
     def test_BK1_F_ENV_F_TAG_archive_at_the_cut_and_replay(self):
-        import os
         import shutil
-        from time import monotonic
 
         from upms import capture, sessions
         from upms.scope_controls import RestrictionTag
 
+        from . import base, sizing
         from .fretrieval import F_ENV_BYTES, F_ENV_COUNT, F_TAG
         from .test_increment16c6c_db import RoundTwoArchive
 
-        limit = int(os.environ.get("UPMS_BK1_F_ENV_LIMIT", "24"))
-        self.assertTrue(0 < limit <= F_ENV_COUNT)
+        part = sizing.f_env_part("UPMS_BK1_F_ENV_LIMIT", 24)
+        limit = part["limit"]
+        phase = sizing.Phases("BK-1", base.cluster(), self.tmp)
         scope = self.ids["scope"]
 
         def put(payload):
@@ -1433,8 +1430,8 @@ class EnvelopeArchive(test_restore.RestoreCase):
             self.assertEqual(captured.outcome, "committed", "F-ENV capture did not commit")
             return captured.result["revision_id"]
 
-        began = monotonic()
-        payloads, total = self._seed_envelope(scope, limit, began)
+        with phase("seed the store", records=limit):
+            payloads, total = self._seed_envelope(scope, part)
         self.assertEqual(len(payloads), limit)
         if limit == F_ENV_COUNT:
             self.assertEqual(total, F_ENV_BYTES)
@@ -1457,7 +1454,8 @@ class EnvelopeArchive(test_restore.RestoreCase):
 
         def validate(path):
             if path not in verified:
-                cut = unpack(path)
+                with phase("unpack and verify the archive"):
+                    cut = unpack(path)
                 self.assertTrue(payloads | tagged_ids <= set(cut.manifest["payload_units"]),
                                 "the signed archive omitted F-ENV or F-TAG payloads")
                 self.assertFalse(any(part.startswith("serving/") for part in cut.manifest["parts"]))
@@ -1496,11 +1494,11 @@ class EnvelopeArchive(test_restore.RestoreCase):
             self.store.close()
             shutil.rmtree(self.store.root)
             shutil.rmtree(self.keydir)
-            out = replay(path, hook=checkpoint, **kwargs)
+            with phase("restore"):
+                out = replay(path, hook=checkpoint, **kwargs)
             check_cut(out["core"])
             return out
 
         self.restore = restore_and_check
-        RoundTwoArchive.test_BK1_V2_post_snapshot_mutations_and_rotation_restore_under_pinned_keys(self)
-        print(f"BK-1 archive and restore: {limit} F-ENV events, {total} payload bytes, {monotonic() - began:.3f} s",
-              flush=True)
+        with phase("archive, verify, restore and check", payload_bytes=total):
+            RoundTwoArchive.test_BK1_V2_post_snapshot_mutations_and_rotation_restore_under_pinned_keys(self)

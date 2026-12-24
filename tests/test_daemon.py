@@ -63,6 +63,7 @@ class DaemonCase(DbCase):
 
     applied = True
     sizer = None                 # an agent-facing result needs one (reading I-74)
+    quota_bytes = 1 << 30
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -78,7 +79,7 @@ class DaemonCase(DbCase):
         use_synchronous_disk_sample(cls.inst)
         cls.inst.hold_serving()              # what Instance.start does first (F-S16CM3-01)
         cls.inst.committer.acquire()
-        cls.ids = credentials.provision(cls.inst.committer, cls.kms, cls.inst.places, quota_bytes=1 << 30)
+        cls.ids = credentials.provision(cls.inst.committer, cls.kms, cls.inst.places, quota_bytes=cls.quota_bytes)
         cls.inst.authenticator.start(cls.inst.places)
         if cls.applied:
             config.apply(cls.inst.committer, cls.cfg, owner=cls.ids["owner"],

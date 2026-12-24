@@ -10,17 +10,20 @@ F_ENV_SMALL_COUNT = 10_000
 F_MIX_TEXTS = ("请检查 Kubernetes 网络。", "请更新 Docker 文档。", "继续验证 Python 接口。")
 
 
-def f_env(*, limit=F_ENV_COUNT, seed=F_ENV_SEED):
-    """Yield (ordinal, payload) lazily. The full corpus occupies exactly 10 GiB."""
+def f_env(*, limit=F_ENV_COUNT, seed=F_ENV_SEED, first=0):
+    """Yield (ordinal, payload) lazily. The full corpus occupies exactly 10 GiB. A run below full size can
+    take ``limit`` records from ordinal ``first`` on; they are the same records as in the full corpus."""
     small_bytes = 512
     big_bytes, remainder = divmod(F_ENV_BYTES - F_ENV_SMALL_COUNT * small_bytes,
                                   F_ENV_COUNT - F_ENV_SMALL_COUNT)
     rng = Random(seed)
-    for ordinal in range(limit):
+    for ordinal in range(first + limit):
         topic = rng.choice(("alpha", "bravo", "charlie", "delta"))
         prefix = f"# Topic {topic}\nFixture {ordinal} checks src/{topic}.py and issue #{ordinal + 1}.\n"
         prefix += rng.choice(F_MIX_TEXTS) + "\n"
         size = small_bytes if ordinal < F_ENV_SMALL_COUNT else (
             big_bytes + (ordinal - F_ENV_SMALL_COUNT < remainder))
+        if ordinal < first:
+            continue
         raw = prefix.encode()
         yield ordinal, raw + b" " * (size - len(raw))
