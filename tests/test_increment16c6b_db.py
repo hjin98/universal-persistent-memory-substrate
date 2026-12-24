@@ -2,6 +2,8 @@
 from dataclasses import replace
 import os
 from random import Random
+from threading import Event
+from unittest import skipUnless
 from unittest.mock import patch
 
 import psycopg
@@ -15,7 +17,9 @@ from upms.index_jobs import APPEND, MERGE, REBUILD, IndexJobs
 from upms.objectstore import ObjectStore
 from upms.resources import Processing
 
+from . import test_contained_restore_db
 from .base import offline_for_upgrade
+from .test_backup import PG_BIN
 from .test_increment11a_db import SearchCase
 from .test_restore import RestoreCase
 
@@ -323,6 +327,72 @@ class Recovery(RestoreCase):
                                 " WHERE revision_id=%s", (corrected,)), [("zh-Hans", 1)])
         self.assertEqual(self.q(out["core"], "SELECT language,analysis_generation FROM canonical.span"
                                 " WHERE revision_id=%s", (tagged,)), [("und", 0)])
+
+
+@skipUnless(PG_BIN, "UPMS_PG_BIN names the PostgreSQL binaries")
+class DetectionRace(test_contained_restore_db.ContainedRestore):
+    """Q4-5 with Amendment 6 point 6 (D-216): a correction commits while the daemon's own deferred
+    detection, which has admitted and read the span, is still at work on it."""
+
+    direct_capture = test_contained_restore_db.AcknowledgedRestore.direct_capture
+
+    def test_Q4_5_a_correction_survives_the_detection_that_had_already_admitted_its_span(self):
+        path = self.archived(self.enable_archives())
+        self.lose_and_restore(path)
+        self.start_restored()
+        self.acknowledge()
+        self.build(REBUILD)                         # a restored instance has no exact index of its own
+        text = "配置缓存"
+        raced = self.direct_capture(self.owner, text)
+        peer = self.direct_capture(self.owner, "The cache remains available in this fixture.")
+        real, admitted, resume, seen = lang.tag, Event(), Event(), []
+
+        def detector(given):
+            if given != text:
+                return real(given)
+            seen.append(given)
+            admitted.set()
+            self.assertTrue(resume.wait(60))
+            return [lang.TaggedSpan(0, len(text.encode()), "en", "Latn", 0.95)]
+
+        with patch.object(lang, "tag", detector):
+            try:
+                self.review(self.scope)
+                self.assertTrue(admitted.wait(60), "the daemon did not start the deferred detection")
+                self.assertEqual(self.sql("SELECT p.outcome FROM canonical.processing p JOIN canonical.input_manifest m"
+                                          " ON m.manifest_id = p.input_manifest_ref"
+                                          " WHERE p.processing_kind = 'language_tags' AND m.input_revisions @> %s",
+                                          (Jsonb([{"revision_id": raced}]),)), [("uncertain",)])
+                self.assertEqual(self.tag_of(raced), ("und", 0, False))
+                self.applied("correct", raced, conn=self.owner, language_tag={"span": 0, "tag": "zh-Hans"})
+                self.assertEqual(self.tag_of(raced), ("zh-Hans", 1, True))
+            finally:
+                resume.set()
+            # The worker's next span shows that it has finished with this one.
+            self.eventually(lambda: self.tag_of(peer) == ("en", 1, False), "the uncorrected span was not detected")
+            self.assert_corrected(raced)            # found through the delta
+            self.build(APPEND)
+            self.d._stop.set()
+            self.inst.close()
+            self.start_restored()
+            later = self.sql("SELECT count(*) FROM canonical.span WHERE language_deferred IS NOT NULL")
+            self.assertEqual(later, [(0,)])
+            self.assert_corrected(raced)
+        self.assertEqual(seen, [text])                              # and it is not detected again
+
+    def tag_of(self, revision):
+        return self.sql("SELECT language, analysis_generation, language_corrected FROM canonical.span"
+                        " WHERE revision_id = %s", (revision,))[0]
+
+    def assert_corrected(self, revision):
+        self.assertEqual(self.tag_of(revision), ("zh-Hans", 1, True))
+        controls = self.revisions(revision, conn=self.owner)[0]["controls"]
+        self.assertEqual([(c["language_tag"]["tag"], c["language_tag"]["generation"], c["language_tag"]["detected"]["tag"])
+                          for c in controls], [("zh-Hans", 1, "und")])
+        for language, found in (("zh-Hans", [revision]), ("en", [])):
+            envelope, result, _ = self.search(self.owner, query_text="配置", filters={"languages": [language]})
+            self.assertIsNone(envelope["error"])
+            self.assertEqual(result["groups"]["exact"], found)
 
 
 class Eligibility(SearchCase):

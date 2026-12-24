@@ -1,4 +1,4 @@
-"""Increment 16c-8c: accounting (T17, CM-1, X21, X24) and workload (X25, T155, T168, X6, T97, T159)
+"""Increment 16c-8c: accounting (T17, CM-1, V-60, X21, X24) and workload (X25, T155, T168, X6, T97, T159)
 rows, through the real owners. Time is injected; no test sleeps."""
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from unittest.mock import Mock, patch
 
 import psycopg
 
-from upms import archive, authz, capture, delivery, overview, release, search
+from upms import archive, authz, capture, delivery, overview, release, search, tokens
 from upms.errors import UpmsError
 from upms.ids import new_id
 
@@ -36,7 +36,7 @@ SEARCH_CLASS = {"orientation": 1500, "recall": 4000, "explanation": 8000, "decis
 # D4 §10.10 structure limits (initial defaults), one scope.
 STRUCTURE = {"orientation": 2500, "recall": 6000, "explanation": 12000, "decision_basis": 12000}
 # D4 §10.7 (discover: orientation), §11.1 (L0 1,500; L1 3,000), §10.10 (key offer and preview: recall).
-# expand, get_evidence, get_history and deletion_status have no class in D4 0.77; read as recall.
+# Amendment 6 point 1 (D-216): expand, get_evidence, get_history and deletion_status count as recall.
 RECALL = 4000
 ENVELOPE = 256
 ALLOWANCE = 50_000              # D4 §10.6 initial task allowance
@@ -93,9 +93,12 @@ class Tap:
                          {"name": "upms_" + operation, "arguments": {"task_ref": self.task, **args}})
         wire, *parts = [block["text"] for block in reply["result"]["content"]]
         env = json.loads(wire)
+        # D4 §13.2, C-13.2-11: the write is its content, its structure and its envelope, and no more.
+        case.assertIn(len(parts), (0, 2), operation)
+        case.assertIn("sizes", env, wire)
         case.assertNotIn(self.stamp, wire)
         e_ref = case.sizer.count(wire)
-        case.assertLessEqual(e_ref, ENVELOPE)
+        case.assertTrue(1 <= e_ref <= ENVELOPE, e_ref)
         case.assertEqual(env["sizes"]["envelope_ref"], e_ref)
         memory = structure = 0
         data = None
@@ -105,10 +108,16 @@ class Tap:
             whole = case.sizer.count(payload) + case.sizer.count(rendering)
             memory = whole
             if operation == "search":
+                excerpts = [text for item in data["items"]
+                            for text in (item["excerpt"], item.get("original_excerpt")) if text is not None]
                 memory = sum(case.sizer.count(text) + case.sizer.count(json.dumps(text, ensure_ascii=False))
-                             for item in data["items"]
-                             for text in (item["excerpt"], item.get("original_excerpt")) if text is not None)
+                             for text in excerpts)
                 structure = whole - memory
+        # Counted before anything is judged, so that one wrong answer does not spoil the next account.
+        with self.lock:
+            self.spent += memory + structure
+            self.envelopes += e_ref
+            case.assertLessEqual(self.spent, self.cap)
         maximum = args.get("max_content")
         if concurrent:
             # Under concurrency the remaining allowance a call saw depends on the order of commits;
@@ -133,19 +142,19 @@ class Tap:
             case.assertEqual((env["status"], parts, env["content_parts"]), ("budget_limited", [], []), operation)
             case.assertIn("counts", env)
             case.assertIn("next_calls", env)
-        if parts and operation in LAYERS:
-            case.assertEqual(env["detail"], served_layer(operation, args.get("detail")), (operation, args))
-        if not parts and env["status"] == "budget_limited":
-            case.assertIsNone(env["detail"])
+        # D4 §10.8 with Amendment 6 point 2 (D-216).
+        layer = served_layer(operation, args.get("detail")) if operation in LAYERS else None
+        if operation == "explain_access" and env["result"] is not None:
+            # Its layer travels inside the envelope. CM-6 names that layer for it, and the amendment gives
+            # null to every envelope alone. Which holds without allowance is open; no case decides it here.
+            case.assertIn(env["detail"], (layer,) if min(before, 1 if maximum is None else maximum) else (layer, None))
+        else:
+            case.assertEqual(env["detail"], layer if parts else None, (operation, args))
         if operation in delivery.READ_OPERATIONS:
             case.assertEqual(env["scope_note"], "results cover only records you may read")
         stored = case.sql("SELECT coalesce(c_ref, 0) + g_ref, e_ref, task_key FROM canonical.release"
                           " WHERE release_id = %s", (env["release_record_ref"],))
         case.assertEqual(stored, [(memory + structure, e_ref, self.key)], operation)
-        with self.lock:
-            self.spent += memory + structure
-            self.envelopes += e_ref
-            case.assertLessEqual(self.spent, self.cap)
         return env, data
 
     def accounted(self):
@@ -273,11 +282,183 @@ class AccountingCases(test_increment11e_db.RetrievalFixture):
                 with self.subTest(zero=operation):
                     env, _ = tap.call(operation, args, known=known, consequence=cls)
                     self.assertIsNone(env["error"])
+            # An acknowledgement is an operation outside the layer table.
+            for left in (ALLOWANCE, 0):
+                tap.leave(left)
+                tap.call("save_note", {"text": f"{stamp} synthetic last note.", "marks": [], "declarations": NONE,
+                                       "request_id": new_id()}, known=0)
         # A nearly spent allowance released some results and refused others.
         self.assertGreater(released.get("nearly", 0), 0)
         self.assertLess(released.get("nearly", 0), released["ample"])
         self.assertNotIn("spent", released)
         self.assertEqual(tap.accounted(), (tap.spent, tap.envelopes))
+
+    def test_T17_CM1_the_four_added_lookups_are_cut_at_the_recall_limit(self):
+        """Amendment 6 point 1 (D-216): with an ample allowance and more to show than 4,000 tokens, it is
+        the class that ends the page, and a continuation goes on."""
+        tap = self.tap()
+        many = self.own(("one part of a longer record " * 12 + "这是较长记录的一个部分。" * 12) * 20, tap.conn)
+        changing = first = self.own("one version of a changing record " * 60, tap.conn)
+        for number in range(8):
+            changing = self.applied("correct", changing, conn=tap.conn,
+                                    replacement=f"version {number} of a changing record " * 60)["revision_id"]
+        read_often = self.own("A record that is read often.", tap.conn)
+        for number in range(120):                           # each read is a line of the deletion's status
+            self.expand(conn=tap.conn, revision=read_often, task_ref=f"reading {number // 20}")
+        deletion = self.drop([read_often], tap.conn)["deletion_id"]
+        for operation, args in (("expand", {"revision": many, "detail": "full"}), ("get_evidence", {"item": many}),
+                                ("get_history", {"logical_id": self.logical(first), "detail": "full"}),
+                                ("deletion_status", {"deletion_id": deletion})):
+            with self.subTest(operation=operation):
+                tap.leave(ALLOWANCE)
+                env, data = tap.call(operation, args, known=RECALL)
+                self.assertEqual(env["status"], "cut")
+                self.assertGreater(env["sizes"]["content_ref"], RECALL // 2)
+                name = "continuation" if operation == "expand" else "continuation_token"
+                again, _ = tap.call(operation, {**args, name: data["continuation_token"]}, known=RECALL)
+                self.assertGreater(again["sizes"]["content_ref"], 0)
+
+    def test_V60_X15_a_write_is_content_structure_and_envelope_each_within_its_own_bound(self):
+        """D4 §13.2 and C-13.2-11 with Amendment 6 point 7 (D-216). ``Tap.call`` counts the parts of every
+        write below against the class limit, the requested limit, the structure limit, the allowance and
+        the envelope's bound. This test makes each of them the one that decides."""
+        tap = self.tap()
+        revision = self.own(f"{tap.stamp} " + "synthetic body of a bounded answer " * 12, tap.conn)
+        self.build()
+        one = {"query_text": tap.stamp, "consequence_class": "recall", "page_size": 1}
+        nothing = {"query_text": word(), "consequence_class": "recall", "filters": {"kinds": ["coordination"]}}
+
+        def ask(args, left=ALLOWANCE):
+            tap.leave(left)
+            env, data = tap.call("search", args, known=RECALL, consequence="recall")
+            self.assertIsNone(env["error"])
+            return env, data, env["sizes"]["content_ref"], env["sizes"]["structure_ref"]
+
+        _, data, content, structure = ask(one)
+        self.assertEqual([item["revision_ref"] for item in data["items"]], [revision])
+        with self.subTest("content exactly at the requested limit, with a structure larger than it"):
+            env, data, *sizes = ask({**one, "max_content": content})
+            self.assertEqual([item["revision_ref"] for item in data["items"]], [revision])
+            self.assertEqual(sizes[0], content)
+            # More than the old §13.2 allowed for the whole write.
+            self.assertGreater(sizes[1], content + ENVELOPE)
+        with self.subTest("one token less"):
+            env, data, *_ = ask({**one, "max_content": content - 1})
+            self.assertEqual((data, env["status"]), (None, "budget_limited"))
+        with self.subTest("structure only"):
+            for maximum in ({}, {"max_content": 1}):
+                env, data, *sizes = ask({**nothing, **maximum})
+                self.assertEqual((data["items"], sizes[0], env["detail"]), ([], 0, "index"))
+                self.assertGreater(sizes[1], 0)
+        with self.subTest("an allowance that holds either part and not both"):
+            left = structure + content // 2
+            self.assertLess(content, left)
+            env, data, *_ = ask(one, left)
+            self.assertEqual((data, env["status"]), (None, "budget_limited"))
+            self.assertEqual(env["next_calls"][0]["call"], "escalate")
+        with self.subTest("an allowance that just holds both"):
+            # The tokens inside the structure vary a little in size from call to call.
+            _, data, *sizes = ask(one, structure + content + 48)
+            self.assertIsNotNone(data)
+            self.assertLess(tap.remaining(), content)
+        for limits, left in (({}, 0), ({"max_content": 0}, ALLOWANCE)):
+            for args in (one, nothing):
+                with self.subTest("zero allowance", limits=limits, args=args):
+                    env, data, *_ = ask({**args, **limits}, left)
+                    self.assertEqual((data, env["status"]), (None, "budget_limited"))
+        self.assertEqual(tap.accounted(), (tap.spent, tap.envelopes))
+
+    def test_V60_a_whole_content_result_exactly_at_its_bound_keeps_its_envelope(self):
+        """Every other result counts both its texts as content, so its numbers count themselves: the limit
+        stands in the text. Fixed identities keep the rest of the text the same between two calls."""
+        tap = self.tap()
+        revision = self.own("A synthetic accounting fixture with complete content.", tap.conn)
+        identities = ("a" * 25 + letter for letter in "bcdefghijklmnopqrstuvwxyz")
+        issue, snapshots = tokens.issue, []
+
+        def fixed_snapshot(key, *, kind, **options):
+            if kind != "snapshot":
+                return issue(key, kind=kind, **options)
+            if not snapshots:
+                snapshots.append(issue(key, kind=kind, **options))
+            return snapshots[0]
+
+        def expand(maximum, left=ALLOWANCE):
+            tap.leave(left)
+            return tap.call("expand", {"revision": revision, "detail": "full", "max_content": maximum}, known=RECALL)
+
+        with (patch.object(delivery, "new_id", side_effect=identities),
+              patch.object(tokens, "issue", side_effect=fixed_snapshot)):
+            bound = RECALL
+            for _ in range(6):
+                env, data = expand(bound)
+                self.assertIsNotNone(data)
+                if env["sizes"]["content_ref"] == bound:
+                    break
+                bound = env["sizes"]["content_ref"]
+            self.assertEqual((env["sizes"]["content_ref"], env["status"]), (bound, "complete"))
+            self.assertIn(revision, json.dumps(data))
+            env, data = expand(bound - 1)
+            self.assertLess(env["sizes"]["content_ref"], bound)
+            for maximum, left in ((0, ALLOWANCE), (RECALL, 0)):
+                self.assertIsNone(expand(maximum, left)[1])
+
+    def test_V60_X15_writes_before_during_and_after_a_redaction_keep_their_bounds(self):
+        """X15: T02's stalled writer under a redaction, with a search answer. A revoked right writes one
+        bare error; a held write that goes on is whole and within its bounds; so is the next one."""
+        class Gate(io.BytesIO):
+            """The consumer's pipe: a write waits while ``closed`` is set."""
+            closed, started, resume = False, Event(), Event()
+
+            def write(self, data):
+                if self.closed:
+                    self.started.set()
+                    if not self.resume.wait(8):
+                        raise AssertionError("the test did not resume its stream")
+                return super().write(data)
+
+        tap = self.tap()
+        tap.out = tap.server.out = pipe = Gate()
+        tap.server.write_timeout = 10                       # the 1 s exit has its own X15 case
+        text = f"{tap.stamp} secret release stimulus"
+        first, second = (self.own(text, tap.conn) for _ in range(2))
+        self.build()
+        query = {"query_text": tap.stamp, "consequence_class": "recall"}
+        direct, start = self.connection("cli"), text.index("secret")
+        removal = {"conn": direct, "remove_spans": [{"byte_start": start, "byte_end": start + 6}]}
+
+        point, reached = "release.after_commit_before_send", Event()
+        self.inst.delivery.failpoints = held = delivery.Failpoints({point: "hold"}, log=lambda _: reached.set())
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            call = pool.submit(self.rpc, tap.server, pipe, "tools/call",
+                               {"name": "upms_search", "arguments": {**query, "task_ref": "revoked-" + word()}})
+            try:
+                self.assertTrue(reached.wait(10))
+                self.assertIsNone(self.mutate("redact", first, **removal)["error"])
+            finally:
+                held.release(point)
+            blocks = call.result(timeout=30)["result"]["content"]
+        self.inst.delivery.failpoints = delivery.Failpoints()
+        self.assertEqual([block["text"] for block in blocks], ['{"error":"release_revoked"}'])
+
+        request = new_id()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pipe.closed = True
+            call = pool.submit(tap.call, "search", query, known=RECALL, consequence="recall")
+            try:
+                self.assertTrue(pipe.started.wait(10))
+                self.assertEqual(self.mutate("redact", second, request_id=request, **removal)["error"],
+                                 {"error": "barrier_deadline_failed"})
+                self.assertEqual(pipe.getvalue(), b"")
+            finally:
+                pipe.closed = False
+                pipe.resume.set()
+            _, data = call.result(timeout=30)
+        self.assertIn(second, [item["revision_ref"] for item in data["items"]])
+        self.assertIsNone(self.mutate("redact", second, request_id=request, **removal)["error"])
+        _, data = tap.call("search", query, known=RECALL, consequence="recall")
+        self.assertEqual(len(data["items"]), 2)
+        self.assertNotIn("secret", json.dumps(data))
 
     def test_T17_concurrent_calls_of_one_task_never_overspend_its_allowance(self):
         tap = self.tap()

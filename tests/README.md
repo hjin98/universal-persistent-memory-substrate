@@ -52,7 +52,7 @@ A named test must pass on the control and fail on the edit to show that the muta
 | `test_migrate` | D4 §5.4; no migration narrows the control kinds an earlier one allowed (Migration 7 restates the list) | — |
 | `test_committer.KeyCacheBounds`, `ReviewRepairs.test_f02_*` | D4 §15 cache bound and barrier drop (S-7 part) | — |
 | `test_backup.KitAndBuild` | BK-1 (build, the pin, the incomplete build, negatives (a) to (e), test restore), BK-8 (kit; no recovery private key stored; new key pair keeps the signing key; only the owner configures), BK-7 (part: names and bytes carry no marker) | No restore over a live instance or replay (§14.4 steps 2 to 5); no re-authentication; no command line |
-| `test_backup.Publication` | BK-2 (first and seeded publication under every crash point, deletion only after the new `current` record, verification failure, no name written over, dated `keep_latest` 3, the disk reserve, discovery rejecting a bad digest) | Local targets; the 10-min stalled upload under capture load is not run |
+| `test_backup.Publication` | BK-2 (first and seeded publication under every crash point, deletion only after the new `current` record, verification failure, no name written over, dated `keep_latest` 3, the disk reserve, discovery rejecting a bad digest) | Local targets; the ten-minute stalled upload is in `test_stalled_upload_db` |
 | `test_backup.Remote` | BK-2 and BK-5 (part) on a remote target: rclone's local backend stands in for F-REMOTE (provider-held replaced copy, a target that cannot move, a corrupted upload, an unreachable target) | No real provider, hidden versions or retention transitions |
 | `test_backup.Protection`, `ProtectionNone` | BK-6 (none, local and declared targets, configured versus effective, the age warning, the L0 line) | No replica configurations |
 | `test_backup.Prefix` | BK-10 (b) and (d): the decision-closed prefix, its single deadline, closure `undecided` in the inventory, the `archive_copy` entries and the status | Restoring such an archive: `test_restore.ReplayDecisions` covers the committed-row case only |
@@ -355,7 +355,7 @@ Run the new host fixtures with `UPMS_PG_BIN=ENV/bin PYTHONPATH=src:. ENV/bin/pyt
 | X18 | Physical fixture sequencing and inventory need execution. Live provider/site transport, bounded RPO/RTO at the profile envelope and comprehensive scans are pending. The prior rotation and associated-data tests remain applicable. |
 | T156 | The remaining lexical execution and absence assertions need 11. A-tier production and rebuild need 10b and 11. |
 | BK-1 | Negatives, pinning and copies remain in earlier suites. The live and scratch paths need host execution. Post-restore retrieval checks need 10b and 11. |
-| BK-2 | Publication and discovery are covered by earlier tests. F-REMOTE transfer/load timing and final reconciliation remain. |
+| BK-2 | Publication and discovery are covered by earlier tests, and captures during a stalled upload by `test_stalled_upload_db`. Final reconciliation remains. |
 | BK-3 | Library results for (i), (iv) and (viii) remain applicable. The continuity command and local-head variants are mapped above. Embedding, language-defer/review and processor-gate trajectories need complete fixtures and 10b/11 for retrieval. |
 | BK-4 | Earlier containment and direct-entry review tests remain. The whole trajectory is in `test_contained_restore_db` (closure tests, part 3). |
 | BK-5 | Earlier lost-inventory, provider and replica exits remain. The new local, F-REMOTE and residual-boundary fixtures need host execution. Continuous physical-copy retirement stays SC-I15B-01. An adopted provider retention value is needed only for the corresponding value-bound run. |
@@ -1042,7 +1042,7 @@ postponement and loss of an oversized hit.
 | `test_allocation_growth_db.WholeAllocationIsReserve` | W-18, second run | A 2 GiB allocation refuses captures, indexing and embedding at once, and a permission change goes on. |
 
 - **Open points of D4.** `reference_overview.OPEN` names them. A comparison neither demands nor forbids what depends on one.
-- **"Recent" events.** `reference_overview.recent` holds the period of 168 hours by commit time. This is point 3 of the proposed Amendment 6. It is not ratified. Another ruling changes this one function.
+- **"Recent" events.** `reference_overview.recent` holds the period of 168 hours by commit time. This is D4 §11.1 with point 3 of Amendment 6 (D-216).
 - **Budgets.** T36 and T46 raise the overview's 200 ms limit to 30 s, so that a busy machine does not decide a comparison. T46 sets the commit limit to 2 for the stale page.
 - **Mutants.** `o1_` (overview) and `o2_` (W-18) in `review_mutants.py`. The `o2_` mutants name the short run.
 - **Sockets.** None of these classes needs a Unix socket. With `UPMS_PG_TCP=1` they run in a sandbox that refuses them.
@@ -1080,3 +1080,36 @@ postponement and loss of an oversized hit.
 - **Not `0adc30c`.** That earlier schema-40 commit has another text of migration 39. The migrator refuses such a database by design.
 - **Unratified.** The operator's upgrade procedure is not ratified. The tests call the migrator directly, with no instance running.
 - **Mutants.** `o4_` in `review_mutants.py`.
+
+### Increment 16c, closure tests, part 5A (Amendment 6, D-216)
+
+| Test | Cases | What it checks |
+| --- | --- | --- |
+| `test_increment16c8c_db.Tap` | T17, CM-1, V-60 | Reads every MCP write and counts its content, structure and envelope with the pinned tokenizer, each against its own bound. Checks the layer that the envelope states. |
+| `AccountingCases.test_V60_*` | V-60, C-13.2-11, X15 | A structure larger than the content cap, a page of structure only, an allowance that holds either part but not both, zero allowances, content exactly at its bound, and the writes before, during and after a redaction |
+| `AccountingCases.test_T17_CM1_the_four_added_lookups_are_cut_at_the_recall_limit` | T17, CM-1 | `expand`, `get_evidence`, `get_history` and `deletion_status` end a page at 4,000 tokens although the allowance is ample |
+| `test_increment16c8b_db.RetrievalCases.test_CM_6_*` | CM-6 | Every read of the layer table at every requested layer, first with room, then with nothing left for the task |
+| `test_increment16c8a_db.MixedQuery` | W-23 | The real splitter and analyzer. Both orders, the alternative, and similarity apart |
+| `test_increment16c8a_db.DerivedCustody.test_T55_*` | T55 | `db-choice` and `database` as decisions: the offer before the second decision, then the cues. The pinned score is 0.8856 against 0.85. **A miss reopens the calibration. The pair is not changed.** |
+| `test_increment16c8a_db.CaptureTime.test_V3_*` | V-3 | Observed time and precision, the October filter, and the 168 hours at the cutoff and one microsecond before it |
+
+- **V-3 is not complete.** The stored projection counts seven calendar days in the database's time zone, so it is an hour off across a clock change (F-CT5A-01). The test that shows this waits for the repair and is not in the tree. The served overview is right.
+- **W-23 and the splitter.** The splitter tags "部署" alone as `zh` with the ambiguous script `Hani`, and the analyzer then uses n-grams. The owner's tag correction makes it the zh-Hans record that the case asks for (F-CT5A-02).
+- **`explain_access` without allowance.** Its layer travels inside the envelope. D4 §10.8 then asks for the layer and for `null` at once. The tests accept both there (F-CT5A-03).
+- **Mutants.** `o5_` in `review_mutants.py`, and the older ones that name these tests.
+
+### Increment 16c, closure tests, part 5B
+
+Amendment 6 of D4 0.85 and evidence 1.89 (D-216), points 5 and 6.
+
+| Module | Cases | What it checks |
+| --- | --- | --- |
+| `test_stalled_upload_db.FullStall` | BK-2, captures during a stalled upload | 600 captures over 600 s of real time while a real archive's upload is held in front of rclone. Each has its own deadline and thread, so a slow answer cannot delay or hide another. Latency counts from the deadline. **Only with `UPMS_BK2_FULL=1`.** About ten and a half minutes. It prints every latency. |
+| `test_stalled_upload_db.ShortStall` | none | The same for 20 s. It is the daily run and the one the mutants name. **It is no evidence for BK-2**, and its output says so. |
+| `test_increment16c5_db.WithdrawnRight` | Q4-1 (c) | Two whole-scope deletions, each stopped after its entry, which is written in parts. While the daemon is stopped, each session gets a later grant. The grants differ only in the right to write. Start-up commits one deletion and voids the other, once. The retry gets the stored receipt. |
+| `test_increment16c6b_db.DetectionRace` | Q4-5, the race | The daemon's own deferred detection is paused inside the detector. The span is corrected. The detector then gives another tag. The correction, its generation, its history and the search by language survive, also a restart, while the next span is detected. |
+
+- **The fixture of Q4-1 (c).** `revise_grant_while_stopped` is the only one of its kind, and no other branch may use it. The void row of branch (m) comes from a restriction that a real command commits between two parts.
+- **Moved clocks.** `test_BK2_ten_minute_upload_stall_with_one_capture_per_second_and_maintenance` moves a clock and issues each capture after the last answer. It stays as a regression and does not count for BK-2.
+- **Sockets.** These classes run with `UPMS_PG_TCP=1` in a sandbox that refuses Unix sockets. The process twins of Q4-1 (c) in `test_increment16c8f_db.RecoveryProcesses` need them.
+- **Mutants.** `o5_q41_`, `o5_q45_` and `o5_bk2_` in `review_mutants.py`.

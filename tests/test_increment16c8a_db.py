@@ -20,7 +20,7 @@ from unittest.mock import patch
 import psycopg
 from psycopg import sql
 
-from upms import archive, authz, capture, config, crypto, deletion, delivery, e2, embedding, eq, lang, lexical, mcp
+from upms import archive, authz, capture, config, coordination, crypto, deletion, e2, embedding, eq, lang, lexical, mcp
 from upms import overview, release, search, sessions, tokens
 from upms.errors import UpmsError
 from upms.ids import new_id
@@ -66,13 +66,18 @@ class CaptureTime(LifecycleCase):
                 " FROM canonical.event e JOIN canonical.context_frame f USING (tenant_id,revision_id)"
                 " WHERE e.revision_id=%s", (rev,)), [(observed, precision, observed, november)])
             matches.append(rev)
-        base = {"query_text": matches[0], "filters": {"kinds": ["event"]}}
-        unrestricted = self.send(self.mcp, "search", **base)
-        self.assertIn(matches[0], json.loads(unrestricted["result"])["groups"]["exact"])
-        base["filters"]["time"] = {"axis": "commit", "from": "2026-10-01T00:00:00Z",
-                                   "to": "2026-10-31T23:59:59Z"}
-        scoped = self.send(self.mcp, "search", **base)
-        self.assertNotIn(matches[0], json.loads(scoped["result"])["groups"]["exact"])
+
+        def found(revision, *period):
+            filters = {"kinds": ["event"]}
+            if period:
+                filters["time"] = {"axis": "commit", "from": period[0], "to": period[1]}
+            answer = self.send(self.mcp, "search", query_text=revision, filters=filters)
+            return revision in json.loads(answer["result"])["groups"]["exact"]
+
+        for revision in matches:
+            self.assertTrue(found(revision))
+            self.assertTrue(found(revision, "2026-11-01T00:00:00Z", "2026-11-30T23:59:59Z"))
+            self.assertFalse(found(revision, "2026-10-01T00:00:00Z", "2026-10-31T23:59:59Z"))
 
     def test_V3_direct_timestamp_is_sampled_before_commit(self):
         observed = datetime(2026, 10, 20, 8, tzinfo=timezone.utc)
@@ -131,39 +136,56 @@ class CaptureTime(LifecycleCase):
             args["continuation_token"] = page["continuation_token"]
         self.fail("r2_reason=overview_continuation_not_exhausted")
 
-    def test_V3_r2_overview_commit_recency_and_expiry_keep_observed_time_and_precision(self):
-        start = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
-        clock = start
+    def at_the_cutoff(self, cut, *, late=False):
+        """D4 §11.1 with Amendment 6 point 3 (D-216): commit events 168 hours before ``cut`` and just before
+        that, then read at ``cut``. The projection runs after each commit, or ``late``, once at ``cut``.
+        Returns both groups of events with their observed time and precision, the lines served at ``cut``
+        and the events whose line is stored then."""
+        clock = cut
         begin = self.inst.committer._begin
 
         def allocate(conn):
             position, _ = begin(conn)
             return position, clock
 
-        cases = (({"time": start.isoformat()}, start, "exact"), ({"time": "unknown"}, None, "unknown"),
-                 ({}, None, "unknown"), ({"time": (start - timedelta(days=10)).isoformat()},
-                                         start - timedelta(days=10), "exact"),
-                 ({"time": (start + timedelta(days=365)).isoformat()}, start + timedelta(days=365), "exact"))
+        def capture_at(moment):
+            nonlocal clock
+            clock = moment
+            made = {}
+            for observed in (moment, moment - timedelta(days=400), moment + timedelta(days=365), None):
+                frame = {"time": observed.isoformat() if observed is not None else "unknown"}
+                revision = self.turn(role="user", text="A recorded observation.", frame=frame)["revision_id"]
+                made[revision] = (observed, "unknown" if observed is None else "exact")
+            made[self.turn(role="user", text="An observation without a time.", frame={})["revision_id"]] = (None, "unknown")
+            if not late or moment == cut:
+                self.inst.projection.drain_ready(128)
+            return made
+
         with (patch.object(self.inst.committer, "_begin", side_effect=allocate),
               patch.object(overview, "datetime", wraps=datetime) as read_clock):
             read_clock.now.side_effect = lambda zone: clock
-            refs = {self.turn(role="user", text="A recorded observation.", frame=frame)["revision_id"]:
-                    (observed, precision) for frame, observed, precision in cases}
-            self.inst.projection.drain_ready(128)
+            cutoff = cut - timedelta(hours=168)
+            before, recent = capture_at(cutoff - timedelta(microseconds=1)), capture_at(cutoff)
+            self.assertEqual({at for at, in self.sql("SELECT committed_at FROM canonical.event WHERE revision_id=ANY(%s)",
+                                                     (list(recent),))}, {cutoff})
+            capture_at(cut)
             lines = self.recent_event_lines()
-            self.assertTrue(refs.keys() <= lines.keys(), "r2_reason=overview_dropped_recent_commits")
-            for ref, (observed, precision) in refs.items():
-                self.assertEqual((lines[ref]["time"], lines[ref]["time_precision"]),
-                                 (observed.isoformat() if observed is not None else None, precision),
-                                 "r2_reason=overview_lost_observation_precision")
-            stored = "SELECT count(*) FROM serving.hub_line WHERE handle=ANY(%s)"
-            self.assertEqual(self.sql(stored, (list(refs),)), [(5,)], "r2_reason=projection_dropped_recent_commits")
-            clock = start + timedelta(days=7, seconds=1)
-            fresh = self.turn(role="user", frame={"time": "unknown"})["revision_id"]
-            self.inst.projection.drain_ready(128)
-            after = self.recent_event_lines().keys()
-            self.assertTrue(fresh in after and not (refs.keys() & after), "r2_reason=overview_retained_expired_commits")
-            self.assertEqual(self.sql(stored, (list(refs),)), [(0,)], "r2_reason=projection_retained_expired_commits")
+            stored = {handle for handle, in self.sql("SELECT handle FROM serving.hub_line")}
+        return before, recent, lines, stored
+
+    def test_V3_an_event_is_recent_for_168_hours_after_its_commit_whatever_its_observed_time(self):
+        for late, cut in ((False, datetime(2026, 12, 10, 12, tzinfo=timezone.utc)),
+                          (True, datetime(2027, 1, 10, 12, tzinfo=timezone.utc))):
+            with self.subTest(late=late):
+                before, recent, lines, stored = self.at_the_cutoff(cut, late=late)
+                self.assertLessEqual(recent.keys(), lines.keys(), "the overview dropped an event at the cutoff")
+                self.assertFalse(before.keys() & lines.keys(), "the overview kept an event from before the cutoff")
+                for revision, (observed, precision) in recent.items():
+                    self.assertEqual((lines[revision].get("time"), lines[revision].get("time_precision")),
+                                     (observed.isoformat() if observed is not None else None, precision),
+                                     "the overview does not show the observed time and its precision")
+                self.assertLessEqual(recent.keys(), stored, "the projection dropped an event at the cutoff")
+                self.assertFalse(before.keys() & stored, "the projection kept an event from before the cutoff")
 
     def test_S8_r2_overview_has_no_user_visible_late_objection_history(self):
         self.turn(role="user", text="A line for the orientation projection.")
@@ -366,86 +388,79 @@ class CanonicalProtection(BatchFixture):
             "name": "upms_" + name, "arguments": arguments}})
         return [part["text"] for part in json.loads(stream.getvalue())["result"]["content"]]
 
-    def test_V60_mcp_write_counts_envelope_and_content_at_both_bounds(self):
-        target = self.put("A synthetic accounting fixture with complete content.")
-        identities = ("a" * 25 + letter for letter in "bcdefghijk")
-        issue = tokens.issue
-        snapshots = []
 
-        def fixed_snapshot(key, *, kind, **fields):
-            if kind != "snapshot":
-                return issue(key, kind=kind, **fields)
-            if not snapshots:
-                snapshots.append(issue(key, kind=kind, **fields))
-            return snapshots[0]
+class MixedQuery(SearchCase):
+    """Alone in its class: it counts every record of its scope, so no other test may add one."""
 
-        # Keep the size of opaque metadata stable while changing the requested cap.
-        with (self.mcp_server() as (server, stream),
-              patch.object(delivery, "new_id", side_effect=identities),
-              patch.object(tokens, "issue", side_effect=fixed_snapshot)):
-            self.assert_mcp_bound(server, stream, target)
+    def test_W23_mixed_query_generates_both_analyses_and_matches_within_one_span(self):
+        """W-23 with Amendment 6 point 4 (D-216): the real splitter and analyzer, D4 §§8.3, 9.1, 10.3."""
+        records = {text: self.capture_text(text) for text in ("部署", "deployment", "部署 deployment", "检查部署情况")}
+        chinese, english, mixed, sentence = records.values()
+        # The splitter cannot tell the script of 部署 alone: both scripts write it so. It says `zh`, not
+        # zh-Hans. The owner's own correction (D4 §12.3) makes these two spans the zh-Hans of the case.
+        for revision in (chinese, mixed):
+            self.assertIsNone(self.mutate("correct", revision, conn=self.owner, request_id=new_id(),
+                                          language_tag={"span": 0, "tag": "zh-Hans"})["error"])
+        self.build()
+        self.build(tier="A")
+        spans = self.sql("SELECT revision_id, CASE language WHEN 'zh' THEN language || '-' || script ELSE language END,"
+                         " byte_start, byte_end FROM canonical.span"
+                         " WHERE revision_id = ANY(%s) ORDER BY revision_id, span_no", (list(records.values()),))
+        self.assertEqual({revision: [row[1:] for row in spans if row[0] == revision] for revision in records.values()},
+                         {chinese: [("zh-Hans", 0, 6)], english: [("en", 0, 10)],
+                          mixed: [("zh-Hans", 0, 7), ("en", 7, 17)], sentence: [("zh-Hans", 0, 18)]})
+        everything = set(records.values())
 
-    def assert_mcp_bound(self, server, stream, target):
-        full = self.mcp_result(server, stream, "expand", revision=target, detail="full", max_content=4000)
-        # Count the actual text parts received by Codex, in the daemon's configured unit.
-        count = self.inst.delivery.sizer.count
-        bound = sum(map(count, full[1:]))
-        self.assertGreater(bound, 0)
-        # requested_tokens is itself included in the JSON part being measured.
-        # Account for its numeral when moving from the control cap to the exact cap.
-        template = json.loads(full[1])
-        for _ in range(3):
-            template["budget"]["requested_tokens"]["value"] = bound
-            actual = count(delivery.render(template)) + count(full[2])
-            if actual == bound:
-                break
-            bound = actual
-        self.assertEqual(actual, bound)
-        for cap in (0, bound):
-            parts = self.mcp_result(server, stream, "expand", revision=target, detail="full", max_content=cap)
-            self.assertLessEqual(sum(map(count, parts)), cap + 256)
-            self.assertGreater(count(parts[0]), 0)
-            self.assertLessEqual(count(parts[0]), 256)
-            self.assertEqual(sum(map(count, parts[1:])), cap)
-            if cap:
-                self.assertEqual(json.loads(parts[0])["status"], "complete")
-                self.assertIn(target, parts[1])
-                self.assertIn("accounting fixture", parts[2])
-            else:
-                self.assertEqual(len(parts), 1)
-        with patch.object(self.inst.delivery, "initial_allowance", 0):
-            (only_envelope,) = self.mcp_result(server, stream, "expand", revision=target,
-                                               detail="full", task_ref="empty-task-allowance")
-        self.assertTrue(0 < count(only_envelope) <= 256)
-        self.assertEqual(json.loads(only_envelope)["bounds"]["task_remaining"], 0)
+        def ask(**query):
+            plans, compile_plan = [], lexical.compile_plan
+
+            def observe(*args, **options):
+                plans.append(compile_plan(*args, **options))
+                return plans[-1]
+
+            with patch.object(lexical, "compile_plan", observe):
+                envelope, result, _ = self.search(**query)
+            # Indexed, eligible and not cut.
+            self.assertEqual(envelope["status"], "complete")
+            execution = result["coverage"]["execution"]
+            self.assertEqual((execution["skipped"], execution["events"]), ([], []))
+            self.assertEqual((execution["population"]["value"], execution["evaluated"]["value"]), (5, 5))
+            self.assertEqual(result["coverage"]["processing"]["unprocessed"]["indexing"]["total"], 0)
+            # Similarity has its own group: a proposal is never counted as an exact match.
+            exact = set(result["groups"]["exact"])
+            self.assertEqual(execution["total"]["value"], len(exact))
+            proposed = {ref.split(":")[0] for ref in result["groups"]["similarity_only"]}
+            self.assertEqual(proposed | exact, everything)
+            self.assertFalse(proposed & exact - {mixed})
+            return exact, result, plans
+
+        def analyses(plan):
+            """The analyses of each word: (stream, tokens at each position)."""
+            atoms = plan.root.operands if isinstance(plan.root, lexical.Formula) else (plan.root,)
+            return [{(path.stream, path.positions) for path in atom.paths} for atom in atoms]
+
+        # D4 §9.1: a dictionary word and a bigram at one position; a folded form with its stem.
+        zh = {("word", (frozenset({"部署"}),)), ("bigram", (frozenset({"部署"}),))}
+        en = {("word", (frozenset({"deployment", "deploy"}),))}
+        for query, words in (("部署 deployment", (zh, en)), ("deployment 部署", (en, zh))):
+            with self.subTest(query=query):
+                exact, result, plans = ask(query_text=query)
+                self.assertIn({"group": "lexical", "member": "query_text"}, result["plan"]["routes"])
+                self.assertTrue(plans)
+                for plan in plans:
+                    generated = analyses(plan)
+                    self.assertEqual(len(generated), 2)
+                    for expected, found in zip(words, generated):
+                        self.assertLessEqual(expected, found, "a language of the query was not analyzed")
+                self.assertEqual(exact, set(), "words of one text matched across spans")
+        for query, alternative in (("部署", "deployment"), ("deployment", "部署")):
+            with self.subTest(query=query, alternative=alternative):
+                self.assertEqual(ask(query_text=query, alternatives=[alternative])[0], everything)
+        self.assertEqual(ask(query_text="部署")[0], {chinese, mixed, sentence})
+        self.assertEqual(ask(query_text="deployment")[0], {english, mixed})
 
 
 class DerivedCustody(SearchCase):
-    def test_W23_r2_both_single_tag_spans_each_hold_both_query_words(self):
-        # Proposed W-23 reading. Supply one tag per span at the detector
-        # boundary. Both query words must still match in each individual span.
-        query = "部署 deployment"
-
-        def capture_span(text, language, script):
-            tag = lang.TaggedSpan(0, len(text.encode()), language, script, 1.0)
-            with patch.object(lang, "tag", return_value=[tag]):
-                return self.capture_text(text)
-
-        en = capture_span(query + " readiness", "en", "Latn")
-        zh = capture_span(query + " 检查", "zh", "Hans")
-        partial = {capture_span("部署", "zh", "Hans"), capture_span("deployment", "en", "Latn")}
-        with patch.object(lang, "tag", return_value=[lang.TaggedSpan(0, 7, "zh", "Hans", 1.0),
-                                                    lang.TaggedSpan(7, len(query.encode()), "en", "Latn", 1.0)]):
-            partial.add(self.capture_text(query))
-        self.assertIsNotNone(self.build())
-        self.assertCountEqual(self.sql("SELECT revision_id,language FROM canonical.span WHERE revision_id=ANY(%s)",
-                                       ([en, zh],)), [(en, "en"), (zh, "zh")])
-        envelope, rendered, _ = self.search(query_text=query)
-        self.assertEqual(envelope["status"], "complete")
-        exact = set(rendered["groups"]["exact"])
-        self.assertTrue({en, zh} <= exact, "r2_reason=not_all_lexical_routes_matched")
-        self.assertFalse(exact & partial, "r2_reason=query_words_matched_across_spans")
-
     def test_T111_tagged_e2_exists_but_does_not_reach_reader_and_note_keeps_writer_tags(self):
         privileged = self.mcp
         ordinary = self.session()
@@ -534,21 +549,44 @@ class DerivedCustody(SearchCase):
             self.assertEqual(pending["embedding"]["spans"], [[ref, 0]])
             self.assertEqual(pending["scopes"][0]["reason"], "processor_ineligible")
 
-    def test_T55_decision_keys_get_duplicate_cue_without_conflict(self):
+    def test_T55_similar_decision_keys_are_offered_first_and_then_cued_without_conflict(self):
+        """T55 with Amendment 6 point 8 (D-216). If the named pair is missed, the calibration of
+        D4 §12.1 is reopened; the pair is not changed."""
+        left, right, threshold = "db-choice", "database", 0.85          # the case; D4 §12.1's initial default
+        # Only the similarity can join the pair. The other three criteria of D4 §12.1, by hand:
+        # the labels are not equal, share no token, and are more than two edits apart, since one edit
+        # changes the length and the set of letters by two in all at most.
+        self.assertFalse(set(left.split("-")) & {right})
+        self.assertGreater(abs(len(left) - len(right)) + len(set(left) ^ set(right)), 2 * 2)
+        model = self.model_binding.get()
+        score = float(model.query(left) @ model.query(right))
+        self.assertGreaterEqual(score, threshold, "T55: the named pair is missed; reopen the calibration")
+        self.assertAlmostEqual(score, 0.8856, places=3)                  # recorded with the pinned model
+        self.assertEqual(coordination.similarity_criterion(
+            left, right, label_score=embedding.Labels(self.model_binding).score), "label_embedding")
+
         decision = test_coordination.DecisionIntegrity.decision(self, [], status="reported")
-        a = self.create(kind="decision", key="db-choice", value="Prefer the primary store.", decision=decision)
-        b = self.create(kind="decision", key="database", value="Prefer the replica.", decision=decision)
-        self.assertNotEqual(a["key_id"], b["key_id"])
-        while self.d._embed_labels_once():
-            pass
-        (embedded,), = self.sql("SELECT count(*) FROM serving.a_label WHERE revision_id=ANY(%s)"
-                               " AND sealed IS NOT NULL", ([a["key_id"], b["key_id"]],))
-        self.assertEqual(embedded, 2)
-        for this, other in ((a, b), (b, a)):
+
+        def write(label):
+            """The two calls of one decision: what its offer showed before the choice, and its record."""
+            args, offer = self.offer(kind="decision", key=label, value=f"A choice under {label}.", decision=decision)
+            made = self.write(args, offer, {"new": {"label": label, "language": "en"}})
+            self.assertIsNone(made["error"])
+            while self.d._embed_labels_once():
+                pass
+            return {item["revision_id"]: item for item in offer["similar_open_records"]}, made["result"]
+
+        _, first = write(left)
+        line = self.line(first["revision_id"])
+        self.assertEqual((line["kind"], line["status"], line["possible_duplicate_key"]), ("decision", "open", []))
+        offered, second = write(right)
+        self.assertIn(first["revision_id"], offered, "the offer did not show the first key before the decision")
+        self.assertEqual(offered[first["revision_id"]]["key"]["key_id"], first["key_id"])
+        self.assertNotEqual(first["key_id"], second["key_id"])
+        for this, other in ((first, second), (second, first)):
             line = self.line(this["revision_id"])
             self.assertIn(other["revision_id"], line["possible_duplicate_key"])
             self.assertEqual(line["conflicts"], [])
-
 
 
 class RecoveryOrdering(prior.RoundThreeOrderingFixture):

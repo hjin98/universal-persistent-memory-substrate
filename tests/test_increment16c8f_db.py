@@ -6,7 +6,7 @@ import unittest
 from upms import bootstrap, crypto, daemon, recovery_log, restore
 from upms.ids import new_id
 
-from . import test_increment16c8b_db, test_restore, test_restore_assembly
+from . import test_increment16c5_db, test_increment16c8b_db, test_restore, test_restore_assembly
 from .test_restore_assembly import released
 from .test_session_capture import NONE
 
@@ -73,18 +73,10 @@ class RecoveryProcesses(test_restore_assembly.ProcessFixture, unittest.TestCase)
         return entry.position
 
     def test_Q4_1_c_startup_voids_a_pending_barrier_after_its_session_grant_is_withdrawn(self):
-        from psycopg.types.json import Jsonb
-
         session, (revision,), scope, identity = self._scheduled()
         self._make_due_with_daemon_stopped(identity)
         position = self._pending_barrier(identity)
-        # The fixture commits a new authorization row while the daemon is down.
-        # Submitting a logged CLI operation would first resolve the older entry.
-        self.assertEqual(self.sql_target(
-            "INSERT INTO canonical.session_grant (tenant_id,session_id,scope_id,revision_no,commit_position,"
-            " committed_at,grant_rights) SELECT tenant_id,session_id,%s,1,commit_position,clock_timestamp(),%s"
-            " FROM canonical.session WHERE session_id=%s RETURNING revision_no",
-            (scope, Jsonb({**bootstrap.DEFAULT_SESSION_GRANT, "write_own": False}), session)), [(1,)])
+        self._revise_grant(session, scope, write_own=False)
         self._start_manual_archive_fixture()
         (outcome,), = self.sql_target("SELECT outcome FROM canonical.idempotency WHERE log_position=%s", (position,))
         self.assertEqual(outcome, "void")
@@ -98,9 +90,10 @@ class RecoveryProcesses(test_restore_assembly.ProcessFixture, unittest.TestCase)
             released(client, expanded)
 
     def test_Q4_1_c_startup_commits_a_still_authorized_pending_barrier_once(self):
-        _, (revision,), _, identity = self._scheduled()
+        session, (revision,), scope, identity = self._scheduled()
         self._make_due_with_daemon_stopped(identity)
         position = self._pending_barrier(identity)
+        self._revise_grant(session, scope, write_own=True)              # the twin: a later grant, the same right
         for _ in range(2):
             self._start_manual_archive_fixture()
             self.assertEqual(self.sql_target("SELECT outcome FROM canonical.idempotency WHERE log_position=%s",
@@ -109,6 +102,14 @@ class RecoveryProcesses(test_restore_assembly.ProcessFixture, unittest.TestCase)
             self.assertEqual(self.sql_target("SELECT count(*) FROM canonical.tombstone WHERE logical_or_revision_id=%s",
                                              (revision,)), [(1,)])
             self.stop()
+
+    def _revise_grant(self, session, scope, **rights):
+        cfg = self.product_cfg
+        test_increment16c5_db.revise_grant_while_stopped(cfg.core_conninfo(), cfg, session, scope, **rights)
+        self.assertEqual(self.sql_target(
+            "SELECT g.revision_no, g.commit_position > s.commit_position, g.commit_position = t.last_position"
+            " FROM canonical.session_grant g JOIN canonical.session s USING (tenant_id, session_id)"
+            " JOIN upms_meta.tenant t USING (tenant_id) WHERE session_id=%s", (session,)), [(1, True, True)])
 
     def _launch_multipart_daemon(self, point):
         import subprocess
@@ -1082,6 +1083,8 @@ raise SystemExit(daemon.main(['--config', sys.argv[1]]))
                     self.assertFalse(marker in path.read_bytes(), "remote configuration leaked into a scanned file")
 
     def test_BK2_ten_minute_upload_stall_with_one_capture_per_second_and_maintenance(self):
+        """A regression with a moved clock. It does not count for BK-2: Amendment 6 point 5 (D-216) asks for
+        real time and independent deadlines, see test_stalled_upload_db."""
         from concurrent.futures import ThreadPoolExecutor
         from time import monotonic
 

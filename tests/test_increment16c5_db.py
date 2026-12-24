@@ -1,20 +1,21 @@
 """D4 0.74 deletion and recovery controls."""
 from argparse import Namespace
-from contextlib import closing, nullcontext, redirect_stdout
-from datetime import timedelta
+from contextlib import closing, redirect_stdout
+from datetime import datetime, timedelta, timezone
 import io
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase, mock, skipUnless
 
-from upms import archive, authz, backup, capture, cli, daemon, deletion, delivery, keys, reads, reconcile
+from upms import archive, authz, backup, bootstrap, capture, cli, daemon, deletion, delivery, keys, reads, reconcile
 from upms import recovery_log as rl, refsize, release, restore
 from upms.errors import UpmsError
 from upms.ids import new_id
 from upms.index_jobs import REBUILD_QUEUE_LIMIT, table
 from upms.logged import LoggedOperations
 
+from .dbclock import InjectedClock
 from . import test_archive_ops, test_coordination, test_deletion, test_replica, test_restore, test_restore_assembly
 from .test_backup import Crash, PG_BIN
 from .test_daemon import UNIX
@@ -190,6 +191,142 @@ class SmallDeletionControls(test_deletion.DeletionFixture):
         self.assertTrue(self.inst.store.exists(reference))
 
 
+def revise_grant_while_stopped(core_dsn, cfg, session, scope, **rights):
+    """The fixture that Amendment 6 point 6 (D-216) permits for Q4-1 (c) and for no other branch: upmsd is
+    stopped, its deletion entry is durable, and a later revision changes the session's effective grant.
+    The committer gives it a commit position and time of its own; the recovery log is not touched."""
+    committer, _, _, _ = restore.instance(core_dsn, cfg.data_dir, cfg.tenant, cfg=cfg)
+    try:
+        committer.internal(lambda txn: txn.insert("session_grant", {
+            "session_id": session, "scope_id": scope, "revision_no": 1,
+            "grant_rights": {**bootstrap.DEFAULT_SESSION_GRANT, **rights}}))
+    finally:
+        committer.close()
+
+
+class Killed(BaseException):
+    """upmsd ends at this point: no handler of the product sees it."""
+
+
+@skipUnless(PG_BIN, "requires PostgreSQL")
+class WithdrawnRight(InjectedClock, test_deletion.DeletionFixture):
+    """Q4-1 (c) as Amendment 6 point 6 (D-216) has it. This is a witness of recovery only."""
+
+    def test_Q4_1_c_startup_decides_the_pending_entry_by_the_right_to_write_alone(self):
+        self.hold(datetime(2031, 3, 1, 12, tzinfo=timezone.utc))
+        self.restart()
+        # The twins differ in one value: whether the later grant still holds the right to write.
+        for write_own, outcome in ((True, "committed"), (False, "void")):
+            with self.subTest(write_own=write_own):
+                self.mcp = self.session()
+                refs, identity, request, position = self.killed_after_the_entry()
+                before, frames = self.canonical(), self.inst.logged.log.local.raw()
+                grant = self.effective_grant()
+                self.assertTrue(grant["write_own"])
+                self.hold(self.now() + timedelta(minutes=1))
+                revise_grant_while_stopped(self.core_dsn, self.cfg, self.mcp.session_id, self.scope,
+                                           write_own=write_own)
+                self.assertEqual({name for name, rows in self.canonical().items() if rows != before[name]},
+                                 {"session_grant"})
+                self.assertEqual(self.effective_grant(), {**grant, "write_own": write_own})
+                self.assertEqual(self.sql("SELECT g.commit_position = t.last_position, g.committed_at"
+                                          " FROM canonical.session_grant g JOIN upms_meta.tenant t USING (tenant_id)"
+                                          " WHERE session_id = %s", (self.mcp.session_id,)), [(True, self.now())])
+                self.assertEqual(Path(self.cfg.local_log).read_bytes(), frames)
+
+                self.restart()
+                decision = self.assert_decided(identity, position, refs, outcome)
+                head = self.inst.logged.log.head
+                self.restart()                                  # decided once
+                retry = self.inst.logged.run(**request)
+                self.assertEqual((retry.outcome, retry.replayed, retry.result_id),
+                                 (outcome, True, decision.get("result_ref") or decision["receipt"]["result_ref"]))
+                self.assertEqual(self.inst.logged.log.head, head)
+                self.assertEqual(self.assert_decided(identity, position, refs, outcome), decision)
+                if outcome == "void":
+                    self.assertEqual((decision["reason_class"], decision["receipt"]["error"], retry.result["error"]),
+                                     ("preview_changed",) * 3)
+                    # The controller then sees the change itself: nothing is deleted (D4 12.6).
+                    self.inst.purge.tick()
+                    self.assertEqual(self.sql("SELECT state, reason_class FROM canonical.deletion"
+                                              " WHERE deletion_id = %s", (identity,)), [("cancelled", "preview_changed")])
+                    owner = self.connection("cli")
+                    for number, ref in enumerate(refs):
+                        self.assertIn(f"Synthetic restart fixture {number}.",
+                                      self.expand(owner, revision=ref, detail="full")["content"])
+
+    @property
+    def scope(self):
+        return self.ids["scope"]
+
+    def now(self):
+        return self.sql("SELECT clock_timestamp()")[0][0]
+
+    def effective_grant(self):
+        with reads.read_snapshot(self.core_dsn) as conn:
+            return authz.session_grant(conn, self.mcp.session_id, self.scope, self.ids["owner"])
+
+    def canonical(self):
+        """A digest of the rows of every canonical table."""
+        return {name: self.sql(f"SELECT md5(string_agg(r::text, '|' ORDER BY r::text)) FROM canonical.{name} r")
+                for name, in self.sql("SELECT tablename FROM pg_tables WHERE schemaname = 'canonical'")}
+
+    def killed_after_the_entry(self):
+        """A session deletes the whole scope. When it is due, upmsd writes the entry in parts, with another
+        operation between two of them, and ends before the entry's canonical commit."""
+        refs = [self.own(f"Synthetic restart fixture {number}.") for number in range(4)]
+        token, items, _ = self.preview({"plan": {"scope": self.scope}}, self.mcp)
+        self.assertEqual({item["revision_id"] for item in items if item["effect"] == "target"}, set(refs))
+        receipt = self.envelope(self.confirm(token, self.mcp))["result"]
+        self.assertEqual(receipt["status"], "scheduled")
+        self.hold(datetime.fromisoformat(receipt["execute_at"]) + timedelta(seconds=1))
+        ops, log, between, request = self.inst.logged, self.inst.logged.log, [], {}
+        append, run = log.append, ops.run
+
+        def between_parts(name):
+            if name == "recovery_log.after_operation_part" and not between:
+                between.append(self.ok(self.connection("cli"), "config_apply", request_id=new_id(),
+                                       digest=self.cfg.digest)["outcome"])
+
+        def killed_after_append(body, **options):
+            entry = append(body, **options)
+            if body["kind"] == "deletion_barrier":
+                raise Killed
+            return entry
+
+        def observed(**fields):
+            request.update(fields)
+            return run(**fields)
+
+        with mock.patch.object(rl, "INLINE_OPERATION_BYTES", 512), mock.patch.object(rl, "PART_BYTES", 256), \
+                mock.patch.object(ops, "hook", between_parts), mock.patch.object(ops, "run", observed), \
+                mock.patch.object(log, "append", killed_after_append), self.assertRaises(Killed):
+            self.inst.purge.tick()
+        self.assertEqual(between, ["committed"])
+        entry = log.entry(log.head)
+        self.assertEqual((entry.body["kind"], entry.body["replayable_state"]["deletion_id"]),
+                         ("deletion_barrier", receipt["deletion_id"]))
+        self.assertGreater(entry.body["state_parts"]["count"], 1)
+        self.assertNotIn(entry.position, log.resolved())
+        self.assertEqual(self.blocked(refs), (0, 0))
+        self.inst.close()
+        return refs, receipt["deletion_id"], request, entry.position
+
+    def blocked(self, refs):
+        """How many of ``refs`` a barrier covers, and by how many commits."""
+        return self.sql("SELECT count(*), count(DISTINCT commit_position) FROM canonical.tombstone"
+                        " WHERE logical_or_revision_id = ANY(%s)", (refs,))[0]
+
+    def assert_decided(self, identity, position, refs, outcome):
+        self.assertEqual(self.sql("SELECT outcome FROM canonical.idempotency WHERE log_position = %s", (position,)),
+                         [(outcome,)])
+        decision = self.inst.logged.log.resolved()[position].body
+        self.assertEqual(decision["kind"], "commit" if outcome == "committed" else "void")
+        self.assertEqual(self.blocked(refs), (len(refs), 1) if outcome == "committed" else (0, 0))
+        self.assertEqual(self.state_of(identity) == "scheduled", outcome == "void")
+        return decision
+
+
 @skipUnless(PG_BIN, "requires PostgreSQL")
 class RestoreParts(test_restore.RestoreCase):
     def _due(self, ops, targets, *, force_due=True):
@@ -293,28 +430,34 @@ class RestoreParts(test_restore.RestoreCase):
                 request = new_id()
                 orig = self.log.prepare_operation
 
+                peer, tagged = self._operations(), []
+
                 def part_hook(_):
                     if fault == "first_part":
                         raise Crash("first_part")
+                    if fault in ("void_row", "preconditions") and not tagged:
+                        # A restriction that commits between two parts makes the precondition fail. A right
+                        # that is withdrawn after the entry is branch (c), see WithdrawnRight.
+                        tagged.append(peer.run(principal=self.owner, request_id=new_id(), operation="restriction_tag",
+                                               args={"target": victim, "tag": "embargo"}).outcome)
 
-                def prepare(body, _):
+                def prepare(body, hook):
+                    if body["kind"] != "deletion_barrier":
+                        return orig(body, hook)
                     with mock.patch.object(rl, "INLINE_OPERATION_BYTES", 256), \
                             mock.patch.object(rl, "PART_BYTES", 128):
                         result = orig(body, part_hook)
                     if fault in ("last_part", "torn_part"):
                         raise Crash(fault)
-                    if fault in ("void_row", "preconditions"):
-                        self.sql("UPDATE canonical.record SET restriction_tags = ARRAY['fixture_hidden']"
-                                 " WHERE revision_id = %s", (victim,))
                     return result
 
-                fail_before_commit = (mock.patch.object(self.committer, "commit_bound",
-                                                       side_effect=Crash("before_canonical"))
-                                      if fault == "preconditions" else nullcontext())
-                with fail_before_commit, mock.patch.object(self.log, "prepare_operation", side_effect=prepare), \
-                        mock.patch.object(ops, "_decide", side_effect=Crash("before_decision")):
+                # The crash comes before the canonical commit or before the decision, and spares the peer.
+                step = "_resolve" if fault == "preconditions" else "_decide"
+                with mock.patch.object(self.log, "prepare_operation", side_effect=prepare), \
+                        mock.patch.object(ops, step, side_effect=Crash(step)):
                     with self.assertRaises(Crash):
                         ops.run(principal=self.owner, request_id=request, operation="deletion_barrier", args=args)
+                self.assertEqual(tagged, ["committed"] * (fault in ("void_row", "preconditions")))
                 if fault == "torn_part":
                     Path(self.log.local.path).write_bytes(self.log.local.raw()[:-7])
                 rl.reconcile(self.log.key, self.log.local, None)

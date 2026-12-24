@@ -228,7 +228,7 @@ class RetrievalCases(test_increment11e_db.RetrievalFixture):
             attribution = item["attribution"]
             self.assertIn(f"{attribution['channel']} by {attribution['witness']}", line)
 
-    def test_CM_6_every_read_reports_its_layer_and_index_history_omits_text(self):
+    def test_CM_6_every_read_reports_its_layer_with_room_and_none_without_allowance(self):
         from upms import overview
         from .test_overview import SCAN_CLOCK
 
@@ -260,6 +260,28 @@ class RetrievalCases(test_increment11e_db.RetrievalFixture):
                     if operation == "search":
                         self.assertTrue(payload["items"])
                         self.assertTrue(all(self.sizer.count(item["excerpt"]) <= 40 for item in payload["items"]))
+        # D4 §10.8 with Amendment 6 point 2 (D-216): a page of structure alone still serves its layer.
+        for requested in ("index", "excerpt", "full"):
+            envelope, payload, _ = self.tool(server, out, "search", query_text="fixture", detail=requested,
+                                             filters={"kinds": ["coordination"]})
+            self.assertEqual((payload["items"], envelope["sizes"]["content_ref"], envelope["detail"]), ([], 0, "index"))
+            self.assertGreater(envelope["sizes"]["structure_ref"], 0)
+        # The same mappings with nothing left for the task: the envelope alone, which names no layer.
+        with patch.object(self.inst.delivery, "initial_allowance", 0), patch.object(overview, "time", SCAN_CLOCK):
+            for operation, args, default, layers in values:
+                for requested, expected in zip((None, "index", "excerpt", "full"), (default, *layers), strict=True):
+                    with self.subTest(operation=operation, requested=requested, allowance=0):
+                        options = {} if requested is None else {"detail": requested}
+                        envelope, payload, rendering = self.tool(server, out, operation, **args, **options,
+                                                                 task_ref="spent-" + operation)
+                        self.assertEqual((envelope["error"], payload, rendering), (None, None, None))
+                        self.assertEqual(envelope["bounds"]["task_remaining"], 0)
+                        if operation == "explain_access" and envelope["result"] is not None:
+                            # Its layer travels in the envelope: CM-6 names it, D-216 gives null to an
+                            # envelope alone. Open; see the comment in ``Tap.call`` of 16c8c.
+                            self.assertIn(envelope["detail"], (expected, None))
+                        else:
+                            self.assertEqual((envelope["status"], envelope["detail"]), ("budget_limited", None))
 
     def test_CM_1_zero_allowance_continuation_is_accounted_as_envelope(self):
         from upms import authz

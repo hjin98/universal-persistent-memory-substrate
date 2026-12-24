@@ -1,7 +1,7 @@
 """Reference projection (evidence 1.89 section 2.2): the hub projection of D4 0.85 section 11, applied
 to a complete replay of the canonical commits.
 
-It is written from the text of D4 (sections 5.2, 5.3, 7.1, 11, 12.1 to 12.6), with Amendments 1 to 5,
+It is written from the text of D4 (sections 5.2, 5.3, 7.1, 11, 12.1 to 12.6), with Amendments 1 to 6,
 and imports nothing of the product. It is direct and unoptimized: it plays every commit in order from
 the first one and only then looks at what is left. It takes the canonical rows as plain dictionaries,
 with protected fields already opened by the caller.
@@ -19,9 +19,8 @@ import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
-# D4 11.1 says "recent events" and gives no period. This one is point 3 of the PROPOSED Amendment 6,
-# draft 2: commit time not earlier than 168 hours before the time of the cut. It is NOT RATIFIED.
-# A different ruling is put in force by changing this one function.
+# D4 11.1 with point 3 of Amendment 6 (D-216): the commit time is not earlier than 168 hours before
+# the time of the cut. The observed time plays no part.
 def recent(committed_at: datetime, cut: datetime) -> bool:
     return committed_at >= cut - timedelta(hours=168)
 
@@ -36,7 +35,6 @@ NO_ROUTES = "evidential routes: none recorded in Slice 1"
 INTERPRETATION = "interpretation"
 
 OPEN = {
-    "recent": "D4 11.1 gives no period for 'recent events'; Amendment 6 point 3 is proposed only",
     "checkpoint_event": "a checkpoint is an event (5.3) and has its own item in 11.1; whether it is listed among "
                         "the recent events as well is not said. The same holds for the event of a rendering",
     "mixed_class": "11.1 lets A and M text be quoted and shows R and X events as locators only; an agent's event "
