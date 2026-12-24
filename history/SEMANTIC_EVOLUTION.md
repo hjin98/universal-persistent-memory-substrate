@@ -548,3 +548,11 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** SC-16C7-01, and cases of evidence 1.89 that did not agree with D4 or could not be tested.
 - **Affected:** D4 0.85 §§3.2, 6.2, 9.2, 11.2, 13.2, 14.4, 15 and 19; the evidence rows named in the amendment.
 - **Disposition:** ratified by the owner on 24 December 2026 (`UPMS_Owner_Ratification_D4_0_85_Amendment_4_2026-12-24.md`). The code for the first two changes is still to be written.
+
+## The archive test is bound to the site-loss limit, not to the timer's number (24 December 2026)
+
+- **Previous:** evidence 1.89 V-16 asked for write-ahead-log gaps of at most 60 s, while D4 §14.3 sets the timer itself to 60 s. The first real measurement missed it (60.1 s; about 300 s after a start of the database).
+- **Replacement (D-215):** every commit reaches the secondary, in complete and encrypted segments with none missing, within 15 minutes, the accepted limit for the loss of a site. The timer stays at 60 s.
+- **Trigger:** F-S1-02 and F-S1-03. The criterion changed after a failed test; its new value comes from core 6.34 §14.2 and D4 §14.3.
+- **Affected:** evidence 1.89 V-16 and C-14.3-6. No change of the product.
+- **Disposition:** ratified by the owner on 24 December 2026 (`UPMS_Owner_Ratification_Evidence_1_89_Amendment_5_2026-12-24.md`). A target of 60 s with a 50 s timer was offered and not chosen. The new test is still to be run.
