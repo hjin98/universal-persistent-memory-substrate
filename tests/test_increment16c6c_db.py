@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
 from datetime import datetime, timezone
+from functools import partial
+import getpass
 import io
 import json
 import os
@@ -2463,6 +2465,188 @@ sys.exit(daemon.main())
                                                      " WHERE control_kind='correction' AND target_refs ? %s",
                                                      (target,)), [(1,)])
                 self.stop()
+
+
+@unittest.skipUnless(test_restore_assembly.UNIX and test_restore.PG_BIN, "needs the real daemon and local PostgreSQL")
+class VoidAfterProcessDeath(test_restore_assembly.ProcessFixture, unittest.TestCase):
+    """A daemon process that dies after the append of an operation entry and before its commit: the grant
+    and target cuts of X10, and D4 5.4 for a start that finds an unknown schema version."""
+    capture = test_restore_assembly.ArchiveRestoreCommands.capture
+    backup = test_restore_assembly.ArchiveRestoreCommands.backup
+    fresh_restore_db = RoundThreeReplicaFixtures.fresh_restore_db
+    restore_copy = RoundThreeReplicaFixtures.restore_copy
+    query_restored = RoundThreeReplicaFixtures.query_restored
+    armed = None
+
+    def setUp(self):
+        # A session that resumes after the restart, so that the same session asks again.
+        init = partial(test_restore_assembly.init, binding="per_session")
+        with patch.object(test_restore_assembly, "init", init):
+            test_restore_assembly.ArchiveRestoreCommands.setUp(self)
+
+    def child_env(self):
+        env = super().child_env()
+        if self.armed is not None:
+            env["UPMS_TEST_FAILPOINTS"] = self.armed + "=hold"
+        return env
+
+    @contextmanager
+    def asker(self, service):
+        with self.client(service) as client:
+            if service == "mcp":
+                client.call("session_open", request_id=new_id(), session_key="fixture session",
+                            integration={"name": "codex", "build": "fixture"})
+            yield client
+
+    def recorded(self):
+        """The durable local log, authenticated with the instance's own key."""
+        from upms import daemon, recovery_log
+
+        key = crypto.LocalKeyStore(self.product_cfg.key_store, create=False).get_secret(daemon.LOG_KEY_SECRET)
+        return recovery_log.RecoveryLog(key, recovery_log.FileLogCopy(self.product_cfg.local_log), None)
+
+    def die_after_append(self, service, request):
+        """Send one correction. The daemon appends its entry, and is killed before the commit."""
+        self.stop()
+        self.armed = "log.after_local_append"
+        self.start()
+        head = self.recorded().head
+
+        def call():
+            with self.asker(service) as client:
+                return client.call("correct", **request)
+
+        with ThreadPoolExecutor(1) as executor:
+            pending = executor.submit(call)
+            try:
+                self.await_line(self.proc, (b"failpoint name=log.after_local_append",))
+                self.assertFalse(pending.done())
+            finally:
+                self.proc.kill()
+                self.assertEqual(self.proc.wait(20), -9)
+                self.proc.stderr.close()
+                self.armed = None
+            with self.assertRaises(ConnectionError):
+                pending.result(timeout=15)
+        log = self.recorded()
+        self.assertEqual(log.head, head + 1)
+        self.assertEqual(log.entry(log.head).body["kind"], "correction")
+        self.assertNotIn(log.head, log.resolved())
+        self.assert_nothing_applied(log.entry(log.head).body, [])
+        return log.head
+
+    def assert_nothing_applied(self, entry, rows):
+        self.assertEqual(self.sql_target("SELECT outcome FROM canonical.idempotency WHERE log_position=%s",
+                                         (entry["position"],)), rows)
+        self.assertEqual(self.sql_target("SELECT count(*) FROM canonical.record WHERE revision_id=ANY(%s)",
+                                         (entry["allocated_ids"],)), [(0,)])
+
+    def narrow_grant(self, target):
+        from psycopg.types.json import Jsonb
+
+        grant = {**bootstrap.DEFAULT_SESSION_GRANT, "write_own": False}
+        self.assertEqual(len(self.sql_target(
+            "INSERT INTO canonical.session_grant"
+            " (tenant_id,session_id,scope_id,revision_no,commit_position,committed_at,grant_rights)"
+            " SELECT r.tenant_id,e.session_id,r.home_scope,1,r.commit_position,r.committed_at,%s"
+            " FROM canonical.record r JOIN canonical.event e USING (tenant_id,revision_id)"
+            " WHERE r.revision_id=%s RETURNING 1", (Jsonb(grant), target))), 1)
+
+    def delete_target(self, target):
+        self.assertEqual(len(self.sql_target(
+            "INSERT INTO canonical.tombstone"
+            " (tenant_id,logical_or_revision_id,commit_position,committed_at,unit_kind,deleted_at,request_id)"
+            " SELECT tenant_id,revision_id,commit_position,committed_at,'event',committed_at,%s"
+            " FROM canonical.record WHERE revision_id=%s RETURNING 1", (new_id(), target))), 1)
+
+    def undo(self, statement, args):
+        """Take a change back. Only the owner of the cluster can delete these rows."""
+        with psycopg.connect(self.product_cfg.super_conninfo(getpass.getuser()), autocommit=True) as conn:
+            self.assertEqual(conn.execute(statement, args).rowcount, 1)
+
+    def test_X10_lost_grant_and_deleted_target_are_voided_after_the_daemon_died(self):
+        from upms import archive
+
+        with self.asker("mcp") as client:
+            note = client.call("save_note", request_id=new_id(), text="Synthetic note of the session.",
+                               declarations=[{"kind": "none"}])
+            own = json.loads(note["envelope"])["result"]["revision_id"]
+        with self.client() as client:
+            captured = self.capture(client)
+            path = self.backup(client)
+        cut = archive.validate(str(path), archive.Kit.parse(self.kit_file.read_text()),
+                               os.path.join(tempfile.mkdtemp(dir=self.root), "unpacked"), pg_bin=test_restore.PG_BIN)
+        cuts = (("forbidden", "mcp", own, self.narrow_grant,
+                 ("DELETE FROM canonical.session_grant g USING canonical.event e WHERE e.revision_id=%s"
+                  " AND g.session_id=e.session_id AND g.grant_rights->>'write_own'='false'")),
+                ("not_found_or_unauthorized", "cli", captured, self.delete_target,
+                 "DELETE FROM canonical.tombstone WHERE logical_or_revision_id=%s"))
+        voided = {}
+        for code, service, target, change, restore_state in cuts:
+            with self.subTest(code=code):
+                request = dict(request_id=new_id(), target_revision=target, replacement="Synthetic late correction.")
+                position = self.die_after_append(service, request)
+                change(target)
+                self.start()
+                log = self.recorded()
+                decision, entry = log.resolved()[position].body, log.entry(position).body
+                self.assertEqual(decision["kind"], "void")
+                self.assertEqual(decision["receipt"]["error"], code)
+                self.assert_nothing_applied(entry, [("void",)])
+                # The change is taken back, so that validating the request afresh would now allow it.
+                # The same request still gets the stored refusal: one result, its identity, no new entry.
+                self.undo(restore_state, (target,))
+                with self.asker(service) as client:
+                    answer = client.call("correct", **request)
+                self.assertEqual(json.loads(answer["envelope"])["error"], {"error": code})
+                self.assertEqual(self.recorded().head, log.head)
+                self.assert_nothing_applied(entry, [("void",)])
+                result = decision["receipt"]["result_ref"]
+                self.assertEqual(self.sql_target("SELECT result_ref FROM canonical.idempotency WHERE log_position=%s",
+                                                 (position,)), [(result,)])
+                self.assertEqual(self.sql_target("SELECT error_code FROM canonical.result_record"
+                                                 " WHERE result_id=%s", (result,)), [(code,)])
+                voided[position] = (code, entry["allocated_ids"], result)
+        self.assertEqual(len(voided), 2)
+        surviving = Path(self.product_cfg.local_log).read_bytes()
+        # The control for the retry: the same correction under a new request is allowed now.
+        for code, service, target, _, _ in cuts:
+            with self.subTest(new_request=code):
+                with self.asker(service) as client:
+                    answer = client.call("correct", request_id=new_id(), target_revision=target,
+                                         replacement="Synthetic late correction.")
+                self.assertIsNone(json.loads(answer["envelope"])["error"])
+        self.stop()
+        core, restored = self.restore_copy(cut, surviving, with_replica=False)
+        self.assertEqual(restored["unresolved_entries"], [])
+        for position, (code, allocated, result) in voided.items():
+            with self.subTest(restored=code):
+                self.assertEqual(self.query_restored(core, "SELECT outcome,result_ref FROM canonical.idempotency"
+                                                     " WHERE log_position=%s", (position,)), [("void", result)])
+                self.assertEqual(self.query_restored(core, "SELECT receipt->>'error' FROM canonical.result_record"
+                                                     " WHERE result_id=%s", (result,)), [(code,)])
+                self.assertEqual(self.query_restored(core, "SELECT count(*) FROM canonical.record"
+                                                     " WHERE revision_id=ANY(%s)", (allocated,)), [(0,)])
+
+    def test_D4_5_4_a_start_that_finds_an_unknown_schema_version_is_refused_and_writes_nothing(self):
+        """D4 5.4 only: "An unknown version is rejected". This is no evidence for X10's schema cut: no text
+        says yet what becomes of the pending entry after a refused start, so the test does not judge it."""
+        with self.client() as client:
+            target = self.capture(client)
+        position = self.die_after_append("cli", dict(request_id=new_id(), target_revision=target,
+                                                     replacement="Synthetic late correction."))
+        raw = Path(self.product_cfg.local_log).read_bytes()
+        # Only the owner of the cluster can write the registry of schema steps.
+        with psycopg.connect(self.product_cfg.super_conninfo(getpass.getuser()), autocommit=True) as conn:
+            conn.execute("INSERT INTO upms_migration.record(version,name,digest,state)"
+                         " VALUES(%s,'fixture','fixture','applied')", (migrate.MIGRATIONS[-1].version + 1,))
+        self.proc = subprocess.Popen([sys.executable, "-m", "upms.daemon", "--config", str(self.path)],
+                                     stderr=subprocess.PIPE, env=self.child_env(), bufsize=0, start_new_session=True)
+        line = self.await_line(self.proc, (b"upmsd: startup_refused", b"upmsd: serving"))
+        self.assertIn(b"upmsd: startup_refused code=schema_unsupported", line)
+        self.assertNotEqual(self.proc.wait(30), 0)
+        self.assertTrue(Path(self.product_cfg.local_log).read_bytes() == raw, "the refused start wrote to the log")
+        self.assert_nothing_applied(self.recorded().entry(position).body, [])
 
 
 @unittest.skipUnless(test_restore_assembly.UNIX and test_restore.PG_BIN, "needs a local worker and daemon")

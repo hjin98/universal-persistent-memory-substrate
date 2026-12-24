@@ -33,6 +33,7 @@ from .ids import is_id, new_id
 RETENTION = dt.timedelta(days=7)
 SECRET = "upms/physical_backup_key"
 WAL_NAME = re.compile(r"[A-F0-9]{24}")
+BACKUP_HISTORY_NAME = re.compile(r"[A-F0-9]{24}\.[A-F0-9]{8}\.backup")
 SPOOL_STAGE = ".partial."
 PUBLICATION_TEMP = ".tmp."
 UNIDENTIFIED = "unidentified"
@@ -168,9 +169,12 @@ def _secondary_artifacts(entries, artifacts):
 
 def spool(segment, filename, directory):
     """The primary's archive command. PostgreSQL retains WAL until this succeeds."""
+    if BACKUP_HISTORY_NAME.fullmatch(filename):
+        # The streamed base carries its own backup_label for recovery.
+        return
     if not WAL_NAME.fullmatch(filename):
         # Timeline changes need their own recovery boundary; do not claim a
-        # history file or a nonstandard segment was archived.
+        # timeline history file or a nonstandard segment was archived.
         raise ValueError("unsupported WAL archive name")
     with _spool_lock(directory):
         source, dest = Path(segment), Path(directory) / filename

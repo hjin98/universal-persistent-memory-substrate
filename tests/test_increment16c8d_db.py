@@ -3,17 +3,21 @@ from __future__ import annotations
 
 import base64
 import json
+import subprocess
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import skipUnless
 from unittest.mock import patch
 
 import psycopg
 from psycopg import sql
 
-from upms import crypto, overview, search, similarity
+from upms import archive, backup, crypto, keys, overview, search, similarity
 from upms.ids import new_id
 
 from . import key_cache_build, test_increment11e_db
 from .base import cluster
+from .test_backup import PG_BIN
 from .test_increment11a_db import SearchCase, word
 
 
@@ -231,6 +235,182 @@ class KeyCustody(SearchCase):
             with patch.object(similarity, "vectors", stalled(61.0)):
                 self.assertEqual(jobs.refresh_segments(), 0)
             self.assertEqual(key_cache_build.segments(cache), [])
+
+
+DERIVED = ("scope_index", "segment", "scope_hub")
+
+
+@skipUnless(PG_BIN, "requires PostgreSQL")
+class KeyCopies(SearchCase):
+    """ENC-1 (g) over two index-key and hub-key versions, a retired segment and one archive."""
+    workload = KeyCustody.workload
+
+    def derived(self):
+        """The inventory's index, segment and hub rows, by (key, version)."""
+        return {(row[0], row[1]): row[2:] for row in self.sql(
+            "SELECT key_id,key_version,key_kind,subject_ref,state,wrapped_key,scope_key_ref"
+            " FROM canonical.key_inventory WHERE tenant_id=%s AND key_kind = ANY(%s)", (self.tenant, list(DERIVED)))}
+
+    def working_keys(self):
+        """The keys that the daemon works with now, by (key, version)."""
+        cache = self.inst.committer.key_cache
+        with cache._lock:
+            return {key: entry.key for key, (_, entry) in cache._entries.items()}
+
+    def rotated_with_archive(self):
+        """Version 1 of every derived key goes into an archive; version 2 is made after it."""
+        self.workload()
+        self.worked_with = self.working_keys()
+        location = Path(self.root) / ("archives-" + new_id()[:6])
+        location.mkdir(mode=0o700)
+        offer = backup.offer_kit(self.inst.kms, self.tenant)
+        offer.activate(self.inst.logged, owner=self.ids["owner"], typed_code=offer.code,
+                       targets=[{"target_id": new_id(), "class": "local", "policy": "single",
+                                 "locator": {"path": str(location)}}])
+        copy, = self.inst.archives.run()
+        self.assertEqual(copy["state"], "current")
+        self.ok(self.connection("cli"), "index_key_rotate", request_id=new_id())
+        for tier in ("E1", "E2", "A"):
+            self.build(tier=tier)
+        with patch.object(overview, "SCAN_SECONDS", 1):             # the new hub key is read here
+            self.assertIsNone(self.envelope(self.send(self.mcp, "get_overview", level="L1", detail="excerpt"))["error"])
+        self.worked_with |= self.working_keys()
+        self.inst.purge._retire()
+        return copy["name"], archive.validate(str(location / copy["name"]), offer.kit,
+                                              str(location / "opened"), pg_bin=PG_BIN)
+
+    def archived(self, opened):
+        """The key rows that the archive's own database dump holds: (key, version) to wrapped key."""
+        dump = subprocess.run([str(Path(PG_BIN) / "pg_restore"), "--data-only", "--schema=canonical",
+                               "--table=key_inventory", "--file=-", opened.part("db/canonical.dump")],
+                              check=True, capture_output=True, text=True).stdout.splitlines()
+        start = next(i for i, line in enumerate(dump) if line.startswith("COPY canonical.key_inventory"))
+        columns = dump[start].partition("(")[2].partition(")")[0].split(", ")
+        rows = [dict(zip(columns, line.split("\t"))) for line in dump[start + 1:dump.index("\\.", start)]]
+        return {(row["key_id"], int(row["key_version"])): bytes.fromhex(row["wrapped_key"].removeprefix("\\\\x"))
+                for row in rows if row["key_kind"] in DERIVED}
+
+    def test_ENC_1_g_every_key_version_and_lasting_copy_is_in_the_inventory_and_the_reverse(self):
+        name, opened = self.rotated_with_archive()
+        inventory = self.derived()
+        identity = {(kind, subject, version): (key, version)
+                    for (key, version), (kind, subject, *_) in inventory.items()}
+        self.assertEqual(len(identity), len(inventory))
+        # What the live stores use: segments, their ready markers, hub lines.
+        used = {("segment", segment, 1) if tier == "A" else ("scope_index", scope, version)
+                for tier, segment, scope, version in self.sql(
+                    "SELECT tier,segment_id,scope_id,index_key_version FROM canonical.segment"
+                    " WHERE tenant_id=%s AND state='published'", (self.tenant,))}
+        for kind, table in (("scope_index", "e1_ready"), ("scope_index", "e2_ready"), ("scope_hub", "hub_line")):
+            found = self.sql(f"SELECT DISTINCT scope_id,key_version FROM serving.{table} WHERE tenant_id=%s", (self.tenant,))
+            self.assertTrue(found, table)
+            used |= {(kind, scope, version) for scope, version in found}
+        self.assertEqual({(kind, version) for kind, _, version in used},
+                         {("scope_index", 2), ("scope_hub", 2), ("segment", 1)})
+        # What the backup holds, read from the archive itself.
+        archived = self.archived(opened)
+        self.assertEqual({inventory[key][0] for key in archived if key in inventory}, set(DERIVED))
+        # Every key found is in the inventory, and every inventory entry was found.
+        self.assertEqual({identity.get(item, item) for item in used} | set(archived), set(inventory))
+        self.assertEqual({key for key, row in inventory.items() if row[2] == "live"}, {identity[item] for item in used})
+        self.assertEqual({key for key, row in inventory.items() if row[2] == "retired"}, set(archived))
+        # The KMS holds the scope keys that the inventory names as wrappers, and no others.
+        held = {ref for ref in json.loads(Path(self.inst.cfg.data_dir, "keys", "kms.json").read_text()) if "/" not in ref}
+        self.assertEqual(held, {ref for ref, in self.sql(
+            "SELECT scope_key_ref FROM canonical.scope_key_version WHERE tenant_id=%s AND state<>'destroyed'", (self.tenant,))})
+        self.assertLessEqual({row[4] for row in inventory.values()}, held)
+        # Copy by copy: the wrapped form where the store has one, the archive where the dump has one. This is
+        # about the copies that last; a cached copy has its own test below.
+        with psycopg.connect(self.core_dsn, autocommit=True) as conn:
+            for (key, version), (kind, subject, state, wrapped, wrapper) in inventory.items():
+                with self.subTest(kind=kind, state=state):
+                    copies = keys.inventory_copies(conn, self.tenant, key, version, self.inst.kms)
+                    self.assertEqual({(copy["kind"], copy.get("name", copy.get("identity"))) for copy in copies
+                                      if copy["kind"] != "cache" and (copy["kind"] != "wrapped" or copy["recoverable"])},
+                                     ({("wrapped", wrapper)} if wrapped else set())
+                                     | ({("archive", name)} if (key, version) in archived else set()))
+                    # Each copy found is a real one: it unwraps to the very key that the daemon worked with.
+                    context = crypto.wrap_context(self.tenant, key, version, subject)
+                    for form in filter(None, (bytes(wrapped), archived.get((key, version)))):
+                        self.assertTrue(self.inst.kms.unwrap(wrapper, form, context) == self.worked_with[key, version],
+                                        "a stored copy holds another key")
+
+
+class KeyShutdown(SearchCase):
+    workload = KeyCustody.workload
+
+    def test_ENC_1_i_repeated_use_denied_and_allowed_refresh_then_shutdown_leaves_nothing_cached(self):
+        from upms import hub_storage, reads
+        from upms.errors import UpmsError
+        from upms.index_jobs import _key_row
+
+        self.workload()
+        jobs, cache, kms = self.jobs, self.inst.committer.key_cache, self.inst.kms
+        now, denied, closing, resident = [1000.0], [False], [False], []
+        unwrap = kms.unwrap
+        segment, = [identity for identity, in self.sql(
+            "SELECT segment_id FROM canonical.segment WHERE tenant_id=%s AND tier='A' AND state='published'", (self.tenant,))]
+        rows = self.sql("SELECT key_id,key_version,key_kind FROM canonical.key_inventory WHERE tenant_id=%s", (self.tenant,))
+        kinds = {(key, version): kind for key, version, kind in rows}
+
+        def kms_unwrap(*args):
+            if denied[0]:
+                raise crypto.KmsUnavailable("denied")
+            key = unwrap(*args)
+            if closing[0]:
+                # The shutdown comes while this unwrap is on its way back. Both caches hold something then.
+                resident.append(({item["kind"] for item in key_cache_build.snapshot(cache, kinds)},
+                                 [item["segment_id"] for item in key_cache_build.segments(jobs.segment_cache)]))
+                self.d.shutdown()
+                self.inst.close()
+            return key
+
+        with reads.read_snapshot(self.core_dsn) as conn, patch.object(kms, "unwrap", kms_unwrap), \
+                patch.object(cache, "clock", lambda: now[0]), patch.object(jobs, "clock", lambda: now[0]), \
+                patch.object(jobs.segment_cache, "clock", lambda: now[0]):
+            hub_row = _key_row(conn, self.tenant, "scope_hub", self.scope)
+            uses = {"scope_index": lambda: jobs.index_key(conn, self.scope, 1),
+                    "segment": lambda: jobs.segment_key(conn, SimpleNamespace(identity=segment)),
+                    "scope_hub": lambda: hub_storage._lease(self.inst.committer, hub_row, self.scope)}
+
+            def ages():
+                """Kind to age of every derived key that the introspection shows."""
+                return {item["kind"]: now[0] - item["unwrapped_at"]
+                        for item in key_cache_build.snapshot(cache, kinds) if item["kind"] in DERIVED}
+
+            cache.drop_subject(self.scope)
+            cache.drop_subject(segment)
+            # Each key is used every 20 s for more than 60 s. The KMS says no at 60 s, then yes again.
+            for at, age in ((0, 0), (20, 20), (40, 40), (60, None), (61, 0), (81, 20), (101, 40), (121, 0)):
+                now[0], denied[0] = 1000.0 + at, age is None
+                for kind, use in uses.items():
+                    with self.subTest(at=at, kind=kind):
+                        if age is None:
+                            with self.assertRaises(UpmsError) as refused:
+                                use()
+                            self.assertEqual(refused.exception.code, "payload_unavailable")
+                            self.assertNotIn(kind, ages())
+                        else:
+                            use()
+                            self.assertEqual(ages()[kind], age)
+            self.search(query_text="anything")          # leaves decrypted segment bodies as well
+            self.assertEqual(set(ages()), set(DERIVED))
+            # Shutdown, with one refresh still in the KMS.
+            now[0], closing[0] = now[0] + 60, True
+            with self.assertRaises(UpmsError):
+                uses["scope_index"]()
+            closing[0] = False
+            (keys_then, bodies_then), = resident
+            self.assertLessEqual({"segment", "scope_hub"}, keys_then)       # the index key is the one on its way
+            self.assertEqual(bodies_then, [segment])
+            self.assertEqual(key_cache_build.snapshot(cache, kinds), [])
+            self.assertEqual(key_cache_build.segments(jobs.segment_cache), [])
+            # A late user gets nothing, and leaves nothing behind.
+            for kind, use in uses.items():
+                with self.subTest(after_shutdown=kind):
+                    with self.assertRaises(UpmsError):
+                        use()
+                    self.assertEqual(key_cache_build.snapshot(cache, kinds), [])
 
 
 def resident_vectors(markers):

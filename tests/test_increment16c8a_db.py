@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -32,7 +33,7 @@ from . import test_daemon, test_restore, test_restore_assembly
 from .base import cluster
 from . import test_coordination
 from .test_coordination import CoordinationCase
-from .test_increment11a_db import SearchCase
+from .test_increment11a_db import SearchCase, word
 from .test_increment16c_db import BatchFixture
 from .test_increment10b import MODEL_DIR
 from .test_lifecycle import LifecycleCase
@@ -765,7 +766,129 @@ class DaemonFencing(test_restore_assembly.ProcessFixture, unittest.TestCase):
                                              (tenant,)), count)
 
 
-class DeliveryAndCoverage(SearchCase):
+class MatchedWorlds(SearchCase):
+    """Comparison of what one reader receives in two worlds."""
+
+    def world(self, **args):
+        """One search with its own task allowance: (envelope, result, text, the three texts as sent, task)."""
+        args.setdefault("task_ref", new_id())
+        out = self.send(self.mcp, "search", **args)
+        texts = [out["envelope"], out["result"], out["content"]]
+        return (*(json.loads(part) for part in texts[:2]), texts[2], texts, args["task_ref"])
+
+    def opened(self, value):
+        """What a sealed token says. Its length is that of the fields D4 5.1 gives it, and of nothing else;
+        it is checked here and not compared between worlds, because the position counts every event."""
+        for kind in ("snapshot", "watermark"):
+            try:
+                token = tokens.verify(self.inst.server_key, value, kind=kind, tenant=self.tenant,
+                                      principal=self.ids["owner"])
+            except UpmsError:
+                continue
+            again = tokens.issue(self.inst.server_key, kind=kind, tenant=self.tenant, principal=token.principal,
+                                 scopes=list(token.scopes), position=token.position, now=token.issued_at)
+            self.assertIsNone(token.extra)
+            self.assertEqual(len(value), len(again))
+            return {"kind": kind, "scopes": token.scopes, "position": token.position if kind == "watermark" else None}
+        self.fail("a sealed token of an unknown kind")
+
+    def observable(self, answer):
+        """Everything the reader sees: the envelope, the result and the text. Only the values that are new in
+        every call are replaced: identities by one word, sealed tokens by what they say. The two sizes that
+        count those values are left out here; ``assert_sizes`` checks each of them."""
+        envelope, result, text = answer[:3]
+        plan = result["plan_ref"]
+        fresh = {"plan_ref", "query_id", "release_record_ref", "task_ref"}
+
+        def plain(value):
+            if isinstance(value, dict):
+                return {key: "fresh" if key in fresh and item else plain(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [plain(item) for item in value]
+            if isinstance(value, str) and re.fullmatch(r"v[12]\.[A-Za-z0-9_-]+", value):
+                return self.opened(value)
+            return value
+
+        envelope = {**envelope, "sizes": {key: size for key, size in envelope["sizes"].items()
+                                          if key not in ("envelope_ref", "structure_ref")}}
+        return plain(envelope), plain(result), text.replace(plan, "fresh")
+
+    def assert_sizes(self, answer, balance):
+        """The sizes and the balance are what the reader can compute from the bytes received, so none of
+        them can carry anything else. Returns the balance that the task has left."""
+        sizes, texts = answer[0]["sizes"], answer[3]
+        self.assertEqual(sizes["envelope_ref"], self.inst.delivery.sizer.count(texts[0]))
+        self.assertEqual(sizes["content_ref"] + sizes["structure_ref"], sum(map(self.inst.delivery.sizer.count, texts[1:])))
+        self.assertEqual(answer[0]["bounds"]["task_remaining"], balance)
+        return balance - sizes["content_ref"] - sizes["structure_ref"]
+
+    def key_moved_away(self, key, *, with_records):
+        """Give a key another identity, so that its old one names nothing. The registry, the records and the
+        position that a search reads stay as they are."""
+        with psycopg.connect(self.super_dsn) as conn:
+            conn.execute("SET LOCAL session_replication_role = replica")        # a record names its key
+            for table, column in (("key_registry_entry", "key_id"), ("coordination", "key_ref"))[:2 if with_records else 1]:
+                self.assertGreater(conn.execute(f"UPDATE canonical.{table} SET {column}=%s WHERE {column}=%s",
+                                                (new_id(), key)).rowcount, 0)
+
+    def warm_world(self, **query):
+        """The answer once the segments are open, so that no answer states the cost of opening them."""
+        self.world(**query)
+        return self.world(**query)
+
+    @contextmanager
+    def one_evaluation_time(self):
+        evaluation, = self.sql("SELECT clock_timestamp()")[0]
+        waiting = search._waiting_scope
+
+        def same_time(conn, tenant, scope, spans, version, at, deadline, **kwargs):
+            return waiting(conn, tenant, scope, spans, version, evaluation, deadline, **kwargs)
+
+        with patch.object(search, "_waiting_scope", same_time):
+            yield
+
+
+class WithheldKeys(MatchedWorlds):
+    """A class of its own: a readable record whose key is withheld stays an unread part of every later search."""
+
+    def test_T148_T167_a_readable_record_with_a_withheld_key_is_only_counted(self):
+        """Amendment 4 point 9: no sign of the key or of a match, no absence, and the same with no such key."""
+        from upms import coordination
+
+        label = "withheld " + word()
+        first = self.create(key=label, value="Readable coordination data.")
+        second = self.create(key={"key_id": first["key_id"]}, choice={"reuse": first["key_id"]},
+                             value="More readable coordination data.")
+        for tier in ("E1", "E2", "A"):
+            self.build(tier=tier)
+        query = {"query_text": first["key_id"], "consequence_class": "explanation"}
+        records = {first["revision_id"], second["revision_id"]}
+        with self.one_evaluation_time():
+            self.assertEqual(set(self.world(**query)[1]["groups"]["exact"]), records)
+            self.embargo(first["key_id"])
+            withheld = self.warm_world(**query)
+            self.key_moved_away(first["key_id"], with_records=False)
+            absent = self.warm_world(**query)
+        caller = authz.Caller(self.ids["owner"], self.mcp.session_id)
+        with psycopg.connect(self.core_dsn, autocommit=True) as conn:
+            # The resolver itself, for the absent key.
+            self.assertIsNone(coordination.load_key(conn, self.inst.committer, caller, first["key_id"]))
+        for world, answer in (("withheld", withheld), ("absent", absent)):
+            with self.subTest(world=world):
+                self.assertEqual(answer[1]["groups"]["exact"], [])
+                self.assertIsNone(answer[1]["absence"])
+                self.assertEqual([{name: value for name, value in part.items() if value is not None}
+                                  for part in answer[1]["coverage"]["execution"]["skipped"]
+                                  if part["route"] in ("coordination", "identifier")],
+                                 [{"route": "coordination", "part": "coordination records", "records": 2,
+                                   "reason": "key_unavailable"}])
+                # The identifier itself comes back only as the reader's own words; the comparison below shows it.
+                for sign in (label, *records):
+                    self.assertNotIn(sign, "".join(answer[3]))
+        self.assertEqual(self.observable(withheld), self.observable(absent))
+
+
+class DeliveryAndCoverage(MatchedWorlds):
     def test_T10_search_evaluates_failed_outbox_span_in_delta(self):
         self.policy(["upms.lang"])
         self.put("The seed input before the failure.")
@@ -863,6 +986,160 @@ class DeliveryAndCoverage(SearchCase):
             path = Path(where) / f"T148_T167_residual_{new_id()}.json"
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps(record, indent=1, sort_keys=True, default=str) + "\n")
+
+    def test_T148_T167_case_B_shows_no_count_estimate_explanation_or_offer_from_hidden_work(self):
+        """Case B: the hidden world is budget-limited, the clean world is complete. The oracle for the
+        limited answer is the clean world itself, stopped at the same point with no hidden record."""
+        query = word()
+        visible = [self.create(key=f"readable {n} {query}", value="Readable coordination data.")["revision_id"]
+                   for n in range(3)]
+        prose = self.put(f"A captured {query} fixture.")
+        for tier in ("E1", "E2", "A"):
+            self.build(tier=tier)
+        now, stop_after = [0.0], [None]
+        readable, opened = authz.readable, search.coordination._open
+
+        def spend(revision):
+            if revision == stop_after[0]:
+                now[0] += 2 * search.WORK_BUDGET
+
+        def check(conn, caller, revision, *args, **kwargs):
+            allowed = readable(conn, caller, revision, *args, **kwargs)
+            self.assertEqual(allowed, revision not in hidden)
+            if not allowed:
+                spend(revision)
+            return allowed
+
+        def read(conn, committer, revision, *args, **kwargs):
+            value = opened(conn, committer, revision, *args, **kwargs)
+            spend(revision)
+            return value
+
+        evaluation, = self.sql("SELECT clock_timestamp()")[0]
+        waiting = search._waiting_scope
+
+        def same_time(conn, tenant, scope, spans, version, at, deadline, **kwargs):
+            # The age of a waiting span grows between two calls. Both worlds are read at one time.
+            return waiting(conn, tenant, scope, spans, version, evaluation, deadline, **kwargs)
+
+        def world(name, stop=None):
+            """The answer, and for a stopped one also the answer to its offer."""
+            stop_after[0] = stop
+            started = perf_counter_ns()
+            answer = self.world(query_text=query, consequence_class="recall")
+            elapsed[name] = perf_counter_ns() - started
+            if stop is None:
+                return answer
+            stop_after[0] = None
+            offer, = answer[0]["next_calls"]
+            return answer, self.world(**offer["args"])
+
+        hidden, elapsed = [], {}
+        # The fixture gives every class one engine cap. Here they rise as in D4 10.6, orientation before
+        # recall before explanation, so a stopped recall has an offer to make.
+        caps = {name: (search.WORK_BUDGET / part, *search.CLASS_CAPS[name][1:])
+                for name, part in (("orientation", 4), ("recall", 2))}
+        with (patch.dict(search.CLASS_CAPS, caps),
+              patch.object(search, "_query_vector", return_value=(None, "embedding_model", 0)),
+              patch.object(search, "_waiting_scope", same_time),
+              patch.object(search, "time", SimpleNamespace(monotonic=lambda: now[0])),
+              patch.object(authz, "readable", side_effect=check),
+              patch.object(search.coordination, "_open", side_effect=read)):
+            clean = world("clean")
+            stopped, stopped_followed = world("clean, stopped", visible[-1])
+            answers = []
+            for number in (1, 3):
+                while len(hidden) < number:
+                    hidden.append(self.create(key=f"private {len(hidden)} {query}",
+                                              value=f"{query} " * (len(hidden) + 1))["revision_id"])
+                    self.embargo(hidden[-1])
+                # Case A in the same worlds: the hidden records cost nothing, and nothing differs.
+                same = world(f"{number} hidden")
+                answers.append((number, same, *world(f"{number} hidden, stopped", hidden[0])))
+
+        # Each world reports its own execution status.
+        self.assertEqual(clean[0]["status"], "complete")
+        self.assertEqual(clean[0]["counts"], {"returned": 4, "total": 4, "total_status": "exact",
+                                              "proposals": 0, "remaining": 0})
+        self.assertCountEqual(clean[1]["groups"]["exact"], [*visible, prose])
+        clean_execution = clean[1]["coverage"]["execution"]
+        allowance = self.inst.delivery.initial_allowance
+        self.assert_sizes(clean, allowance)
+        # The offer of the stopped clean world leads to the clean world's answer.
+        self.assertEqual((stopped_followed[0]["status"], stopped_followed[0]["counts"]),
+                         (clean[0]["status"], clean[0]["counts"]))
+        self.assertEqual(stopped_followed[1]["groups"], clean[1]["groups"])
+        self.assertEqual(stopped_followed[1]["coverage"]["execution"], clean_execution)
+
+        def followed_answer(answer):
+            """The followed answer without its balance, which counts the tokens of the answer before it."""
+            envelope, result, text = self.observable(answer)
+            return {**envelope, "bounds": {**envelope["bounds"], "task_remaining": None}}, result, text
+
+        for number, same, limited, followed in answers:
+            with self.subTest(hidden=number):
+                execution = limited[1]["coverage"]["execution"]
+                self.assertEqual(self.observable(same), self.observable(clean))
+                self.assert_sizes(same, allowance)
+                self.assertEqual((limited[0]["status"], limited[0]["counts"]["total_status"]),
+                                 ("budget_limited", "lower_bound"))
+                self.assertIn("work_budget", execution["events"])
+                # Counts: three readable records and one readable span exist, however many are hidden.
+                self.assertEqual(clean_execution["coordination_records"],
+                                 {"value": 3, "unit": "record", "status": "exact"})
+                self.assertEqual(execution["coordination_records"],
+                                 {"value": 3, "unit": "record", "status": "lower_bound"})
+                self.assertEqual(execution["population"], clean_execution["population"])
+                self.assertLessEqual(limited[0]["counts"]["total"], clean[0]["counts"]["total"])
+                # Estimates and offers: none is made from hidden work.
+                self.assertEqual(limited[1]["plan"]["admission"], clean[1]["plan"]["admission"])
+                self.assertEqual(limited[0]["next_calls"], [
+                    {"tool": "upms_search", "args": {"plan_ref": limited[1]["plan_ref"], "task_ref": limited[4],
+                                                     "consequence_class": "explanation"},
+                     "estimated_content_ref": None}])
+                # Everything else, the explanation included: what the clean world says at the same stop.
+                self.assertEqual(self.observable(limited), self.observable(stopped))
+                left = self.assert_sizes(limited, allowance)
+                # The offer, followed in this world, gives what it gives in the clean world.
+                self.assertEqual(followed_answer(followed), followed_answer(stopped_followed))
+                self.assert_sizes(followed, left)
+        self.record_residual(elapsed, clean[0]["status"], limited[0]["status"])
+
+    def test_T148_T167_the_identifier_of_a_hidden_key_answers_like_that_of_no_key(self):
+        """Amendment 4 point 9: one submitted identifier, a hidden key in one world and no key in the other."""
+        self.create(key="readable " + word(), value="Readable coordination data.")
+        hidden = self.create(key="private " + word(), value="Hidden coordination data.")
+        for tier in ("E1", "E2", "A"):
+            self.build(tier=tier)
+        query = {"query_text": hidden["key_id"], "consequence_class": "explanation"}
+        allowance = self.inst.delivery.initial_allowance
+        with self.one_evaluation_time():
+            # The witness that this identifier finds its record as long as the reader may read both.
+            self.assertEqual(self.world(**query)[1]["groups"]["exact"], [hidden["revision_id"]])
+            self.embargo(hidden["key_id"])
+            self.embargo(hidden["revision_id"])
+            with_hidden = self.warm_world(**query)
+            self.key_moved_away(hidden["key_id"], with_records=True)
+            absent = self.warm_world(**query)
+        self.assertEqual(with_hidden[0]["status"], "complete")
+        self.assertEqual(with_hidden[1]["groups"]["exact"], [])
+        self.assertIsNotNone(with_hidden[1]["absence"])         # stated, because the reader's own part is complete
+        # Results, coverage, explanations, offers and absence are all in here.
+        self.assertEqual(self.observable(with_hidden), self.observable(absent))
+        for answer in (with_hidden, absent):
+            self.assert_sizes(answer, allowance)
+
+    def record_residual(self, elapsed, complete, limited):
+        """Case B: the status difference is recorded as the measured timing-and-resource residual."""
+        residual = {"case": "T148/T167 case B, matched worlds", "spec": "evidence 1.89",
+                    "written_at": datetime.now(timezone.utc).isoformat(), "elapsed_ns": elapsed,
+                    "status_difference": [complete, limited],
+                    "note": "development machine timing, injected resource stop; no constant-time claim (C-7.2-2)"}
+        print("T148/T167 matched residual: " + json.dumps(residual, sort_keys=True), flush=True)
+        if where := os.environ.get("UPMS_RESIDUAL_RECORDS"):
+            Path(where).mkdir(parents=True, exist_ok=True)
+            (Path(where) / f"T148_T167_matched_residual_{new_id()}.json").write_text(
+                json.dumps(residual, indent=1, sort_keys=True) + "\n")
 
 
 class StorageBoundaries(SearchCase):
@@ -1116,6 +1393,51 @@ finally:
         with self.client() as client:
             out = client.call("expand", revision=revision, detail="full")
             self.assertEqual(json.loads(out["envelope"])["error"], {"error": "not_found_or_unauthorized"})
+
+    def test_X3_a_killed_daemon_leaves_the_embedding_attempt_uncertain_and_the_retry_is_its_own(self):
+        """The daemon process dies between the attempt's input and its outcome, and is started again."""
+        self.restart("processing.after_input_before_outcome")
+        with self.client() as client:
+            revision = self.capture(client, "Synthetic text for an interrupted embedding.")
+        (scope,), = self.sql_target("SELECT home_scope FROM canonical.record WHERE revision_id=%s", (revision,))
+
+        def rows():
+            return {identity: fields for identity, *fields in self.sql_target(
+                "SELECT revision_id,input_manifest_ref,outcome,completed_at,output_ref FROM canonical.processing"
+                " WHERE processing_kind='embedding' ORDER BY commit_position")}
+
+        self.assertEqual(rows(), {})
+        with self.worker(scope) as process:
+            try:
+                # The failpoint fires in the daemon itself, which is then killed.
+                self.await_line(self.proc, (b"failpoint name=processing.after_input_before_outcome",))
+            finally:
+                self.proc.kill()
+                self.assertEqual(self.proc.wait(20), -9)
+            self.assertNotEqual(process.wait(20), 0)
+        (first, (manifest, *open_fields)), = rows().items()
+        self.assertEqual(open_fields, ["uncertain", None, None])
+        self.restart(None)
+        # The restart decides nothing about the dead attempt.
+        self.assertEqual(rows(), {first: [manifest, "uncertain", None, None]})
+        with self.worker(scope) as process:
+            self.assertEqual(process.wait(30), 0)
+        after = rows()
+        self.assertEqual(after.pop(first), [manifest, "uncertain", None, None])
+        # The retry: its own attempt, with its own manifest over the same input, and its own outcome.
+        completed = {identity: row for identity, row in after.items() if row[1] == "completed"}
+        (completion, (own_manifest, _, completed_at, output)), = completed.items()
+        self.assertEqual({identity: row for identity, row in after.items() if identity != completion},
+                         {output: [own_manifest, "uncertain", None, None]})
+        self.assertIsNotNone(completed_at)
+        self.assertNotIn(first, (output, completion))
+        self.assertNotEqual(own_manifest, manifest)
+        for reference in (manifest, own_manifest):
+            self.assertEqual(self.sql_target(
+                "SELECT count(*) FROM canonical.input_manifest WHERE manifest_id=%s AND input_revisions"
+                " @> jsonb_build_array(jsonb_build_object('revision_id', %s::text))", (reference, revision)), [(1,)])
+        self.assertEqual(self.sql_target("SELECT segment_id FROM canonical.segment WHERE tier='A' AND state='published'"),
+                         [(output,)])
 
 
 class RetiredNamesMirror(prior.test_replica.ReplicaDeletionFixture):

@@ -1,11 +1,14 @@
 """D4 0.74 deletion and recovery controls."""
-from contextlib import closing, nullcontext
+from argparse import Namespace
+from contextlib import closing, nullcontext, redirect_stdout
 from datetime import timedelta
+import io
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase, mock, skipUnless
 
-from upms import archive, authz, backup, capture, deletion, delivery, keys, reconcile
+from upms import archive, authz, backup, capture, cli, daemon, deletion, delivery, keys, reads, reconcile
 from upms import recovery_log as rl, refsize, release, restore
 from upms.errors import UpmsError
 from upms.ids import new_id
@@ -533,6 +536,161 @@ class ContainedRepair(test_restore.RestoreCase):
             with self.assertRaises(UpmsError) as after:
                 authz.require(conn, actor, revision, "r")
             self.assertEqual(before.exception.to_dict(), after.exception.to_dict())
+
+
+@skipUnless(PG_BIN, "requires PostgreSQL")
+class SetAsideThenRepair(test_restore.RestoreCase):
+    def test_BK10_i_a_refused_reissue_writes_nothing_and_repaired_originals_are_served_and_redactable(self):
+        from types import SimpleNamespace
+
+        from upms import restore_command
+        from upms.objectstore import ObjectStore
+
+        # The kit names the tenant as its instance, as the command expects.
+        self.instance = self.tenant
+        offer = backup.offer_kit(self.kms, self.tenant)
+        offer.activate(self.ops, owner=self.owner, typed_code=offer.code, targets=[self.target])
+        self.kit = offer.kit
+        scope, actor = self.ids["scope"], authz.Caller(self.owner)
+        texts = ["The first synthetic original, before any change.", "The second synthetic original, before any change."]
+        corrected, redacted = originals = [
+            capture.capture_direct(self.committer, self.store, principal=self.owner, request_id=new_id(),
+                                   scope=scope, text=text.encode()).result["revision_id"] for text in texts]
+        copy, = self.writer().run()
+        self.assertEqual(copy.state, "current")
+        source = str(Path(self.target["locator"]["path"]) / copy.name)
+        cut = self.log.head
+
+        def reset_log():
+            self.log.local.replace_from(cut + 1, [])
+            self.log._reload()
+
+        self.addCleanup(reset_log)
+        ops = LoggedOperations(self.committer, self.log, restore.handlers(
+            self.tenant, committer=self.committer, store=self.store))
+        # Both requests reach the log and nothing more.
+        asked = [("correction", {"target_revision": corrected, "replacement": "A replacement that is lost."}),
+                 ("redaction", {"event_revision": redacted, "remove_spans": [{"byte_start": 0, "byte_end": 9}]})]
+        positions = []
+        for kind, args in asked:
+            with mock.patch.object(self.committer, "commit_bound", side_effect=Crash("before_canonical")):
+                with self.assertRaises(Crash):
+                    ops.run(principal=self.owner, request_id=new_id(), operation=kind, args=args)
+            positions.append(self.log.head)
+        loaded = self.restore(source, surviving=self.log.local.raw(), in_place=True)
+        self.assertEqual(loaded["unresolved_entries"], positions)
+        committer, _, log, _ = self.opened(loaded)
+        entry = self.entry(loaded)
+        store = ObjectStore(restore.Places(loaded["data"]).objects)
+        self.addCleanup(store.close)
+        # The correction's text was never in the archive. The redaction's text comes from its original.
+        for revision in originals:
+            self.assertTrue(store.remove(revision))
+        lost = capture.recover_publishes(committer, store)
+        self.assertEqual(set(lost), set(originals))
+        restored = LoggedOperations(committer, log, restore.handlers(self.tenant, committer=committer, store=store))
+        tables = self.q(loaded["admin"], "SELECT table_schema, table_name FROM information_schema.tables"
+                                         " WHERE table_schema IN ('canonical', 'upms_meta', 'serving')"
+                                         " AND table_type = 'BASE TABLE'")
+        self.assertIn(("canonical", "idempotency"), tables)
+
+        def rows():
+            return {f"{schema}.{name}": self.q(
+                loaded["admin"], "SELECT count(*), md5(coalesce(string_agg(t::text, chr(10) ORDER BY t::text), ''))"
+                                 f' FROM "{schema}"."{name}" t')[0] for schema, name in tables}
+
+        def served(revision):
+            """The payload in the owner's own expand: exactly the bytes between the page's heading and its footer."""
+            page = reads.expand(delivery.Delivery(committer, refsize.StandInTokens()), store, b"K" * 32,
+                                caller=actor, connection_id=new_id(), process_id="fixture",
+                                args={"revision": revision, "detail": "full"}, home_scope=scope)
+            release.begin_send(committer, page.right_id)
+            release.end_send(committer, page.right_id)
+            _, heading, rest = page.content.split("\n", 2)
+            payload, footer, _ = rest.partition("\n[execution: ")
+            self.assertTrue(footer)
+            size = len(payload.encode())
+            self.assertIn(f"[record {revision} bytes 0-{size} of 0-{size} ", heading)
+            return payload
+
+        def stored(revision):
+            """The bytes that the store holds for the revision, decrypted."""
+            with reads.read_snapshot(loaded["core"]) as conn:
+                return reads._text(committer, store, reads.target(conn, actor, self.tenant, revision))
+
+        (current,), = self.q(loaded["core"], "SELECT max(revision_no) FROM canonical.permission_revision"
+                                             " WHERE scope_id = %s", (scope,))
+        before = rows(), log.local.raw()
+        for position in positions:
+            with self.subTest(refused=position):
+                with self.assertRaises(UpmsError) as refused:
+                    restore.resolve(restored, position=position, choice="reissue", **entry)
+                self.assertEqual((refused.exception.code, refused.exception.fields.get("reason")),
+                                 ("payload_unavailable", "reissue_replacement_lost"))
+                after = rows(), log.local.raw()
+                self.assertEqual({name for name in after[0] if after[0][name] != before[0][name]}, set())
+                self.assertTrue(after[1] == before[1], "the refused reissue wrote to the recovery log")
+                self.assertEqual(restored.unresolved, set(positions))
+                with self.assertRaises(UpmsError) as contained:
+                    restored.run(principal=self.owner, request_id=new_id(), operation="permission_revision",
+                                 args=test_restore.perm_args(scope, current, "r---"))
+                self.assertEqual((contained.exception.code, contained.exception.fields.get("scope")),
+                                 ("restore_unresolved", scope))
+        # Setting aside, with the owner's own command: the real preview, the prompt, then the real resolution.
+        # Only the terminal, the re-authentication of the daemon and the socket are stood in for.
+        opened = SimpleNamespace(logged=restored, authenticator=entry["auth"])
+        connection = SimpleNamespace(_backup_reauthenticate=lambda args: opened)
+        client = SimpleNamespace(call=lambda operation, **args: {
+            "restore_resolve": daemon.Connection.op_restore_resolve}[operation](connection, args))
+        proof = {"credential": entry["owner_credential"].hex(), "reason": "fixture"}
+        for (kind, _), position in zip(asked, positions):
+            with self.subTest(set_aside=kind):
+                terminal, before_answer = io.StringIO(), []
+
+                def confirm(prompt):
+                    self.assertIn("Resolve this entry?", prompt)
+                    before_answer.append((terminal.getvalue(), position in restored.unresolved, log.head))
+                    return "yes"
+
+                head = log.head
+                with (redirect_stdout(terminal), mock.patch.object(cli, "_backup_authorization", return_value=proof),
+                      mock.patch("builtins.input", confirm)):
+                    self.assertEqual(cli._restore_owner(client, Namespace(
+                        action="resolve", subject=str(position), reason="fixture", set_aside=True, reissue=False)), 0)
+                (text, open_then, head_then), = before_answer
+                offer, _, warning = text.partition("\n")
+                self.assertEqual({key: json.loads(offer)[key] for key in ("position", "kind")},
+                                 {"position": position, "kind": kind})
+                for words in ("applies neither the correction nor the redaction", "original stays in force",
+                              "served again once its payload is available",
+                              "correct, redact or delete it by a new request"):
+                    self.assertIn(words, warning)
+                self.assertEqual((open_then, head_then), (True, head))      # nothing was decided before the answer
+                self.assertNotIn(position, restored.unresolved)
+        self.assertEqual(restored.unresolved, set())
+        kit_path = Path(self.dir("kit")) / "kit"
+        recovery_path = kit_path.with_name("recovery-key")
+        archive._write_file(str(kit_path), self.kit.dumps().encode())
+        archive._write_file(str(recovery_path), self.kit.recovery_identity.encode())
+        instance = SimpleNamespace(
+            cfg=SimpleNamespace(tenant=self.tenant, data_dir=loaded["data"], pg_bin=PG_BIN), committer=committer,
+            core_conninfo=loaded["core"], store=store, payload_repairs=lost)
+        self.assertEqual(restore_command.repair_payloads(instance, archive_name=source, kit_path=str(kit_path),
+                                                         recovery_key=str(recovery_path)), {"repaired": 2})
+        for revision, text in zip(originals, texts):
+            with self.subTest(original=revision):
+                self.assertEqual(served(revision), text)
+                self.assertEqual(stored(revision), text.encode())
+        # A new redaction of an original succeeds, and only what it leaves is served.
+        redaction = restored.run(principal=self.owner, request_id=new_id(), operation="redaction", args=asked[1][1])
+        self.assertEqual(redaction.outcome, "committed", redaction.result)
+        left = texts[1][9:]
+        self.assertEqual(served(redaction.result["revision_id"]), left)
+        self.assertEqual(stored(redaction.result["revision_id"]), left.encode())
+        with self.assertRaises(UpmsError) as gone:
+            served(redacted)
+        self.assertEqual(gone.exception.code, "not_found_or_unauthorized")
+        self.assertEqual(served(corrected), texts[0])
 
 
 @skipUnless(PG_BIN, "requires PostgreSQL")

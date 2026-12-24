@@ -2984,10 +2984,13 @@ MUTANTS += [
      ["test_BK3_ii_iii_replica_head_requires_both_witnesses"]),
     ("c15b_weekly_base", "V-16: take a base every UTC day", "upms/replica_backup.py",
      [("last.astimezone(dt.timezone.utc).date() < at.astimezone(dt.timezone.utc).date()",
-       "last + dt.timedelta(days=7) <= at")], ["test_V16_wal_interval_and_daily_7_day_retention"]),
+       "last + dt.timedelta(days=7) <= at")],
+     ["test_V16_wal_interval_and_daily_7_day_retention",
+      "test_V16_one_base_a_day_with_its_snapshots_and_expiry_at_seven_days"]),
     ("c15b_fourteen_day_retention", "V-16/T84: rotate within seven days", "upms/replica_backup.py",
      [("RETENTION = dt.timedelta(days=7)", "RETENTION = dt.timedelta(days=14)")],
-     ["test_V16_wal_interval_and_daily_7_day_retention", "test_V16_T84_matched_physical_cut_and_rotation"]),
+     ["test_V16_wal_interval_and_daily_7_day_retention", "test_V16_T84_matched_physical_cut_and_rotation",
+      "test_V16_one_base_a_day_with_its_snapshots_and_expiry_at_seven_days"]),
     ("c15b_skip_serving_blocked", "V-58/T84: observe the completed serving barrier before purge", "upms/deletion.py",
      [("ELSE 'serving_blocked' END,", "ELSE 'purging' END,")], ["test_V16_T84_matched_physical_cut_and_rotation"]),
     ("c15b_wal_gap_allowed", "V-16: every required encrypted WAL segment must precede publication",
@@ -10406,6 +10409,222 @@ MUTANTS += [
                          '    if ex.rendering is not None and ex.rendering.unavailable is None:\n'
                          '        rendered = (s for s in spans')],
      ["test_partial_e1_outage_misses_only_renderings"]),
+]
+
+# Increment 16c closure tests, part 1 (24 December 2026).
+MUTANTS += [
+    ("s1_t148_offer_counts_hidden", "T148/T167 case B: a continuation offer estimated from hidden records",
+     "upms/search.py",
+     [("        if not authz.readable(conn, caller, revision) or rendering.inactive(conn, tenant, [revision]):\n"
+       "            continue\n        halt = stop()",
+       "        if not authz.readable(conn, caller, revision) or rendering.inactive(conn, tenant, [revision]):\n"
+       "            out.unreadable = getattr(out, \"unreadable\", 0) + 1\n            continue\n        halt = stop()"),
+      ("                                                        **context},\n"
+       "                       \"estimated_content_ref\": None}]",
+       "                                                        **context},\n"
+       "                       \"estimated_content_ref\": getattr(outcome, \"unreadable\", 0) or None}]")],
+     ["test_T148_T167_case_B_shows_no_count_estimate_explanation_or_offer_from_hidden_work"]),
+    ("s1_t148_stopped_part_counts_every_row", "T148/T167 case B: a count over all records, hidden ones too",
+     "upms/search.py",
+     [("                            \"spans\": None, \"records\": None, \"reason\": halt})",
+       "                            \"spans\": None, \"records\": len(rows), \"reason\": halt})")],
+     ["test_T148_T167_case_B_shows_no_count_estimate_explanation_or_offer_from_hidden_work"]),
+    ("s1_t148_balance_differs_when_stopped", "T148/T167 the task balance carries a number of its own",
+     "upms/delivery.py",
+     [('"task_remaining": remaining}\n        if g_ref',
+       '"task_remaining": remaining - 1 if remaining and status == "budget_limited" else remaining}\n        if g_ref')],
+     ["test_T148_T167_case_B_shows_no_count_estimate_explanation_or_offer_from_hidden_work"]),
+    ("s1_t148_structure_size_differs_when_stopped", "T148/T167 the structure size is not the size of what was sent",
+     "upms/delivery.py",
+     [('            sizes["structure_ref"] = g_ref\n',
+       '            sizes["structure_ref"] = g_ref + (status == "budget_limited")\n')],
+     ["test_T148_T167_case_B_shows_no_count_estimate_explanation_or_offer_from_hidden_work"]),
+    ("s1_t148_hidden_key_is_announced", "T148/T167 a hidden key's identifier answers differently from no key's",
+     "upms/search.py",
+     [('        if key is not None and authz.readable(conn, caller, key[0]):\n            revisions = [',
+       '        if key is not None and not authz.readable(conn, caller, key[0]):\n'
+       '            out.skipped.append({"route": "identifier", "scope": None, "part": "identifiers", "spans": None,\n'
+       '                                "reason": "key_unavailable"})\n'
+       '        elif key is not None:\n            revisions = [')],
+     ["test_T148_T167_the_identifier_of_a_hidden_key_answers_like_that_of_no_key"]),
+    ("s1_t148_absence_over_withheld_keys", "T148/T167 absence is stated over records whose key is withheld",
+     "upms/search.py",
+     [('"spans": None, "records": keyless, "reason": "key_unavailable"})\n        out.complete = False\n'
+       '        out.records_complete = False\n',
+       '"spans": None, "records": keyless, "reason": "key_unavailable"})\n')],
+     ["test_T148_T167_a_readable_record_with_a_withheld_key_is_only_counted"]),
+    ("s1_x25_capture_unseen_by_the_scheduler", "X25 the capture entry point does not tell the scheduler",
+     "upms/daemon.py",
+     [('            if op in ("capture_direct", "capture_turn", "save_note", "save_checkpoint",\n',
+       '            if op in ("capture_turn", "save_note", "save_checkpoint",\n')],
+     ["test_X25_a_real_capture_goes_before_waiting_indexing_and_embedding"]),
+    ("s1_x25_embedding_ignores_capture", "X25 a job starts although a capture is at work",
+     "upms/resources.py",
+     [('            if lane == "ordinary" and self.captures:\n', '            if lane == "sweep" and self.captures:\n')],
+     ["test_X25_a_real_capture_goes_before_waiting_indexing_and_embedding"]),
+    ("s1_x25_only_embedding_ignores_capture", "X25 an embedding job starts although a capture is at work",
+     "upms/daemon.py",
+     [('            processing.enter(lane, phase="lock_wait")\n',
+       '            captures = processing.captures\n'
+       '            processing.captures = 0 if tier == "A" else captures\n'
+       '            try:\n'
+       '                processing.enter(lane, phase="lock_wait")\n'
+       '            finally:\n'
+       '                processing.captures = captures\n')],
+     ["test_X25_a_real_capture_goes_before_waiting_indexing_and_embedding"]),
+    ("s1_x25_worker_reverses_the_queue", "X25 the worker starts the queue's last kind of work first",
+     "upms/worker.py",
+     [('                        for job in response["work"]:\n',
+       '                        for job in reversed(response["work"]):\n')],
+     ["test_X25_the_worker_starts_indexing_before_embedding_once_the_capture_is_done"]),
+    ("s1_bk10_disposition_before_refusal", "BK-10 (i) the disposition is recorded before the refusal",
+     "upms/restore.py",
+     [('            if kind == "correction" and original.get("mode") == "replacement":\n'
+       '                _correction_replacement(self.ops, conn, original)\n', '')],
+     ["test_BK10_i_a_refused_reissue_writes_nothing_and_repaired_originals_are_served_and_redactable"]),
+    ("s1_bk10_refusal_stored", "BK-10 (i) the refusal is stored as a result row",
+     "upms/committer.py",
+     [('    "schema_unsupported", "capture_rejected", "never_store_match", "quota_exceeded",\n',
+       '    "schema_unsupported", "capture_rejected", "never_store_match", "quota_exceeded", "payload_unavailable",\n')],
+     ["test_BK10_i_a_refused_reissue_writes_nothing_and_repaired_originals_are_served_and_redactable"]),
+    ("s1_bk10_redaction_leaves_a_byte", "BK-10 (i) the new redaction leaves the last byte of its range",
+     "upms/lifecycle.py",
+     [('            new += start - cursor\n        cursor = end\n',
+       '            new += start - cursor\n        cursor = max(start, end - 1)\n')],
+     ["test_BK10_i_a_refused_reissue_writes_nothing_and_repaired_originals_are_served_and_redactable"]),
+    ("s1_bk10_no_warning_for_a_redaction", "BK-10 (i) the prompt for a redaction does not say what setting aside means",
+     "upms/cli.py",
+     [('            if args.set_aside and kind in ("correction", "redaction"):\n',
+       '            if args.set_aside and kind == "correction":\n')],
+     ["test_BK10_i_a_refused_reissue_writes_nothing_and_repaired_originals_are_served_and_redactable"]),
+    ("s1_enc1_retired_key_archive_unlisted", "ENC-1 (g) an archive's copy of a superseded key is not listed",
+     "upms/keys.py",
+     [('            " AND lower(covered_positions) >= %s AND (%s::bigint IS NULL OR lower(covered_positions) < %s)"\n',
+       '            " AND lower(covered_positions) >= %s AND (%s::bigint IS NULL AND lower(covered_positions) <"\n'
+       '            " coalesce(%s::bigint, 9223372036854775807))"\n')],
+     ["test_ENC_1_g_every_key_version_and_lasting_copy_is_in_the_inventory_and_the_reverse"]),
+    ("s1_enc1_retired_key_destroyed_early", "ENC-1 (g) a superseded key leaves the inventory while an archive holds it",
+     "upms/keys.py",
+     [('            or _archive_copies_holding(conn, tenant, created, destroyed)):\n', '            or False):\n')],
+     ["test_ENC_1_g_every_key_version_and_lasting_copy_is_in_the_inventory_and_the_reverse"]),
+    ("s1_enc1_stored_form_holds_another_key", "ENC-1 (g) a live key's stored form unwraps to a different valid key",
+     "upms/purge.py",
+     [('                pass\n        self._completion()\n\n    def _execute(self, identity):\n',
+       '                pass\n'
+       '        tenant, kms = self.committer.tenant_id, self.committer.kms\n'
+       '        with read_snapshot(self.committer.conninfo) as conn:\n'
+       '            row = conn.execute("SELECT key_id,key_version,subject_ref,scope_key_ref FROM canonical.key_inventory"\n'
+       '                               " WHERE tenant_id=%s AND key_kind=\'scope_hub\' AND state=\'live\'", (tenant,)).fetchone()\n'
+       '        if row:\n'
+       '            form = kms.wrap(row[3], b"another valid key of this length", crypto.wrap_context(tenant, *row[:3]))\n'
+       '            self.committer.internal(lambda txn: txn.conn.execute(\n'
+       '                "UPDATE canonical.key_inventory SET wrapped_key=%s WHERE key_id=%s AND key_version=%s",\n'
+       '                (form, *row[:2])) and {})\n'
+       '        self._completion()\n\n    def _execute(self, identity):\n')],
+     ["test_ENC_1_g_every_key_version_and_lasting_copy_is_in_the_inventory_and_the_reverse"]),
+    ("s1_enc1_shutdown_keeps_bodies", "ENC-1 (i) the shutdown leaves decrypted segment bodies in the cache",
+     "upms/segment_cache.py",
+     [('            for identity in list(self._entries):\n                self._remove(identity, invalidate=True)\n', '')],
+     ["test_ENC_1_i_repeated_use_denied_and_allowed_refresh_then_shutdown_leaves_nothing_cached"]),
+    ("s1_enc1_shutdown_cache_reopens", "ENC-1 (i) an unwrap that overlaps the shutdown is cached",
+     "upms/crypto.py",
+     [('            self._closed = True\n            self._entries.clear()\n', '            self._entries.clear()\n')],
+     ["test_ENC_1_i_repeated_use_denied_and_allowed_refresh_then_shutdown_leaves_nothing_cached"]),
+    ("s1_enc1_shutdown_keeps_keys", "ENC-1 (i) the shutdown leaves unwrapped keys in the cache",
+     "upms/crypto.py",
+     [('            self._closed = True\n            self._entries.clear()\n', '            self._closed = True\n')],
+     ["test_ENC_1_i_repeated_use_denied_and_allowed_refresh_then_shutdown_leaves_nothing_cached"]),
+    ("s1_enc1_denied_refresh_keeps_key", "ENC-1 (i) a denied refresh leaves the old key in the cache",
+     "upms/crypto.py",
+     [('                self._entries.pop((key_id, version), None)\n', '')],
+     ["test_ENC_1_i_repeated_use_denied_and_allowed_refresh_then_shutdown_leaves_nothing_cached"]),
+    ("s1_x3_restart_completes_dead_attempt", "X3 the restart marks the dead attempt completed",
+     "upms/daemon.py",
+     [('            self.logged.resolve_unresolved()\n',
+       '            self.logged.resolve_unresolved()\n'
+       '            self.committer.internal(lambda txn: txn.conn.execute(\n'
+       '                "UPDATE canonical.processing SET outcome=\'completed\', completed_at=now()"\n'
+       '                " WHERE outcome=\'uncertain\' AND processing_kind=\'embedding\'") and {})\n')],
+     ["test_X3_a_killed_daemon_leaves_the_embedding_attempt_uncertain_and_the_retry_is_its_own"]),
+    ("s1_x3_retry_reuses_first_identity", "X3 the retry reuses the first attempt's identity",
+     "upms/index_jobs.py",
+     [('    def _record(self, txn, job, identity, outcome, coverage=None):\n',
+       '    def _record(self, txn, job, identity, outcome, coverage=None):\n'
+       '        first = txn.conn.execute(\n'
+       '            "SELECT revision_id FROM canonical.processing WHERE processing_kind=\'embedding\'"\n'
+       '            " AND outcome=\'uncertain\' ORDER BY commit_position LIMIT 1").fetchone()\n'
+       '        if job.segment.tier == "A" and outcome == "uncertain" and first is not None:\n'
+       '            txn.conn.execute("UPDATE canonical.processing SET input_manifest_ref=%s WHERE revision_id=%s",\n'
+       '                             (job.manifest, first[0]))\n'
+       '            return\n')],
+     ["test_X3_a_killed_daemon_leaves_the_embedding_attempt_uncertain_and_the_retry_is_its_own"]),
+    ("s1_x3_retry_reuses_first_manifest", "X3 the retry is recorded under the dead attempt's manifest",
+     "upms/index_jobs.py",
+     [('"input_manifest_ref": job.manifest,',
+       '"input_manifest_ref": (txn.conn.execute(\n'
+       '                "SELECT input_manifest_ref FROM canonical.processing WHERE processing_kind=\'embedding\'"\n'
+       '                " ORDER BY commit_position LIMIT 1").fetchone() or (job.manifest,))[0],')],
+     ["test_X3_a_killed_daemon_leaves_the_embedding_attempt_uncertain_and_the_retry_is_its_own"]),
+    ("s1_x10_restart_decides_without_rights", "X10 the restart commits an entry whose grant or target is gone",
+     "upms/lifecycle.py",
+     [('    authz.require(conn, caller, target, "w")\n    row = conn.execute(',
+       '    row = conn.execute(')],
+     ["test_X10_lost_grant_and_deleted_target_are_voided_after_the_daemon_died"]),
+    ("s1_x10_retry_validates_afresh", "X10 the retry of a voided request is validated again instead of replayed",
+     "upms/logged.py",
+     [('            if row is not None:\n                self.log.finish_preparation(binding)\n',
+       '            if row is not None and row[1] != "void":\n                self.log.finish_preparation(binding)\n'),
+      ('                    row = self.committer.stored(conn, binding)\n                    if row is None:\n',
+       '                    row = None\n                    if row is None:\n')],
+     ["test_X10_lost_grant_and_deleted_target_are_voided_after_the_daemon_died"]),
+    ("s1_d4_5_4_unknown_schema_is_served", "D4 5.4 a start reads an unknown schema version with defaults",
+     "upms/db/migrate.py",
+     [('        if m is None:\n            raise UpmsError("schema_unsupported", schema_version=version,\n'
+       '                            code_version=migrations[-1].version)\n',
+       '        if m is None:\n            continue\n')],
+     ["test_D4_5_4_a_start_that_finds_an_unknown_schema_version_is_refused_and_writes_nothing"]),
+    ("s1_v16_segment_acknowledged_but_omitted", "V-16 the archive command acknowledges a segment that it left out",
+     "upms/replica_backup.py",
+     [('    with _spool_lock(directory):\n        source, dest = Path(segment), Path(directory) / filename\n',
+       '    if int(filename, 16) % 2:\n        return\n'
+       '    with _spool_lock(directory):\n        source, dest = Path(segment), Path(directory) / filename\n')],
+     ["test_V16_the_delivery_neither_drops_shortens_keeps_nor_delays_a_segment"]),
+    ("s1_v16_segment_truncated", "V-16 a segment reaches the secondary under its right name, but shortened",
+     "upms/replica_backup.py",
+     [('        pyrage.encrypt_io(file, output, [recipient])\n',
+       '        output.write(pyrage.encrypt(file.read()[:-8192], [recipient]))\n')],
+     ["test_V16_the_delivery_neither_drops_shortens_keeps_nor_delays_a_segment"]),
+    ("s1_v16_segment_left_in_the_spool", "V-16 a segment stays in the primary's spool",
+     "upms/replica_backup.py",
+     [('            if not WAL_NAME.fullmatch(segment.name):\n                continue\n            dest = self.root',
+       '            if not WAL_NAME.fullmatch(segment.name) or int(segment.name, 16) % 2:\n                continue\n'
+       '            dest = self.root')],
+     ["test_V16_the_delivery_neither_drops_shortens_keeps_nor_delays_a_segment"]),
+    ("s1_v16_name_not_synced_after_it_is_visible", "V-16 a segment is visible in time and durable only after the deadline",
+     "upms/replica_backup.py",
+     [('        os.fsync(file.fileno())\n    _sync_dir(dest.parent)\n\n\ndef _artifact_name',
+       '        os.fsync(file.fileno())\n\n\ndef _artifact_name')],
+     ["test_V16_the_delivery_neither_drops_shortens_keeps_nor_delays_a_segment"]),
+]
+
+# F-S5-01, PostgreSQL backup history at the archive-command boundary.
+MUTANTS += [
+    ("s5_v16_refuse_backup_history", "V-16: refusing backup history blocks later segments",
+     "upms/replica_backup.py",
+     [('        # The streamed base carries its own backup_label for recovery.\n        return',
+       '        raise ValueError("unsupported WAL archive name")')],
+     ["test_V16_archive_acknowledges_only_postgresql_backup_history_without_spooling"]),
+    ("s5_v16_spool_backup_history_as_wal", "V-16: backup history must not be stored as a WAL segment",
+     "upms/replica_backup.py",
+     [('        # The streamed base carries its own backup_label for recovery.\n        return',
+       '        filename = filename.split(".", 1)[0]')],
+     ["test_V16_archive_acknowledges_only_postgresql_backup_history_without_spooling"]),
+    ("s5_v16_acknowledge_unsupported_archive_name", "V-16: other unsupported archive names must fail",
+     "upms/replica_backup.py",
+     [('        # timeline history file or a nonstandard segment was archived.\n'
+       '        raise ValueError("unsupported WAL archive name")',
+       '        return')],
+     ["test_V16_archive_acknowledges_only_postgresql_backup_history_without_spooling"]),
 ]
 
 if __name__ == "__main__":

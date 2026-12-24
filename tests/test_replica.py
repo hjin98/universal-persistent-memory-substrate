@@ -1,6 +1,7 @@
 """Increment 15 branches under F-MODE replica, on isolated physical standbys."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import json
@@ -10,13 +11,17 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import psycopg
+import pyrage
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from pyrage import x25519
 
 from upms import archive, archive_ops, backup, backup_worker, canonical, config, credentials, crypto, daemon, delivery, refsize
 from upms import deletion, disable_marker, keys, mirror, recovery_log as rl, replica, replica_backup, replica_log
@@ -26,6 +31,7 @@ from upms.objectstore import ObjectStore, ObjectUnavailable
 from upms.restore import LOG_KEY_SECRET
 
 from .base import ReplicaDbCase
+from .pgcluster import Cluster
 from .test_daemon import UNIX, make_config, use_synchronous_disk_sample
 
 
@@ -1759,6 +1765,29 @@ replica_backup._publish(Path(sys.argv[1]), Path(sys.argv[2]))
                 self.assertTrue((repo.root / identity / "cut.age").is_file())
                 self.assertFalse(pending.exists())
 
+    def test_V16_archive_acknowledges_only_postgresql_backup_history_without_spooling(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            source = root / "source"
+            source.write_bytes(b"fixture backup history")
+            directory = root / "spool"
+            directory.mkdir()
+
+            def archive_file(name):
+                with patch.object(sys, "argv", ["archive_command", str(source), name, str(directory)]):
+                    return replica_backup.main()
+
+            segment = "00000001000000AB000000CD"
+            self.assertEqual(archive_file(f"{segment}.00000ABC.backup"), 0)
+            for name in ("00000002.history", f"{segment}.partial", f"{segment}.backup",
+                         f"{segment}.00000abc.backup", f"{segment}.0000002.backup",
+                         f"{segment}.000000280.backup", f"{segment}.0000002G.backup",
+                         f"{segment.lower()}.00000028.backup", f"{segment}.00000028.BACKUP",
+                         f"{segment}.00000028.backup\n", f"dir/{segment}.00000028.backup"):
+                with self.subTest(filename=name):
+                    self.assertEqual(archive_file(name), 1)
+            self.assertEqual(list(directory.iterdir()), [])
+
     def test_V16_spool_durability_collision_and_secondary_uses_encryption(self):
         import pyrage
         from pyrage import x25519
@@ -1795,6 +1824,413 @@ replica_backup._publish(Path(sys.argv[1]), Path(sys.argv[2]))
             self.assertEqual(held.exception.code, "replica_unavailable")
             mirror.publish(secondary, staged.unit, staged.digest, staged.run_id)
             self.assertEqual(secondary.get(staged.unit, staged.digest), b"fixture ciphertext")
+
+
+SITE_LOSS = 900         # seconds: V-16, from the accepted limit for the loss of a site
+
+
+class DurableNames:
+    """When each name of a watched directory became durable: the end of the first sync of the directory that
+    began with the name in place and the file itself synced. It watches this process's own ``os.fsync``."""
+
+    def __init__(self, clock=time.monotonic):
+        self.clock, self.at = clock, {}             # {directory: {name: time}}
+        self._synced, self._lock, self._fsync = set(), threading.Lock(), os.fsync
+
+    @staticmethod
+    def _state(info):
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+    def fsync(self, fd):
+        info = os.fstat(fd)
+        found = []
+        for root in list(self.at):
+            if root.is_dir() and os.path.samestat(info, root.stat()):
+                for entry in os.scandir(root):
+                    with contextlib.suppress(FileNotFoundError):
+                        found.append((root, entry.name, self._state(entry.stat())))
+        self._fsync(fd)
+        at = self.clock()
+        with self._lock:
+            self._synced.add(self._state(info))
+            for root, name, state in found:
+                if state in self._synced:
+                    self.at[root].setdefault(name, at)
+
+
+def wal_outcome(required, dispatched, *, primary, secondary, spool, durable, identity):
+    """V-16 for one commit: the outcome, and the upper bound of its age where there is one."""
+    ages = []
+    for name in required:
+        sealed = secondary / (name + ".age")
+        if not sealed.is_file():
+            return ("left in the spool" if (spool / name).is_file() else "missing"), None
+        try:
+            same = pyrage.decrypt(sealed.read_bytes(), [identity]) == (primary / name).read_bytes()
+        except pyrage.DecryptError:
+            same = False
+        if not same:
+            return "differs from the primary", None
+        if sealed.name not in durable:
+            return "publication not confirmed", None
+        ages.append(durable[sealed.name] - dispatched)
+    return ("late" if max(ages) > SITE_LOSS else "delivered"), max(ages)
+
+
+class WalOutcomes(unittest.TestCase):
+    def test_V16_the_deadline_and_each_fault_are_told_apart(self):
+        identity = x25519.Identity.generate()
+        with tempfile.TemporaryDirectory() as root:
+            primary, secondary, spool = (Path(root) / name for name in ("primary", "secondary", "spool"))
+            for path in (primary, secondary, spool):
+                path.mkdir()
+            names = ["000000010000000000000001", "000000010000000000000002"]
+            for name in names:
+                (primary / name).write_bytes(name.encode() * 100)
+                replica_backup._seal(primary / name, secondary / (name + ".age"), identity.to_public())
+            first, last = (secondary / (name + ".age") for name in names)
+
+            def outcome(at):
+                durable = {first.name: 5.0} | ({} if at is None else {last.name: at})
+                return wal_outcome(names, 100.0, primary=primary, secondary=secondary, spool=spool,
+                                   durable=durable, identity=identity)
+
+            self.assertEqual(outcome(1000.0), ("delivered", 900.0))
+            self.assertEqual(outcome(1000.001)[0], "late")
+            self.assertEqual(outcome(None), ("publication not confirmed", None))
+            whole = last.read_bytes()
+            last.write_bytes(whole[:-1])                                        # damaged
+            self.assertEqual(outcome(200.0)[0], "differs from the primary")
+            last.write_bytes(pyrage.encrypt((primary / names[1]).read_bytes()[:-1], [identity.to_public()]))
+            self.assertEqual(outcome(200.0)[0], "differs from the primary")     # sealed, but too short
+            last.unlink()
+            self.assertEqual(outcome(200.0)[0], "missing")
+            (spool / names[1]).write_bytes((primary / names[1]).read_bytes())
+            self.assertEqual(outcome(200.0)[0], "left in the spool")
+
+    def test_V16_a_name_is_durable_only_after_its_file_and_then_its_directory(self):
+        now = [0.0]
+        watch = DurableNames(clock=lambda: now[0])
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            watch.at[root] = {}
+            with patch.object(os, "fsync", watch.fsync):
+                (root / "name").write_bytes(b"fixture")
+                now[0] = 1.0
+                replica_backup._sync_dir(root)              # the file itself is not synced yet
+                self.assertEqual(watch.at[root], {})
+                with (root / "name").open("rb") as file:
+                    os.fsync(file.fileno())
+                self.assertEqual(watch.at[root], {})
+                now[0] = 901.0                              # visible all the time, durable only now
+                replica_backup._sync_dir(root)
+                self.assertEqual(watch.at[root], {"name": 901.0})
+
+
+class SecondaryWal(ReplicaDeletionFixture):
+    """V-16, replica branch: commits of the real product, its archive command on the primary, its backup worker
+    and the secondary's files. What is required comes from the primary's own write-ahead log."""
+    archive_wal = True
+    watch = None
+    POLL = 0.2              # seconds between two looks at the primary's position
+    SETUP = 120             # seconds for the first base backup, with a switch by the fixture
+
+    def setUp(self):
+        super().setUp()
+        self.enable()
+        self.primary_sql("CREATE EXTENSION pg_walinspect")
+        # Keeps the primary's segments for the comparison.
+        self.primary_sql("SELECT pg_create_physical_replication_slot('fixture_wal', true)")
+        self.repository = replica_backup.Repository(
+            root=Path(self.secondary.root) / "repository", spool_dir=self.primary.wal_spool,
+            replication_dsn=self.primary.conninfo(self.dbname, "upms_backup"))
+        self.inst.replica.backups = self.repository
+        self.settings = dict(self.primary_sql(
+            "SELECT name, current_setting(name) FROM pg_settings WHERE name IN ('server_version', 'wal_segment_size',"
+            " 'archive_mode', 'archive_timeout', 'archive_library', 'checkpoint_timeout', 'max_wal_size', 'fsync',"
+            " 'full_page_writes', 'synchronous_commit', 'synchronous_standby_names', 'wal_level')"))
+        self.assertEqual((self.settings["archive_mode"], self.settings["archive_timeout"]), ("on", "1min"))
+        self.assertEqual(self.primary_sql("SELECT pg_is_in_recovery()"), [(False,)])
+        (command,), = self.primary_sql("SHOW archive_command")
+        self.assertIn("-m upms.replica_backup '%p' '%f'", command)
+        (self.segment_bytes,), = self.primary_sql("SELECT pg_size_bytes(current_setting('wal_segment_size'))")
+        self.stimuli, self.opened = [], []
+
+    def primary_sql(self, query, params=()):
+        """On the primary, outside the product's database."""
+        return self.sql(query, params, dsn=self.primary.conninfo())
+
+    def position(self):
+        (value,), = self.primary_sql("SELECT (pg_current_wal_insert_lsn() - '0/0')::bigint")
+        return value
+
+    def segment_names(self, first, last):
+        """The primary's own names for a run of segments, both ends included."""
+        return [name for name, in self.primary_sql(
+            "SELECT pg_walfile_name('0/0'::pg_lsn + n * %s::numeric + 1) FROM generate_series(%s::bigint, %s) n ORDER BY n",
+            (self.segment_bytes, first, last))]
+
+    def commit(self, name):
+        """One capture. Its segments: from the verified start to the end of the commit record."""
+        before = self.position()
+        dispatched = self.watch.clock()
+        revision = self.capture()["result"]["result"]["revision_id"]
+        (transaction,), = self.sql("SELECT xmin::text FROM canonical.event WHERE revision_id = %s", (revision,))
+        (start, end), = self.primary_sql(
+            "SELECT (start_lsn - '0/0')::bigint, (end_lsn - '0/0')::bigint"
+            " FROM pg_get_wal_records_info('0/0'::pg_lsn + %s::numeric, pg_current_wal_insert_lsn())"
+            " WHERE resource_manager = 'Transaction' AND record_type = 'COMMIT' AND xid::text = %s",
+            (before, transaction))
+        segments = start // self.segment_bytes, (end - 1) // self.segment_bytes
+        self.stimuli.append({"name": name, "dispatched": dispatched, "start": start, "segments": segments,
+                             "required": self.segment_names(self.first, segments[1])})
+
+    def outcomes(self):
+        identity = x25519.Identity.from_str(self.kms.get_secret(replica_backup.SECRET).decode("ascii"))
+        return [wal_outcome(item["required"], item["dispatched"], primary=Path(self.primary.data) / "pg_wal",
+                            secondary=self.repository.root, spool=self.repository.spool,
+                            durable=self.watch.at[self.repository.root], identity=identity) for item in self.stimuli]
+
+    # ---- real time: only PostgreSQL's timer closes a segment
+    def start_worker(self):
+        """The daemon's own loop around the backup worker."""
+        server = self.server
+        thread = threading.Thread(target=server._replica_backups)
+
+        def stop():
+            server._stop.set()
+            thread.join()
+
+        self.addCleanup(stop)
+        thread.start()
+        return stop
+
+    def watch_primary(self, seconds, until=lambda: False):
+        """Look at the primary until then, and note when each new segment was opened."""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end and not until():
+            number = self.position() // self.segment_bytes
+            if not self.opened or self.opened[-1][0] != number:
+                self.opened.append((number, time.monotonic()))
+            time.sleep(self.POLL)
+
+    def begin(self):
+        """The day's base backup is on the secondary, so nothing but the timer is due. Its last segment is the
+        verified start."""
+        self.watch.at[self.repository.root] = {}
+        self.stop_worker = self.start_worker()
+        pending = Path(self.cfg.data_dir) / "replica-backup" / "pending"
+        self.watch_primary(self.SETUP, pending.is_dir)
+        self.primary_sql("SELECT pg_switch_wal()")
+
+        def bases():
+            return self.sql("SELECT count(*) FROM canonical.backup_inventory WHERE kind = 'base' AND state = 'current'")
+
+        self.watch_primary(self.SETUP, lambda: bases() == [(1,)])
+        self.assertEqual(bases(), [(1,)], "no verified start: the first base backup is not on the secondary; the primary"
+                         f" says of its archive {self.primary_sql('SELECT * FROM pg_stat_archiver')}")
+        newest = max(path.stem for path in self.repository.root.glob("*.age"))
+        self.first = self.segment_names(0, self.position() // self.segment_bytes).index(newest)
+        self.log_start = os.path.getsize(os.path.join(self.primary.root, "log"))
+
+    def masks(self):
+        """Every cause but the timer that closed a segment of a timed commit. Only what the log holds after the
+        first commit counts: the shutdown record of a restart comes before it and closes nothing."""
+        found = []
+        opened = dict(self.opened)
+        for number in range(self.stimuli[0]["segments"][0], self.stimuli[-1]["segments"][1] + 1):
+            types = [name for name, in self.primary_sql(
+                "SELECT record_type FROM pg_get_wal_records_info('0/0'::pg_lsn + %s::numeric, '0/0'::pg_lsn + %s::numeric)"
+                " WHERE resource_manager = 'XLOG' AND record_type IN ('SWITCH', 'BACKUP_END', 'CHECKPOINT_SHUTDOWN')",
+                (max(number * self.segment_bytes, self.stimuli[0]["start"]), (number + 1) * self.segment_bytes))]
+            if types != ["SWITCH"]:
+                found.append((number, types or "segment fill"))
+            # PostgreSQL counts whole seconds, and this test looks every POLL seconds.
+            if opened[number + 1] - opened[number] < 59:
+                found.append((number, f"closed after {opened[number + 1] - opened[number]:.1f} s"))
+        with open(os.path.join(self.primary.root, "log")) as log:
+            log.seek(self.log_start)
+            found += [line.strip() for line in log
+                      if "checkpoint starting:" in line and line.split("checkpoint starting:")[1].split() != ["time"]]
+        return found
+
+    def settle(self, case):
+        """No further commit by the test. The worker runs until every outcome is known, 900 s at the most. With
+        UPMS_V16_FULL_WINDOW=1 it runs through the final deadline, as V-16 asks of a run that is kept as evidence."""
+        full = os.environ.get("UPMS_V16_FULL_WINDOW") == "1"
+        names = {name + ".age" for name in self.stimuli[-1]["required"]}
+        durable = self.watch.at[self.repository.root]
+        self.watch_primary(self.stimuli[-1]["dispatched"] + SITE_LOSS - time.monotonic(),
+                           lambda: not full and names <= durable.keys())
+        outcomes, masks = self.outcomes(), self.masks() if names <= durable.keys() else []
+        last = self.stimuli[-1]["segments"][1] + 1
+        others = dict(self.primary_sql(
+            "SELECT resource_manager || ' ' || record_type, count(*) FROM pg_get_wal_records_info("
+            "'0/0'::pg_lsn + %s::numeric, least('0/0'::pg_lsn + %s::numeric, pg_current_wal_insert_lsn()))"
+            " WHERE resource_manager IN ('Transaction', 'XLOG') GROUP BY 1",
+            (self.stimuli[0]["segments"][0] * self.segment_bytes, last * self.segment_bytes)))
+        ages = [age for _, age in outcomes if age is not None]
+        record = {"case": case, "commits": len(self.stimuli), "limit_s": SITE_LOSS, "full_window": full, "settings": self.settings,
+                  "max_age_s": round(max(ages), 1) if ages else None, "outcomes": sorted({word for word, _ in outcomes}),
+                  "ages_s": [[item["name"], None if age is None else round(age, 1)]
+                             for item, (_, age) in zip(self.stimuli, outcomes)],
+                  "segments_required": len(self.stimuli[-1]["required"]), "masks": masks,
+                  "open_segment_s": [round(b[1] - a[1], 1) for a, b in zip(self.opened, self.opened[1:])],
+                  "records_in_the_log": others}
+        print("V-16 record: " + json.dumps(record, sort_keys=True, default=str), flush=True)
+        self.assertEqual([(item["name"], word) for item, (word, _) in zip(self.stimuli, outcomes)],
+                         [(item["name"], "delivered") for item in self.stimuli])
+        self.assertEqual(masks, [], "INCONCLUSIVE: something other than the timer closed a segment")
+
+    def case_steady(self):
+        self.begin()
+        self.commit("first")
+        switches = 0
+        while switches < 3:
+            count = len(self.opened)
+            self.watch_primary(10, lambda: len(self.opened) > count)
+            switches += len(self.opened) - count
+            self.commit("steady" if len(self.opened) == count else "just after a switch")
+        self.assertEqual(sum(item["name"] == "just after a switch" for item in self.stimuli), 3)
+        self.settle("steady")
+
+    def case_after_restart(self):
+        self.begin()
+        self.stop_worker()
+        self.close_instance()
+        self.primary._run("pg_ctl", "-D", self.primary.data, "-w", "-m", "fast", "stop")
+        self.primary.resume()
+        self.start_instance()
+        self.inst.retry_replica()
+        self.inst.replica.backups = self.repository
+        self.watch_primary(1)
+        self.stop_worker = self.start_worker()
+        self.log_start = os.path.getsize(os.path.join(self.primary.root, "log"))
+        self.commit("first after a restart")
+        self.settle("after a restart")
+
+    def case_after_idle(self):
+        self.begin()
+        self.commit("before the idle time")
+        self.watch_primary(150)
+        self.commit("last, after idle")
+        self.settle("last commit after idle")
+
+
+@unittest.skipUnless(UNIX, "the replica needs the log-copy Unix socket; PostgreSQL may use TCP or Unix")
+class SecondaryWalInRealTime(unittest.TestCase):
+    def test_V16_every_commit_is_durable_on_the_secondary_within_900_seconds(self):
+        """Three cases side by side, each on its own primary and secondary: PostgreSQL's timer has no test
+        clock, and after a restart it can take five minutes."""
+        watch = DurableNames()
+
+        def run(case):
+            result = unittest.TestResult()
+            fixture = type(f"SecondaryWal_{case}", (SecondaryWal,), {"watch": watch})
+            unittest.TestSuite([fixture(f"case_{case}")]).run(result)
+            return result
+
+        cases = ("steady", "after_restart", "after_idle")
+        with patch.object(os, "fsync", watch.fsync), ThreadPoolExecutor(len(cases)) as pool:
+            results = list(pool.map(run, cases))
+        for case, result in zip(cases, results):
+            with self.subTest(case=case):
+                self.assertTrue(result.testsRun == 1 and result.wasSuccessful(),
+                                "\n".join(text for _, text in result.errors + result.failures))
+
+
+@unittest.skipUnless(UNIX, "the replica needs the log-copy Unix socket; PostgreSQL may use TCP or Unix")
+class SecondaryWalPath(SecondaryWal):
+    def test_V16_the_delivery_neither_drops_shortens_keeps_nor_delays_a_segment(self):
+        """The same path and the same judgement without the timer: the fixture closes the segments and moves the
+        clock past the deadline. This is no evidence about timing."""
+        skipped = [0.0]
+        self.watch = DurableNames(clock=lambda: time.monotonic() + skipped[0])
+        self.watch.at[self.repository.root] = {}
+        with patch.object(os, "fsync", self.watch.fsync):
+            for _ in range(2):                                  # the first base backup, and its publication
+                self.repository.tick(self.inst)
+                self.close_segment()
+            self.repository.tick(self.inst)
+            self.first = self.position() // self.segment_bytes
+            for name in ("one", "two"):
+                self.commit(name)
+                self.close_segment()
+            self.assertEqual(self.stimuli[1]["segments"][0], self.stimuli[0]["segments"][1] + 1)
+            self.repository.tick(self.inst)
+            skipped[0] = SITE_LOSS + 1.0                        # what is not durable by now is late
+            self.commit("later")
+            self.close_segment()
+            self.repository.tick(self.inst)
+        self.assertEqual([outcome for outcome, _ in self.outcomes()[:2]], ["delivered", "delivered"])
+
+    def close_segment(self):
+        """Switch, and wait until the archive command has acknowledged the segment."""
+        (name,), = self.primary_sql("SELECT pg_walfile_name(pg_current_wal_insert_lsn())")
+        self.primary_sql("SELECT pg_logical_emit_message(false, 'fixture', '')")
+        self.primary_sql("SELECT pg_switch_wal()")
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            (archived,), = self.primary_sql("SELECT last_archived_wal FROM pg_stat_archiver")
+            if (archived or "") >= name:
+                return
+            time.sleep(0.1)
+        self.fail(f"the archive command never acknowledged {name}")
+
+
+@unittest.skipUnless(UNIX, "replica backup test requires the log-copy Unix socket; PostgreSQL may use TCP or Unix")
+class ReplicaDailyBases(ReplicaDeletionFixture):
+    archive_wal = True
+
+    def test_V16_one_base_a_day_with_its_snapshots_and_expiry_at_seven_days(self):
+        """V-16 over 8 simulated days: several passes of the worker a day, with the repository's clock."""
+        from datetime import timedelta
+
+        week = timedelta(days=7)
+        self.enable()
+        self.capture()
+        start = replica_backup.now().replace(hour=0, minute=30, second=0, microsecond=0)
+        at = start
+        repository = self.physical_repository(clock=lambda: at)
+        taken, bases = {}, {}
+
+        def live():
+            return self.sql("SELECT backup_id, kind, location, lower(covered_positions), upper(covered_positions) - 1"
+                            " FROM canonical.backup_inventory WHERE target = 'secondary' AND exit_basis IS NULL")
+
+        def worker_pass():
+            self.finish_physical_cut(repository)
+            rows = live()
+            for identity, kind, location, low, cut in rows:
+                if taken.setdefault(identity, at) == at and kind == "base":
+                    bases.setdefault(at.date(), []).append(location)
+                    # Payloads and keys are of the base's own position.
+                    self.assertEqual({(k, first, last) for _, k, place, first, last in rows
+                                      if place.split("/")[0] == location.split("/")[0]},
+                                     {("base", 0, cut), ("payload_snapshot", cut, cut), ("key_inventory_snapshot", cut, cut)})
+            # Nothing is older than seven days, in the inventory and on the secondary.
+            self.assertEqual([location for identity, _, location, *_ in rows if taken[identity] <= at - week], [])
+            self.assertEqual({str(path.relative_to(repository.root)) for path in repository.root.rglob("*.age")
+                              if path.name != "cut.age"}, {location for _, _, location, *_ in rows})
+
+        for day in range(8):
+            times = [timedelta(0), timedelta(hours=11), timedelta(hours=23)]
+            if day == 7:
+                times.insert(0, timedelta(seconds=-1))      # just before the first copies are seven days old
+            for passed in times:
+                at = start + timedelta(days=day) + passed
+                worker_pass()
+                if at == start:
+                    first = {identity for identity, *_ in live()}
+                    self.assertGreater(len(first), 3)
+                elif at == start + week - timedelta(seconds=1):
+                    self.assertLessEqual(first, {identity for identity, *_ in live()})
+                elif at == start + week:
+                    self.assertEqual(self.sql("SELECT DISTINCT state, exit_basis FROM canonical.backup_inventory"
+                                              " WHERE backup_id = ANY(%s)", (list(first),)),
+                                     [("removed", "verified_removal")])
+            self.assertEqual(len(bases.get(at.date(), [])), 1, f"bases of simulated day {day}")
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.backup_inventory WHERE kind = 'base'"), [(8,)])
 
 
 @unittest.skipUnless(UNIX, "replica backup test requires the log-copy Unix socket; PostgreSQL may use TCP or Unix")

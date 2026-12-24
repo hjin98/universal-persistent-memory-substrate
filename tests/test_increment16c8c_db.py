@@ -11,8 +11,10 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
-from threading import Barrier, Lock
+from threading import Barrier, Event, Lock
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import psycopg
@@ -948,6 +950,146 @@ class QueueCases(test_increment11e_db.RetrievalFixture):
             indexer.call("index_abort")
         events = self.sql("SELECT count(*) FROM canonical.event")
         self.assertGreaterEqual(events[0][0], 5)
+
+    @contextmanager
+    def capture_at_work(self, text):
+        """A user's own capture_direct call, held while it writes its payload. The test never opens the
+        scheduler's capture section itself."""
+        writer, entered, resume = self.connection("cli"), Event(), Event()
+        stage = self.inst.store.stage
+
+        def hold_stage(*args):
+            entered.set()
+            self.assertTrue(resume.wait(60))
+            return stage(*args)
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            try:
+                with patch.object(self.inst.store, "stage", hold_stage):
+                    capture = executor.submit(self.ok, writer, "capture_direct", request_id=new_id(), text=text)
+                    self.assertTrue(entered.wait(30))
+                    yield
+                    self.assertFalse(capture.done())
+            finally:
+                resume.set()
+            # The capture did not wait for a worker, and it was not refused.
+            self.assertEqual(capture.result(30)["outcome"], "committed")
+
+    def both_queues(self):
+        """Indexing and embedding wait in the ordinary lane, in that order."""
+        self.put("Synthetic oldest queued span.")
+        self.build(tier="A")
+        for index in range(3):
+            self.put(f"Synthetic queued span {index} for every tier.")
+        with self.indexer() as client:
+            queue = client.call("index_schedule", lane="ordinary")["work"]
+        tiers = [job.get("tier", "E1") for job in queue]
+        first_embedding = tiers.index("A")
+        # Indexing before embedding, in the queue itself.
+        self.assertGreater(first_embedding, 0)
+        self.assertEqual(set(tiers[first_embedding:]), {"A"})
+        return queue
+
+    @contextmanager
+    def indexer(self, *_):
+        from .test_index import LocalIndexer
+
+        client = LocalIndexer(self)
+        try:
+            yield client
+        finally:
+            client.connection.closed()
+
+    def test_X25_a_real_capture_goes_before_waiting_indexing_and_embedding(self):
+        queue, watcher = self.both_queues(), self.connection("cli")
+
+        def begin(client, job):
+            return client.call("index_begin", scope=job["scope"], mode=job["mode"], tier=job.get("tier", "E1"),
+                               lane="ordinary", scheduled=True)
+
+        def report():
+            return self.ok(watcher, "status")
+
+        rows, = self.sql("SELECT count(*) FROM canonical.event")[0]
+        self.assertFalse(report()["processing"]["deferred"])
+        with self.capture_at_work("Synthetic capture that competes with both queues."):
+            # Capture before indexing and before embedding. Each kind of job asks on its own connection, so
+            # that one cannot be refused because of the other.
+            for job in (queue[0], queue[-1]):
+                with self.subTest(tier=job.get("tier", "E1")), self.indexer() as client:
+                    with self.assertRaises(UpmsError) as deferred:
+                        begin(client, job)
+                    self.assertEqual((deferred.exception.code, deferred.exception.fields.get("reason")),
+                                     ("processing_deferred", "capture_priority"))
+            waiting = report()
+        # Saturation is reported as deferred processing while the capture runs, and only then.
+        self.assertEqual((waiting["processing"]["capture_in_flight"], waiting["processing"]["index_in_flight"]), (1, 0))
+        self.assertTrue(waiting["processing"]["deferred"])
+        self.assertGreater(waiting["queue_depth"]["index"], 0)
+        after = report()["processing"]
+        self.assertEqual((after["capture_in_flight"], after["deferred"]), (0, False))
+        # One event more; the deferred work may now start, and does not hold a capture back.
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.event")[0], (rows + 1,))
+        with self.indexer() as client:
+            self.assertTrue(begin(client, queue[0]))
+            self.assertEqual(self.ok(self.connection("cli"), "capture_direct", request_id=new_id(),
+                                     text="Synthetic capture beside a running index job.")["outcome"], "committed")
+            self.assertEqual(report()["processing"]["index_in_flight"], 1)
+            client.call("index_abort")
+
+    def test_X25_the_worker_starts_indexing_before_embedding_once_the_capture_is_done(self):
+        """The worker's own ordinary lane runs from before the capture ends until the first embedding has
+        started. The record of its starts is taken at the daemon's answer to each index_begin."""
+        from upms import worker
+
+        kinds = {job.get("tier", "E1") for job in self.both_queues()}
+        asked, started, passes = [], [], []
+        refused, released, embedding, stop = Event(), Event(), Event(), Event()
+
+        @contextmanager
+        def recorded(*_):
+            with self.indexer() as client:
+                call = client.call
+
+                def record(operation, **args):
+                    tier = args.get("tier", "E1")
+                    if operation == "index_schedule":
+                        passes.append(len(asked))
+                        if len(passes) == 2:            # one whole pass met the capture; the next one waits
+                            refused.set()
+                            self.assertTrue(released.wait(60))
+                    if operation == "index_begin":
+                        asked.append(tier)
+                    reply = call(operation, **args)
+                    if operation == "index_begin":
+                        started.append(tier)
+                        if tier == "A":
+                            embedding.set()
+                            stop.set()
+                    return reply
+
+                client.call = record
+                yield client
+
+        cfg = SimpleNamespace(data_dir=self.cfg.data_dir, owner_dir=self.cfg.owner_dir, service_dir=self.cfg.service_dir,
+                              objects=self.cfg.objects, socket=self.cfg.socket, tenant=self.tenant,
+                              worker_conninfo=lambda: self.worker_dsn)
+        with ThreadPoolExecutor(max_workers=1) as lane, patch.object(worker, "IndexClient", recorded):
+            try:
+                with self.capture_at_work("Synthetic capture that the worker's lane has to wait for."):
+                    done = lane.submit(worker._serve_lane, cfg, "ordinary", stop, self.model_binding)
+                    self.assertTrue(refused.wait(60))
+                    # The worker asked for every kind of work, and none was started.
+                    self.assertEqual((set(asked), started), (kinds, []))
+                released.set()
+                self.assertTrue(embedding.wait(120))
+            finally:
+                stop.set()
+                released.set()
+            done.result(60)
+        # Capture first (above), then all indexing, then embedding.
+        first_embedding = started.index("A")
+        self.assertEqual(set(started[:first_embedding]), kinds - {"A"})
 
 
 DONE = ("purged_live", "managed_complete", "complete")
