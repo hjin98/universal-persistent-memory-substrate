@@ -580,3 +580,11 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** the state report of 24 December. The steps after schema 40 are plain SQL, so PostgreSQL's own rollback covers an interruption. More gates were still ahead for the image, and its first profile would cover one step.
 - **Affected:** D4 0.85 §§5.4, 14.2 and 20; the scope of D3 0.3; evidence rows T16(a), V-54, X10 and X23.
 - **Disposition:** a direction of the owner, 24 December 2026 (`UPMS_Owner_Decision_Upgrade_Route_2026-12-24.md`). No text is ratified by it. Given up: an exact way back after the commit.
+
+## The upgrade in one transaction is ratified (25 December 2026)
+
+- **Previous:** D4 0.85 §5.4 had the principle for migrations and no rule for an upgrade that an owner runs. D-218 had asked for a text.
+- **Replacement (D-219):** all pending steps in one transaction, offline and in place; a comparison of the whole store before the commit; a mark that settles an interruption; the newest archive opened with the recovery key before every upgrade; a schema check before anything is served; one table of admitted versions. The scope of the recovery image (D3 0.3) no longer covers such an upgrade.
+- **Trigger:** D-218, and Codex's findings F-A8-01 to F-A8-37 on drafts 2 to 8.
+- **Affected:** D4 0.85 §§5.4, 14.2, 18 and 20; evidence rows T16(a), V-54, X10 and a note on X23.
+- **Disposition:** ratified by the owner on 25 December 2026 (`UPMS_Owner_Ratification_D4_0_85_Amendment_8_2026-12-25.md`). The command is not built and keeps refusing. Given up: an exact way back after the commit, and a full test restore before it.
