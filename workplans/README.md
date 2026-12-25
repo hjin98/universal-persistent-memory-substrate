@@ -1160,6 +1160,22 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_D4_0_85_Amendment_8_Draft_9_2026-12-25.md` | Amendment (Claude, partly in Codex's wording), D4 and evidence; limits the scope of D3 0.3 | PASS in Codex's eighth review; **ratified by D-219**; drafts 1 to 8 superseded. |
 | `UPMS_D4_0_85_Amendment_8_Sol_Review_8_2026-12-25.md` | Outside review (Codex Sol) of draft 9 | PASS overall and in every part; one optional test case (two archives with the same cut), to be taken into the tests |
 | `UPMS_Owner_Ratification_D4_0_85_Amendment_8_2026-12-25.md` | Owner ratification record | D-219: Amendment 8 (draft 9) of D4 0.85 and evidence 1.89 accepted-current; no code or test accepted |
+| `UPMS_Increment_16c_Open_Text_Points_2026-12-25.md` | Working list (Claude) of open points in the text | Source of Amendments 9 and 10; binds nothing |
+| `UPMS_D4_0_85_Amendment_9_Draft_1_2026-12-25.md` | Proposed amendment (Claude) | Superseded by draft 2; not reviewed |
+| `UPMS_D4_0_85_Amendment_9_Draft_2_2026-12-25.md` | Proposed amendment (Claude), corrections and questions | NO-PASS; superseded. Its advice to delete a long note and save it anew is withdrawn as unsafe |
+| `UPMS_D4_0_85_Amendment_9_Sol_Review_2026-12-25.md` | Outside review (Codex Sol) of draft 2 | NO-PASS; F-A9-01 to -16 |
+| `UPMS_D4_0_85_Amendment_9_Draft_3_2026-12-25.md` | Proposed amendment (Claude), corrections only | NO-PASS; superseded |
+| `UPMS_D4_0_85_Amendment_10_Draft_1_2026-12-25.md` | Proposed amendment (Claude), twelve questions | NO-PASS; superseded |
+| `UPMS_D4_0_85_Amendment_9_10_Sol_Review_2_2026-12-25.md` | Outside review (Codex Sol) of Amendment 9 draft 3 and Amendment 10 draft 1 | NO-PASS; F-A9-17 to -32 |
+| `UPMS_D4_0_85_Amendment_9_Draft_4_2026-12-25.md` | Proposed amendment (Claude), corrections | PASS with limits; superseded by draft 5 (one test row) |
+| `UPMS_D4_0_85_Amendment_10_Draft_2_2026-12-25.md` | Proposed amendment (Claude), five questions and one package | NO-PASS on question 4; superseded |
+| `UPMS_D4_0_85_Amendment_9_10_Sol_Review_3_2026-12-25.md` | Outside review (Codex Sol) of Amendment 9 draft 4 and Amendment 10 draft 2 | PASS and NO-PASS; F-A9-33 to -35 |
+| `UPMS_D4_0_85_Amendment_9_Draft_5_2026-12-25.md` | Amendment (Claude, partly in Codex's wording), D4 and evidence | PASS in Codex's fourth review; **ratified by D-220**; drafts 1 to 4 superseded |
+| `UPMS_D4_0_85_Amendment_10_Draft_3_2026-12-25.md` | Amendment (Claude, partly in Codex's wording), D4 and evidence | PASS in Codex's fourth review; **ratified by D-221** with every recommended choice; one sentence of description corrected in the record |
+| `UPMS_D4_0_85_Amendment_9_10_Sol_Review_4_2026-12-25.md` | Outside review (Codex Sol) of Amendment 9 draft 5 and Amendment 10 draft 3 | PASS for both; F-A9-36 (limit) |
+| `UPMS_D4_0_85_Amendment_11_Notes_2026-12-25.md` | Working notes (Claude): recovering a cleaned text that only a later backup holds | No candidate; binds nothing |
+| `UPMS_Owner_Ratification_D4_0_85_Amendment_9_2026-12-25.md` | Owner ratification record | D-220: Amendment 9 (draft 5) of D4 0.85 and evidence 1.89 accepted-current; no code or test accepted |
+| `UPMS_Owner_Ratification_D4_0_85_Amendment_10_2026-12-25.md` | Owner decision and ratification record | D-221: Amendment 10 (draft 3) accepted-current with every recommended choice; a D3 draft on very long notes ordered; no code or test accepted |
 | `UPMS_Amendments_7_8_Pre_Review_Same_Family_2026-12-24.md` | Critical reading by a Claude subagent; **not an independent review** | Amendment 8 draft 1: ten weak points, three stop every upgrade; Amendment 7 draft 2: five small ones |
 | `UPMS_Increment_16c_One_Transaction_Upgrade_Trial_2026-12-24.md` | Author's trial (Claude), not reviewed; no evidence | All steps after schema 40 in one transaction: same result as one by one; nothing left after a kill or a server crash. The test is not committed and waits for the ratified text |
 | `UPMS_Increment_16c_T145_Trial_2026-12-24.md` | Author's report (Claude subagent), not reviewed; no evidence | Trial of draft 1, part (a): 998 of 1,000 plans agree, 2 incomplete; findings F-T145-01 to -08. The trial's test code is not committed and waits for the ratified text |

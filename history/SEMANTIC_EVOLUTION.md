@@ -588,3 +588,11 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** D-218, and Codex's findings F-A8-01 to F-A8-37 on drafts 2 to 8.
 - **Affected:** D4 0.85 §§5.4, 14.2, 18 and 20; evidence rows T16(a), V-54, X10 and a note on X23.
 - **Disposition:** ratified by the owner on 25 December 2026 (`UPMS_Owner_Ratification_D4_0_85_Amendment_8_2026-12-25.md`). The command is not built and keeps refusing. Given up: an exact way back after the commit, and a full test restore before it.
+
+## Corrections and five questions of the text are settled (25 December 2026)
+
+- **Previous:** D4 0.85 and evidence 1.89 were silent or contradicted themselves in places that building the pieces of increment 16c found: child processes, stopped counts, refusals after a restore, what a whole scope is, hidden checkpoints, Chinese text whose script cannot be told, and the time that a save may take.
+- **Replacement (D-220, D-221):** Amendment 9 corrects the text. By Amendment 10 a whole scope is judged by what the requester can read; a save has 2 s up to 100,000 records; text in shared characters uses the Chinese rules; a continued task starts from its latest readable checkpoint by any author and the overview from the reader's own; removals always go before saves.
+- **Trigger:** the reports of the pieces, and Codex's findings F-A9-01 to F-A9-36.
+- **Affected:** D4 0.85 §§3.1, 9.1, 9.6, 10.3, 10.5, 10.7, 11.1, 12.2, 12.6, 13.2, 14.6, 18, 20 and 24; the texts of Amendments 4 (T97) and 6 (§10.8, CM-6); evidence rows W-37 to W-55 without W-42, and the rows that the two records name.
+- **Disposition:** ratified by the owner on 25 December 2026. Most of it is not built. Open: blocking a very long note first (a D3 draft was ordered) and recovering a cleaned text that only a later backup holds (U4 unmet).
