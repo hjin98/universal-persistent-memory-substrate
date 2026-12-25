@@ -596,3 +596,11 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** the reports of the pieces, and Codex's findings F-A9-01 to F-A9-36.
 - **Affected:** D4 0.85 §§3.1, 9.1, 9.6, 10.3, 10.5, 10.7, 11.1, 12.2, 12.6, 13.2, 14.6, 18, 20 and 24; the texts of Amendments 4 (T97) and 6 (§10.8, CM-6); evidence rows W-37 to W-55 without W-42, and the rows that the two records name.
 - **Disposition:** ratified by the owner on 25 December 2026. Most of it is not built. Open: blocking a very long note first (a D3 draft was ordered) and recovering a cleaned text that only a later backup holds (U4 unmet).
+
+## T145 has a size that can be run (25 December 2026)
+
+- **Previous:** T145 asked for 1,000 plans per sequence over all of F-ENV, each compared with the reference matcher. By the scaling study the old procedure would have taken about a year (F-FS7-04).
+- **Replacement (D-222):** three parts. Mixed sizes and the product's own language tags on small stores close at increment 16; the full F-ENV, with plans that match at most 100 records, at increment 20. The reference may analyse a record once for all plans. In exchange the segments, summaries, reads and publications are checked directly, and an incomplete exact comparison fails.
+- **Trigger:** the scaling study, D-217, two trials, and Codex's findings F-A7-01 to F-A7-20.
+- **Affected:** evidence 1.89, row T145 of §4.3 and the new note T145. D4, D2 and the annex are unchanged.
+- **Disposition:** ratified by the owner on 25 December 2026. The test is not yet written for this text; no part is closed.
