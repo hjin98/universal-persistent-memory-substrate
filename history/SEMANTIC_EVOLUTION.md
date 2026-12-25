@@ -572,3 +572,11 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** the scaling study of increment 16c. As written, T145 would run for about a year; T159 cannot pass at full size today.
 - **Affected:** workplan candidate 4, increments 16 and 20. No text of D4 or of the evidence changes.
 - **Disposition:** decided by the owner on 24 December 2026 (`UPMS_Owner_Decision_Full_Size_Runs_2026-12-24.md`). A new wording for T145 still needs an amendment, an outside review and ratification. A fault found only in a moved run would reopen the freeze.
+
+## Upgrades in one transaction instead of a recovery image (24 December 2026)
+
+- **Previous:** every schema upgrade needed a signed, encrypted image of the old state (D3 0.3) and the custody rules of Gate B. No profile qualified, so `upms upgrade` refused every pending migration.
+- **Direction (D-218):** draft an upgrade in place, offline, with all pending steps in one transaction. Gate B is paused; its code stays and refuses. Closing increment 16c no longer depends on it.
+- **Trigger:** the state report of 24 December. The steps after schema 40 are plain SQL, so PostgreSQL's own rollback covers an interruption. More gates were still ahead for the image, and its first profile would cover one step.
+- **Affected:** D4 0.85 §§5.4, 14.2 and 20; the scope of D3 0.3; evidence rows T16(a), V-54, X10 and X23.
+- **Disposition:** a direction of the owner, 24 December 2026 (`UPMS_Owner_Decision_Upgrade_Route_2026-12-24.md`). No text is ratified by it. Given up: an exact way back after the commit.
