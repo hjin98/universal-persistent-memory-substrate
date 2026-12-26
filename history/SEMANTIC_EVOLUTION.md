@@ -629,3 +629,11 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** Codex's code reviews (F-B28-01, -02, F-B29-01, F-B33-01), SC-P36R-01, SC-A20-01, and question 5 of D-223.
 - **Affected:** the places of D4, evidence, earlier amendments, the core 6.34, its Amendment 1 and the annex 6.32 that each text names. D1 and D2 are unchanged.
 - **Disposition:** ratified by the owner on 26 December 2026. No code is accepted. Amendment 11 is undecided; Amendment 21 is the next vote.
+
+## A deletion's last step, dated backup checks and pages that do not fit (26 December 2026)
+
+- **Previous:** a check just before a deletion could not say what a paused part may still do; a deletion counted as complete without a question if no backup was ever made; each statement of protection needed a fresh proof, which kept the status page too slow; a page too large for an agent's own limit sent it back to the start at a price that nobody could know, and two rules contradicted each other about a cut-off overview.
+- **Replacement (D-232 to D-235):** Amendment 21 allows a paused part one step that it had already checked, with its result thrown away; 22 always asks the owner the last question; 23 rests the status on the dates of the last looks at a backup; 25 lets an agent repeat a request without its own limit and gives every cut-off overview the same marks.
+- **Trigger:** Codex's reviews of Amendments 15 and 16, the SERIOUS CHALLENGES on the one private act and F-RP51-01, F-B58-08 and F-GP49-02.
+- **Affected:** the places of D4, evidence, Amendments 16 and 19, the core 6.34, its Amendment 1, the annex 6.32 and the profile 0.60 that each text names. D1 and D2 are unchanged.
+- **Disposition:** ratified by the owner on 26 December 2026. No code is accepted. Amendment 24 was withdrawn; Amendment 11 is undecided.

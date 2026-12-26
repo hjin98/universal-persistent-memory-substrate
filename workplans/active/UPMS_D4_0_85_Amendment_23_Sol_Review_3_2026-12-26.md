@@ -1,0 +1,83 @@
+# Amendment 23 draft 3 · Sol review 3 · 26 December 2026
+
+**NO-PASS for owner ratification** under SSDP 7.2.1.
+
+1. **Review 2.** F-A23-10 is partly repaired. Eligibility is scoped, but the machine-loss rows still admit local uncertainty (-22). -11 fixes direct uploads and older proof, but leaves the file binding open (-21). -12 distinguishes failed, incomplete and absent results, but leaves crossing results open (-24). -13 is rightly answered with a full recheck after removal or rebinding (-24 covers in-flight checks). -14 is repaired in the rule (-27 qualifies the limit). -15 is partly repaired. The first-row cell and the off-machine filter still need repair (-22). -16 is partly repaired (-25). -17 is partly repaired (-26). -18 is repaired as a code note.
+2. **Changes since draft 2.** The equal-list rule gives new credit without proving which file was read. The first row now claims total loss in more states. The draft dropped the express exception to A19's “Verified” while taking over the restart rule. The listing rule and the ruled-out rule also leave conflicting readings when answers cross or a file returns (-21 to -24).
+3. **Before publication.** With no replica enabled and no eligible off-machine publication, “no verified off-machine archive” is right at first start, after a failed first backup and after a restore without surviving publication proof. Show any recorded failure separately. A valid file may still be offered by Discovery. Surviving proof for an eligible off-machine copy gives “protection could not be checked” until the required checks are made. That can be true before the restored installation runs its first backup. An enabled replica still gates both archive warnings (-22, -25).
+4. **Evidence.** Most cases are buildable with a controlled target and clock. Several need sharper cuts, and a same-ID rebind is refused by the public configuration path (-25).
+5. **Owner page.** The start-page and detailed-status distinction is right. The warning about exhausted checks is too broad and the page leaves the reader to infer when an older backup supplies the estimate. It should state what a restored installation must check (-26).
+
+## SERIOUS CHALLENGE · D3 and D4
+
+F-RP51-01 stands. Ratified A19 asks for evidence for each statement. Storage I/O can exceed the 200 ms start-page budget (D4 §11.3, P51R's reported 1.25–1.31 s fixture). A dated estimate can resolve the conflict. A weak file listing must not acquire the apparent strength of a read of that file. Resolve -21 through -24 before putting the revised contract and its owner page to a vote.
+
+## Musts
+
+**F-A23-21 · must · Bind the listing and the read.** Draft 3 lines 40 and 95 make equal listings sufficient when they show any one of three facts. A listing can show B before and after a read that temporarily opened A at the same name. A can match the published bytes while B is different. Even B's genuine digest in both listings tells us about B alone. Equality can also survive a same-size replacement with a preserved or coarse change time. These cases differ from later damage behind a genuinely bound check. The current rule can start a new 30-day period for facts about a file whose bytes were never verified.
+
+In D4 §14.5 “Full check”, replace the two sentences starting “Either way” with:
+
+> At publication, earn protection credit only when a listing of the final name is tied to the file whose bytes were verified. For a later full check, tie the listing and the completed read to the same file state at the final name before the read can establish either a match or different bytes. Equal listings around a read suffice only if the target and the read together establish that link. Agreement in the listed digest, file identity or change time before and after the read does not by itself establish the link. Keep the listing's own observation time.
+
+In “Listing”, replace “It matches a copy if” through “the full check” with “A usable listing matches a copy if it shows the name, agrees with the bound listing on at least one comparable fact beyond the name, and confirms no difference or loss of a previously supplied fact.” This prevents a name alone from extending credit where the listing has no comparable facts. Delete the “Tied” bullet under “Answered otherwise”. The proposed estimate still accepts the stated risk of later changes hidden by a matching listing.
+
+**F-A23-22 · must · Limit the uncertainty and loss claims to what the records establish.** A configured local copy, a remote backed by this machine, or a declared folder can be eligible and undecided under D4. Any of them can currently trigger the new row and warning for loss of the machine. The first row also covers a restored installation with a valid but unproved file available off machine. Its “Everything, as far as UPMS can establish” states loss where the records establish only that no copy counts.
+
+In D4 §14.5 “Counts”, replace “is one that counts” with “is an off-machine archive that counts”. Replace the sentence starting “With nothing published” in “Ruled out or undecided” with the following:
+
+> For the machine-loss estimate and its two archive-availability warnings, consider only eligible off-machine archives. If the records establish no such publication, no off-machine archive is undecided. After restore, use publication proof that survives under “Published”, with the current target binding and recorded exits. A file that Discovery validates without publication proof earns no publication or protection credit.
+
+In core §12.7's inserted row, selector and both new warnings, use “eligible off-machine archive” wherever they refer to an eligible or undecided copy. Change the first row's last cell to “No off-machine recovery established” and its first cell to “No verified off-machine archive, no eligible off-machine archive undecided, and no declaration applies”. Keep the declaration visible as specified.
+
+**F-A23-23 · must · Make the exception to A19 explicit.** A19 puts “Verified” under a heading that governs protection and calls for re-establishing presence and identity after restart. Draft 2 expressly replaced that requirement for the statement. Draft 3 drops the exception while saying a new list can suffice after restart. Keep the limited permission explicit.
+
+In D4 §14.5 “Protects now”, replace its first two sentences with:
+
+> For the protection statement alone, use the checks below in place of the separate requirement under “Verified” to re-establish presence and identity. Eligibility still requires proof under “Published”. The checks for publication, retention, upgrade, restore and deletion keep their existing rules.
+
+**F-A23-24 · must · Make contrary evidence survive a late result.** A long read can check bytes before a usable omission or a target removal and finish after the name or same binding returns. Completion time alone could let that earlier read reinstate protection. A delayed usable omission observed between the full check and a newer matching listing breaks the link to that check. The newer listing still determines that the name is present. A later bound read of the expected bytes must also clear the old mismatch when the listing facts never changed.
+
+In “Listing”, replace the last three sentences with:
+
+> An invalidated match can be renewed only by a successful bound full check that verifies the file as it stands after the contrary observation. Failed, expired and incomplete listings leave the earlier evidence to age under its own limits. Order usable evidence by when the file was observed. A usable answer received out of order leaves the latest observed facts in place. A contrary observation made after the full check it bears on still invalidates that check, even if a newer listing showed the name again.
+
+In “Age”, replace the last sentence with “Removing or rebinding a target ends the evidence for its copies. A check begun before that change cannot supply credit after it, even if the original binding returns. Other configuration changes end no check evidence.” In “Ruled out or undecided”, replace the first two sentences with:
+
+> An eligible copy that does not count is ruled out while its latest usable listing omits the name, or while a completed bound read's finding of different bytes remains in force. A later usable observation of a changed file or a later successful bound full check supersedes that read's finding. Otherwise a copy that does not count is undecided.
+
+**F-A23-25 · must · Give BK-6 cuts that catch the named faults.** The failed refresh case lets a late or incomplete success through. The replacement case can pass against a checker that accepts equal listings without binding the read. Restore omits the no-proof branch and its exact output. A public config change cannot rebind a target ID to a different place (F95 `backup.py:514`). Use a supported move to a new target identity, or isolate the binding guard in a fixture.
+
+In BK-6, after “Use a controlled clock” add “For off-machine cases, model a provider binding that the target rules classify as off-machine.” In “Nothing published” add “In this branch leave the replica disabled. Separately publish only to a target backed by this machine, once as a local target and once through a remote adapter. Require the same archive warning with and without usable checks.” Replace “After an instance restore it does not” with “After an instance restore preserving eligible off-machine publication proof, require ‘protection could not be checked’ before the new listing and after that listing alone. Require credit after a new bound full read. Separately restore without surviving publication proof, leaving a valid discoverable file on the configured target. Require ‘no verified off-machine archive’ and no check time or publication credit for that file.”
+
+In “Undecided”, add after the failed-refresh case “Repeat with an incomplete listing omitting the name. Separately deliver a complete omission past its usable age while a newer match remains usable. Require that it leaves protection in force. In the full-age branch sample expiry before asking for another listing.” In “Absent” add “In a separate run let the omission expire without a new usable listing. Require uncertainty. Then try a separate run where the usable omission arrives after the listing that shows the name again. Require uncertainty, and credit only after a fresh bound full check.” In “Damage” replace “the completed read rules it out” with “a completed bound read of different bytes gives ‘no verified off-machine archive’. Separately restore the expected bytes without changing the listing facts, require credit after a bound read and require uncertainty when that credit expires under a fresh match.”
+
+Replace “Binding” and “Configuration” with:
+
+> **Binding.** First show credit with a bound read. Separately list the replacement file before and after a read of the published bytes, returning the replacement's same listed facts on both sides. Withhold any evidence that binds that read to those facts. Require no new full-check credit. Hold an earlier read result across a usable omission and subsequent reappearance. Its late success cannot renew credit.
+>
+> **Configuration.** Remove the target, and separately move it to a new target identity or inject a changed binding at the observation boundary. Require immediate loss of credit for the affected copy and unchanged evidence for untouched targets. Re-add the original binding after removal and return a matching listing and any in-flight result begun before removal. Require fresh full-check evidence before credit.
+
+Keep the long-read and several-copy branches. In “Retention control” use “Make the required successor count in the statement. Corrupt its bytes while the checks remain current and have the test target return an unchanged listing. Run eligible retention on a target that requires reading the bytes. Require that removal is withheld by the successor check. Run the same retention with the intact successor and require the predecessor to leave by its own recorded exit.” In BK-6 add mutants “equal lists substitute for a bound read, local uncertainty becomes machine-loss uncertainty, or old evidence regains credit after removal and re-addition”. Keep A14's disable branch and the existing BK-2 and C-14.5-23 edits.
+
+**F-A23-26 · must · Tell the owner which backup can support the estimate.** The vote promises an unchecked result if a check expires or a file is too large. A different still-checked copy can support an estimate. A restore with proof requires a reread even after a fresh list. Replace “The price” and “Yes” with:
+
+> **The price.** A backup may have vanished or been damaged even while its checks look good. A storage service can return an old list or list the same file details after its contents have changed. Later full checks read the whole file. That can take time, cost money or have to be retried. A restart needs a new list and may need another full read. After restoring the installation, a backup needs a new full read before it can support the estimate.
+>
+> **Yes (recommended).** Backup status estimates how much could be recovered using the newest saved state supported by these checks on a copy kept away from this computer. Its matching file list can be at most two minutes old and its full check at most 30 days old. Both are unmeasured starting values. A new file's full check may use a fingerprint from the storage service. Status shows the two check times and how the full check was made. An older copy can support the estimate if its own checks still qualify. If no copy qualifies and the program lacks the checks it needs for a backup it previously recorded as successfully saved and still expects to find away from this computer, the archive status says protection could not be checked. A file can still be there when its check expires or it is too large to finish checking. The program still makes its own checks before removing an old backup, updating or restoring.
+
+## Limits
+
+**F-A23-27 · limit · Capacity and existing gaps.** In “Limits”, qualify the large-file sentence with “If a copy remains eligible and no usable evidence rules it out, it is undecided once its earlier check expires.” The 30-day default and supported sizes, delays and costs remain unmeasured (F-A23-19). F-A23-20 still applies: core §13 and R-22 (F-A19-63), sealed results (F-B33-01), unseen repointing (D-172), the manifest (`archive.py:684,974`), and the two archive-warning gates while an enabled replica is ineffective. These need no new rule in A23.
+
+## What I examined and what I did not
+
+I verified the subject and five input hashes, checked D-230 in the D-226 to D-231 record, and checked old text at its named places, including the two A19 cells. I checked relevant splices and screened open A11, A21, A22 and A24 for competing edits. I read F95's applicable backup and status paths, relevant restore fixtures and the P51R/P51S reports. F95 still starts a configured target at “not checked yet”, checks full age in the observer and binds serving credit to the whole configuration revision. Its backup, archive operations and worker hashes match P51S. Its daemon hash differs. Those are provisional code observations. The material findings from reading and mechanical checks are in the report. No agents ran.
+
+This report is owner gate evidence. I reviewed reported synthetic control, fault and timing results for their bearing on the text. I produced no realized product results and ran no product tests. I did not check raw run records, real providers, production sizes or costs, power loss, cross-host service, actual restart or restore runs, retention execution or the rest of F95.
+
+I compared two linked A23 text variants (draft 2 and Claude's draft 3 responding to review 2) against ratified A19 draft 8. I also compared two proposed age rules on paper: P51S's 24 hours at listing time and A23's 30 days at statement time. I inspected one product tree. The criterion was a correct, bounded and testable statement under the L0 budget. I selected no age from results and ran no variants. Reuse of review wording limits independence on those passages.
+
+No consequential judgment depends on D1 or D2. I screened D1 1.22 P2, P11 and F-34, D2 1.18 §§11–13, the D-65 history and P51R for tensions with retention of evidence, objection coverage, timing and degraded recovery. I found the D3/D4 timing tension above and no material D1/D2 conflict in those places. Live pilot evidence and any later records outside the checked texts were outside this review.
+
+**Subject SHA-256** `b69c0a7f330058b06b822643dc535d61f95c608f2a8c3fe865ca68f927bce515`
