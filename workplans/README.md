@@ -1151,6 +1151,34 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_D4_0_85_Amendment_7_Draft_6_2026-12-25.md` | Amendment (Claude, partly in Codex's wording), evidence only | PASS in Codex's fourth review; **ratified by D-222**; drafts 1 to 5 superseded |
 | `UPMS_D4_0_85_Amendment_7_Sol_Review_4_2026-12-25.md` | Outside review (Codex Sol) of draft 6 | PASS for owner ratification |
 | `UPMS_Owner_Ratification_Evidence_1_89_Amendment_7_2026-12-25.md` | Owner ratification record | D-222: Amendment 7 (draft 6) of evidence 1.89 accepted-current; no code or test accepted, no part of T145 closed |
+| `UPMS_Core_6_34_Amendment_Draft_1_2026-12-25.md` | Proposed amendment (Claude), D3 | NO-PASS; superseded |
+| `UPMS_Core_6_34_Amendment_Sol_Review_1_2026-12-25.md` | Outside review (Codex Sol) of draft 1 | NO-PASS as a whole |
+| `UPMS_Core_6_34_Amendment_Draft_2_2026-12-25.md` | Proposed amendment (Claude), D3 | NO-PASS; superseded |
+| `UPMS_Core_6_34_Amendment_Sol_Review_2_2026-12-25.md` | Outside review (Codex Sol) of draft 2 | NO-PASS as a whole |
+| `UPMS_Core_6_34_Amendment_Draft_3_2026-12-25.md` | Proposed amendment (Claude, mostly in Codex's wording), D3 | NO-PASS; superseded |
+| `UPMS_Core_6_34_Amendment_Sol_Review_3_2026-12-25.md` | Outside review (Codex Sol) of draft 3 | NO-PASS as a whole |
+| `UPMS_Core_6_34_Amendment_Draft_4_2026-12-25.md` | Proposed amendment (Claude, mostly in Codex's wording), D3 | NO-PASS; superseded |
+| `UPMS_Core_6_34_Amendment_Sol_Review_4_2026-12-25.md` | Outside review (Codex Sol) of draft 4 | NO-PASS as a whole |
+| `UPMS_Core_6_34_Amendment_Draft_5_2026-12-25.md` | Proposed amendment (Claude, mostly in Codex's wording), D3 | NO-PASS; superseded |
+| `UPMS_Core_6_34_Amendment_Sol_Review_5_2026-12-25.md` | Outside review (Codex Sol) of draft 5 | NO-PASS as a whole |
+| `UPMS_Core_6_34_Amendment_Draft_6_2026-12-25.md` | Amendment (Claude, mostly in Codex's wording), D3 | PASS on all five questions in review 6; **ratified by D-223**; drafts 1 to 5 superseded |
+| `UPMS_Core_6_34_Amendment_Sol_Review_6_2026-12-25.md` | Outside review (Codex Sol) of draft 6 | PASS on all five questions |
+| `UPMS_Owner_Ratification_Core_6_34_Amendment_1_2026-12-25.md` | Owner ratification record | D-223: Amendment 1 (draft 6) of the core 6.34 accepted-current with choice 1 of each question; no rule in use before its D4, evidence and annex texts; no code or test accepted |
+| `UPMS_D4_0_85_Amendment_12_Draft_1_2026-12-25.md` | Proposed amendment (Claude), D4 and evidence | NO-PASS; superseded |
+| `UPMS_D4_0_85_Amendment_12_Draft_2_2026-12-25.md` | Proposed amendment (Claude), D4 and evidence | Superseded by draft 3 before any outside review |
+| `UPMS_D4_0_85_Amendment_12_Draft_3_2026-12-25.md` | Proposed amendment (Claude, partly in Codex's wording), D4, evidence and one line of D3 | NO-PASS; superseded |
+| `UPMS_D4_0_85_Amendment_12_Draft_4_2026-12-25.md` | Proposed amendment (Claude, partly in Codex's wording), D4, evidence and one line of D3 | NO-PASS; superseded |
+| `UPMS_D4_0_85_Amendment_12_Draft_5_2026-12-25.md` | Proposed amendment (Claude, partly in Codex's wording), D4, evidence and one line of D3 | NO-PASS; superseded |
+| `UPMS_D4_0_85_Amendment_12_Draft_6_2026-12-25.md` | Proposed amendment (Claude, partly in Codex's wording), D4, evidence and one line of D3 | The ten votes PASS; votes 4, 6, 9 A and 9 B NO-PASS; superseded |
+| `UPMS_D4_0_85_Amendment_12_Draft_7_2026-12-25.md` | Proposed amendment (Claude, partly in Codex's wording), D4, evidence and one line of D3 | NO-PASS; superseded |
+| `UPMS_D4_0_85_Amendment_12_Draft_8_2026-12-25.md` | Amendment (Claude, partly in Codex's wording), D4, evidence and one line of D3 | The rules passed in review 5; the owner's pages corrected after review 6; **ratified by D-224**, all ten votes; drafts 1 to 7 superseded |
+| `UPMS_D4_0_85_Amendment_12_Sol_Review_1_2026-12-25.md` | Outside review (Codex Sol) of draft 1 | NO-PASS as a whole |
+| `UPMS_D4_0_85_Amendment_12_Sol_Review_2_2026-12-25.md` | Outside review (Codex Sol) of draft 3 | NO-PASS as a whole |
+| `UPMS_D4_0_85_Amendment_12_Sol_Review_3_2026-12-25.md` | Outside review (Codex Sol) of draft 4 | NO-PASS as a whole |
+| `UPMS_D4_0_85_Amendment_12_Sol_Review_4_2026-12-25.md` | Outside review (Codex Sol) of draft 5 | NO-PASS as a whole |
+| `UPMS_D4_0_85_Amendment_12_Sol_Review_5_2026-12-25.md` | Outside review (Codex Sol) of draft 6 | PASS on the ten votes later ratified; NO-PASS on 4, 6, 9 A and 9 B |
+| `UPMS_D4_0_85_Amendment_12_Sol_Review_6_2026-12-25.md` | Outside review (Codex Sol) of draft 7 | Texts PASS; the owner's pages NO-PASS with replacements |
+| `UPMS_Owner_Ratification_D4_0_85_Amendment_12_2026-12-25.md` | Owner ratification record | D-224: Amendment 12 (draft 8) of D4 0.85 and evidence 1.89 accepted-current with all ten votes, and one line of core §10.5.1; no code or test accepted |
 | `UPMS_D4_0_85_Amendment_8_Draft_1_2026-12-24.md` | Proposed amendment (Claude), D4 and evidence; limits the scope of D3 0.3 | Superseded by draft 2 before any outside review. Upgrades in place with all pending steps in one transaction (D-218); the versions table; undecided entries after a refused start; eleven commands added to §20 |
 | `UPMS_D4_0_85_Amendment_8_Draft_2_2026-12-24.md` | Proposed amendment (Claude), D4 and evidence; limits the scope of D3 0.3 | NO-PASS in Codex's review (F-A8-01 to -08); superseded by draft 3. Repairs ten weak points of draft 1: the fallback is archive and log, checked at the target; a mark keeps an interrupted instance closed; the versions table names existing steps |
 | `UPMS_D4_0_85_Amendment_8_Sol_Review_2026-12-25.md` | Outside review (Codex Sol) of draft 2 | NO-PASS; one Serious Challenge (the fallback was called possible without proof), seven further findings; answered in draft 3 |

@@ -604,3 +604,12 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** the scaling study, D-217, two trials, and Codex's findings F-A7-01 to F-A7-20.
 - **Affected:** evidence 1.89, row T145 of §4.3 and the new note T145. D4, D2 and the annex are unchanged.
 - **Disposition:** ratified by the owner on 25 December 2026. The test is not yet written for this text; no part is closed.
+
+## The core gets five new rules, and ten open points of D4 are settled (25 December 2026)
+
+- **Previous:** the core asked for one step for a removal and its cleaned note, within 2 s, at every size; it limited the presence of keys and texts to 60 s; it left open what a restore does with a text without its record, whether it may wait for the owner, and what a hidden record may change. D4 was silent or differed from the program on ten points of search, saves and pages.
+- **Replacement (D-223):** Amendment 1 of the core. A saved replacement may open later; a text needs its verified record; only an untimed archive restore may wait for an optional copy; the 60 s limit the start of a use; hidden ordinary changes leave the view the same, with warnings on each page.
+- **Replacement (D-224):** Amendment 12 of D4 0.85 and evidence 1.89, ten votes, with one line of core §10.5.1 on the time of a page.
+- **Trigger:** measurements of very long notes (P17, P20) and Codex's findings F-A11-18 and -19, F-A12-01 to -04, F-B21-02, F-B23-01 and -05, F-B28-01 to -03.
+- **Affected:** core 6.34 §§10.5.1, 10.5.3, 10.5.5, 12.4, 12.5, 14.2 and 15.1; the places of D4 and evidence that the two records name. D1 and D2 are unchanged.
+- **Disposition:** ratified by the owner on 25 December 2026. The rules of D-223 are not in use until their D4, evidence and annex texts are ratified. No code is accepted.
