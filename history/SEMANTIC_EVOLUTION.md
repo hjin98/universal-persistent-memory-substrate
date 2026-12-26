@@ -645,3 +645,11 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** F-B11-05, F-A11-32 and -40, and the unmet cases T04, X12 and U4.
 - **Affected:** places of D4, evidence, Amendments 6 and 8 and the core's Amendment 1 that the text names. D1 and D2 are unchanged.
 - **Disposition:** ratified by the owner on 26 December 2026. No code is accepted. What would reopen it: a real restore that missed a cleaned note which no whole file could bring back.
+
+## Five smaller rules on checks, restores, outages, warnings and a surrendered right (26 December 2026)
+
+- **Previous:** no text let a long check keep its bare results past the minute; a log entry that cannot be applied closed only its scope; a database outage had no reason of its own; an enabled replica that did not count silenced the archive warning; and an owner who gave up the right to manage permissions could not be told that this took effect.
+- **Replacement (D-237):** Amendment 26, parts A to E: results may stay, never content; the whole restore stays closed; the reason `database`; a warning at once in status and after five minutes on the first page; the one word "committed" for the owner's own change.
+- **Trigger:** SC-P55-01, F-B61-09, F-B59-08, F-A23-20 and F-B61-11.
+- **Affected:** the places of the core, D4, evidence and Amendments 13, 14, 15, 17 and 23 that the text names. D1 and D2 are unchanged.
+- **Disposition:** ratified by the owner on 26 December 2026. No code is accepted. What would reopen part B: a proof of the complete set of scopes that a failed entry affects.
