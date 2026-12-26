@@ -637,3 +637,11 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** Codex's reviews of Amendments 15 and 16, the SERIOUS CHALLENGES on the one private act and F-RP51-01, F-B58-08 and F-GP49-02.
 - **Affected:** the places of D4, evidence, Amendments 16 and 19, the core 6.34, its Amendment 1, the annex 6.32 and the profile 0.60 that each text names. D1 and D2 are unchanged.
 - **Disposition:** ratified by the owner on 26 December 2026. No code is accepted. Amendment 24 was withdrawn; Amendment 11 is undecided.
+
+## A restore warns about cleaned notes and searches no other backup (26 December 2026)
+
+- **Previous:** question 2 of D-223 asked a restore to look for a cleaned note in other backups. The texts for it could not be written safely, so the rule was never in use, and a missing cleaned note was listed as lost although another file might hold it.
+- **Replacement (D-236):** choice 1 of Amendment 11. One fixed warning before the first confirmation; no search; an absent cleaned note is "not recovered", or "missing" only with proof, and only an entitled reader is told.
+- **Trigger:** F-B11-05, F-A11-32 and -40, and the unmet cases T04, X12 and U4.
+- **Affected:** places of D4, evidence, Amendments 6 and 8 and the core's Amendment 1 that the text names. D1 and D2 are unchanged.
+- **Disposition:** ratified by the owner on 26 December 2026. No code is accepted. What would reopen it: a real restore that missed a cleaned note which no whole file could bring back.
