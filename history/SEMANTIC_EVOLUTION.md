@@ -621,3 +621,11 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** Codex's findings F-A12B-03, F-A12C-03, F-A12D-02 and -03, F-A12E-01 and -02, and F-A13A-01 to F-A13F-01.
 - **Affected:** the places of D4, evidence and Amendments 8 and 9 that the record names. D1, D2 and D3 are unchanged.
 - **Disposition:** ratified by the owner on 25 December 2026. No code is accepted. Votes 9 A and 6 with 9 B went to Amendment 14.
+
+## An outage, the clock, hidden changes, restores and backups get their own rules (26 December 2026)
+
+- **Previous:** D4 0.85 let a deletion wait behind an unrelated change, counted a key's time from its release, let a hidden change make an overview entry vanish, treated a stalled check in a restore like damage, let one verified backup release an older one, and asked for exact ages that no record can give.
+- **Replacement (D-226 to D-231):** Amendment 14 names the blocked step and orders deletions by their own prerequisites; 15 starts the timer of at most 60 seconds before the first key request; 16 lets only visible changes alter a view and adds one general notice; 17 pauses a restore at a stalled check; 19 counts only backups proven successful, in the number that the settings require; 20 gives "at least" and "unknown" and a repair list.
+- **Trigger:** Codex's code reviews (F-B28-01, -02, F-B29-01, F-B33-01), SC-P36R-01, SC-A20-01, and question 5 of D-223.
+- **Affected:** the places of D4, evidence, earlier amendments, the core 6.34, its Amendment 1 and the annex 6.32 that each text names. D1 and D2 are unchanged.
+- **Disposition:** ratified by the owner on 26 December 2026. No code is accepted. Amendment 11 is undecided; Amendment 21 is the next vote.
