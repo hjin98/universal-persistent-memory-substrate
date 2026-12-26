@@ -613,3 +613,11 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** measurements of very long notes (P17, P20) and Codex's findings F-A11-18 and -19, F-A12-01 to -04, F-B21-02, F-B23-01 and -05, F-B28-01 to -03.
 - **Affected:** core 6.34 §§10.5.1, 10.5.3, 10.5.5, 12.4, 12.5, 14.2 and 15.1; the places of D4 and evidence that the two records name. D1 and D2 are unchanged.
 - **Disposition:** ratified by the owner on 25 December 2026. The rules of D-223 are not in use until their D4, evidence and annex texts are ratified. No code is accepted.
+
+## The answer to a change is its first final result, and a correction to Chinese reads the script (25 December 2026)
+
+- **Previous:** D4 §6.2 stored the first result of a change, an error too, and other places promised that the same request may be sent again after a temporary refusal. A correction to bare `zh` did not say which script the span gets.
+- **Replacement (D-225):** Amendment 13 of D4 0.85 and evidence 1.89, one vote. Only a final result is stored; attempts, uncertain admissions and failed deliveries never are. A correction to `zh` keeps a saved script, else takes it from the characters, and logs it.
+- **Trigger:** Codex's findings F-A12B-03, F-A12C-03, F-A12D-02 and -03, F-A12E-01 and -02, and F-A13A-01 to F-A13F-01.
+- **Affected:** the places of D4, evidence and Amendments 8 and 9 that the record names. D1, D2 and D3 are unchanged.
+- **Disposition:** ratified by the owner on 25 December 2026. No code is accepted. Votes 9 A and 6 with 9 B went to Amendment 14.
