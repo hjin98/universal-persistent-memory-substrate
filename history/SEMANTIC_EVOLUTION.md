@@ -661,3 +661,11 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** question 1 of D-223 and the measured times behind it (I-5).
 - **Affected:** the places of D4, evidence and Amendments 10, 11, 12 and 26 that the text names. The core, D1 and D2 are unchanged.
 - **Disposition:** ratified by the owner on 26 December 2026. No code is accepted. What would reopen it: a first step that alone misses 2 seconds at 10 MiB, or a cheaper way to write the passages that meets it.
+
+## Long index work may finish in stages (26 December 2026)
+
+- **Previous:** a part of the index could be published only within the minute of the text it was made from. A rebuild or a change of the index key has to switch as a whole, so on a large store it could never finish.
+- **Replacement (D-239):** Amendment 27, part A. Parts that were sealed and staged in time may be published later without opening their inputs again, after a check of each part against every durable removal and restriction. Unrelated removals restart nothing.
+- **Trigger:** F-B64-02, a review of the code of Amendment 15 that found the literal rule unrealizable for a large scope.
+- **Affected:** one sentence of core §14.2 as Amendment 15 wrote it, D4 §15 and T180 (U3, U12). D1 and D2 are unchanged.
+- **Disposition:** ratified by the owner on 26 December 2026. No code is accepted. Part B, a rule for one very long note, is left for later; it comes back if faster code does not bring such a note under the minute.
