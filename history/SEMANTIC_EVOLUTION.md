@@ -693,3 +693,11 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Changed meaning:** after a restore that cannot prove its log is complete, affected coverage and history answers name deletions, restrictive controls and objections among what may be missing (core §12.7), and no longer only the general gap (D4 §14.4 before).
 - **Trigger:** the core and D4 divided that warning differently, and a reader had to combine many files to know one rule.
 - **Disposition:** ratified by the owner on 27 December 2026. No code is accepted; the longer warning needs a program change and new tests. D1 and D2 are unchanged.
+
+## Four amendments of D4 0.86: tags, limits, search and phrases across borders (27 December 2026)
+
+- **Previous:** comparisons of the merged program with D4 0.86 found places where the text asked for what nobody wants, said less than the program does, or was silent about a harm.
+- **Replacement (D-245 to D-248, Amendments 2, 3, 4 and 6):** a question before a restriction tag and a way for the owner to delete an own tagged record; a restore that searches a named folder; daily limits that do not count local models; a warning instead of a refusal for a store beyond the pilot size; six small rules for search; and a rule for phrases that stand across a cut of a note.
+- **Changed meaning:** a phrase could match only inside one span (D2 §3.1), so a phrase across a border was called absent. Now a border where it could cross is "not evaluated" until it is read. The daily token limit of core §14.2 counts only models that write text and outside services.
+- **Trigger:** 543 of 2,400 phrases that stood across borders were called absent in a trial; a tag that the owner could never take back or delete; a limit that every ordinary day of searches would exceed.
+- **Disposition:** ratified by the owner on 27 December 2026. No code is accepted. Reading of borders has no date. Amendment 5 (search words that end after a day, records of opened backups) was set aside and is due before a second person is admitted. D1 is unchanged.

@@ -1,0 +1,28 @@
+# Amendment 6 draft 2 · outside review
+
+27 December 2026 · SSDP 7.2.1 · Codex reviewing Claude · D1 1.22, D2 1.18 (D-208), D-242–244 with 6(a).
+
+SHA-256 of draft 2 `5eaf004617c1e7dfdd383bc883642c9e86480fcb3ef40f8e06a9d1c58561effd` and owner page 2 `53f16473e63bf3aeb1165e3bbf4b7573c205dd75673f60bb0d8e6b23e27ffc8e`.
+
+**NO-PASS.**
+
+**F-A6d-07 · SERIOUS CHALLENGE · duty and test.** Whole admission alone does not prove run identity. Prepending 🇦 to 🇧🇨|🇩🇪 keeps the old spans admitted but makes 🇧🇨 touch the right span via 🇨🇩. The draft's exact-run check should reject that entry. Replace “When it counts” with “Require the same complete ordered run in the eligible snapshot, including revision, representation, generations, byte ranges, redaction gaps and comparison identity. Otherwise its eligible borders are possible. Recheck under §§7.1, 12.3 and 13 before use and release.” Add “Pin the grapheme and Unicode property tables. Map normalized code points to their source cluster's byte interval, and collapsed spaces to the union of their source intervals. Use consecutive code points outward from the nearest nonspace on each side. At each border, fit any split of the spelling that agrees with both flanks for their shared extent and with the whitespace bit.” The proof works at four. Empty spans own no hit bytes.
+
+**F-A6d-08 · SERIOUS CHALLENGE · duty and test.** D2 §3.4(2) still says deletion only shrinks coverage. In D2 §3.4 and annex R6(6), add “The deletion and merge rules for term summaries do not prove border coverage. Rebuild border entries from complete surviving runs. Otherwise keep the affected eligible borders possible.” In D4 §§9.3 and 10.3(3), use “Use the combined covering test before pruning. Match within-span phrases positionally and apply §9.1 at borders.” Proposition 3.1 stands. Reopen C-10.1-5 and C-10.3-5 with W-110. In C-9.1-14 use “An unresolved border leaves the affected atom unknown on incident spans without a confirmed hit.”
+
+**F-A6d-09 · SERIOUS CHALLENGE · duty, test and vote.** D2 distinguishes terms from phrases. In D2 §3.1 and D4 §9.1 use “At borders, test each lexical term or phrase atom's pre-tokenization spelling. Evaluate the formula per span.” This covers bare Japanese atoms while keeping B20's conjunction rule. Replace the longer-word claim with “A substring can match across a border, including part of a longer word.” `cat猫` hits `bobcat|猫`. Add quoted, bare, AND and NOT cases. Charge all tested atoms, including bare terms.
+
+**F-A6d-10 · duty and test.** `#|42` crosses for the reference value, but trimming `#42` as a phrase loses it. Add “For the border check of an unrecorded reference, retain its outer punctuation.” Test both polarities with and without the recorded value. R7.5 and single-span E2 stay as accepted.
+
+**F-A6d-11 · duty, test and vote.** Entry presence and size can reveal a multi-span run and its extent to storage observers. Authorized openers get up to eight code points per border. Work can alter reader timing. Specify “One entry per multi-span run. Apply T167 to border work and keep entry metadata out of reader responses. At purge verify removal of affected entries and temporary copies from the live surface.” W-110 must distinguish stale checks fenced before `begin_send` from physical purge, and a missing, damaged, legacy, mixed, foreign-key, corrected, split or delta entry from a completed negative check.
+
+**F-A6d-12 · vote.** Replace the page's trial and cost bullets with “Trial code on reused texts opened an average of 0.28 of 420 notes per phrase and kept 288 of 391 absence statements. The opening count excludes entry checks. With new span boundaries it settled 69 of 69 absent references, with old boundaries 64. A separate one-character test with the Japanese filter opened 51 of 58 notes. Estimated extra E1 bytes are 1.8–1.9% overall and 13–17% for Japanese, before database overhead. Rebuild, checking and citation costs remain unmeasured in service.” Say “up to four characters on each side” and disclose the metadata above. One vote, two activations.
+
+## Closing list
+
+- §§9.2–9.3, 10.3(1,7), 10.5, 13.2, 15–16 and R5 cover the omitted tags, eligible statistics, rebuild, unread work and search fencing. Split runs still need the combined test. Both T147 edits stand. D1 and annex R7.5 need no edits.
+- All 18 quoted anchors fit alone and in 24 orders with pending A2–A4. A2 can leave delta gaps, A3's notice gains the Read qualification, and A4's warning and contributor accounting apply. Test language-range and full-width query compilation when A3 is active.
+- `scratch/round2`: 22 prewritten comparator cases, seed 861628, 48,000 synthetic queries, 19,503 exact crossings, zero missed at widths 1/2/4. Separate one-span renderings have no crossing. No service, database, release, custody, scale, bench or witness qualification.
+- Three reviewer widths, zero-miss criterion and extra checks counted, no selection. Claude compared three eligibility rules by proof and misses, three widths by cost on reused corpora (four retained 288 absence statements) and two reference policies with two spellings. Earlier six variants overlap. Claude reused the prior Codex oracle. This round's new oracle shares Unicode libraries with the candidate model.
+- Local F-CH-01 also names an unrelated chunker finding. The primary F-LEAD-E2-01 record was outside reach.
+- D1 Definitions 16.2/16.4 and F-43–46, D2 §§3–4 and §10, predecessor and decision records, W22/W26 and prior reviews searched. D-216's mixed-script limit remains to measure. D-214/D-224 resolve text findings, D-209 waiting spans. Astra's F-D207-R3-01 stays open under D-208. Hosted issues and history outside the copy were unreachable.
