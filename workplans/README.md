@@ -1419,6 +1419,16 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_D4_0_85_Amendment_27_Draft_3_2026-12-26.md` | Amendment (Codex), core §14.2, D4 and evidence | **part A ratified by D-239**; part B left for later; earlier drafts superseded |
 | `UPMS_D4_0_85_Amendment_27_Claude_Review_3_2026-12-26.md` | Outside review (Claude) of draft 3 | both PASS |
 | `UPMS_Owner_Ratification_D4_0_85_Amendment_27_2026-12-26.md` | Owner ratification record | D-239: part A of Amendment 27 accepted-current, part B left for later; no code or test accepted |
+| `UPMS_D4_0_85_Amendment_28_Draft_1_2026-12-26.md` | Proposed amendment (Claude), D4 and evidence | superseded |
+| `UPMS_D4_0_85_Amendment_28_Sol_Review_1_2026-12-26.md` | Outside review (Codex) of draft 1 | points 1, 2, 4, 6 PASS; 3, 5, 7, 8, 9 NO-PASS |
+| `UPMS_D4_0_85_Amendment_28_Draft_2_2026-12-26.md` | Proposed amendment (Codex), core §4.3, D4 and evidence | superseded |
+| `UPMS_D4_0_85_Amendment_28_Claude_Review_2_2026-12-27.md` | Outside review (Claude) of draft 2 | points 1, 2, 4, 6, 7 PASS; 3, 5, 8, 9 NO-PASS |
+| `UPMS_D4_0_85_Amendment_28_Draft_3_2026-12-27.md` | Proposed amendment (Codex), core §4.3, D4 and evidence | superseded |
+| `UPMS_D4_0_85_Amendment_28_Claude_Review_3_2026-12-27.md` | Outside review (Claude) of draft 3 | all PASS but point 3, for four word changes |
+| `UPMS_D4_0_85_Amendment_28_Draft_4_2026-12-27.md` | Proposed amendment (Codex, with the words of review 3), core §4.3, D4 and evidence | superseded |
+| `UPMS_D4_0_85_Amendment_28_Sol_Confirmation_2026-12-27.md` | Check of draft 4 by its author (Codex) | NO-PASS for one direction of the code list; its words are in draft 5 |
+| `UPMS_D4_0_85_Amendment_28_Draft_5_2026-12-27.md` | Amendment (Codex, with the words of the reviews), core §4.3, D4 and evidence | **points 1 to 8 ratified by D-240, point 9 by D-241**; earlier drafts superseded |
+| `UPMS_Owner_Ratification_D4_0_85_Amendment_28_2026-12-27.md` | Owner ratification record | D-240: points 1 to 8 of Amendment 28 accepted-current; D-241: point 9, with core §4.3; no code or test accepted |
 | `UPMS_D4_0_85_Amendment_8_Draft_1_2026-12-24.md` | Proposed amendment (Claude), D4 and evidence; limits the scope of D3 0.3 | Superseded by draft 2 before any outside review. Upgrades in place with all pending steps in one transaction (D-218); the versions table; undecided entries after a refused start; eleven commands added to §20 |
 | `UPMS_D4_0_85_Amendment_8_Draft_2_2026-12-24.md` | Proposed amendment (Claude), D4 and evidence; limits the scope of D3 0.3 | NO-PASS in Codex's review (F-A8-01 to -08); superseded by draft 3. Repairs ten weak points of draft 1: the fallback is archive and log, checked at the target; a mark keeps an interrupted instance closed; the versions table names existing steps |
 | `UPMS_D4_0_85_Amendment_8_Sol_Review_2026-12-25.md` | Outside review (Codex Sol) of draft 2 | NO-PASS; one Serious Challenge (the fallback was called possible without proof), seven further findings; answered in draft 3 |

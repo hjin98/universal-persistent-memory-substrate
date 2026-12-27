@@ -669,3 +669,11 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** F-B64-02, a review of the code of Amendment 15 that found the literal rule unrealizable for a large scope.
 - **Affected:** one sentence of core §14.2 as Amendment 15 wrote it, D4 §15 and T180 (U3, U12). D1 and D2 are unchanged.
 - **Disposition:** ratified by the owner on 26 December 2026. No code is accepted. Part B, a rule for one very long note, is left for later; it comes back if faster code does not bring such a note under the minute.
+
+## Which replies need a record, and which commands need a request number (27 December 2026)
+
+- **Previous:** every reply without memory content needed a size-only entry before it was sent, so with accounting blocked the owner could not learn why something was refused. The core also promised a request identity for every change, which ten owner commands never had.
+- **Replacement (D-240, D-241):** Amendment 28. Listed diagnostics and the direct owner's refusals go out without an entry; agents and captured turns still need one. Rescans, recovery kits, outside-copy questions and restore views before a choice need one before they are shown. Core §4.3 and D4 §6.2 exempt ten direct owner controls from the client request number.
+- **Trigger:** F-B65-07, F-B65-09 and F-B66-07, code reviews that found rows and rules that the program could not meet or that hid the reason of a refusal.
+- **Affected:** core §4.3, D4 §§5.4, 6.2, 13.1, 14.4 and 18 and their evidence rows, as the text names them. D1 and D2 are unchanged.
+- **Disposition:** ratified by the owner on 27 December 2026. No code is accepted. What would reopen it: a second human in a tenant (F-RA28-09), or an owner command whose repeat does harm that a look at the state cannot prevent.
