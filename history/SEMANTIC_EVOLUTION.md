@@ -653,3 +653,11 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** SC-P55-01, F-B61-09, F-B59-08, F-A23-20 and F-B61-11.
 - **Affected:** the places of the core, D4, evidence and Amendments 13, 14, 15, 17 and 23 that the text names. D1 and D2 are unchanged.
 - **Disposition:** ratified by the owner on 26 December 2026. No code is accepted. What would reopen part B: a proof of the complete set of scopes that a failed entry affects.
+
+## Removing words from a very long note in two steps (26 December 2026)
+
+- **Previous:** a removal saved the cleaned note and all its passages in one transaction. For a note of 10 MiB that took about 22 seconds, and every other removal waited behind it.
+- **Replacement (D-238):** Amendment 18. Above 4,000 passages the removal is confirmed once the old words are blocked and the cleaned note is saved with a plan of its passages. `upmsd` writes the passages later in small steps and opens the note at once when all are checked. Until then it is reported as waiting, never read, and no absence is stated.
+- **Trigger:** question 1 of D-223 and the measured times behind it (I-5).
+- **Affected:** the places of D4, evidence and Amendments 10, 11, 12 and 26 that the text names. The core, D1 and D2 are unchanged.
+- **Disposition:** ratified by the owner on 26 December 2026. No code is accepted. What would reopen it: a first step that alone misses 2 seconds at 10 MiB, or a cheaper way to write the passages that meets it.
