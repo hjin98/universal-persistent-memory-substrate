@@ -1,0 +1,229 @@
+%% A13.Z1 | prose | D4 | §6.2, "Result records"
+%old
+Unlogged work lost at the cut follows Amendment 4.
+%new
+Unlogged work lost at the cut follows the last sentences of this paragraph.
+%cause
+Unlogged work lost at the cut follows Amendment 4.
+%note
+Pointer. Point 5 of Amendment 4 stands at the end of this paragraph ("A write that is not in the recovery log …").
+
+%% A13.Z2 | prose | D4 | §12.3
+%old
+is refused under §14.4 and Amendment 9 A8.
+%new
+is refused under §§14.4 and 14.6.
+%cause
+is refused under §14.4 and Amendment 9 A8.
+%note
+Pointer. A8 of Amendment 9 is a text of §14.6.
+
+%% A11.Z1 | prose | D4 | §14.4, step 3
+%old
+(§6.2, Amendment 13 Text S)
+%new
+(§6.2, "Result records")
+%cause
+Keep the request's result and receipt (§6.2, Amendment 13 Text S)
+%note
+Pointer. Text S of Amendment 13 is the paragraph "Result records".
+
+%% A15.Z1 | prose | D4 | §15, "A refusal for time"
+%old
+In Amendment 3's lost-part check the deadline alone
+%new
+In §12.7's lost-part check the deadline alone
+%cause
+In Amendment 3's lost-part check the deadline alone
+%note
+Pointer. Amendment 3 stands in §12.7, "Lost parts".
+
+%% A7.Z1 | prose | EV | §4.3
+%old
+the analysis and extractor versions required by the accepted specification, including Amendment 10.
+%new
+the analysis and extractor versions required by the accepted specification, including D-221.
+%cause
+required by the accepted specification, including Amendment 10.
+%note
+Pointer. D-221 is the decision that ratified Amendment 10; D4 §9.1 names it for both versions.
+
+%% A8.Z1 | prose | EV | §4.5, U4
+%old
+to the question of §14.4 step 2 (Amendment 4).
+%new
+to the question of §14.4 step 2.
+%cause
+(Amendment 4)
+%note
+Pointer. The question stands in D4 §14.4 step 2, "A surviving local log".
+
+%% A15.Z2 | prose | EV | §4.5, parts of T180, U5
+%old
+closed restore and Amendment 8 T16(a)'s U3 and U4
+%new
+closed restore and T16(a)'s U3 and U4
+%cause
+Amendment 8 T16(a)'s U3 and U4
+%note
+Pointer. The parts of T16(a) stand in this section.
+
+%% A9.Z1 | prose | EV | §4.10, W-37
+%old
+`payload_unavailable` with the reason of A2
+%new
+`payload_unavailable` with the reason that D4 §18 gives for it
+%cause
+`payload_unavailable` with the reason of A2
+%note
+Pointer. A2 of Amendment 9 is the text on the language identifier in the row `payload_unavailable` of D4 §18.
+
+%% A12.Z1 | prose | EV | §4.10, W-59
+%old
+and the caller follows it (Amendment 2).
+%new
+and the caller follows it (D4 §10.8).
+%cause
+(Amendment 2)
+%note
+Pointer. Amendment 2 stands in D4 §10.8.
+
+%% A14.Z1 | prose | EV | §4.10, W-66
+%old
+the independent worker-fence control from Amendment 4.
+%new
+the independent worker-fence control of S-7 and ENC-1 (i).
+%cause
+the independent worker-fence control from Amendment 4.
+%note
+Pointer. Point 1 of Amendment 4 puts that control into S-7 and ENC-1 (i).
+
+%% A17.Z1 | prose | EV | §4.10, W-68
+%old
+When Amendment 11 choice 1 is in force, use a replacement
+%new
+Use a replacement
+%cause
+When Amendment 11 choice 1 is in force, use a replacement
+%note
+Pointer. Choice 1 is in force (D-236): the condition is met.
+
+%% A16.Z1 | prose | EV | §4.10, W-76
+%old
+Amendment 13's rules for the stored result hold
+%new
+the rules of §6.2 for the stored result hold
+%cause
+Amendment 13's rules for the stored result hold
+%note
+Pointer. They stand in D4 §6.2, "Result records".
+
+%% A21.Z1 | prose | EV | §4.10, W-90
+%old
+D4 §§13.2, 15; Amendment 4 point 1; T02
+%new
+D4 §§3.2, 13.2, 15; T02
+%cause
+Amendment 4 point 1
+%note
+Pointer. Point 1 of Amendment 4 stands in D4 §§3.2, 13.2 and 15.
+
+%% A21.Z2 | prose | EV | §4.10, parts of W-90, R3
+%old
+Amendment 8 T16(a) U3 and U4 and its comparison
+%new
+T16(a) U3 and U4 and its comparison
+%cause
+Amendment 8 T16(a) U3 and U4 and its comparison
+%note
+Pointer. The parts of T16(a) stand in §4.5.
+
+%% A21.Z3 | prose | EV | §4.10, parts of W-90, R3
+%old
+Amendment 8's private verification and comparison
+%new
+T16(a)'s private verification and comparison
+%cause
+Amendment 8's private verification and comparison
+%note
+Pointer. The checks of the upgrade, D4 §5.4, are witnessed by T16(a).
+
+%% A18.Z1 | prose | EV | §4.10, W-93 (b)
+%old
+Amendment 14's exact refusal and retry
+%new
+D4 §14.2's exact refusal and retry
+%cause
+Amendment 14's exact refusal and retry
+%note
+Pointer. Amendment 14 gives the refusal and the retry in D4 §14.2.
+
+%% A18.Z2 | prose | EV | §4.10, W-93 (f)
+%old
+Amendment 11's gap for the first cut
+%new
+D4 §14.4 step 3's gap for the first cut
+%cause
+Amendment 11's gap for the first cut
+%note
+Pointer. Amendment 11 gives the gap in D4 §14.4 step 3.
+
+%% A11.Z2 | prose | EV | Appendix B, C-14.4-35, note
+%line
+| C-14.4-35 |
+%old
+added for Amendment 11
+%new
+added for D4 0.86
+%cause
+added for Amendment 11
+%note
+Pointer. The note cell names the revision, as the other rows of Appendix B do; the change map names the amendment.
+
+%% A17.Z2 | prose | EV | Appendix B, C-18-27a, note
+%line
+| C-18-27a |
+%old
+Amendment 17
+%new
+added for D4 0.86
+%cause
+Amendment 17
+%note
+Pointer. The note cell names the revision, as the other rows of Appendix B do; the change map names the amendment.
+
+%% A20.Z1 | prose | EV | Appendix B, C-18-36a, note
+%line
+| C-18-36a |
+%old
+Amendment 20
+%new
+added for D4 0.86
+%cause
+Amendment 20
+%note
+Pointer. The note cell names the revision, as the other rows of Appendix B do; the change map names the amendment.
+
+%% A20.Z2 | prose | EV | Appendix B, C-21-3a, note
+%line
+| C-21-3a |
+%old
+Amendment 20
+%new
+added for D4 0.86
+%cause
+Amendment 20
+%note
+Pointer. The note cell names the revision, as the other rows of Appendix B do; the change map names the amendment.
+
+%% A20.Z3 | prose | EV | Appendix B, C-21-3b, note
+%line
+| C-21-3b |
+%old
+Amendment 20
+%new
+added for D4 0.86
+%cause
+Amendment 20
+%note
+Pointer. The note cell names the revision, as the other rows of Appendix B do; the change map names the amendment.

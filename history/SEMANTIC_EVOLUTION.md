@@ -677,3 +677,11 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** F-B65-07, F-B65-09 and F-B66-07, code reviews that found rows and rules that the program could not meet or that hid the reason of a refusal.
 - **Affected:** core §4.3, D4 §§5.4, 6.2, 13.1, 14.4 and 18 and their evidence rows, as the text names them. D1 and D2 are unchanged.
 - **Disposition:** ratified by the owner on 27 December 2026. No code is accepted. What would reopen it: a second human in a tenant (F-RA28-09), or an owner command whose repeat does harm that a look at the state cannot prevent.
+
+## One text for D4 and its evidence again (27 December 2026)
+
+- **Previous:** D4 0.85 and evidence 1.89, read with 27 ratified amendments in separate files, some of which changed the words of others.
+- **Replacement (D-242):** D4 0.86 and evidence 1.90 carry the D4 and evidence texts of all of them. The changes that the amendments made to the core, its Amendment 1, the annex and the pilot profile stay in the amendments (section 7 of the change map).
+- **Trigger:** a reader had to combine 29 files to know one rule, and code reviews began to cite rules that a later amendment had changed.
+- **Affected:** D4 and evidence. The change map names 31 places where words were joined, chosen or completed; the contradictions C1 to C3 are carried unchanged. D1, D2 and D3 are unchanged.
+- **Disposition:** ratified by the owner on 27 December 2026. No code is accepted. The next consolidation is due for the core and its amended places.

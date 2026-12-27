@@ -1,0 +1,96 @@
+%% A22.T2.0 | exact | D4 | §12.6, before "Completion"
+%before
+**Completion**
+%insert
+**Copies.** For deletion, a backup copy is material kept or made for backup, recovery or upgrade that could hold memory content or its wrapped data key, whole or in part. This includes a portable archive, a physical backup, a secondary's retained standby or payload mirror, a provider-held version or residual, a non-serving restored or kept instance, an upgrade image, and any part of one. The live surfaces above keep their own rules. A listed copy is whatever the Surfaces and copy-exit rules count as a copy. An outside copy for a deletion is backup material that the copy-accounting rules do not cover for that deletion and that could hold any part of an affected unit's content or its wrapped data key. Coverage decides whether a copy is outside, even if it shares a folder with listed copies. Removing a target from configuration does not change that accounting. Provider-held copies and residuals follow their own exit rules.
+
+
+%.
+
+%% A22.T2.1 | exact | D4 | §12.6, "Completion"
+%old
+when every listed backup and archive copy has an exit basis
+%new
+when every listed copy has an exit basis
+
+%% A22.T2.2 | exact | D4 | §12.6, "Completion"
+%old
+It becomes `complete` in one of two ways:
+%new
+A deletion already recorded as `complete` when Amendment 22 takes effect needs no new answer on adoption. The new answer requirement leaves its recorded completion and existing copy holds in place. The new completion conditions apply to all other deletions. Such a deletion becomes `complete` in one way only:
+
+%% A22.T2.3 | exact | D4 | §12.6, "Completion"
+%old
+"copies of archives made outside UPMS's targets may still hold it"
+%new
+"Backup material outside UPMS's accounting may still contain some or all of the deleted content or its wrapped data key."
+
+%% A22.T2.4 | exact | D4 | §12.6, "Completion"
+%old
+Each attestation is an `attestation` log entry naming the deletion and the copy, with no payload.
+%new
+Each of these answers uses the content-free `attestation` operation of §14.1. A listed-copy answer names the deletion and the copy. An outside-copy answer names the deletion as its only subject and carries evidence of the tenant owner's direct confirmation, the claim and coverage shown, and the required state.
+
+%% A22.T2.5 | exact | D4 | §12.6, "Status"
+%old
+the archive copies with their states and exit bases,
+%new
+the listed copies with their states and exit bases,
+
+%% A22.T2.6 | exact | D4 | §14.1, `attestation`
+%old
+`attest_no_outside_copies` (deletion)
+%new
+`attest_no_outside_copies` (deletion as its only subject, with the evidence that §12.6 names)
+
+%% A22.T2.7 | exact | D4 | §12.6, "Completion", both ways
+%old
+- no archive was written while the content existed;
+- the tenant owner attests, with `upms deletion attest-no-outside-copies ⟨deletion_id⟩`, that no copy made outside UPMS's targets remains.
+%new
+- the tenant owner attests, with `upms deletion attest-no-outside-copies ⟨deletion_id⟩`, that no outside copy for this deletion remains, including any moved or copied out of UPMS's custody. The question expressly includes unaccounted backup material left by the service's backup, restore or upgrade work. It names known work folders that may hold such material and says that other work folders may be unknown. For either form of the command, show the claim and its coverage for each deletion before asking the tenant owner to confirm. `--waiting` offers every deletion ready for the answer. When the service receives the owner's yes, check that each shown deletion is still at `managed_complete`, meets all the conditions of that state and still needs the answer. Refuse the yes for any deletion that fails this check and append no entry for it. With `--waiting`, report that deletion as skipped and continue. For each accepted yes, bind the deletion, its shown claim and coverage, and evidence of its state at confirmation. For each deletion use one operation under §§14.1–14.2. At its canonical commit, require that the deletion is still at `managed_complete`, meets all the conditions of that state and still needs the answer, that the claim and coverage match what the owner confirmed, and that the service has no current evidence that an outside copy remains. Make the same checks before append; a deletion that fails one of them there is refused or skipped in the same way. After append, a failed check decides that item `void` without applying the answer. Give a separate result or refusal for each item under §14.2, including on retry and restart. Report pending only when §14.2 establishes it. Retry an admitted item under its original request identity. Count an earlier answer only if its established commit and durable record prove that the tenant owner gave it at `managed_complete` and confirmed the same claim and coverage now required, and only if the deletion passes the checks required at canonical commit when the answer is used. Historical replay follows §14.4.
+
+%% A22.T3.1 | exact | EV | §4.5, T84
+%old
+so `complete` follows rotation (archive copies are BK-5's)
+%new
+so `managed_complete` follows rotation (archive copies are BK-5's)
+
+%% A22.T3.2 | exact | EV | §4.5, T84
+%old
+then confirm; run to completion; rotate backups with the clock
+%new
+then confirm, let live purge finish, and rotate backups with the clock. Observe `managed_complete` before sending the owner's `attest-no-outside-copies` answer. Then send that answer and observe `complete`.
+
+%% A22.T3.3 | exact | EV | §4.5, T84
+%old
+then `complete` after rotation
+%new
+then `managed_complete` after rotation, and `complete` only after `attest-no-outside-copies`
+
+%% A22.T3.4 | exact | EV | §4.9, V-58
+%old
+→ `requested, serving_blocked, purging, purged_live, complete`
+%new
+→ `requested, serving_blocked, purging, purged_live, managed_complete`, and `complete` after the owner's answer
+
+%% A22.T3.5 | exact | EV | Appendix B, C-12.6-27
+%old
+`complete` only without any archive written while the content existed, or after `attest-no-outside-copies` | BK-5 |
+%new
+`complete` only after `attest-no-outside-copies` at `managed_complete`, also if no archive was ever written. Adopting Amendment 22 leaves a previously recorded completion and existing copy holds in place. Check readiness when the yes arrives. Bind the shown claim and coverage and recheck both and eligibility at each commit. Reuse an earlier answer only under §12.6, with proof of its commit, the required state and the same claim and coverage, and with current eligibility. Apply §14.2 to each item's result | BK-5, T84, W-91 |
+
+%% A22.T3.6 | exact | EV | Appendix B, C-12.6-28
+%old
+Standing line about untracked copies until `complete` | BK-5 |
+%new
+Standing line about untracked copies until `complete` | BK-5, W-91 |
+
+%% A22.R1 | exact | EV | §4.10, new row W-91
+%before
+
+**Compatibility note for Profile 0.60 §6 P-3,**
+%insert
+| W-91 | D4 §12.6; core §12.4, T177; C-12.6-27, -28 | The last question of a deletion | **(a) No backup.** Mode `none`. Create a new installation with no prior restore or upgrade, no target and no backup ever made. Delete X. Require `managed_complete` with the standing line, then `complete` only after the owner's answer. **(b) Too early.** After live purge, keep one otherwise eligible managed copy open. Send the same outside-copy answer and require refusal and no applied attestation. Clear that copy and observe `managed_complete`. Require refusal of a direct answer that has no confirmed question. Then confirm the shown question and require success. On a separate run, show the question while the deletion is ready. Add a listed hold before the service receives the yes. Keep the hold through receipt of the yes and clear it before pre-append validation. Require refusal, no operation entry and a fresh confirmation. **(c) Adoption.** Mode `none`. Start under the old rule and observe `complete` with no outside-copy answer, then adopt. Require it to remain `complete` without another question. Repeat with a recorded completion and a copy hold already visible in status. Require the recorded completion and visible hold to survive adoption without a new answer. **(d) Several.** Show two deletions with `--waiting`; let a third reach `managed_complete` before the yes. Require `complete` for the two only. **(e) Changed item.** Show two ready deletions and confirm. With both still eligible, require two distinct committed operations, one for each deletion. On separate, otherwise eligible runs, interrupt one item (1) after its operation append and before its canonical commit, and (2) after that commit and before its decision. In (1) use a fixture hook to add a listed hold for that item after its entry is durable and before restart resolves it. Observe the hold before resolution. Retry with the same per-item request identity and require one operation entry, one void decision and no applied answer. In (2) require one operation entry, one commit decision and one applied answer after restart and the same retry. In a separate run keep the item at `managed_complete` and change the disclosed coverage after its entry is durable. Require a void and a fresh question. In an uninterrupted run disqualify one item before its append and leave one eligible. Require no entry and a skipped result for the first and completion of the second. In a separate run make append uncertain with no matching authenticated entry yet established. Require the §14.2 refusal without a pending claim or an outcome. **(f) Earlier answer and coverage.** Adopt over a still-waiting deletion with an early answer in its old record. Clear all managed holds and require a fresh question. In separate durable-record fixtures, give one earlier answer with the same claim but proved too early, and one proved timely but limited to copies outside the configured targets. Leave both deletions waiting at adoption. In both cases require a fresh answer. In separate adopt-over-waiting fixtures, give one earlier answer with the same words but narrower disclosed coverage, and one with the same claim and coverage and a durable void decision. In both cases require a fresh answer. Put a fragment holding only X's wrapped data key in a known work folder outside the accounting. While the service has no evidence of the fragment, require the shown claim to include that folder and any unknown work folders outside the accounting. Confirm the shown question to simulate a mistaken yes. In one run establish current evidence of the fragment after confirmation and before append, and require refusal with no operation entry. In another run establish it after append and before canonical commit, and require one void decision and no applied answer. In both runs keep X at `managed_complete` and keep the shown claim and coverage unchanged. In each run, remove the fragment and establish through the same evidence path that it is gone. Keep the deletion at `managed_complete` and the shown claim and coverage unchanged. Require success with a fresh confirmation. *Mutants:* no archive on record ends the deletion unasked; the answer is accepted at `purged_live`; readiness is first checked before append; adoption asks again; the yes covers whatever waits; one operation per yes, use eligibility from display, count every earlier answer, leave work folders or key-only material out of the question, reuse an answer to a narrower claim or coverage, reuse a voided answer, ignore current evidence before append or at the commit, use the old claim after coverage changes, append again on retry, claim pending on an uncertain append |
+
+%.

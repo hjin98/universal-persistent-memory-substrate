@@ -1,0 +1,159 @@
+%% A18.D1 | exact | D4 | §12.5
+%old
+in one canonical transaction, publishes the replacement
+%new
+in one canonical transaction (the **first commit**), saves the complete replacement
+
+%% A18.D2 | exact | D4 | §12.5, behind "No model is involved."
+%after
+No model is involved.
+%insert
+
+
+**Size.** A replacement of at most 4,000 spans (**initial default**) gets its span rows in the first commit and is open at once. A longer one gets none there and **waits to open**; the rest is about it.
+
+**First commit.** It binds the replacement's identity, saved and verified bytes, recoverable key, owner, home scope, restriction tags, offset map and ancestry edge, and an `opening` row (§5.2) with the **span plan**: for every span its number, byte range, class, language and script with their marks, notation, `origin_ref` and analysis generation. Position and time come from the commit that writes the row (§5.1). The plan holds no text. It is made, and checked against the original's spans and the offset map, before the operation entry is appended; if those spans changed since, the first commit makes it again. The opening writes no log entry.
+
+**No return.** From the first commit on, no new read, release or derived work uses the original, even if the acknowledgement fails. Once the fence is complete, no earlier one delivers it either. The original's purge does not wait for the opening, which uses neither the original's text, key nor rows. Before the first commit the original is served as before. After a restore this holds as far as the applied log reaches (core §12.7).
+
+**Answer.** The acknowledgement and every authorized retry carry the recorded result and, read at delivery and not stored with it, `opening`: the replacement's state (`waiting`, `open` or `removed`) and, while it waits, its age since the first commit and the reason. For a replacement that a restore did not recover, §14.4 step 3 governs. An answer with the state, age or reason, a refusal included, is recorded, checked and fenced as a release that names the replacement (§§13.1, 13.2). A caller who may not know of it gets none of them.
+
+**While it waits.** A reader who may know of the replacement sees "saved, waiting to open" with the age and the reason wherever its text or spans would stand. A direct read of them returns `payload_unavailable{reason: opening}` with both. No read, export or derived work uses its payload or its span rows. `discover` counts the record, and its count of spans reads "at least". For any other reader nothing differs from a world without the replacement.
+
+**Reasons.** `queued` (without saying what goes first), `disk_reserve`, `kms`, `payload`, `check_failed`, `restore_unresolved` or `unknown`.
+
+**Opening.** `upmsd` writes the span rows from the plan in commits of at most 4,000 spans (**initial default**), and after a restart goes on after the last row written. Then it checks the saved payload's digest, and that the rows equal the plan, are in order, cover the payload without overlap and end on character boundaries. The last commit records `opened_position`, removes the plan, advances the evidence epoch and queues one durable work item for the whole replacement. When any of these commits is admitted, waiting barriers go first. In it, `upmsd` checks again that no deletion barrier is effective, that the scope is not `restore_unresolved` (then the opening waits; in a contained scope, §14.6, it goes on), and that rows and plan are as it last saw them.
+
+For snapshots, segments, the delta and changes (§§9.3, 10, 11.3), the spans count as committed at `opened_position`. An earlier snapshot that holds the first commit still finds the replacement waiting. For earlier snapshots, opening coverage may use equivalent span metadata, subject to continuation revalidation. Apply the first commit's time to both waiting and opened candidates.
+
+**If it cannot go on.** It looks again at least every 60 s (**initial default**). From the first commit on, `upms status` (§20) shows it as its own kind of work, with the number waiting and the reason. No time limit ends the wait, and text that was not checked is never served. Repair a lost or damaged payload from a good copy (§8.2). Rebuild rows that differ from the plan in bounded opening batches and run the opening checks again. A plan that cannot be read or fails the checks leaves only deletion.
+
+**Changes meanwhile.** Rights, restriction tags, suppression, retraction and correction with a new text act as usual; the opening goes on. A deletion that takes effect ends it for good, and purge removes its row, plan and written spans. A further `redact` on the replacement is accepted. It takes the bytes from the saved payload and its plan from the old one or, if that is open by then, from the rows, which say the same. Its first commit ends the first opening. A language tag or a rendering on a waiting span is refused with `payload_unavailable{reason: opening}`, and nothing is pending.
+
+%% A18.D3 | exact | D4 | §5.2, new row `opening`
+%before
+| `context_frame` | `revision_id` |
+%insert
+| `opening` | `revision_id` | `span_plan?` (packed, with its format version), `opened_position?` | Only for a replacement above §12.5's size. It waits while `opened_position` is null; until then the row above need not hold for its spans' coverage |
+
+%.
+
+%% A18.D4 | exact | D4 | §10.4
+%after
+A span for which §9.1 leaves an atom unknown counts as not evaluated here while the atom can still affect the answer, in a pruned segment too.
+%insert
+ An eligible replacement that waits to open at the plan's snapshot (§12.5) also counts as not evaluated, unless the filters exclude the record or, by class or language, every one of its spans. While one counts, or their number is unknown, no absence is stated, in data or text, though segments and delta are finished.
+
+%% A18.D5 | exact | D4 | §10.5, waiting spans
+%after
+A span can count under both.
+%insert
+ A third count, **opening**, gives the replacements that §10.4 counts as not evaluated, in records and never in the two span counts. The rules below, release included, hold for it, with age from the first commit and names by record. While it is not zero or is unknown, `execution` reports an unevaluated part and `execution.total.status` is not `exact`; it is `unknown` unless a cap makes it `lower_bound`.
+
+%% A18.D6 | exact | D4 | §13.2
+%old
+counted from the request (**proposed reading**; the core does not say from when).
+%new
+counted from the receipt of the confirmed request, or from when a scheduled removal is due, to the acknowledgement, the wait for its turn included. The wait to open (§12.5) is reported apart.
+
+%% A18.D7 | exact | D4 | §14.4, step 3
+%after
+Keep the request's result and receipt (§6.2, Amendment 13 Text S) and the unproven-interval warning under their own rules.
+%insert
+ A replacement that waits to open in the restored state is present and goes on waiting under the replayed controls. Replay applies a language tag on one of its spans to the plan, and also to the span's row if it is written.
+
+%% A18.D8 | exact | D4 | §16, disk row
+%old
+(captures, indexing, embedding) stops
+%new
+(captures, indexing, embedding) and the opening of replacements (§12.5) stop
+
+%% A18.D9 | exact | D4 | §16, queue row
+%old
+barriers and purge; capture; indexing
+%new
+barriers and purge; capture and the opening of replacements (§12.5), taking turns; indexing
+
+%% A18.D10 | exact | D4 | §18, `payload_unavailable`
+%after
+§5.4 registry refusals, M5 and step 3 `restore_incomplete` keep their answers.
+%insert
+ `opening`: the text is saved and waits to open (§12.5).
+
+%% A18.E1 | exact | EV | §4.5, T04
+%line
+| T04 |
+%old
+between staging and commit; purge the original; restore an old backup
+%new
+between staging and commit, and for a text above §12.5's size also between the first commit and its opening; purge the original; restore an old backup and one made before the opening
+
+%% A18.E2 | exact | EV | §4.5, T04
+%line
+| T04 |
+%after
+A redaction outside the applied history creates no replacement gap.
+%insert
+ A replacement waiting at the cut is no gap: it waits on and opens byte-identical.
+
+%% A18.E3 | exact | EV | §4.5, T112
+%old
+tombstone and recovery-log entry (S-6)
+%new
+tombstone, recovery-log entry and opening row (S-6)
+
+%% A18.E4 | exact | EV | §4.9, V-12
+%line
+| V-12 |
+%old
+never one half. Mutant: two transactions
+%new
+never one half. Run it below and above §12.5's size; above it with the opening row, all or nothing. Mutants: two transactions; the opening row in a second one
+
+%% A18.E5 | exact | EV | §5, I-5
+%old
+which are reported and not judged by the 2 s, each with a small non-bulk deletion waiting behind it, which is judged as every other barrier is
+%new
+the longest of 10 MiB, judged by the 2 s as every other barrier is, each with a small non-bulk deletion waiting behind it and one sent during its last batch, judged alike. Time apart the plan (also made twice), the first commit, the longest batch, the last check, the last commit and the wait to open
+
+%% A18.E6 | exact | EV | §4.5, U4
+%line
+- **U4,
+%after
+and continued refusal in the unresolved scope.
+%insert
+ Repeat with a cut in which the replacement waits: no gap, and no opening while its scope is unresolved.
+
+%% A18.E7 | exact | EV | Appendix B, C-16-13
+%line
+| C-16-13 |
+%old
+capture; indexing; embedding | T168, X25 | covered |
+%new
+capture and opening, taking turns; indexing; embedding | T168, X25, W-93 (d) | open |
+
+%% A18.E8 | exact | EV | Appendix B, C-12.5-4
+%old
+One transaction publishes replacement and commits deletion barrier; crash leaves neither
+%new
+One transaction saves the replacement, with its opening row if it is long, and commits the deletion barrier; a crash before commit leaves neither; a crash after it leaves both
+
+%% A18.E9 | exact | EV | Appendix B, new rows C-12.5-8 to -10
+%line
+| C-12.5-7 |
+%after
+| T04 | covered |  |
+%insert
+
+| C-12.5-8 | A long replacement: first commit, no return, answer and retry | W-93 (a), (b) | open | |
+| C-12.5-9 | A waiting replacement is reported, never read or stated absent; hidden stays hidden | W-93 (c) | open | |
+| C-12.5-10 | Opening, restart, changes meanwhile and restore | W-93 (d) to (f) | open | |
+
+%% A18.E10 | exact | EV | §4.10, new row W-93
+%before
+
+**Compatibility note for Profile 0.60 §6 P-3,**
+%insert
+| W-93 | D4 §§12.5, 9.3, 10.4, 10.5, 14.4; core §12.5 | A long redaction | Replacements of 4,000, 4,001 and 12,000 spans; one marker word removed, one kept. **(a) Size.** 4,000: open at once. 4,001: waiting, no span row in the first commit. **(b) No return.** Hold an earlier read of the original past the fence deadline: no acknowledgement, no new read of it. Release and retry: one operation, the recorded result, the present state. Withdraw `read` before a retry, and between building and sending its answer: no `opening` field leaves. Isolate required log and data-replica faults before and after the canonical commit, before the decision: Amendment 14's exact refusal and retry; the original eligible only before. Change a span's language between staging and commit: the opened spans carry the new one. **(c) Reads.** Hold the opening. Ask for each marker, an absent word and its negation: count, age and name, no absence, no `exact`, though segments and delta are finished. A language filter that excludes the note: not counted. A search stopped early: number unknown, no absence. Every other read and an export: the state, no byte of the text. Without `read`: data, text, counts and sizes as in a world without the replacement. **(d) Opening.** Purge the original first. Crash after the first commit, between batches and before the last commit. Before that commit build segments over the batches' positions; after it continue a search from an earlier snapshot, with a matching language filter and a time filter that holds the first commit and not the opening. Require no span early, all once after it, the earlier snapshot unchanged. A deletion queued during a batch commits before the next; with captures kept queued, each kind takes its turn after barriers. A plan with a wrong origin, or a range shifted between character boundaries, is refused before the entry. **(e) Meanwhile.** On copies, delete, correct, suppress and redact again, between batches and just before the last commit; finish the first opening while the second redaction is prepared; send a language tag and a rendering. Require §12.5's outcomes and no batch after an effective deletion. **(f) Failure and restore.** On copies remove the payload, damage it, change a written row, cut the plan short: never served, the reason in status. Repaired bytes open the first two, rebuilt rows the third; the fourth stays closed. Cut archives before the first commit, between batches and after the opening. Then, live and open, correct the tags of one span written at the second cut and one not, and on a copy delete the note. Restore each: Amendment 11's gap for the first cut, both tags on the opened spans, no opening after the deletion. *Mutants:* acknowledge before the fence; absence because segments and delta are finished; a hidden note changes a count; serve written spans early; take the batches' positions as covered; use the original's rows; open without the check; a batch before a waiting barrier; no deletion check in the last commit; a replayed tag on the row alone |
+
+%.

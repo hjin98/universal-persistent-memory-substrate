@@ -1,0 +1,67 @@
+%% A3.1 | exact | D4 | §9.3, "Summaries are never edited"
+%old
+Summaries are never edited; deletion and merge produce new segments built from the complete surviving input (R6 item 6).
+%new
+Summaries are never edited. Merge and ordinary deletion rewrites publish new segments, with new summaries, built from the complete surviving input (R6 item 6). Deletion, or a rewrite of A after a correction, may instead discard a lost part under §12.7. Eligible spans left uncovered are delta spans under this section.
+
+%% A3.2 | exact | D4 | §12.7, after its paragraph
+%after
+A missed target is `purge_failed`, never hidden (T155, T168).
+%insert
+
+
+**Lost parts.** A rewrite discards a published part when its body is absent, when A lacks a recorded live segment-key wrap, or when the stored bytes required for the rewrite fail authentication, decoding, or required format or integrity checks under the obtained key while its lease is live. E1 and E2 require readable postings and regenerate dictionaries and statistics. A requires its vector body, summary and statistics. If a key cannot be obtained or kept, including failure to unwrap a stored wrap, or if a deadline, database or write error interrupts the step before commit, keep the part and rewrite work in place. After an uncertain commit, resume from the durable catalog and rewrite queue. For a deletion, report the failed surface and retry. Record the failure when the database is available.
+
+In the rewrite transaction, retire the lost part and remove its body and, in A, retire its segment key. Do the same for published A parts whose coverage depends on the lost part. Set back the affected published scan far enough to offer all uncovered eligible survivors to later indexing. Consume the rewrite entry in the same transaction. Discard affected building parts and their dependent pieces under the same worker locks and recheck staged coverage before publication. After commit, log the scope, tier and part identities with no content. The durable retirement and queue advance show the rewrite's disposition if a crash interrupts logging. The normal barrier, pin, replay, live purge and copy-closure rules continue to apply.
+
+Use the same A rule for a correction. A failed correction rewrite remains due. The controller reports the failure and continues its other duties when their dependencies are available. The controller gives fresh deletions first turn. It also gives failed deletions and correction rewrites turns while their dependencies are available. It advances past a failed item and retries it on a later pass. A requested rebuild of the served A version may replace parts while correction cleanup is pending, using eligible surviving inputs under the ordinary locks, barriers and publication checks. It does not take over a building part that waits for the correction's rewrite, nor the building parts that depend on it. An incomplete rebuild may leave the affected part in place. Scope eligibility and containment still govern rebuilding. If the affected part cannot be replaced by that rebuild, the owner must recover access to the key or arrange an authorized repair before the rewrite can finish.
+
+%% A3.3a | exact | EV | Appendix B, C-9.3-7
+%line
+| C-9.3-7 |
+%old
+Summaries never edited; deletion and merge rebuild from complete surviving input | T145 |
+%new
+Summaries are never edited. Merge and ordinary deletion rewrites publish new segments from the complete surviving input. Deletion, or a rewrite of A after a correction, may discard a lost part under §12.7. | T145 |
+
+%% A3.3b | exact | EV | Appendix B, C-12.7-1
+%line
+| C-12.7-1 |
+%old
+Purge rewrites target-holding segments independently of merges, publishes atomically | T155 |
+%new
+Purge independently rewrites target-holding segments and publishes their replacements atomically, or atomically discards lost parts under §12.7. | T155 |
+
+%% A3.3c | exact | EV | §4.8, new row X32 after X31
+%after
+a proposal served from the population and the hub label dropped |
+%insert
+
+| X32 PURGE-LOST | D4 §9.3, §12.7 | (a) In each tier, publish a part that holds a deletion target and survivors before and after it, and in A also a part whose coverage depends on it. Change one byte of the stored body; separately, give the body an unknown format. Delete the target, and let later index work move the scan past the survivors before the purge. (b) In each tier, make the key service refuse during the rewrite, then restore it; separately, let the lease end while a damaged body is read. (c) Damage an A part that a correction must rewrite, with a deletion due. (d) Damage a stored A wrap once with a deletion and once with a correction in an eligible scope of the served version; then request a rebuild. (e) In A, inject an archive pin and then, in a separate tick, an exception after the rewrite but before commit. (f) Queue two corrections in two scopes and make the first fail for good; separately, make a deletion fail for good with a correction and a second failed deletion behind it. (g) Stage a part of a rebuild, correct a note in it, and let the requested rebuild go on before the cleanup | (a) The deletion reaches at least `purged_live`. The tier's live body table no longer holds the retired part or its dependent A tail, and in A their keys are retired; no live segment key is without a segment. Before indexing, E1 finds the survivors in the delta, A lists them as waiting for embedding, and E2 reports the structural route pending. The next index work publishes the survivors in each tier. (b) The stored body is unchanged and the tier reports a failed surface. After key access returns, the rewrite or the discard succeeds, the survivors are indexed and the deletion reaches at least `purged_live`. (c) The damaged part is discarded, the correction queue drains, and the separate deletion reaches at least `purged_live`. The old revision's payload is retained for historical fidelity. (d) The body stays and rewrite work remains due. A completed requested rebuild replaces the part, then rewrite work drains. (e) The pin leaves the body in place. After rollback the old body, live key and queued rewrite remain. Retry retires the part and key, reaches at least `purged_live`, and reoffers the survivors. (f) The later correction and the later deletion complete, and A indexing goes on in the healthy scope; the failed item stays due and reported. (g) No published part holds a vector of the corrected note | Damage kept and retried; the scan not set back, or only to the end of the part; a dependent A part kept; an outage or an ended lease treated as damage; the correction's rewrite skipped; a failed item kept at the head of the queue; the staged part published |
+
+%% A3.3d | exact | EV | Appendix B, new row C-12.7-11
+%after
+| C-12.7-9 | Missed target is `purge_failed`, never hidden | T168 | covered |  |
+%insert
+
+| C-12.7-11 | A confirmed deletion discards lost derived parts and their dependent A coverage atomically, reoffers eligible uncovered spans, and retains parts and rewrite work across key access failures. One failed rewrite does not keep later ones waiting. X32 covers the injected local cases. T155, V-6, PURGE-M and X27 still supply their separate live-surface, mirror, replay and publication checks | X32 | covered |  |
+
+%% A3.3e | prose | EV | Appendix B, C-9.3-7, evidence
+%line
+| C-9.3-7 |
+%old
+| T145 |
+%new
+| T145, X32 |
+%cause
+and add X32 to the evidence of both
+
+%% A3.3f | prose | EV | Appendix B, C-12.7-1, evidence
+%line
+| C-12.7-1 |
+%old
+| T155 |
+%new
+| T155, X32 |
+%cause
+and add X32 to the evidence of both

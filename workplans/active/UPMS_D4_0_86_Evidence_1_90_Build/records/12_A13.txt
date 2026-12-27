@@ -1,0 +1,169 @@
+%% A13.S1 | exact | D4 | §6.2, Result records
+%old
+The first result of every mutating call, success or error, is stored as
+%new
+Store the first terminal operation result, including a terminal error, under its original binding. A reply reporting an attempt refusal, uncertain admission, pending decision, unfinished fence or failed delivery never serves as the terminal result. Record an established operation result at the point its operation requires. Preserve any existing entry, outcome, result identity and receipt identity. Complete or deliver a known request under its own rules. After a proved pre-entry refusal that kept no binding, a same-request retry starts under current authority and preconditions. When admission is uncertain, neither store a terminal answer nor start new work until serialized reconciliation establishes the binding or proves absence and rollback. Until then, use the applicable dependency refusal, without claiming that the request had no effect or acknowledging success. Unlogged work lost at the cut follows Amendment 4. The result is kept as
+
+%% A13.S2 | exact | D4 | §6.2, Result records
+%old
+A retry returns that record.
+%new
+A retry follows the same binding and delivers the recorded result if available and authorized, subject to current release rules. If only the restore receipt survives, apply §14.4. Apply the dependency and fence rules in force when the result cannot be delivered. A retry uses the same tenant, authorized principal, request ID and logical arguments. Recheck authority before any new effect or disclosure. Staging and content-free attempt accounting may remain under their own rules.
+
+%% A13.S3 | exact | D4 | §6.2
+%old
+Same `request_id` and same argument digest returns the first result; same
+%new
+For an existing binding, the same `request_id` and argument digest follow ‘Result records’ below; the same
+
+%% A13.S4 | exact | D4 | §6.2
+%old
+is the same request: it returns the first result, delivered under
+%new
+is the same request; when available for release, its result is delivered under
+
+%% A13.S5 | exact | D4 | §5.2, `idempotency`
+%old
+Same identity and digest returns the stored result; a different
+%new
+Retry of the same identity and digest follows §6.2 under current limits and authority; a different
+
+%% A13.S6 | exact | D4 | §13.1
+%old
+so a retry returns the result (§6.2)
+%new
+and a retry follows §6.2 under current release rules
+
+%% A13.S7 | exact | D4 | §14.2 step 4
+%old
+append; **then** acknowledge the caller.
+%new
+append. Acknowledge the caller only after the decision is durable, all applicable barrier fences have cleared and the release checks pass (§§6.2, 13.1, 13.2).
+
+%% A13.S8 | exact | D4 | §14.2, outage of the log copy
+%old
+A retry with the same `request_id` returns `pending` until the operation is resolved, and the stored result after.
+%new
+A retry with the same `request_id` follows §6.2. While a known entry is unresolved, return `pending` under current authority. After log resolution, apply §§6.2, 13.1 and 13.2.
+
+%% A13.S9 | exact | D4 | §18, `recovery_log_unavailable`
+%old
+§14.2; the operation is not acknowledged; it completes or is voided when the off-site copy is reachable
+%new
+§14.2. This is not an acknowledgement. Same-request retry follows §§6.2 and 14.2.
+
+%% A13.S10 | exact | D4 | §18, `payload_unavailable`
+%old
+The refusal is not stored as the request's result (§6.2), so the same request may be sent again
+%new
+The refusal is not stored as the request's result (§6.2), so the same request may be sent again. Apply §6.2 and the applicable operation, dependency and release rules. For a bare-zh correction, §12.3 gives the retryable classification refusals and their reasons.
+
+%% A13.S11 | exact | EV | Appendix B, C-6.2-1
+%old
+Same `request_id` and digest returns the first result
+%new
+Same-identity retry follows §6.2; verify the original result identity and one effect for a completed request
+
+%% A13.S12 | exact | EV | Appendix B, C-6.2-6
+%old
+Retry returns first result under the current bounds of §10.10, current eligibility, paginated
+%new
+Retry follows §6.2 with current authorization, eligibility, §10.10 bounds, allowance and pagination
+
+%% A13.S13 | exact | EV | Appendix B, C-6.2-7
+%old
+later retry receives the result
+%new
+later delivery follows §6.2 under current release rules
+
+%% A13.S14 | exact | EV | Appendix B, C-6.2-8, clause
+%old
+First result (success or error) of every mutating call stored as a result record
+%new
+Keep the first terminal result and identity. Provisional and delivery failures do not replace it. RETRY-1(c) checks both the receipt and the unlogged cut-gap case
+
+%% A13.S15 | exact | EV | Appendix B, C-6.2-8, note
+%old
+V-20 (1.3) exercises: Error results of non-logged mutating calls are never retried;
+%new
+V-20 checks a stored quota error. W-37 and W-58 check attempts that store no result. RL-1 and T02 check a pending decision and fence, and RETRY-1(c) and (e) check restore and delivery;
+
+%% A13.S16 | exact | EV | §4.9, V-20
+%old
+| V-20 | C-6.2-8 | Error results of non-logged mutating calls are never retried |
+%new
+| V-20 | C-6.2-8 | Terminal quota refusal survives a quota increase on same-ID retry |
+
+%% A13.S17 | exact | EV | §4.1, T10 (a)
+%old
+(a) one event; (b) `idempotency_conflict`;
+%new
+(a) one event, one result record, and the same outcome and result identity on both replies; (b) `idempotency_conflict`;
+
+%% A13.S18 | exact | EV | §4.5, RETRY-1 (e)
+%old
+the final normal retry returns that original result under current eligibility, charged to the task allowance, with no duplicate effect
+%new
+Keep D-214's separate accounting-only coordination and content-bearing confirmation branches. In the delivery-failure sequence, the final ordinary coordination retry returns the original acknowledgement and identities with one durable write and no content charge. The final ordinary confirmation retry returns the original void result and recorded preview under current eligibility and pagination, charges the content delivered to the current task allowance, and makes no deletion or new preview. On separate copies use a session allowed to perform each operation, keep its read access, and withdraw its operation right before the same-request retry. Require refusal without disclosure and no replacement result. Restore that right. Require the original result and one coordination write in its branch, and the original void result, with no deletion or new preview, in the confirmation branch. Keep V-5's eligibility and pagination control
+
+%% A13.S19 | exact | EV | §4.5, RL-1
+%old
+and nothing is acknowledged before its `commit` decision; (k) both end
+%new
+and nothing is acknowledged before its `commit` decision. In (d), (i) and both copies of (j), hold reconciliation and retry with the same ID. Require the applicable dependency refusal and no success reply. Verify that this refusal creates no terminal result or binding, and that no new entry or effect occurs. On the authenticated-present branch reconcile and complete the original entry. Retry and require its original result and one total effect. On the absent branch establish absence and rollback, verify zero effects and no binding, then retry. Require one new entry, one effect and one terminal result. Show which log copies held an authenticated entry in each case. (k) both end
+
+%% A13.S20 | exact | EV | §4.2, T02 (b)
+%old
+if the stall outlasts the deadline it fails `barrier_deadline_failed` and stays pending, never acknowledged.
+%new
+if the stall outlasts the deadline it fails `barrier_deadline_failed` and stays pending, never acknowledged. After the deadline and before clearing the held right, verify that the barrier committed, the restriction is in force, and the canonical outcome and original result identity are durable. The deadline reply is absent from the result record. Clear the held right and retry the same request. Require the original binding, outcome and result identity, exactly one barrier, and no earlier success.
+
+%% A13.S21 | exact | EV | Appendix B, C-14.2-12
+%old
+Resolver completes pending step when copy returns; retry then returns stored result
+%new
+The resolver completes the pending step for a known entry when the log copy returns. Retry follows §§6.2, 13.1 and 13.2.
+
+%% A13.S22 | exact | EV | §4.8, X22, oracle
+%old
+They resolve in position order; retries return their stored results
+%new
+Operations resolve in position order. After resolution, retries deliver their stored results once applicable fences clear and current release checks pass (§§6.2, 13.1, 13.2).
+
+%% A13.S23 | exact | EV | §4.8, Parts of X10, V4
+%old
+For every decided case of V1 to V3, retry with the same identity on the live instance; then restore, once from an archive that holds the stored result and once from one that does not, and retry again.
+%new
+In cases that withdrew the operation right, restore that right before the ordinary delivery checks. For every decided case of V1 to V3, retry with the same identity on the live instance. Then restore, once from an archive that holds the stored result and once from one that does not. After each restore, restore the operation right if the restored grant lacks it, then retry with the same identity.
+
+%% A13.41 | exact | D4 | §12.3
+%old
+in place of a detection confidence, and history shows both.
+%new
+in place of a detection confidence, and history shows both. On correction to bare `zh`, retain a recorded `Hans` or `Hant`. Otherwise, for available text with Han, use `Hans` or `Hant` when the versioned classifier distinguishes the form, and `Hani` when it does not. For text with no Han, or a payload established to be unavailable, retain the recorded script and report any applicable coverage limit. If a retryable read failure prevents classification for a new correction that has passed authorization and scope admission but has no operation entry, return `payload_unavailable{reason:kms}` for a key-store outage or `payload_unavailable{reason:payload_io}` for other retryable payload I/O. Return this §6.2 attempt refusal before logging, with no terminal result. Allow a retry of the same request. A later successful retry starts one generation. Pin the character tables and classifier version before use. Use the same script classifier as capture, check for Han separately, and use `Hani` when the Han gives both kinds of evidence or neither. The classifier is not a processor. It may run for an otherwise admitted owner correction in §14.6 containment. An ordinary correction to a scope closed as `restore_unresolved` is refused under §14.4 and Amendment 9 A8. Apply §9.1's Parts of Chinese words rule unchanged to corrected spans using the Chinese analyzer. On a corrected span using the fallback with a retained or newly assigned `Hant` script, ignore outer punctuation and spaces. If a Han atom is too short for that fallback, has no confirmed match and can still affect the answer, apply the same per-atom unknown rule, including under negation, after pruning and beside confirmed hits. Report what was not evaluated and any incomplete total. Count only spans the reader is entitled to read. Report byte availability separately.
+
+%% A13.42 | exact | D4 | §14.1, `correction`
+%old
+the span's number, the new tag and the analysis generation it starts
+%new
+the span's number, the new tag and the analysis generation it starts. For a bare-`zh` correction also record the chosen script, including a retained script. Apply that script on replay without reading the payload to classify it. Read older entries without that field under their original rules
+
+%% A13.43 | exact | D4 | §9.1
+%old
+the share of spans tagged `und` and the spread of detection confidence.
+%new
+the share of spans tagged `und` and the spread of detection confidence. Apply §12.3's corrected-span rule to atom evaluation and coverage.
+
+%% A13.44 | exact | D4 | §10.4
+%old
+Similarity and hub routes never support absence (RT2).
+%new
+Similarity and hub routes never support absence (RT2). Apply §12.3's corrected-span rule to atom evaluation and coverage.
+
+%% A13.R | exact | EV | §4.10, new row W-58
+%before
+| W-59 |
+%insert
+| W-58 | §§6.2, 9.1, 10.4, 12.3, 14.1 | A correction to `zh` | **Setup, short fragments.** Use separate one-scope fixtures for `und`/`Zyyy` spans ‘部署’, ‘网络部署’, ‘後續部署’ and ‘2026’, and for ‘部署’ with saved script `Hant`. Correct each to `zh` and require `Hani`, `Hans`, `Hant`, `Zyyy` and `Hant`, respectively. After rebuild, ‘部署’ hits the first two at the original bytes, and the third and fifth report the atom as not evaluated. Retry the same correction and require its original outcome and result identity, with one control and one new generation. Resume an earlier job carrying a different label or generation and require the corrected state and no old postings. Check old and new tags and scripts in history. Use contradictory bytes for each retained script, a stored `Hant` on simplified text and a stored `Hans` on traditional text. Require the saved script and show the classifier and classification read were bypassed. On `und`/`Zyyy` text ‘络續部署’, show both kinds of script evidence and require `Hani`. For a correction that classifies the text, verify it uses capture's pinned script classifier and character tables. **Long hits.** In the corrected ‘後續部署’ fixture with all tiers ready, require an exact hit for ‘續部署’, and ordinary absence for ‘回滾計’ with the note matched by `NOT 回滾計`. **Read faults.** On separate copies of the `und`/`Zyyy` ‘部署’ fixture block classification by the key store and by other retryable payload I/O. Require exactly `payload_unavailable{reason:kms}` and `payload_unavailable{reason:payload_io}`, unchanged tag, generation and log. Show each injected read fault fired. While it is active, require no operation entry, terminal result or terminal binding for that identity. Retry the same request after repair. Require `zh`/`Hani`, one operation entry and decision, one terminal binding and result, one new generation, and the exact hit after rebuild. A further retry delivers the same result and changes none of those counts. **Loss.** On a separate copy of the first fixture establish that the payload is missing. Require a committed `zh` correction retaining `Zyyy`, with that script in the log and a separate availability warning. **Restore.** For each successful correction fixture, assert the tag, selected script and generation in the operation entry, including the retained `Hant`. Restore the first fixture's pre-correction cut without its payload and replay the decided entry. Require `zh`/`Hani`, the logged generation, no classification read and a separate missing-payload warning. On another copy replay a valid older correction entry without the script field and require its original replay behavior. **Containment.** In §14.6 containment, correct the first fixture through owner direct entry. Require `zh`/`Hani` and one new generation, with no identifier or processor queued or run. Use an otherwise authorized agent session and a caller without target read access separately. Require `scope_contained` and `not_found_or_unauthorized`, respectively, before any classification read or change. In a scope closed as `restore_unresolved` require that refusal and no read for classification, tag change, generation or log entry. **Search.** Run on the D-224 base with S and 4 only. Run W-56's mixed and one-Han atoms and their negations on separate bare-`zh` corrections classified `Hani` and `Hans`. Check `atom_not_representable`, the required hint and no hit made by negating an unknown atom. On each corrected `Hant` case use `部署` and `NOT 部署` as single-atom plans. Require unknown for that span and no hit from the negation. Repeat the same atoms with outer spaces and punctuation and require the same result. In an OR with a separate confirmed hit keep the exact hit and mark the total incomplete. Observe a real postings skip and repeat the checks. Keep the fully evaluated empty-scope absence control. In the two-Han unknown case, hide that corrected span through a read restriction and compare data and text with an otherwise identical world without that span, at equal work. Require no coverage, count or hint contributed by the hidden span. For an eligible span with missing bytes, check the availability warning separately. Mutants: `Zyyy` kept for the first; `Hant` replaced by `Hani`; the outage stored as a final `Zyyy` or as the first result; any other code for either fault; absence claimed after a missed fragment |
+
+%.

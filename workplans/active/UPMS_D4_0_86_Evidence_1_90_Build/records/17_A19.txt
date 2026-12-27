@@ -1,0 +1,113 @@
+%% A19.D0 | exact | D4 | §14.5, before "Archive content and cut"
+%old
+**Archive content and cut.** `upmsd`'s archive writer
+%new
+**When an archive counts.** These words govern publication, protection, retention and the choice of an archive for an upgrade. They change neither which copies a deletion lists nor the exit bases of §12.6.
+- **Verified.** Bind verification of the final name to the archive identity and written bytes. After a move, verify that the final name refers to those verified bytes. For an incoming restore file, use Discovery's full validation. After restart, replay or restore, or when presence is missing or uncertain, re-establish the identity and presence of the file before relying on them. A name listing alone does not do that.
+- **Published.** Publication succeeds when the verified final copy's current transition, its bound sealed result and its authenticated commit decision are all durable as required by §14.2. A void, a disposition or a current row alone does not establish success. The latest proved publication is the target's last verified success. Keep it as a past success after removal and through replay. After restore, credit a past publication only on surviving evidence of the same bound transition, sealed result and commit decision with the durability required by §14.2. Otherwise show it as unproved. Apply §§14.2 and 14.4 to resolve an open transition. Credit a publication only when that resolution establishes every required fact.
+- **Protects now.** A published archive protects now only while the same file's presence is verified. Base each statement of current protection on evidence that establishes the file's presence and identity for that statement. If either cannot be established, do not count the file. Keep the past success and the latest attempt separately. "Verified off-machine archive", here, in §14.3, in core §§12.7 and 14.2 and in Profile 0.60's Recovery row, means one on a `remote` target that protects now.
+
+**Archive content and cut.** `upmsd`'s archive writer
+
+%% A19.R0 | exact | D4 | §14.5, "Copy policy and inventory", Single and Dated
+%old
+- **Single:** after the new archive is recorded `current`, the previous one is deleted, so one copy remains; for a moment there are two.
+- **Dated:** after the new archive is recorded `current`, the oldest copies beyond `keep_latest` are deleted.
+%new
+- For Single retain one copy after successful retention. For Dated retain the newest `keep_latest` copies after successful retention. Rotation includes earlier final copies recorded as current or previously current, including records from earlier rules and restored records without full publication proof. Resolve any open transition that affects the removal under §§14.2 and 14.4 first. Before each removal under retention, take the newest proved publications for distinct final names on that target with no recorded exit, up to one for Single or `keep_latest` for Dated. Require the full number, require that each is newer than the copy to be removed, and re-establish the presence and verified identity of each. An unexpectedly missing, changed or unreachable name stays in this set until its authorized exit is recorded. If the check fails, keep the older copy and report why. On a later run recheck before retrying a pending removal. Retention can retry on the strength of existing publications. If only its record was interrupted, establish the earlier copy's exit under the existing rules and finish recording it. Step 3 still governs cleanup of a failed upload.
+
+%% A19.S1 | exact | D4 | §14.5, effective protection
+%old
+an archive target only after its first verified archive.
+%new
+an archive target only while it has an archive that protects now.
+
+%% A19.S2 | exact | D4 | §14.5, "Targets", step 4
+%old
+Record it as `verified` and `current` in the inventory, durably, before any earlier copy is touched.
+%new
+Publish it: record it as `verified` and `current` in the inventory, with its sealed result and decision, durably, before removing an earlier final copy under retention. On each target, a failed or interrupted publication leaves its earlier published copies intact. Report retention failures separately. Show each recorded target outcome separately. Keep a proved publication in force if subsequent retention fails. Apply the existing dependency rules to failures in the publication or failure records.
+
+%% A19.S3 | exact | D4 | §14.5, "Discovery"
+%old
+Once a first archive has been recorded on a target, a crash at any point of publication leaves at least one complete, recorded archive there.
+%new
+Discovery may offer a fully validated file even if publication is unproved. Until a successor is published, an interruption of publication preserves the usable predecessor, if present before the attempt. This guarantee covers damage from the interrupted publication.
+
+%% A19.S4 | exact | D4 | §18, `archive_failed{reason}`
+%old
+An archive could not be built, written or verified (`disk_reserve`, `incomplete`, `target_unavailable`, `verification_failed`); earlier copies are kept and nothing incomplete is published
+%new
+The build failed (`disk_reserve` or `incomplete`), or a named target could not admit, write or verify its copy (`disk_reserve` where the target's disk admission applies, `target_unavailable` or `verification_failed`). Existing target admission refusals keep their reasons. A build failure reaches no target publication. A target failure leaves that target's earlier copies intact and leaves other targets' successes in force (§14.5)
+
+%% A19.S5 | exact | D4 | §24, R-22
+%old
+Under the single policy, a target briefly holds two archives: the new one is published under its own name and recorded `current` before the old one is deleted. No archive is written over or renamed onto an existing name
+%new
+Publish the new archive under its own name. Apply §14.5 retention on that target, with the required newer copies verified present before removal. Pending removals can leave extra names. Never overwrite or rename onto an existing name
+
+%% A19.S6 | exact | D4 | §5.4, point 3
+%old
+Of the verified archives (§14.5) it takes the one with the newest cut; of two with the same cut, the one with the greater identity. That archive is at its target now, with its recorded identity and a valid outer signature; no older one takes its place.
+%new
+Consider copies with proved publication that have no recorded exit for that target name. If there are none, refuse before any migration. Choose the archive with the newest cut, then the greater identity. An unexpectedly absent, changed or unreachable copy remains in that choice until a separate exit procedure has established and recorded its exit under the existing rules. Require at least one eligible published copy of the chosen archive at its recorded target with its recorded identity and a valid outer signature. Refuse if the selected archive fails its checks.
+
+%% A19.S7 | exact | EV | §4.5, Parts of T16(a), U5
+%old
+of two whole archives, the newest is then missing, damaged or another one at its target, while the older one stays whole
+%new
+publish two archives and record both successes. Separately make the one with the newest cut missing, damaged or replaced by different bytes at its target. Keep the older published archive usable and require refusal without fallback
+
+%% A19.S8 | exact | EV | §4.5, Parts of T16(a), U5
+%old
+Confirm in a fresh run and require success.
+%new
+Confirm in a fresh run and require success. With an older proved publication still eligible and a newer unproved file, use a separate branch with no startup step that finishes the newer publication. Require the older identity and its checks. In another branch put the newer publication on a target that becomes unreachable. First require refusal. Then record the existing authorized exit for that name and require selection of the older archive. With no eligible publication, require refusal.
+
+%% A19.S9 | exact | EV | §4.13, BK-2, the dated run
+%old
+Dated policy with `keep_latest` 3: run five archives, then fail the fifth's verification.
+%new
+With `keep_latest` 3, branch after four successful publications. In one branch publish the fifth. In the other fail verification of the fifth.
+
+%% A19.S10 | exact | EV | §4.13, BK-2, the seeded crashes
+%old
+On the seeded targets: after every crash, at least one complete archive is recorded `current` and restorable, and discovery offers the newest valid one with its cut.
+%new
+Seed a usable published predecessor. With no independent fault on that file, require a usable published copy after each crash. Before the successor publishes, require the predecessor to remain intact. Discovery offers the newest valid file with its cut even when its publication is unproved.
+
+%% A19.S11 | exact | EV | §4.13, BK-2
+%old
+The old copy is deleted only after the new one's `current` record is durable.
+%new
+No predecessor removal before the successor's durable publication. Observe the cut after the current transition and before the required commit decision is durable, including, in mode `replica`, a local decision still missing from the required second log. Require no credit for the new copy as a past success or present protection and no predecessor removal while that cut holds. After restart accept completion once all required evidence is durable, with current protection only if the file verifies. Separately restore with missing publication evidence. Require a valid unproved file to remain discoverable and to earn no publication credit. On a Single target fail removal of A after publishing B. Publish C and complete retention. Require separate recorded removal of names A and B, with C retained. On a moving target whose move response does not establish the final bytes, let temporary-file verification succeed and make the final name refer to different bytes before final verification. Require no publication credit for that name and preservation of the published predecessor. On a Dated target with `keep_latest` 3, seed three usable final copies previously recorded as current without publication proof. Publish one newer copy and require all three older names to stay. Publish two more newer copies and complete retention. Require the three proved newer copies to remain and each of the three older names to leave by its own recorded exit. Run T175's cases of a failed removal under both policies. Use two remote targets and seed B with a published copy. Publish to A, then cause a write failure on B. Use a write failure with failure recording available. Require the recorded target failure with its cause, A's success and current protection, and B's unchanged prior success after restart. Keep any reply checks under the applicable reply rules. Separately let the build fit and publish to A. At B, which writes to local storage subject to the reserve, deny space at target admission. Require B's recorded `disk_reserve` failure, no write of the new copy at B, B's earlier copies kept and A's publication still in force. Keep the staging-reserve case separate.
+
+%% A19.S12 | exact | EV | §4.13, BK-5
+%old
+The single copy leaves `replaced`.
+%new
+With retention available, the deletion-triggered publication is followed by verified removal of the single predecessor. If retention is blocked, keep that predecessor listed. The existing exit bases and separate accounting for provider-held copies continue to apply.
+
+%% A19.S13 | exact | EV | §4.13, BK-6
+%old
+and the statement returns to `replica` only after synchronization completes
+%new
+and the statement returns to `replica` only after synchronization completes. With one published off-machine archive and no replica, make that archive unreachable, and separately absent, without another publication. Require the last success to stay on record and current protection to stop counting that archive
+
+%% A19.S14 | exact | EV | Appendix B, C-14.5-23
+%old
+own names, verify, move to a new name
+%new
+own names, verify the written bytes, and after a move verify the identity and bytes at the final name
+
+%% A19.S15 | exact | EV | Appendix B, C-14.5-23
+%old
+record `current` before deleting earlier copies; discovery validates fully
+%new
+publish before deleting earlier copies; retention on a target requires the required newer copies to be verified present; discovery validates fully. Observe the cut after the current transition and before the required commit decision is durable, including, in mode `replica`, a local decision still missing from the required second log. Require no credit for the new copy as a past success or present protection and no predecessor removal while that cut holds. After restart accept completion once all required evidence is durable, with current protection only if the file verifies. Separately restore with missing publication evidence. Require a valid unproved file to remain discoverable and to earn no publication credit. On a moving target whose move response does not establish the final bytes, let temporary-file verification succeed and make the final name refer to different bytes before final verification. Require no publication credit for that name and preservation of the published predecessor.
+
+%% A19.S16 | exact | EV | Appendix B, C-14.5-26
+%old
+; the crash guarantee holds once a first archive is recorded
+%new
+. Discovery may offer a fully validated file even if publication is unproved. Until a successor is published, an interruption of publication preserves the usable predecessor, if present before the attempt. This guarantee covers damage from the interrupted publication.

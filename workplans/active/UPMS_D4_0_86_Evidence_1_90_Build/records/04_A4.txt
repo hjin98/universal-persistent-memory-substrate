@@ -1,0 +1,459 @@
+%% A4.1a | exact | D4 | §13.2, after the paragraph on the barrier commit
+%after
+including from `aborted` rights, are reported as prior exposure by their release records.
+%insert
+
+
+**Worker leases.** Workers may receive data and derived keys only for their attempt's named inputs. `upmsd` authorizes and registers each lease as one operation ordered against the barrier commit. It records the attempt, process identity and epoch before any reply can be delivered. At a barrier commit it fences publication and lease authorization of affected attempts of an older epoch and revokes their leases. From the commit, affected new releases are blocked until both fences clear.
+
+`upmsd` accepts a drop acknowledgement only from the bound worker process and only for the identified barrier epoch and its affected leases. The worker acknowledges after discarding those leases and their dependent plaintext and preventing installation or use of all late replies for those leases. Confirmed exit of the bound process also clears its leases; `upmsd` may end the process. A closed connection or a signal sent is not enough.
+
+One deadline of 2 s, on a monotonic clock from the barrier commit, covers both waits: for the send owners and for the workers. The revocation starts at once and does not wait for the senders. If either fence is unfinished at the deadline, the barrier fails with `barrier_deadline_failed`: the request stays pending, the restriction stays in force, and affected releases stay blocked until both fences are shown to be clear, on a retry and after a restart too. An unfinished fence is never acknowledged.
+
+%% A4.1b | exact | D4 | §3.2, row KMS
+%old
+Only `upmsd` holds KMS credentials; workers receive per-unit data keys from `upmsd` for the units a job needs, held for at most the key-cache bound of 60 s
+%new
+Only `upmsd` holds KMS credentials; workers receive from `upmsd` only the data, index, segment and hub keys that their current attempt needs, held for at most the key-cache bound of 60 s and revoked at a barrier (§13.2)
+
+%% A4.1c | prose | D4 | §15, second item
+%after
+and drops them at any barrier on their unit (core §14.2).
+%insert
+ Worker leases of data and derived keys follow §13.2. A lease ends with its use, and at the latest 60 s after the unwrap that authorized it; a worker that still holds the key or its plaintext then exits.
+%cause
+§§3.2 and 15 refer to this rule.
+A lease ends with its use, and at the latest 60 s after the unwrap that authorized it; a worker that still holds the key or its plaintext then exits.
+%note
+The amendment gives no place for the lease sentence; it stands behind the reference to §13.2.
+
+%% A4.1d | exact | EV | §3, S-7
+%line
+| S-7 |
+%old
+workers receive only the data keys of the units their job names
+%new
+workers receive data and derived keys only for their attempt's named inputs
+
+%% A4.1e | exact | EV | §3, S-7, exercise
+%line
+| S-7 |
+%after
+interfaces and symbols for the introspection
+%insert
+. Give the cooperating worker an affected lease and dependent fixture plaintext. Require both to be gone before its acknowledgement clears the worker fence. Separately hold an authorized reply across the barrier and require that the worker neither installs nor uses it after clearance. Exercise also a worker that is ended with its exit confirmed, and a worker not confirmed at the shared deadline. In the last case verify `barrier_deadline_failed`, the pending state and blocked affected releases, on a retry and after a restart of the daemon, until clearance is proven.
+
+%% A4.1f | exact | EV | §3, S-7, exercise
+%line
+| S-7 |
+%after
+until clearance is proven.
+%insert
+ Request an unnamed data input and an unnamed input for each derived key kind. Require each request to be refused.
+
+%% A4.1g | exact | EV | §4.11, ENC-1 (i), setup
+%line
+| ENC-1 KEYED-1 |
+%after
+introspection of `upmsd` and every worker throughout;
+%insert
+ Give the cooperating worker an affected lease and dependent fixture plaintext. Require both to be gone before its acknowledgement clears the worker fence. Separately hold an authorized reply across the barrier and require that the worker neither installs nor uses it after clearance. Exercise also a worker that is ended with its exit confirmed, and a worker not confirmed at the shared deadline. In the last case verify `barrier_deadline_failed`, the pending state and blocked affected releases, on a retry and after a restart of the daemon, until clearance is proven.
+
+%% A4.1h | exact | EV | §4.11, ENC-1 (i), setup
+%line
+| ENC-1 KEYED-1 |
+%after
+until clearance is proven.
+%insert
+ Race lease authorization and registration against the barrier commit. Require either a pre-commit registered lease included in revocation or a refused older-epoch authorization. With the affected leases held fixed, present two invalid acknowledgements in separate cases. Use another registered worker process with the current barrier epoch, then use the bound process with an earlier epoch. Require the current worker fence to stay in force in both cases.
+
+%% A4.1i | prose | EV | §5, I-5
+%line
+| I-5 Release-record latency |
+%old
+barrier acknowledgement ≤ 2 s) |
+%new
+barrier acknowledgement ≤ 2 s). The whole path is measured, the durable decision and the acknowledgement included |
+%cause
+I-5 measures the whole path, the durable decision and the acknowledgement included.
+
+%% A4.1j | prose | EV | Appendix B, C-13.2-14, note
+%line
+| C-13.2-14 |
+%old
+| covered |  |
+%new
+| covered | The worker's branch: S-7, ENC-1(i) |
+%cause
+C-13.2-14 takes the worker's branch
+
+%% A4.1k | prose | EV | Appendix B, C-3.2-9, note
+%line
+| C-3.2-9 |
+%old
+| structural |  |
+%new
+| structural | With the lease checks of S-7 and ENC-1(i) |
+%cause
+C-3.2-9, C-3.2-10, C-15-4 and C-15-11 take the lease checks.
+
+%% A4.1l | prose | EV | Appendix B, C-3.2-10, note
+%line
+| C-3.2-10 |
+%old
+| structural |  |
+%new
+| structural | With the lease checks of S-7 and ENC-1(i) |
+%cause
+C-3.2-9, C-3.2-10, C-15-4 and C-15-11 take the lease checks.
+
+%% A4.1m | prose | EV | Appendix B, C-15-4, note
+%line
+| C-15-4 |
+%old
+| structural |  |
+%new
+| structural | With the lease checks of S-7 and ENC-1(i) |
+%cause
+C-3.2-9, C-3.2-10, C-15-4 and C-15-11 take the lease checks.
+
+%% A4.1n | prose | EV | Appendix B, C-15-11, note
+%line
+| C-15-11 |
+%old
+| covered | D4 0.16 |
+%new
+| covered | D4 0.16; with the lease checks of S-7 and ENC-1(i) |
+%cause
+C-3.2-9, C-3.2-10, C-15-4 and C-15-11 take the lease checks.
+
+%% A4.2a | exact | D4 | §14.4 step 2, "A surviving local log"
+%after
+as the trusted-operator boundary of core §14.3 does.
+%insert
+ Before it takes a surviving local log as proof, `upms restore` shows the log's head to the re-authenticated owner and asks whether this is the uninterrupted log of the live writer, never put back from a copied log or volume. Only an explicit yes makes it a witness. No, unknown, invalid input or no answer withholds the proof. The answer is recorded with the restore, the log's identity and its head, and the log is checked again before use. A log that is no witness may still supply entries for the replay. The rules on heads, markers and the replica apply unchanged. If nothing proves the latest position, the instance stays closed as unproven.
+
+%% A4.2b | exact | EV | §4.13, BK-3, setup
+%line
+| BK-3 UNPROVEN |
+%after
+with no replica and no other witness
+%insert
+. (i), (iv), (v) and (viii) then run through the command. (viii) runs once with "no" and once with "unknown", with a head at or above every other, and checks that the instance is closed before the acknowledgement and contained after it
+
+%% A4.2c | prose | EV | Appendix B, C-14.4-16
+%line
+| C-14.4-16 |
+%old
+names fault class, cut, log position |
+%new
+names fault class, cut, log position and, where a surviving local log was found, the owner's answer about it |
+%cause
+C-14.4-16, -25 and -29 name the answer.
+
+%% A4.2d | prose | EV | Appendix B, C-14.4-25
+%line
+| C-14.4-25 |
+%old
+carries archive, proof and unproven interval;
+%new
+carries archive, proof, the owner's answer about a surviving local log, and unproven interval;
+%cause
+C-14.4-16, -25 and -29 name the answer.
+
+%% A4.2e | prose | EV | Appendix B, C-14.4-29
+%line
+| C-14.4-29 |
+%old
+with a head at least every other head found |
+%new
+with a head at least every other head found and the owner's explicit yes that it was never put back from a copied log or volume |
+%cause
+C-14.4-16, -25 and -29 name the answer.
+Only an explicit yes makes it a witness.
+
+%% A4.3a | exact | D4 | §11.2
+%old
+A line's tags are the union of its sources' tags; it is served only to readers who satisfy them (OV2, T111).
+%new
+Each served line carries the union of the tags of every source used to compute it, and its reader satisfies that union (OV2, T111). A line assembled for a reader is computed only from sources that reader may read: its fields, order, counts and pages too. For that reader the result equals the same assembly without the other sources, opaque tokens aside. A line that cannot be divided and has a source the reader may not read is withheld.
+
+%% A4.3b | exact | EV | §4.9, V-13
+%line
+| V-13 |
+%old
+withheld from a reader lacking `embargo` |
+%new
+the entitled reader gets both sources and the union of tags; the other reader gets exactly the result of a world without the older source; a fixed line with that source is withheld |
+%note
+"The mutant stays": it stands in the row's third cell and is unchanged.
+
+%% A4.3b2 | exact | EV | §4.9, V-13
+%line
+| V-13 |
+%after
+a fixed line with that source is withheld
+%insert
+. The tag and both readers' rights are bound in the fixture only. The two worlds are compared at the same public state and with the same resource outcome.
+
+%% A4.3c | prose | EV | §4.2, T111, result
+%line
+| T111 | OV2 (tags) |
+%old
+is served none of the derived forms,
+%new
+is served none of the derived forms (for the hub line, the rule of D4 §11.2),
+%cause
+T111, C-11.2-2 and the overview rows refer to the same rule.
+%note
+"The overview rows" has no list. The rows C-11.2-1 to -3 stand under §11.2 already and are unchanged.
+
+%% A4.3d | prose | EV | Appendix B, C-11.2-2
+%line
+| C-11.2-2 |
+%old
+served only to satisfying readers |
+%new
+served only to satisfying readers, and assembled for each reader only from sources that reader may read (the rule of D4 §11.2) |
+%cause
+T111, C-11.2-2 and the overview rows refer to the same rule.
+
+%% A4.4a | exact | D4 | §19
+%old
+returns the operation's JSON plus the text rendering of §10.5.
+%new
+returns the operation's JSON and, when the result carries memory text, the text rendering of §10.5. An acknowledgement without memory text returns its JSON envelope.
+
+%% A4.4b | prose | EV | Appendix B, C-19-1
+%line
+| C-19-1 |
+%old
+Each tool returns operation JSON plus §10.5 text rendering
+%new
+Each tool returns the operation's JSON and, when the result carries memory text, the text rendering of §10.5. An acknowledgement without memory text returns its JSON envelope.
+%cause
+C-19-1 takes the same words.
+
+%% A4.4c | exact | EV | §4.9, V-64
+%line
+| V-64 |
+%old
+returns its JSON envelope. Mutant:
+%new
+returns its JSON envelope. The test uses one real acknowledgement and one deletion preview. Mutant:
+
+%% A4.5a | exact | D4 | §6.2, end of "Result records"
+%after
+(core §12.4: what outlives deletion carries no payload).
+%insert
+ A write that is not in the recovery log and was committed after a restore's cut is gone with its binding and result. A retry is then a new request under current authorization and preconditions, and the restore's gap is reported where it applies, even if the log's head was proven.
+
+%% A4.5b | prose | EV | §4.5, RETRY-1, oracle (c)
+%line
+| RETRY-1 |
+%old
+(a) and (c) return the original outcome
+%new
+(a) and, except as the sentences on (c) below state it, (c) return the original outcome
+%cause
+If the cut predates the write, the retry is a new request and the gap is reported.
+%note
+The old sentence covers (a) and (c) alike; the amendment gives (c) its own oracle, which differs where the cut predates the write.
+
+%% A4.5c | prose | EV | §4.5, RETRY-1, oracle (c)
+%line
+| RETRY-1 |
+%after
+the delivered content is charged to the current task allowance;
+%insert
+ (c) For a committed coordination write whose binding and result the cut kept, the retry returns the original outcome and identities, with no second effect. If the cut predates the write, the retry is a new request and the gap is reported. For a decided `delete_confirm`, return the original result record if it survives the cut. If it is missing, return the recorded terminal receipt with the original result identity marked 'missing since restore', without recomputing the result or repeating the write.
+%cause
+RETRY-1 (c): "For a committed coordination write whose binding and result the cut kept, the retry returns the original outcome and identities, with no second effect. If the cut predates the write, the retry is a new request and the gap is reported. For a decided `delete_confirm`, return the original result record if it survives the cut. If it is missing, return the recorded terminal receipt with the original result identity marked 'missing since restore', without recomputing the result or repeating the write."
+
+%% A4.5d | prose | EV | §4.5, RETRY-1, oracle (c)
+%line
+| RETRY-1 |
+%after
+the result or repeating the write.
+%insert
+ For the coordination write this holds under the same principal and binding, with the gap read in a search or a history;
+%cause
+RETRY-1 (c) covers the coordination write, under the same principal and binding, with the gap read in a search or a history.
+
+%% A4.5e | prose | EV | §4.5, RETRY-1, setup (e)
+%line
+| RETRY-1 |
+%old
+voided with a fresh preview and for a committed `record_coordination`, retry with `release.before_commit`
+%new
+voided with a fresh preview, retry with `release.before_commit`
+%cause
+`release.before_commit` and the spent allowance are exercised on the confirmation retry, which carries content.
+
+%% A4.5f | prose | EV | §4.5, RETRY-1, setup (e)
+%line
+| RETRY-1 |
+%old
+then retry normally with allowance available |
+%new
+then retry normally with allowance available; for the acknowledgement of a committed coordination write, make `account.before_commit` fail, then retry normally |
+%cause
+For the acknowledgement of a committed coordination write, make `account.before_commit` fail:
+
+%% A4.5g | exact | EV | §4.5, RETRY-1, oracle (e)
+%line
+| RETRY-1 |
+%old
+charged to the task allowance, with no duplicate effect |
+%new
+charged to the task allowance, with no duplicate effect. For the acknowledgement of a committed coordination write, make `account.before_commit` fail: the caller gets `release_unavailable`, no accounting entry for that answer is committed, the stored outcome and identities are unchanged, and a normal retry succeeds with no content charged. The test sees the failpoint fire, reads the bytes sent, and finds one durable write. |
+
+%% A4.5h | prose | EV | Appendix B, C-14.4-11
+%line
+| C-14.4-11 |
+%old
+never recomputed |
+%new
+never recomputed, for entries decided in the recovery log; a coordination write as RETRY-1 (c) states |
+%cause
+C-14.4-11 has the same oracle for entries decided in the recovery log, and RL-1 (l) stays
+
+%% A4.6a | exact | EV | §4.5, T97, stimulus
+%line
+| T97 |
+%old
+A year of simulated operation at the pilot workload with an accelerated clock
+%new
+From an empty store, simulate twelve months with 100,000 new event revisions: 8,334 in each of months 1 to 4 and 8,333 in each of months 5 to 12, spread evenly. Each month apply the deletions and the corrections and redactions of profile §3.7 to that month's arrivals, rounded down, the latter two in turn. In month 7 add one burst of 1,000 deletions in a simulated hour, on other eligible revisions. Apply the profile's yearly rebuilds and its maintenance limits.
+
+%% A4.6b | exact | EV | §4.5, T97, stimulus
+%line
+| T97 |
+%after
+and its maintenance limits.
+%insert
+ This is a test load, not a forecast, and it does not qualify the envelope.
+
+%% A4.6c | exact | EV | §4.5, T97, oracle
+%line
+| T97 |
+%old
+No release record, processing record, ancestry edge or tombstone is removed without a request; storage growth is reported by month
+%new
+At the end of each month no release record, processing record, ancestry edge or tombstone is gone without a request, and storage growth and the live inventory are reported. One known release record has no delivery right left; an ordinary processing commit follows more than 90 simulated days later, and the record is still there.
+
+%% A4.7a | exact | EV | §4.8, X27, oracle
+%line
+| X27 SEG-1 |
+%old
+the unpublished span is found through the A delta;
+%new
+Before the new vector is published, the answer counts the span as waiting for embedding (§10.5) and names it when it falls among the names shown. A matching E1 query finds it through the E1 delta. A structural query reports the unextracted work as unevaluated. While a rebuild runs, the old set serves until the switch. If a query cannot be embedded because the lane is busy, similarity is reported as unevaluated with `worker_saturated`, the exact results stand and no absence is stated; when the lane is free, the old set answers.
+
+%% A4.7b | exact | EV | §4.8, X27, oracle
+%line
+| X27 SEG-1 |
+%after
+when the lane is free, the old set answers.
+%insert
+ Parts that a rebuild has staged are not in any result;
+
+%% A4.7c | prose | EV | Appendix B, C-10.3-6, note
+%line
+| C-10.3-6 |
+%old
+revised for D4 0.40 (F-A39-07) |
+%new
+revised for D4 0.40 (F-A39-07); credited with scoring published vectors only. No unpublished A vector is visible to a query in this slice, so the branch of a vector in the A delta is not exercised. |
+%cause
+C-10.3-6 is credited with scoring published vectors only, with this note: "No unpublished A vector is visible to a query in this slice, so the branch of a vector in the A delta is not exercised."
+
+%% A4.8a | exact | EV | §4.9, V-10
+%line
+| V-10 |
+%old
+assert byte ranges [zh-Hans][en][zh-Hans].
+%new
+For F-MIX, assert the byte ranges and scripts [0,10) Hans, [10,21) Latn, [21,33) Hans, and that each span's tag and confidence are those of the pinned identifier on that run, `und` below 0.8. In a second case put the confidence on both sides of 0.8. A third case has two languages in one script.
+
+%% A4.8b | exact | EV | §4.5, TE-02, stimulus
+%line
+| TE-02 (slice set) | TE-02 | Copy
+%old
+Copy, project and render coordination records, checkpoints and renderings |
+%new
+Exercise every copy, projection, summary, rendering and export of the slice: search, overview, a checkpoint and its retrieval, later pages, retried results that carry content, and an archive round trip. |
+
+%% A4.8c | exact | EV | §4.5, TE-02, oracle
+%line
+| TE-02 (slice set) | TE-02 | Exercise
+%old
+Kind, status and the rendering's interpretation state survive every rendering; a rendering that cannot carry them withholds the item |
+%new
+Each keeps kind, status, interpretation state and attribution where they apply. A shorter form keeps the same marks. If no permitted form fits, the operation's own rule for paging, checkpoint priority or an envelope-only answer applies, and only omissions the reader may know of are counted. |
+
+%% A4.8d | exact | EV | §4.5, TE-02, oracle
+%line
+| TE-02 (slice set) | TE-02 | Exercise
+%old
+may know of are counted. |
+%new
+may know of are counted. The surfaces named are examples; the archive's restore counts as one. The test uses a bound that fits and one that is just too small. At the first it asserts `recorded` and, separately, the interpretation label, each on a record that has it. At the second it asserts the operation's own rule. |
+
+%% A4.9a | exact | D4 | §9.2, after the table
+%after
+Proposals only (R2, D1 F-44) |
+%insert
+
+
+Coordination keys are looked up through the exact identifiers of §10.2, not through a structural atom. A request that names a recorded key's identifier finds the coordination records under it. §7.1 is applied to the record and to the key before anything is resolved or shown. A record or key the reader may not read adds nothing to the result, the coverage or the reason for a missing absence statement. A readable record whose key is absent or unreadable is only counted among the unevaluated records, with no sign of the key or of a match, and no absence is stated over that part.
+
+%% A4.9b | exact | EV | §4.11, ENC-1 (h), setup
+%line
+| ENC-1 KEYED-1 |
+%after
+a code identifier and a coordination key;
+%insert
+ Submit the literal key ID through §10.2. Require an exact identifier hit on the expected eligible coordination revision, verify that its canonical `key_ref` equals the submitted ID, and compare the released protected field with the canonical field. Exclude a record with the same label under a different key.
+
+%% A4.9c | exact | EV | §4.8, X31 (i), setup
+%line
+| X31 RESIDUAL-1 |
+%after
+naming a coordination key, a path and an issue;
+%insert
+ Submit the literal key ID through §10.2. Require an exact identifier hit on the expected eligible coordination revision, verify that its canonical `key_ref` equals the submitted ID, and compare the released protected field with the canonical field. Exclude a record with the same label under a different key.
+
+%% A4.9d | prose | EV | §4.8, X31 (i), oracle
+%line
+| X31 RESIDUAL-1 |
+%old
+(i) `compiler_version` recorded; the key, path and issue resolved as exact identifiers;
+%new
+(i) `compiler_version` recorded; the path and issue resolved as exact identifiers, and the key's literal ID through §10.2 with the exact hit, the equal `key_ref` and the equal protected field that the setup requires;
+%cause
+In X31 (i) this witness is added to the existing assertions that the plan records `compiler_version` and resolves the path and the issue as exact identifiers.
+
+%% A4.9e | exact | EV | §4.8, X16, oracle
+%line
+| X16 AN-1 |
+%after
+the similarity-only plan states no absence
+%insert
+. A query with only a `key:` atom leaves readable coordination records unevaluated and states no absence over them.
+
+%% A4.9f | exact | EV | Appendix B, C-10.1-7
+%line
+| C-10.1-7 |
+%after
+Structural atoms `key:`, `path:`, `url:`, `tag:`, `declared:`
+%insert
+. A query with only a `key:` atom leaves readable coordination records unevaluated and states no absence over them.
+
+%% A4.9g | exact | EV | §4.2, T148/T167, stimulus
+%line
+| T148/T167 |
+%old
+one world budget-limited and the other complete |
+%new
+one world budget-limited and the other complete. Submit the same identifier in a world where the key is absent and in one where it is hidden, with the same eligible population and resource outcome. Require equal results, coverage, explanations, continuation offers and absence. Separately, keep a coordination record readable while its key is withheld: one aggregate count of unevaluated records, no sign of the key or of a match, and no absence over that part. Exercise an absent dependency at the boundary of the resolver, with the same readable input. |

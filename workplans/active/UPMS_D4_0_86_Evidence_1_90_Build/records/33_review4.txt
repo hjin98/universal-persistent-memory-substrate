@@ -1,0 +1,349 @@
+%% A16.F75-01 | prose | D4 | §11.3, "Caps of a build"
+%old
+cap and follow their own limits.
+%new
+cap. Amendment 16 sets no time limit for those steps.
+%cause
+this text sets no time for them
+%note
+F-B75-01. The reviewer's words.
+
+%% F.G1 | frame | EV | §4.11, CM-5
+%line
+| CM-5 SIZE-1 |
+%old
+D2 1.11 §2, §10.7
+%new
+D2 1.18 §2 (release sizes) and §10.7 (task total)
+%note
+F-B75-02. The reviewer's words.
+
+%% F.G2 | frame | EV | §4.14, Q3-1
+%line
+| Q3-1 STRUCT-1 |
+%old
+D2 1.13 §2
+%new
+D2 1.18 §2 (content, structure and envelope sizes)
+%note
+F-B75-02. The reviewer's words.
+
+%% F.G3 | frame | EV | §5, I-6
+%line
+| I-6 Tool-mediated operation |
+%old
+D2 1.11 §10.7
+%new
+D2 1.18 §10.7
+%note
+F-B75-02. The reviewer's words.
+
+%% F.G4 | frame | EV | §6.1, "Context cost"
+%line
+- **Context cost**
+%old
+D2 1.11 §10.7
+%new
+D2 1.18 §10.7
+%note
+F-B75-02. The reviewer's words.
+
+%% F.G5 | frame | EV | §6.2, heading
+%line
+### 6.2 Rate qualification
+%old
+D2 1.11 §10.6
+%new
+D2 1.18 §10.6
+%note
+F-B75-02. The reviewer's words.
+
+%% A26.F75-03a | prose | D4 | §18, `payload_unavailable`
+%line
+| `payload_unavailable{reason}`
+%old
+M5
+%new
+the serving checks in §5.4
+%cause
+§5.4 registry refusals, M5 and step 3 `restore_incomplete` keep their answers.
+%note
+F-B75-03. The reviewer's words. M5 is the stop on loss of the serving session.
+
+%% A26.F75-03b | prose | EV | Appendix B, C-18-37
+%line
+| C-18-37 |
+%old
+M5
+%new
+loss of the serving session under D4 §5.4
+%cause
+first and retried startup replay, restore pause and M5.
+%note
+F-B75-03. The reviewer's words.
+
+%% A28.F75-03c | prose | D4 | §13.1, the pinned encoding file
+%old
+(I-74)
+%new
+(increment 8b reading I-74)
+%cause
+keep the listed diagnostics available (I-74).
+%note
+F-B75-03. The reviewer's words.
+
+%% A21.F75-03d | prose | EV | §4, "Unreachable states"
+%line
+**Unreachable states.**
+%old
+For T02 R
+%new
+For core §15.1’s T02 R (Amendment 21)
+%cause
+For T02 R, S-7, ENC-1, KMS-1, C-15-4 and W-90, replace only a cut or state
+%note
+F-B75-03. The reviewer's words.
+
+%% A12.F75-03e | prose | EV | §4.10, W-56
+%line
+| W-56 |
+%old
+Run with 2 declined and with it adopted.
+%new
+Run with Amendment 12 vote 2 declined and with it adopted.
+%cause
+Run with 2 declined and with it adopted.
+%note
+F-B75-03. The reviewer's words.
+
+%% F.G6 | frame | EV | front matter, "How to read core citations"
+%line
+**How to read core citations.**
+%after
+"Amendment n" is the ratified Amendment n of D4 0.85 and evidence 1.89.
+%insert
+ Bare section references to product behavior in cases and Appendix B refer to D4.
+%note
+F-B75-03. The reviewer's words.
+
+%% A14.F75-04a | prose | D4 | §13.1
+%old
+ If required accounting fails, send only `release_unavailable` and the protocol reply identifier.
+%new
+%cause
+For every reply governed by this section, if the required release record or size-only accounting entry cannot commit, send only `release_unavailable` and the protocol reply identifier
+%note
+F-B75-04. The last paragraph of the section has the full rule.
+
+%% F.G7 | frame | D4 | §18, `archive_failed{reason}`
+%line
+| `archive_failed{reason}`
+%old
+(§14.5) (§14.5)
+%new
+(§14.5)
+%note
+F-B75-04. The section stood twice.
+
+%% A16.F75-04b | prose | D4 | §18, the grouped row
+%line
+| `plan_invalid`
+%old
+, `budget_limited{estimate}`
+%new
+%cause
+`budget_limited` is a response status.
+%note
+F-B75-04. The code has a row of its own.
+
+%% A16.F75-04c | prose | D4 | §18, `budget_limited`
+%line
+| `budget_limited` |
+%old
+Response status.
+%new
+Response status. Include the estimate where §10.3 supplies one.
+%cause
+`budget_limited` is a response status.
+%note
+F-B75-04. The reviewer's words.
+
+%% A4.F75-04d | prose | EV | §4.8, X27
+%line
+| X27 SEG-1 |
+%old
+ While a rebuild runs, the old set serves until the switch.
+%new
+%cause
+While a rebuild runs, the old set serves until the switch.
+%note
+F-B75-04. The later sentence of the cell states the condition.
+
+%% A6.F75-04e | prose | EV | §4.10, W-18
+%line
+| W-18 |
+%old
+ The separate refusal at 2 GiB stays.
+%new
+%cause
+The separate refusal at 2 GiB stays
+%note
+F-B75-04. The cell describes that run already.
+
+%% A6.F75-05a | prose | EV | §4.7, T143
+%line
+| T143 |
+%old
+The answers of D4 §§10.4 and 16, with a complete negative control and separate cuts for candidates and work
+%new
+Use a complete negative control and separate candidate-cap and work-cap cuts. Check the answers under D4 §§10.4 and 16.
+%cause
+The answers of D4 §§10.4 and 16, with a complete negative control and separate cuts for candidates and work
+%note
+F-B75-05. The reviewer's words.
+
+%% A6.F75-05b | prose | EV | §4.7, CAP-1
+%line
+| CAP-1 |
+%old
+The answers of D4 §§10.4 and 16, with a complete negative control and separate cuts for candidates and work
+%new
+Use a complete negative control and separate candidate-cap and work-cap cuts. Check the answers under D4 §§10.4 and 16.
+%cause
+The answers of D4 §§10.4 and 16, with a complete negative control and separate cuts for candidates and work
+%note
+F-B75-05. The reviewer's words.
+
+%% A11.F75-05c | prose | EV | §4.5, T04
+%line
+| T04 |
+%old
+Core T04 with D4 §§14.2 and 14.4: the two proved restores of evidence T04, with the outcomes stated there
+%new
+Apply D4 §§14.2 and 14.4 to both proved restores.
+%cause
+the two proved restores of evidence T04, with the outcomes stated there
+%note
+F-B75-05. The reviewer's words.
+
+%% A14.F75-05d | prose | EV | §4.13, BK-10 (g)
+%line
+| BK-10 VOID-REPLAY |
+%old
+Each branch ends as (g) requires.
+%new
+Each branch meets the assertions in its trajectory.
+%cause
+Each branch ends as (g) requires.
+%note
+F-B75-05. The reviewer's words.
+
+%% A26.F75-05e | prose | EV | Appendix B, C-14.4-16
+%line
+| C-14.4-16 |
+%old
+T13, V-62
+%new
+T13, V-62, X17
+%cause
+Extend X17 and C-14.4-16:
+%note
+F-B75-05. The reviewer's words.
+
+%% F.G8 | frame | EV | Appendix B, C-6.2-8, note
+%line
+| C-6.2-8 |
+%old
+; earlier note:
+%new
+.
+%note
+F-B75-06. No note follows these words.
+
+%% F.G9 | frame | EV | Appendix B, C-11.2-2, note
+%line
+| C-11.2-2 |
+%old
+; earlier note:
+%new
+.
+%note
+F-B75-06. No note follows these words.
+
+%% F.G10 | frame | EV | Appendix B, C-11.3-2, note
+%line
+| C-11.3-2 |
+%old
+; earlier note:
+%new
+.
+%note
+F-B75-06. No note follows these words.
+
+%% F.G11 | frame | EV | Appendix B, C-12.5-4, note
+%line
+| C-12.5-4 |
+%old
+; earlier note:
+%new
+.
+%note
+F-B75-06. No note follows these words.
+
+%% F.G12 | frame | EV | Appendix B, C-14.4-16, note
+%line
+| C-14.4-16 |
+%old
+; earlier note:
+%new
+.
+%note
+F-B75-06. No note follows these words.
+
+%% F.G13 | frame | EV | Appendix B, C-19-1, note
+%line
+| C-19-1 |
+%old
+; earlier note:
+%new
+.
+%note
+F-B75-06. No note follows these words.
+
+%% F.G14 | frame | EV | Appendix B, C-11.3-1, note
+%line
+| C-11.3-1 |
+%old
+residual closed by X31(p); earlier note: 200 ms bound not stimulated
+%new
+X31(p) supplies the earlier 200 ms check.
+%note
+F-B75-06. The reviewer's words.
+
+%% A12.F75-06 | prose | EV | §4.10, W-64
+%line
+| W-64 |
+%old
+core Q5’s recommended rule
+%new
+the rule of core Amendment 1 question 5
+%cause
+With core Q5’s recommended rule in force
+%note
+F-B75-06. The reviewer's words.
+
+%% F.G15 | frame | D4 | front matter, status
+%old
+**Status:** PROPOSED consolidation, not ratified. In force until the owner ratifies it: `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_85.md` and `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_89.md`, read with Amendments 1 to 23 and 25 to 28 (of 27, part A only).
+%new
+**Status:** PROPOSED consolidation, reviewed by Codex Sol, not ratified. Until a ratification the texts in force are D4 0.85 and evidence 1.89 with their amendments (`UPMS_D4_Specification_Slice_1a_Core_Candidate_0_85.md` and `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_89.md`, read with Amendments 1 to 23 and 25 to 28, of 27 part A only).
+%note
+After the fourth review.
+
+%% F.G16 | frame | EV | front matter, status
+%old
+**Status:** PROPOSED consolidation, not ratified. In force until the owner ratifies it: `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_85.md` and `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_89.md`, read with Amendments 1 to 23 and 25 to 28 (of 27, part A only).
+%new
+**Status:** PROPOSED consolidation, reviewed by Codex Sol, not ratified. Until a ratification the texts in force are D4 0.85 and evidence 1.89 with their amendments (`UPMS_D4_Specification_Slice_1a_Core_Candidate_0_85.md` and `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_89.md`, read with Amendments 1 to 23 and 25 to 28, of 27 part A only).
+%note
+After the fourth review.

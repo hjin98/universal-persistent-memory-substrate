@@ -1,0 +1,97 @@
+%% A2.1 | exact | D4 | §10.8, row `get_context`
+%old
+The L0 hub and the task's latest checkpoint fill 25% of the response's content bound (§10.10), retrieval 75%, unused share reusable, at whichever layer is served (Layers, below).
+%new
+After allowing for the page's fixed content within the §10.10 bound, the L0 hub and checkpoint have 25% of the room for rows and retrieval has 75%, at either layer. Either part may use room the other leaves, subject to the checkpoint rule below.
+
+%% A2.2 | exact | D4 | §10.8, after the paragraph "Layers are ordered"
+%after
+No layer carries synthesis except where labeled (§10.5).
+%insert
+
+
+**The checkpoint rule of `get_context`.** On page one of a task continuation, the latest eligible checkpoint selected under §12.2 comes before other rows. Keep a leading checkpoint whole in its projected form when it fits by itself. An unavailable checkpoint payload is shown as a marked locator. An `excerpt` projection beyond its own limits keeps the headings and marks the text omitted. If the checkpoint takes more than the 25%, retrieval has the rest of that page, and other hub lines are added there only when no hit in the current retrieval window is waiting. At `excerpt`, a hit may use a shorter exact excerpt to fit. The smallest form at either layer is the complete `get_context` `index` item for that hit, including its citations and qualifications. An `excerpt` page may carry that item and still serves `excerpt`. If the checkpoint and the first hit in its smallest form do not fit together, serve the whole projected checkpoint by itself if it fits within the current bound. If the leading checkpoint does not fit by itself, use §10.10 recovery without serving a hit ahead of it. When there is no leading checkpoint, and on later pages, the ordinary split applies. A line or hit that fits no page, and rows that changed between pages, follow §§10.9 and 10.10.
+
+%% A2.3 | exact | D4 | §10.8, layer table, row `get_context`, column `excerpt`
+%old
+retrieval hits as excerpts, each span with its surrounding text
+%new
+retrieval hits as excerpts with surrounding text where available, subject to the per-hit fit rule below
+
+%% A2.4a | exact | EV | §4.8, X21, result
+%line
+| X21 CTX-1 |
+%old
+The 25%/75% split with unused share reused;
+%new
+The hub and checkpoint have 25% of the room for rows and retrieval has 75%, with reuse and checkpoint priority as specified in §10.8; the retrieval-only hits appear in both layers in the forms allowed by §10.8;
+%note
+One replacement of the amendment stands for two places of the cell; the second place is record A2.4b.
+
+%% A2.4b | prose | EV | §4.8, X21, result
+%line
+| X21 CTX-1 |
+%old
+; the split applies to the response's content bound (D4 §10.10) at either layer, and the retrieval-only hits appear in the retrieval share at both layers, as `index` items and as excerpts
+%new
+
+%cause
+and, in the same cell, "the split applies to the response's content bound (D4 §10.10) at either layer, and the retrieval-only hits appear in the retrieval share at both layers, as `index` items and as excerpts" by
+
+%% A2.4c | exact | EV | Appendix B, C-10.8-1
+%line
+| C-10.8-1 |
+%old
+`get_context`: hub+checkpoint 25% of the response's content bound, retrieval 75%, unused share reusable
+%new
+The hub and checkpoint have 25% of the room for rows and retrieval has 75%, with reuse and checkpoint priority as specified in §10.8
+%note
+"The summary of row C-10.8-1 becomes the first half of that sentence."
+
+%% A2.4d | exact | EV | §4.8, X21, setup
+%line
+| X21 CTX-1 |
+%old
+read at `index` and at `excerpt` |
+%new
+read at `index` and at `excerpt`. At each layer, use a checkpoint over its quarter, one other hub line and two retrieval-only hits. At a fixed bound the first page has room for the checkpoint and one hit. The other hub line and second hit fit together on page two. |
+
+%% A2.4e | exact | EV | §4.8, X21, result
+%line
+| X21 CTX-1 |
+%after
+allowed by §10.8
+%insert
+. Page one returns the whole projected checkpoint before the first hit and leaves the other hub line pending. In one successful walk at that bound over an unchanged projection, page two returns the other hub line and second hit, and no row repeats
+
+%% A2.4f | exact | EV | §4.8, X21, mutants
+%line
+| X21 CTX-1 |
+%after
+the retrieval component dropped at one layer
+%insert
+; the checkpoint left out, cut or placed after a hit; the other hub line served while a hit waits
+
+%% A2.4g | exact | EV | §4.11, CM-6, result
+%line
+| CM-6 LAYER-1 |
+%old
+`get_context`'s result at each layer contains its hub, checkpoint and retrieval components (with a fixture whose retrieval hits occur in neither of the others)
+%new
+At each layer, a fixture whose hub, eligible checkpoint and retrieval-only hits fit on one page returns all three. Under a tighter bound, components may be deferred as specified in §§10.8–10.10.
+
+%% A2.4g2 | exact | EV | §4.11, CM-6, result
+%line
+| CM-6 LAYER-1 |
+%after
+may be deferred as specified in §§10.8–10.10.
+%insert
+ When only the complete `index` item for a hit fits on an `excerpt` page, the item is served in that form and the envelope reports `excerpt`
+
+%% A2.4h | exact | EV | §4.11, CM-6, setup
+%line
+| CM-6 LAYER-1 |
+%old
+with each of `index`, `excerpt` and `full` |
+%new
+with each of `index`, `excerpt` and `full`. Request `excerpt` with a bound that holds the whole projected checkpoint and one complete `index` hit, but is too small for any longer exact excerpt of that hit. |

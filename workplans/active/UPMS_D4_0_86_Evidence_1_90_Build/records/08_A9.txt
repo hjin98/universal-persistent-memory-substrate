@@ -1,0 +1,167 @@
+%% A9.A1a | exact | D4 | §9.6
+%old
+before any key or memory content reaches them; a process that cannot do so exits.
+%new
+before any key or memory content reaches them; a process that cannot do so exits. Every child process of theirs does the same before it receives a key or memory content in the clear, one that replaces another included.
+
+%% A9.A1b | exact | EV | §4.11, ENC-1 (f), setup
+%old
+(f) the core-dump limit and dumpability of `upmsd`, each `upms-worker`, `upms-mcp` and `upms`, read before the first key or content reaches each;
+%new
+(f) the core-dump limit and dumpability of `upmsd`, each `upms-worker`, `upms-mcp`, `upms` and every child process of theirs that receives a key or content, one started in place of another included, read before the first key or content reaches each;
+
+%% A9.A1c | exact | EV | §4.11, ENC-1 (f), oracle
+%old
+(f) for all four processes, `RLIMIT_CORE` is 0
+%new
+(f) for each of these processes, `RLIMIT_CORE` is 0
+
+%% A9.A1d | exact | EV | Appendix B, C-9.6-9
+%old
+Crash dumps disabled and processes non-dumpable in all four UPMS processes before keys or content arrive
+%new
+Crash dumps disabled and processes non-dumpable in all four UPMS processes, and in every child of theirs that receives a key or content, before it arrives
+
+%% A9.A2 | exact | D4 | §18, `payload_unavailable`
+%old
+| `payload_unavailable{reason}` | §8.2, §15 |
+%new
+| `payload_unavailable{reason}` | §8.2, §15. Also a capture that the language identifier did not serve: `worker_saturated` (nothing was started), `language_identifier_timeout` or `language_identifier_failed` (the failed attempt stays recorded, without content). No event is saved. The refusal is not stored as the request's result (§6.2), so the same request may be sent again |
+
+%% A9.A3 | exact | D4 | §24, R-28
+%old
+the cap's cut, a capture in progress, a saturated worker or a model error.
+%new
+the cap's cut, a capture in progress, a saturated worker, a model error, or no part of tier A that the search could use, with each scope's own reason. A built tier A in which nothing passes the filters is no such reason.
+
+%% A9.A4a | exact | D4 | §10.7
+%old
+the final answer's execution coverage lists unexplored parts with their sizes (R14 items 3, 4).
+%new
+the final answer's execution coverage lists unexplored parts with their known sizes, each with its unit (R14 items 3, 4; D1 F-54). Where a cap stopped the count, a scope that was counted to its end keeps its exact sizes, 0 included; a scope in which the count stopped states `lower_bound` with the number counted so far; a scope that was not reached states `unknown` with `null`, never 0.
+
+%% A9.A4b | exact | EV | §4.3, T159
+%old
+the final answer lists unexplored parts with sizes |
+%new
+the final answer lists unexplored parts with sizes, each equal to the reference's. In a second run over four readable scopes in a fixed order, a controllable cap cuts the count in the third after 17 unexplored records: the first states its exact positive size, the second exactly 0, the third exactly `lower_bound` 17, the fourth `unknown` with `null`, each with its unit |
+
+%% A9.A5a | exact | D4 | §10.5
+%old
+and names the languages served by n-grams only. `scope_note`
+%new
+and states for the spans whose language has no analyzer of its own the status `degraded: n-gram only` (§9.1), their number and the names of their languages. `scope_note`
+
+%% A9.A5b | exact | EV | §4.3, T60
+%old
+reported `degraded: n-gram only`, never as not found;
+%new
+reported `degraded: n-gram only`, with the number of its spans and its language, never as not found;
+
+%% A9.A6 | exact | D4 | §10.5
+%old
+`availability` counts only records the reader may know exist (RT5).
+%new
+`availability` counts only records the reader may know exist (RT5). A quantity of a surface that this slice does not build, such as deletion markers, is stated as not evaluated, never as a number.
+
+%% A9.A7a | exact | D4 | §10.8
+%old
+An answer that is the envelope alone, and an operation outside the layer table, states `detail: null`
+%new
+An answer that is the envelope alone, and an operation outside the layer table, states `detail: null`. `explain_access` gives its answer inside the envelope and states its layer whenever that answer is there
+
+%% A9.A7b | exact | EV | §4.11, CM-6, setup
+%old
+where the answer is the envelope alone with `detail: null`.
+%new
+where the answer is the envelope alone with `detail: null`; `explain_access` still states `index`.
+
+%% A9.A8 | exact | D4 | §14.6
+%old
+- It does not resolve any `restore_unresolved` scope of §14.4, which stays contained by that rule (D-150).
+%new
+- It does not resolve any `restore_unresolved` scope of §14.4, which stays contained by that rule (D-150). From the end of §14.4 step 3 until its last unresolved entry is dispositioned, such a scope is closed to every ordinary read, capture and change, the owner's direct entry included. The commands of the restore, the new request of a `--reissue`, and the barriers, purges and restrictions already committed go on there. After the last disposition, a containment of this section stays until the scope's review.
+
+%% A9.A9 | exact | D4 | §18, `replica_unavailable`
+%old
+| `replica_unavailable` | A capture whose payload mirror or synchronous standby cannot acknowledge (§8.2, §14.3) |
+%new
+| `replica_unavailable` | A capture whose payload mirror or synchronous standby cannot acknowledge (§8.2, §14.3). Also, after a restore with the online replica enabled, every read, capture and change of the memory until the new secondary is ready, with the first `reason` that applies: `log_copy_unavailable` (the off-site log copy is missing, unreachable or not yet level), `replacement_standby_required` (no new standby), `secondary_kms_unavailable` (its key service is not ready). Nothing is admitted, so nothing is pending. `status`, `hostcheck` and the backup's status, inventory and configuration still answer. The refusals end when the secondary is repaired or the replica is disabled (§14.5); from then on an outage of the log copy follows §14.2 |
+
+%% A9.A11 | exact | EV | §4.5, T97
+%old
+8,333 in each of months 5 to 12, spread evenly.
+%new
+8,333 in each of months 5 to 12, spread evenly over the days of each month. This slice offers no "delete suggested"; that part of core T97 has nothing to test here.
+
+%% A9.A12a | exact | EV | §4.5, T155
+%old
+| T155 | RT11 | Delete a term-bearing span under sustained capture at 1 event/s |
+%new
+| T155 | RT11 | Delete a term-bearing span under sustained capture at 1 event/s: at increment 16 without a background store, at increment 20 beside 100,000 records (D-217) |
+
+%% A9.A12b | exact | EV | §4.5, T168
+%old
+many deletions across segments during ingestion and a rebuild;
+%new
+many deletions across segments during ingestion and a rebuild (the burst of D-128: at increment 16 from an empty store, at increment 20 beside 100,000 records, D-217);
+
+%% A9.A13a | exact | EV | §8, before the row "T174 to T179 (core 6.29)"
+%before
+| T174 to T179 (core 6.29) |
+%insert
+| T169 (core 6.25) | CM-1, CM-5, T17 |
+| T170 (core 6.25) | CM-2, T149 |
+| T171 (core 6.25) | CM-3 |
+| T172 (core 6.25) | CM-4 |
+| T173 (core 6.25) | CM-5, I-6 |
+
+%.
+
+%% A9.A13b | exact | EV | §3, S-8
+%old
+Of the product surfaces D1 1.20 §11 marks
+%new
+Of the product surfaces D1 1.22 §11 marks
+
+%% A9.A13c | exact | EV | §8.1
+%old
+Every contract section of the D4 specification 0.41 and the cases that stimulate it.
+%new
+Every contract section of the D4 specification and the cases that stimulate it.
+
+%% A9.A15 | exact | D4 | §3.1
+%old
+each a durable attempt submitted to `upmsd` |
+%new
+each a durable attempt submitted to `upmsd`. When a worker process ends over its leases (§§9.6, 13.2), the open work goes on without the owner: after the confirmed exit, with new leases, and with every late result of the old attempt refused. Repeated ends lengthen the pause before the next start, up to 30 s (**initial default**), and never stop the starts. If `upms-worker` itself is gone, nothing of it goes on running, the work stays queued and goes on when `upms-worker` is started |
+
+%% A9.A17 | exact | D4 | §10.3 step 7
+%old
+A page of a window that had no vector states that window's reason again, without a new inference (reading R-28).
+%new
+A page of a window that had no vector states that window's reason again, without a new inference (reading R-28). This holds for the retrieval hits of `get_context` too: a publication of tier A alone does not refuse its next page. Everything else on that page is judged as before: rights, the hub, the checkpoint, coverage and the shares of the page.
+
+%% A9.A18 | exact | EV | §4.13, BK-11
+%old
+After each serving branch's restore opens, connect with O₁, each S₁, an absent credential, O₂ and each new service secret;
+%new
+After each serving branch's restore opens, connect with O₁, each S₁, an absent credential, O₂ and each new service secret; for a service from which the program accepts no connection, present its old and its new secret, here and at every other point of this case where secrets are tried, (f) and (g) included, to the authenticator that judges the connections, over the installed state;
+
+%% A9.A19 | exact | D4 | §11.1
+%old
+R- and X-class events appear only as locators (time, source, author) (core §10.5.1, T64);
+%new
+an event with an R or X class, alone or beside others, appears only as a locator (time, source, author) (core §10.5.1, T64);
+
+%% A9.R | exact | EV | §4.10, new rows W-37, W-38, W-39, W-41, W-43 and W-44
+%after
+| W-36 | §5.1 | Commit position is a 64-bit integer | X23: column type inspection |
+%insert
+
+| W-37 | §18, §6.2 | The three refusals of the language identifier | Three captures with an identity each: one while the identifier is saturated, one whose identifier passes its time, one whose identifier is killed → `payload_unavailable` with the reason of A2, no event, no stored result; a recorded failed attempt in the last two only. Each is sent again with its own `request_id` and saved once. Mutant: the refusal stored as the result |
+| W-38 | §14.4, §14.6 | A scope that is unresolved and contained at once | After an unproven restore that the owner has acknowledged: two undecided entries in one scope, each with a target of its own that is still there, and a purge that the log had committed. The owner's read, capture and correction → `restore_unresolved`; the purge completes. `--reissue` the first → the new request takes effect, and the scope stays closed. Set the second aside → the owner is served; an agent session that may otherwise read gets `scope_contained`. After the review a session is served under a grant issued since. Mutants: the owner served early; the scope opened after the first |
+| W-39 | §18, §14.2 | The refusals after a restore with the replica enabled | No new standby; a standby without its key service; both missing; the log copy unreachable besides → `replacement_standby_required`, `secondary_kms_unavailable`, `replacement_standby_required`, `log_copy_unavailable`, each for a read, a capture and a change, none with a pending request; each of the five operations that A9 excepts answers. Repair → all served. After proof and replay, with a complete local log, disable on a copy → all served; separately withhold the attestation → the disable is refused (§14.5). On another copy take the log copy down as soon as the secondary is ready, keep it down, and search at once → served (§14.3); a correction gets `recovery_log_unavailable{pending, request_id}`. Mutants: a capture accepted without the standby; a lasting gate that asks for all three services |
+| W-41 | §§3.1, 9.6, 13.2 | Work after a worker's end | With a controlled clock: one process ends at its lease's deadline, one at a barrier, then ends repeat → a new process each time, after a pause that grows by the configured steps to 30 s and no further; the open work completes. After the work is assigned again, inject a result of the old attempt → refused. Kill `upms-worker` → none of its processes is left; the work completes after the next start. Mutants: no new start; no pause; the late result accepted |
+| W-43 | §10.3 step 7 | `get_context` across a publication | Tier A unbuilt, fixed hits for at least three pages. On copies, after page one: (a) publish A and change nothing else → every remaining hit once, the same reason, no inference; (b) revoke the right to a hit known to come next → it is left out, or the page is refused; (c) save a new checkpoint → the hub, checkpoint and retrieval shares are those that §10.8 gives for the reader, or the page is refused where the window cannot be reproduced. Mutant: the page skips the check of rights |
+| W-44 | §11.1 | An event with several classes | One event with A and R text, one with M and X text, each part nonempty and different → at L0 and at L1 one locator each, with time, source and author, and none of the four texts. Mutants: the A part quoted; the M part quoted |

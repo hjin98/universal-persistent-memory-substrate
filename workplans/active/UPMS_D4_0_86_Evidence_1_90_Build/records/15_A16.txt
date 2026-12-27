@@ -1,0 +1,307 @@
+%% A16.A1 | exact | D4 | §11.3
+%old
+A read applies the projection function to every commit beyond the watermark, bounded by the read-time scan budget (1,000 commits and 200 ms per read, including a whole L0 assembly, core §14.2). If the budget cannot cover the gap, every affected line, or the whole hub when the affected lines cannot be identified, is returned with `stale: true, partial: true`
+%new
+**Eligible changes.** A *change* is one record, control or grant change that a commit wrote. It is *eligible* for a view if it lies in the scopes of the view, the reader may know that it exists, and it can affect this view. The catch-up beyond the watermark, the change entries and the earlier count of §11.1 and the check at release all use this one decision. A mixed commit gives only its eligible changes. The start and the age window of the overlay select among eligible changes; they do not decide what is eligible. Corrections, deletions, redactions, suppressions, archive state and current rights act on every line, with their authorized notices, even if their source is not eligible.
+
+**Caps of a build** (core §§10.5.3, 14.2), for all sections of L0 together, any reassembly included:
+- *Work:* 1,000 distinct commits beyond the watermark that hold an eligible change, and 10,000 eligibility checks, each of one change (**initial default**). Fetch candidates in bounded batches from a bounded scan. Charge each eligibility check before it runs. Reuse a decision only while its inputs and applicable rights and controls still hold. Any required new check uses the remaining work and time. A sentinel may establish that more input exists, without judging it beyond the cap.
+- *Time:* 200 ms elapsed from the start of the build, with checks, I/O, opening and the final fit. Stop projection work at expiry and discard any late result, including a late final fit.
+
+**A hidden change alone changes nothing.** If two reads both finish, or both stop at the same readable point, a change that is not eligible and acts on no line of the view makes no difference to what is shown: no status, count, coverage, date, start, page, cursor, offer or recovery. Opaque positions may differ, but their form and budgeting keep a changed position from moving a size, a page boundary or a cursor.
+
+**At release.** For any recheck or reassembly use the remaining projection limits. An ordinary hidden change, an unrelated grant or an unrelated control alone does not cause reassembly. Keep the applicable release and send checks (§13.1). The bounded incomplete reply and the required safety checks may finish after the projection cutoff. They do not run another projection step. If a later page cannot safely serve rows before the cutoff, return a bounded incomplete refusal. For the same pending page, use one generic incomplete refusal for any projection cap that prevents safe delivery. Give no cap name or hint about what stopped the build. Release no row and advance no cursor. The caller can retry with the original continuation unchanged. Keep the existing refusal if the release fence cannot be satisfied.
+
+**The earlier count and the cutoff.** When an earlier count is required, compute it last, within the same caps. A *cutoff* is a cap that leaves needed work undone. An unfinished count is null and is never reported as zero. If the affected coverage cannot be identified, mark the whole hub. Use the same public outcome for all caps. At any cutoff, mark all unfinished coverage stale and partial (`stale: true, partial: true`), including the overlay if its earlier count is unfinished, with null read time
+
+%% A16.A2 | exact | D4 | §20
+%old
+with the last reason (`null` at zero), coverage statistics,
+%new
+with the last reason (`null` at zero), and, for the authenticated owner by direct entry only, two numbers since the service started: how many builds of an overview or context for an agent session the work cap, and how many the time cap, ended after judging a change that the reader may not know about (§11.3; each build counts, no cause or single case is named, and the numbers are kept in memory only), coverage statistics,
+
+%% A16.B1 | exact | D4 | §12.1
+%old
+A commitment past due shows overdue and is never closed by time.
+%new
+A commitment past due shows overdue and is never closed by time.
+
+**Status for a reader.** Which coordination records are chosen, and their status, successor, order, conflicts and cues, come from the inputs that are eligible for the reader (§11.3) at the cut of the page, before anything is selected. This holds for overviews, contexts and their hits, `expand`, `search`, key offers and their re-delivery, and every other reply that shows the status of such a record. Judge an ordinary closing or superseding act by the reader's scope, rights and tags at the page cut. An act excluded by those checks contributes no status, successor, conflict, cue or source, including after payload purge. A later tag can exclude the act. Where only the act's eligibility changes, derive status again from the remaining eligible inputs. Apply each mandatory restriction, correction, deletion, redaction, suppression and archive rule independently, with its authorized effects and notices. Withhold an affected line where the applicable control requires it. Preserve explicit and historical recall rules.
+
+**Offers and changes.** Whether every page of an offer was released (item 1) is judged by the rows that the caller may see now. The stored status and the existing checks decide every change. Only an agent session of the sole owner that is allowed to close or supersede a readable record may learn, by a generic `revision_conflict`, that the stored state no longer permits it. This refusal is the same for every kind of hidden act and gives no `current_revision` and no clue to the act, its actor, status or identity. An attempt without that right is recorded as a conflict, as above, with the same reply and effect whether a hidden act exists or not. If the caller may read the conflicting revision, §6.2 applies. Apply the current release rules to a conflict detail on first delivery and on retry. Release a stored current revision only if it can still be disclosed. Otherwise omit that detail or use the applicable release refusal. A retry never adds a conflict detail the stored result did not contain; the stored result itself stands (§6.2). A slice with several principals needs its own decision before it uses this exception (core §10.5.5).
+
+%% A16.B2 | exact | D4 | §11.2
+%old
+A line that cannot be divided and has a source the reader may not read is withheld.
+%new
+A line that cannot be divided and has a source the reader may not read is withheld. An excluded ordinary act (§12.1) is no source of derived status. This does not remove a mandatory control or its authorized effect.
+
+%% A16.B3 | exact | D4 | §12.2
+%old
+A checkpoint that the reader may not read, or that is suppressed, changes nothing in the answer.
+%new
+An unreadable or suppressed checkpoint is excluded from selection. An ordinary hidden checkpoint can affect reply time, or cause generic incompleteness through the elapsed or internal check cap of §11.3. Preserve mandatory controls and their authorized notices.
+
+%% A16.C1 | exact | D4 | §11.1
+%old
+Each agent overview or context page carrying content includes the fixed checkpoint warning once in data and once in text. Reserve its room before packing. If no lawful content page fits, use bounded recovery. Once core question 5 and its required follow-through take effect, its full placement and fit rule governs even if 8c was declined. It covers empty pages, requires only the status sentence on a direct answer carrying readable coordination content, and leaves a bare recovery envelope without a notice.
+%new
+**The fixed notice:** "a newer checkpoint that you cannot read may exist. A status change or conflict that you cannot read may also exist." Every agent overview or context page, including a genuinely empty page, takes both sentences. For another agent answer, test candidate pages with the status sentence when they carry readable coordination content. If no permitted item fits on an otherwise content-bearing page, use the notice that would apply to the first permitted item at the unadvanced cursor, or both sentences for an overview or context. Serve that notice with bounded recovery only if it and all required page material fit in both forms. An empty direct answer with no such candidate carries no notice. A write acknowledgement and a bare recovery envelope carry none. The notice stands once in data and once in text, never depends on a hidden record, and is not stored in an offer or result. `search` charges it to its structure part and the task allowance, every other reply by §10.10; a page carrying the notice is released, rechecked and recorded by §13.1. Keep mandatory coverage and choose both forms, the charge and the recovery from the same outgoing page decision. For a recovery call on a charged page, judge the task allowance after charging that page. Apply §10.10's existing order, margins and `task_ref` rule to that balance.
+
+%% A16.C2 | exact | D4 | §11.1
+%old
+the agent warning "a newer checkpoint that you cannot read may exist" follows §11.1’s placement and fit rule;
+%new
+an agent session gets the fixed notice of this section;
+
+%% A16.C3 | exact | D4 | §10.10
+%old
+- When the content allowance is zero, that is,
+%new
+- **The notice comes first.** For the rules below on a zero allowance, on a `search` where no item fits and on the recovery of the other operations: Apply the notice-and-recovery rule of §11.1 before choosing an envelope-only result. A search recovery page with no item has zero excerpt cost. Its notice and required structure must fit both the structure and task allowances. If they do not fit, send the bare envelope and use the applicable recovery rule. When no permitted item fits on a page that would carry an item, report the limit and leave the cursor unadvanced. The applicable recovery under §§10.10 and 11.1 takes the place of the ordinary item continuation in this case.
+- When the content allowance is zero, that is,
+
+%% A16.C4 | exact | D4 | §10.10
+%old
+the response is the envelope alone with `status: budget_limited`, the counts and
+%new
+the response has `status: budget_limited`, the counts and
+
+%% A16.C5 | exact | D4 | §10.10
+%old
+or escalation, §10.6). A continuation, refetch or retry at a zero allowance gets the same answer.
+%new
+or escalation, §10.6). If §11.1 permits the notice with recovery, send it with the applicable bounded recovery. Otherwise send the envelope alone. For each continuation, refetch or retry, apply these rules using the current permissions, requested limits and remaining task allowance.
+
+%% A16.C6 | exact | D4 | §10.10
+%old
+but no one-item `search` page fits, the answer is the envelope alone, `budget_limited`.
+%new
+but no one-item `search` page fits, the answer is `budget_limited`. If §11.1 permits the notice with recovery, send it with the applicable bounded recovery. Otherwise send the envelope alone.
+
+%% A16.C7 | exact | D4 | §10.10
+%old
+and never offers a call that cannot progress, such as the request it answers, unchanged.
+%new
+and never offers a call that cannot progress, such as the request it answers, unchanged. The transient projection-cutoff refusal in §11.3 is a retry of the pending page using the caller's original arguments. It is separate from recovery for a page that cannot fit. The refusal does not echo the continuation token.
+
+%% A16.C8 | exact | D4 | §13.1
+%old
+A response without memory content (an envelope-only response, a write acknowledgement), other than
+%new
+A page carrying the notice uses the release-record path and charges the actual outgoing content and structure sizes, even if it releases no items. Recheck the permissions and controls on the inputs used to choose its notice, coverage and recovery under the applicable release and send rules. The release right covers the scopes of those inputs until send under §13.2. Record only items actually served as released. Use the existing accounting rule for a bare envelope. Any other response without memory content (an envelope-only response, a write acknowledgement), other than
+
+%% A16.C9 | exact | D4 | §18, `budget_limited`
+%old
+`budget_limited` (not an error: a response whose content allowance is zero; the envelope alone, §10.10)
+%new
+`budget_limited` is a response status. For a delivery with no item that fits, apply §§10.10 and 11.1. Send the bounded recovery with the notice page when required and it fits. Otherwise send the recovery envelope alone. For terminal search execution, apply §16 and serve checked items and their page continuations within the delivery bounds.
+
+%% A16.S1 | exact | D4 | §11.1, the overlay
+%old
+change entries for every commit
+%new
+change entries built only from eligible changes (§11.3) in each eligible commit
+
+%% A16.S2 | exact | D4 | §11.1, the overlay
+%old
+with an exact count of earlier changes in the second case and `null`, "not counted", in the first; pageable.
+%new
+pageable. With no eligible starting checkpoint, report the exact number of eligible earlier overlay entries if established. Otherwise the count is null and the overlay is stale and partial. With an eligible starting checkpoint the count is null, "not counted".
+
+%% A16.S3 | exact | EV | §4.10, W-50
+%old
+Without a checkpoint → the exact count; with one → `null`. Mutant: 0
+%new
+Require the exact number on a completed no-checkpoint view. Cut off only the count, once by work and once by time. Require the same incomplete coverage, no current token and null read time in data and text. Keep the completed checkpoint case separate: `null` on a current page. Mutants: 0; a current page although the count is cut
+
+%% A16.S4 | exact | EV | §4.10, W-47
+%old
+against the same task without the hidden one → for the agent session
+%new
+against the same task without the hidden one, both reads finishing or both stopping at the same readable point → for the agent session
+
+%% A16.S5 | exact | EV | §4.10, W-47
+%old
+a suppressed one; no readable checkpoint → the changes of 7 days.
+%new
+a suppressed one; no readable checkpoint → the changes of 7 days. Separate the ordinary hidden or suppressed input from a control with an authorized effect.
+
+%% A16.S6 | exact | EV | §4.4, T46
+%old
+closed records leave the exact lines
+%new
+records closed by an act that the reader may read leave the exact lines
+
+%% A16.S7 | exact | EV | §4.4, T56
+%old
+so the gap is made by commit volume rather than 50 scopes
+%new
+so the gap is made of real eligible changes in distinct commits rather than 50 scopes, by an independent count that includes eligible controls; the oldest commits restrict and delete a record each
+
+%% A16.S8 | exact | EV | §4.4, T56
+%old
+Affected lines stale and partial; no current consistency token | Returning a current token after a partial scan
+%new
+With time controlled and the check cap unspent, require a current page at 1,000 eligible commits and stale and partial at 1,001, there without a current consistency token. Check the oldest restriction and deletion in both runs, on all pages and in both forms | Returning a current token after a partial scan
+
+%% A16.S9 | exact | EV | §4.9, V-40
+%old
+T56: gap including a `projection_version` change → whole hub stale and partial.
+%new
+T56: gap including a `projection_version` change → whole hub stale and partial. Run the version-boundary whole-hub case separately and require a current view again after catch-up.
+
+%% A16.S10 | exact | EV | §4.7, OVL-1
+%old
+Without a checkpoint the overlay shows the last 7 days with a count of earlier changes
+%new
+Without a checkpoint the overlay shows the last 7 days with the exact number of eligible earlier overlay entries, in both forms and through the full walk the same with ordinary hidden changes before and within the 7 days (a count that is cut: W-50)
+
+%% A16.S11 | exact | EV | Appendix B, C-10.10-7
+%old
+Zero allowance: envelope alone, `budget_limited`, counts, `next_calls[]`; same for continuation, refetch, retry | CM-1, RETRY-1(e) | covered |
+%new
+At zero allowance check `budget_limited`, counts and `next_calls[]` under the applicable recovery rule. For each continuation, refetch or retry, repeat the decision using the current permissions, requested limits and remaining allowance. Where §11.1 allows a notice page, send it with bounded recovery. Otherwise send the envelope alone. | CM-1, RETRY-1(e), W-77 | partial | The earlier rule is covered. The added obligations await the new or revised cases listed in this row.
+
+%% A16.S12 | exact | EV | §4.11, CM-6
+%old
+each layer's result has exactly the table's contents (for `index` on `search`, exact excerpts of at most 40 reference tokens and no other text; for `index` on `get_history`, no revision text)
+%new
+Each served layer follows the table for its items and memory text. Check required coverage, the envelope and the applicable fixed notice under their own rules. Any memory text in a `search` at `index` consists of exact excerpts of at most 40 reference tokens each. `get_history` at `index` serves no revision text
+
+%% A16.S13 | exact | EV | §4.3, T17
+%old
+an offer or preview that does not fit is paginated with an exact count, and no confirmation token or key choice is accepted before its last page was released; a cut result reports `returned` against its total with a continuation;
+%new
+an offer or preview that exceeds the bound is paginated with an exact count when at least one item fits on the page. No confirmation token or key choice is accepted before its last page is released. A cut page that serves items reports `returned` against the total and gives its applicable continuation. When no permitted item fits on a page that would carry an item, check the applicable recovery under D4 §§10.10 and 11.1 and verify that no item is released and the cursor does not advance; for `get_context`, also force a cut page that serves items and check that overflow is listed as omitted and that its applicable continuation is given;
+
+%% A16.S14 | exact | EV | Appendix B, C-10.10-10
+%old
+Cut result reports `returned` against total with continuation | T17 | covered | D4 0.10 |
+%new
+A cut page that serves items reports `returned` against the total and gives its applicable continuation. When no permitted item fits on a page that would carry an item, check the applicable recovery and unadvanced cursor under §§10.10 and 11.1. | T17, Q3-9, W-77 | partial | D4 0.10 covered ordinary pagination. The revised T17 recovery check and W-77 are awaited. |
+
+%% A16.S15 | exact | EV | Appendix B, C-10.8-2
+%old
+`get_context` overflow listed as omitted with continuation | T17 | covered |  |
+%new
+On a `get_context` page that serves items, list overflow as omitted and give its applicable continuation. If no permitted item fits on a page that would carry an item, apply the recovery of D4 §§10.10 and 11.1 and leave the cursor unadvanced. | T17 | partial | The ordinary overflow assertion and the revised T17 recovery check are awaited. |
+
+%% A16.S16 | exact | EV | Appendix B, the counts
+%old
+Counts, computed from the rows below: covered 737, later-slice 3, not-testable 21, owner-blocked 3, partial 3, structural 32, total 799.
+%new
+The evidence 1.89 base inventory had 737 covered, 3 later-slice, 21 not-testable, 3 owner-blocked, 3 partial and 32 structural rows, 799 in all. For the amended inventory, use the coverage status of each row as amended.
+
+%% A16.S17 | exact | EV | §4.9, V-5
+%old
+the offer also lists at least five other open records whose exact keys need more than 50 reference tokens each, so that it exceeds 200 after R is removed; retry with `max_content` 200 → R omitted, and the remainder paginated with an exact count
+%new
+the offer also lists at least five other open records. After R is excluded, choose one fixed `max_content` within the recall limit. Use the pinned tokenizer on the exact JSON and text rendering to establish that each remaining row can fit alone at that cap in its place in the walk, with the required notice, counts and any continuation. Leave room for variation in continuation size. The full remaining offer must exceed the cap. Give the task enough allowance for the full walk. Retry at that cap and follow the ordinary continuations at the same cap. Require R to be absent, the exact remaining counts to agree with the eligible rows, and each eligible row to be served once
+
+%% A16.S18 | exact | EV | §4.12, PG-1
+%old
+then a content bound that cuts the first page; page through with continuations
+%new
+then use a content bound that cuts the first page and admits each permitted item alone at its place in the walk, with its required page material in both forms and any applicable notice. Give the task enough allowance for the walk and page through with continuations at that bound
+
+%% A16.S19 | exact | EV | §4.14, Q3-9 (a)
+%old
+(a) `upms_delete_preview` over at least 120 explicit targets;
+%new
+(a) `upms_delete_preview` over at least 120 explicit targets. Choose targets and effects whose preview carries no readable coordination content;
+
+%% A16.S20 | exact | EV | Appendix B, C-10.10-15
+%old
+No `search` item fits: the envelope alone
+%new
+No `search` item fits (the notice case is W-77, awaited): If §11.1 permits the notice with recovery, send it with the applicable bounded recovery. Otherwise send the envelope alone. Either goes
+
+%% A16.S21 | exact | EV | Appendix B, C-13.1-7
+%old
+A response without memory content, other than a `search` answer under §10.5,
+%new
+A response without memory content, other than a page carrying the notice (W-77, awaited) or a `search` answer under §10.5,
+
+%% A16.S22 | exact | EV | §4.9, V-60
+%line
+| V-60 |
+%old
+At a zero allowance the envelope alone is sent.
+%new
+At a spent task allowance, require a nonempty envelope alone. For `search` at `max_content: 0` with enough structure and task room, require the notice-and-recovery page when §11.1 calls for it. Check `C_ref = 0`, the actual `G_ref` of both forms and the full envelope at the send boundary. Otherwise apply §10.10.
+%note
+For C-13.2-11 the next record gives the whole row.
+
+%% A16.S23 | exact | EV | Appendix B, C-13.2-11
+%old
+Send-owner write bounded: ≤ the sum of its parts, each within its bound in §10.10 (content, the structure part of a `search` answer, and the envelope), 1 s timeout then exit | X15, V-60 | covered | revised for D4 0.11 |
+%new
+The send-owner write accounts for the exact released content, search structure and envelope sizes. Each is within its §10.10 bound. On successful write completion call `end_send`. If the write times out at 1 s, the send owner exits. | X15, V-60, W-77 | partial | The earlier rule is covered. The added obligations await the new or revised cases listed in this row. revised for D4 0.11 |
+%note
+The amendment quotes the row of 1.89; the first half had been changed after Amendment 6, item 7 (A6.7d). The new row stands in place of both.
+
+%% A16.S24 | exact | D4 | §6.2
+%old
+A delivery that releases no content (`budget_limited`, `release_unavailable`) is returned without changing the operation's recorded outcome or result record, and a later retry can still receive that result.
+%new
+A delivery refusal or a bounded delivery, including a page carrying only the fixed notice and required page material under §11.1, leaves the operation's recorded outcome and result record intact. A later retry may receive that result under the current authorization and release rules.
+
+%% A16.S25 | exact | EV | Appendix B, C-18-30
+%old
+`budget_limited`: a response whose content allowance is zero, the envelope alone | CM-1 | covered |
+%new
+`budget_limited` is a response status. For a delivery with no item that fits, apply §§10.10 and 11.1. Send the bounded recovery with the notice page when required and it fits. Otherwise send the recovery envelope alone. For terminal search execution, apply §16 and serve checked items and their page continuations within the delivery bounds. | CM-1, Q3-3, W-77 | partial | The earlier rule is covered. The added obligations await the new or revised cases listed in this row.
+
+%% A16.S26 | exact | EV | §4.11, CM-1
+%old
+at a zero allowance the response is the envelope alone with `budget_limited`, counts and `next_calls[]`, also for a continuation, refetch and retry;
+%new
+at a zero allowance the response has `budget_limited`, counts and `next_calls[]`. At a spent task allowance, require the envelope alone. At zero excerpt allowance with structure and task room, apply the notice case in W-77. Keep the continuation, refetch and retry controls;
+
+%% A16.S27 | exact | EV | §4.14, Q3-2
+%old
+The envelope alone, `budget_limited`, with one next call stating
+%new
+Keep the envelope-only oracle for fixtures with no applicable notice or insufficient room for it. W-77 checks the notice-with-recovery case. The envelope alone, `budget_limited`, with one next call stating
+
+%% A16.S28 | exact | EV | §4.14, Q3-9 (l)
+%old
+(l) The envelope alone, `budget_limited`, with one call
+%new
+(l) As in Q3-2, for a fixture with insufficient room for the notice: the envelope alone, `budget_limited`, with one call
+
+%% A16.S29 | exact | EV | §4.14, Q3-9 (m)
+%old
+and a `search` that finds no item, so its answer has structure and no memory text.
+%new
+and a `search` that finds no item, so its answer has structure and no memory text. Use a search whose first permitted item carries no readable coordination content for the ordinary re-issue case. W-77 checks the case where charging the notice page changes the recovery to owner escalation.
+
+%% A16.S30 | exact | EV | Appendix B, C-11.1-9
+%old
+Overlay since checkpoint watermark, else last 7 days with earlier count; pageable | OVL-1 | covered |
+%new
+Overlay of eligible changes since the checkpoint watermark, else last 7 days with earlier count; pageable. An unfinished required earlier count is incomplete overlay coverage. | OVL-1, W-50 | partial | The earlier rule is covered. The added obligations await the new or revised cases listed in this row.
+
+%% A16.S31 | exact | EV | Appendix B, C-11.3-1
+%old
+Read-time catch-up beyond watermark within 1,000 commits / 200 ms | T46, X31(p) | covered |
+%new
+Read-time catch-up beyond the watermark within 1,000 commits with an eligible change, 10,000 eligibility checks and 200 ms | T46, X31(p), W-75 | partial | The earlier rule is covered. The added obligations await the new or revised cases listed in this row.
+
+%% A16.S32 | exact | EV | Appendix B, C-11.3-2
+%old
+Budget exceeded: affected lines (or whole hub) `stale, partial`, no consistency token | T56, V-40 | covered |
+%new
+A cap ends the build: affected lines (or whole hub) `stale, partial`, no consistency token. An unfinished required earlier count is incomplete overlay coverage. For the same pending page, use one generic incomplete refusal for any projection cap that prevents safe delivery. Give no cap name or hint about what stopped the build. Release no row and advance no cursor. | T56, V-40, W-50, W-75 | partial | The earlier rule is covered. The added obligations await the new or revised cases listed in this row.
+
+%% A16.R1 | exact | EV | §4.10, new rows W-75 to W-77
+%before
+
+**Compatibility note for Profile 0.60 §6 P-3,**
+%insert
+| W-75 | §§10.10, 11.1, 11.3, 13.1, 20; C-11.3-1, -2; W-64, W-65 | What a hidden change may do to a build | Count eligible commits and eligibility checks by a means apart from the product. **Commits.** 999, 1,000 and 1,001 eligible commits wait; the second store has 1,001 ordinary hidden ones besides (notes, a coordination record, a close, a checkpoint). One commit is mixed, and one holds several eligible changes. L0, L1 and `get_context` with and without a task → current up to 1,000, incomplete at 1,001, equal in both stores, source pages included. The added commits without the mark → incomplete. Include a readable control that counts and an unreadable effective barrier that does not: it removes its line. The agent's own grant change counts, that of another session does not. After the projection has caught up → current, with the same content in both stores. On a copy only hidden work is caught up → still equal. **Checks,** at the product's own cap. Hold time fixed. Test 9,999, 10,000 and 10,001 candidate checks with at most 1,000 eligible commits, first in a narrow physical gap and then in more than 1,000 physical commits → incomplete only at 10,001. In a separate case cross both work caps and require the same generic incomplete result. Observe batch and check sizes at the storage boundary. Reject any fetch, materialization or sort of the whole gap before the cap, or a second unbounded pass, even if the output is right. Test reused decisions under unchanged and changed rights. Keep rebuilds and all L0 sections within the same remaining bounds. The cut of only the earlier count: W-50. **Time,** with an injected clock and waits that return late. Test the incomplete-page and no-page forms separately. Cut before and after the snapshot, during recheck or reassembly, and at final fit. For a served page check the notice and required coverage and the 8d position and time rules in both forms. For the same pending ordinary page and the same pending source page, in separate runs let the eligible-commit cap, the eligibility-check cap and elapsed time each stop delivery. Require the same public refusal and recovery advice, no echoed token, no released row and no cursor advance. Once work fits, retry the original valid continuation and check that no row was lost or repeated. Check that only bounded fallback and safety checks occur after expiry. Stop both stores at the same readable point → equal. **Release.** Between build and release put, one at a time, an ordinary hidden commit, an unrelated control and an unrelated grant, and the hidden commit again at each further release of the same request → the page goes out as built. A visible change, and a barrier on a shown record → built again with what is left of the caps. **Owner's numbers.** Count owner totals with and without hidden work at each cap, once with a retry → each number counts builds, and stays as it is without hidden work. Status by an agent, and by another principal → no such field. A real restart → zero. **Report,** without a pass mark: reply time separately from build cutoff, and ends by cap, for the same readable load with and without hidden changes. Mutants: every commit counts; the whole commit counts as eligible; no cap on checks, or only one on commits; the gap fetched whole before the cap; an old decision used after a change of rights; the cap named; a barrier skipped as not eligible; the clock read only before a wait; any commit builds the page again |
+| W-76 | §§6.2, 11.2, 12.1; T46, T55 | A hidden close | A readable commitment "send the report" of the agent session, and a readable record with the same key and another value. In the second store the owner ends the commitment by a hidden act: on separate copies fulfilled, released, withdrawn, and superseded by a hidden record. **Read.** L0, L1, `get_context` with a hit on it, `expand`, `search` with its order of hits, a key offer and its re-delivery, before and after catch-up, from cached and from canonical rows → equal in both stores: open, in the offer and in the conflict. The owner sees it ended. **Controls.** The same act without the mark → it leaves the lines and the offer, and `expand` shows the new status. Separate the ordinary hidden or suppressed input from a control with an authorized effect. Compare an act hidden at creation, a previously readable act whose tag later excludes it, and a restriction on the target itself. Keep the control effect and notice where required: a suppressed or deleted act that is not excluded still withholds the line. Compare both a close and a supersession before and after suppression, deletion and payload purge. Check the sources, cues and same-key conflicts as well as the displayed status. **Offer.** Release a different row and leave the target row undelivered. Test the same admissible second call before and after the hidden close → refused as incomplete both times. **Change.** With the whole offer released, the session closes, and on a copy supersedes, the commitment → `revision_conflict` in the same form for each kind of hidden act, without `current_revision`; a replay gives the same refusal; no coordination record or act is new or changed, and Amendment 13's rules for the stored result hold. After a readable act both operations → `revision_conflict` with the current revision. **Retry.** For each operation, first store a conflict with an authorized current revision. Restrict that revision and retry the same request. Require no disclosure of the restricted detail and no new mutation or terminal binding. A session without the right → a recorded conflict, equal in reply and effect in both stores. Mutants: the act applied before rights are judged; the stored status in `search`, in the offer or in its admission; a suppressed readable act reopens the line; a purged hidden act withholds it; the refusal names the hidden act; the stored detail is delivered after its restriction; the change follows the reader's status |
+| W-77 | §§10.10, 11.1, 13.1, 13.2, 18; V-60, W-64 | The notice on other pages | For an agent session, one `search` walk with pages with and without coordination content; `expand`, a key offer and its re-delivery → only the second sentence, once in data and once in text, on exactly the pages that carry the content. Test a readable coordination decision at a history layer that delivers its content → the same. Test provenance-only and empty history and evidence pages without a status notice. If an evidence layer serves readable coordination content, it follows the direct-answer rule and gets the same positive check. Acknowledgements, bare envelopes and replies to the owner → none. A context page with a coordination hit → both sentences once, and no third. **Fit.** Distinguish a lawful empty page, a notice-only recovery page and a bare envelope, for each form. Test a search where the first coordination item fits without its notice but not with it, one with zero excerpt allowance and enough structure and task room, and one with no task room. Check both outgoing forms and their charges. Use an `expand` where a readable coordination item is displaced by the notice. Check the release record and task draw-down for both sent forms. In a separate run remove read access to that item after fitting and before release. Require the same permitted reply as for a fresh call under the new rights, or the applicable release refusal. In a separate run commit a barrier on the displaced item after the notice-only release record commits and before `begin_send`. Require the send fence to withhold the committed reply. Use a task balance that would permit the ordinary recovery without the notice charge but is too small after it. Require the owner's escalation when §10.10 calls for it. At the send boundary, check the zero-excerpt search with room for the notice and the spent-task control against V-60. The notice-only page keeps the cursor and the required coverage. No stored offer or result holds it. All of it equal in both stores. W-64's empty, cut and source pages stay. Mutants: the notice chosen by operation alone; only if a hidden act exists; the item tested without its notice; no notice because the item did not fit; charged as an excerpt; required coverage dropped for it |
+
+%.

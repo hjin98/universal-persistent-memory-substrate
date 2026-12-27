@@ -1,0 +1,754 @@
+%% F.C1 | frame | D4 | front matter, Kind
+%line
+**Kind:** Bo
+%old
+(core 6.25 §16, Gate 0:
+%new
+(core 6.34 §16, Gate 0:
+%note
+F-B73-01.
+
+%% F.C2 | frame | D4 | front matter, Parents
+%line
+**Parents (a
+%old
+**Parents (accepted-current):** D1 1.22 (
+%new
+**Parents (accepted-current):** core 6.34 (D-208) with its Amendment 1 (D-223), retrieval annex 6.32 (D-206), D2 1.18 (D-208) and D1 1.22, the core and the annex with the changes that the ratified Amendments 1 to 23 and 25 to 28 (of 27, part A only) make to them. **Parents as the earlier revisions named them:** D1 1.22 (
+%note
+F-B73-01.
+
+%% F.C3 | frame | D4 | "How to read this text"
+%line
+**How to rea
+%old
+is core 6.25, except that core §12.7 and the backup, restore and deletion rules of core §§12.4, 13 and 14.2 are core 6.29's, "R n"
+%new
+is core 6.34, "R n"
+%note
+F-B73-01.
+
+%% F.C4 | frame | D4 | "How to read this text"
+%line
+**How to rea
+%old
+; core candidate 6.30 for core §10.4.2 items 2 and 7 and core §14.2's query limits and context allocation), "D1" D1 1.22.
+%new
+), "D1" D1 1.22. "Amendment n" is the ratified Amendment n of D4 0.85 and evidence 1.89.
+%note
+F-B73-01.
+
+%% F.C5 | frame | D4 | §2, "Archive"
+%line
+| **Archive*
+%old
+core 6.29 §12.7
+%new
+core 6.34 §12.7
+%note
+F-B73-01.
+
+%% F.C6 | frame | D4 | §5.2, row `tombstone`
+%line
+| `tombstone` | `(
+%old
+core 6.29 §14.2
+%new
+core 6.34 §14.2
+%note
+F-B73-01.
+
+%% F.C7 | frame | D4 | §9.2, restriction tags
+%line
+**Restriction tags and i
+%old
+core candidate 6.32 §7.4
+%new
+core 6.34 §7.4
+%note
+F-B73-01.
+
+%% F.C8 | frame | D4 | §10.3, "Per build"
+%line
+   - **Per b
+%old
+core candidate 6.30 §14.2
+%new
+core 6.34 §14.2
+%note
+F-B73-01.
+
+%% F.C9 | frame | D4 | §10.10, first sentence
+%line
+Every result
+%old
+core candidate 6.30 §10.4.2 item 2
+%new
+core 6.34 §10.4.2 item 2 as amended by Amendments 14 and 16
+%note
+F-B73-01.
+
+%% F.C10 | frame | D4 | §10.10, structure limit
+%line
+  - `G_ref`
+%old
+core candidate 6.30 §14.2
+%new
+core 6.34 §14.2
+%note
+F-B73-01.
+
+%% F.C11 | frame | D4 | §10.10, task allowance
+%line
+  - The task
+%old
+core candidate 6.30 §10.4.2 item 2
+%new
+core 6.34 §10.4.2 item 2
+%note
+F-B73-01.
+
+%% F.C12 | frame | D4 | §10.10, control envelope
+%line
+- The **cont
+%old
+core candidate 6.30 §10.4.2 item 2
+%new
+core 6.34 §10.4.2 item 2
+%note
+F-B73-01.
+
+%% F.C13 | frame | D4 | §10.10, "A way forward"
+%line
+- **A way fo
+%old
+core 6.30 §10.4.2 item 2
+%new
+core 6.34 §10.4.2 item 2 as amended by Amendment 16
+%note
+F-B73-01.
+
+%% F.C14 | frame | D4 | §12.1, keys
+%line
+2. **Keys**
+%old
+core candidate 6.32 §5.4
+%new
+core 6.34 §5.4
+%note
+F-B73-01.
+
+%% F.C15 | frame | D4 | §12.6, "Lifecycle"
+%line
+**Lifecycle*
+%old
+core 6.29 §12.4
+%new
+core 6.34 §12.4 as amended by Amendments 21 and 22
+%note
+F-B73-01.
+
+%% F.C16 | frame | D4 | §12.6, "Completion"
+%line
+**Completion
+%old
+core 6.29 §12.7
+%new
+core 6.34 §§12.4 and 12.7 as amended by Amendment 22
+%note
+F-B73-01.
+
+%% F.C17 | frame | D4 | §14.3, no off-machine method
+%line
+| Loss of this machine, no off
+%old
+core 6.29 §12.7
+%new
+core 6.34 §12.7 as amended by Amendment 23
+%note
+F-B73-01.
+
+%% F.C18 | frame | D4 | §14.4, step 2
+%line
+   If nothin
+%old
+core 6.29 §12.7's warning
+%new
+core 6.34 §12.7's warning
+%note
+F-B73-01.
+
+%% F.C19 | frame | D4 | §14.4, after an unproven restore
+%line
+Deleted cont
+%old
+core 6.29 §12.7
+%new
+core 6.34 §12.7
+%note
+F-B73-01.
+
+%% F.C20 | frame | D4 | §14.5, heading
+%line
+### 14.5 Bac
+%old
+core 6.29 §12.7, D-163
+%new
+core 6.34 §12.7 as amended by Amendments 19, 22, 23 and 26, D-163
+%note
+F-B73-01.
+
+%% F.C21 | frame | D4 | §14.5, holder of an archive
+%line
+- **What an
+%old
+core 6.29 §12.7
+%new
+core 6.34 §12.7
+%note
+F-B73-01.
+
+%% F.C22 | frame | D4 | §14.6, heading
+%line
+### 14.6 Con
+%old
+core 6.29 §12.7
+%new
+core 6.34 §12.7
+%note
+F-B73-01.
+
+%% F.C23 | frame | D4 | §14.7, authorization
+%line
+- **Authoriz
+%old
+core 6.29 §12.7
+%new
+core 6.34 §12.7
+%note
+F-B73-01.
+
+%% F.C24 | frame | D4 | §15, recovery key pair
+%line
+- **Recovery key p
+%old
+core 6.29 §12.7
+%new
+core 6.34 §12.7
+%note
+F-B73-01.
+
+%% F.C25 | frame | D4 | §21, row on protection
+%line
+| What prote
+%old
+core 6.29 §12.7
+%new
+core 6.34 §12.7 as amended by Amendments 19, 23 and 26
+%note
+F-B73-01.
+
+%% F.C26 | frame | D4 | §22, archive schedule
+%line
+| Archive sc
+%old
+core 6.29 §14.2
+%new
+core 6.34 §14.2
+%note
+F-B73-01.
+
+%% F.C27 | frame | D4 | §24, R-9
+%line
+| R-9 | Code
+%old
+Core 6.25 §10.4
+%new
+Core 6.34 §10.4
+%note
+F-B73-01.
+
+%% F.C28 | frame | D4 | §24, R-10
+%line
+| R-10 | Cor
+%old
+Core 6.29 §14.2
+%new
+Core 6.34 §14.2
+%note
+F-B73-01.
+
+%% F.C29 | frame | D4 | §24, R-20
+%line
+| R-20 | The
+%old
+Core 6.29 §12.7
+%new
+Core 6.34 §12.7
+%note
+F-B73-01.
+
+%% F.C30 | frame | D4 | §24, R-21
+%line
+| R-21 | A c
+%old
+Core 6.29 §12.7
+%new
+Core 6.34 §12.7
+%note
+F-B73-01.
+
+%% F.C31 | frame | D4 | §24, R-22
+%line
+| R-22 | Pub
+%old
+Core 6.29 §12.7:
+%new
+Core 6.34 §12.7 as amended by Amendment 19:
+%note
+F-B73-01.
+
+%% F.C32 | frame | D4 | §24, R-25
+%line
+| R-25 | Cor
+%old
+Core 6.29 §12.7
+%new
+Core 6.34 §12.7
+%note
+F-B73-01.
+
+%% F.C33 | frame | D4 | §24, R-23
+%line
+| R-23 | Pro
+%old
+Core 6.29 §12.7
+%new
+Core 6.34 §12.7
+%note
+F-B73-01.
+
+%% F.C34 | frame | D4 | §24, R-24
+%line
+| R-24 | E1
+%old
+Core 6.29 §12.7
+%new
+Core 6.34 §12.7
+%note
+F-B73-01.
+
+%% F.C35 | frame | D4 | §24, R-27
+%line
+| R-27 | The
+%old
+core candidate 6.30 §14.2
+%new
+core 6.34 §14.2
+%note
+F-B73-01.
+
+%% F.C36 | frame | D4 | §24, R-33
+%line
+| R-33 | A `
+%old
+Core candidate 6.30 §10.4.2 item 2
+%new
+Core 6.34 §10.4.2 item 2 as amended by Amendment 16
+%note
+F-B73-01.
+
+%% F.C37 | frame | EV | front matter, Kind
+%line
+**Kind:** Ex
+%old
+(core 6.25 §16, Gate 0:
+%new
+(core 6.34 §16, Gate 0:
+%note
+F-B73-01.
+
+%% F.C38 | frame | EV | front matter, Parents
+%line
+**Parents (a
+%old
+**Parents (accepted-current):** core 6.25 §§15
+%new
+**Parents (accepted-current):** core 6.34 (D-208) with its Amendment 1 (D-223), retrieval annex 6.32 (D-206), D2 1.18 (D-208) and D1 1.22, the core and the annex with the changes that the ratified Amendments 1 to 23 and 25 to 28 (of 27, part A only) make to them. **Parents as the earlier revisions named them:** core 6.25 §§15
+%note
+F-B73-01.
+
+%% F.C39 | frame | EV | front matter, after "Bound with"
+%line
+**Bound with:**
+%after
+(`UPMS_Owner_Decisions_Gate0_2026-11-06.md`) and run normally.
+%insert
+
+**How to read core citations.** "Core §n" is core 6.34. For rules carried from the ratified amendments, read "core" as core 6.34 and its Amendment 1 with the applicable ratified changes and activation conditions. "Amendment n" is the ratified Amendment n of D4 0.85 and evidence 1.89.
+%note
+F-B73-01. The reading rule of D4.
+
+%% F.C40 | frame | EV | §4.10, W-90
+%line
+| W-90 | Cor
+%old
+Core §§9.4, 12.4, 15 (D1), 15.1;
+%new
+Core 6.34 §§9.4, 12.4, 15 (D1) and 15.1 as amended by Amendment 21;
+%note
+F-B73-01.
+
+%% F.C41 | frame | EV | §4.11, heading
+%line
+### 4.11 Cas
+%old
+core 6.25 T169 to T173
+%new
+core 6.34 T169 to T173, T169 as amended by Amendment 16
+%note
+F-B73-01.
+
+%% F.C42 | frame | EV | §4.13, heading
+%line
+### 4.13 Cas
+%old
+core 6.29 T174 to T179, B1
+%new
+core 6.34 T174 to T179 and B1; T175, T177, T178 and B1 as amended by Amendments 19, 22, 23 and 26
+%note
+F-B73-01.
+
+%% F.C43 | frame | EV | §4.14, Q3-1
+%line
+| Q3-1 STRUC
+%old
+core 6.30 §10.4.2
+%new
+core 6.34 §10.4.2 as amended by Amendments 14 and 16
+%note
+F-B73-01.
+
+%% F.C44 | frame | EV | §5, I-6
+%line
+| I-6 Tool-m
+%old
+core 6.25 §10.4.2
+%new
+core 6.34 §10.4.2 as amended by Amendments 14 and 16
+%note
+F-B73-01.
+
+%% F.C45 | frame | EV | §8, B1
+%line
+| B1 (core 6
+%old
+B1 (core 6.29)
+%new
+B1 (core 6.34 as amended by Amendment 22)
+%note
+F-B73-01.
+
+%% F.C46 | frame | EV | §8, T169
+%line
+| T169 (core
+%old
+T169 (core 6.25)
+%new
+T169 (core 6.34 as amended by Amendment 16)
+%note
+F-B73-01.
+
+%% F.C47 | frame | EV | §8, T170
+%line
+| T170 (core
+%old
+T170 (core 6.25)
+%new
+T170 (core 6.34)
+%note
+F-B73-01.
+
+%% F.C48 | frame | EV | §8, T171
+%line
+| T171 (core
+%old
+T171 (core 6.25)
+%new
+T171 (core 6.34)
+%note
+F-B73-01.
+
+%% F.C49 | frame | EV | §8, T172
+%line
+| T172 (core
+%old
+T172 (core 6.25)
+%new
+T172 (core 6.34)
+%note
+F-B73-01.
+
+%% F.C50 | frame | EV | §8, T173
+%line
+| T173 (core
+%old
+T173 (core 6.25)
+%new
+T173 (core 6.34)
+%note
+F-B73-01.
+
+%% F.C51 | frame | EV | §8, T174 to T179
+%line
+| T174 to T1
+%old
+T174 to T179 (core 6.29)
+%new
+T174 to T179 (core 6.34; T175, T177 and T178 as amended by Amendments 19, 22, 23 and 26)
+%note
+F-B73-01.
+
+%% F.C52 | frame | EV | Appendix B, C-10.10-2
+%line
+| C-10.10-2 | Ever
+%old
+core candidate 6.30 §10.4.2 item 2
+%new
+core 6.34 §10.4.2 item 2 as amended by Amendments 14 and 16
+%note
+F-B73-01.
+
+%% A15.F73-02 | prose | D4 | §5.4, point 4
+%old
+If no authorized attempt can finish the comparison, “A refusal for time” (§15) applies.
+%new
+If the §15 time limit prevents completion of the comparison, apply §15's time-refusal rule.
+%cause
+`schema_unsupported{reason:key_deadline}` for a pre-commit time refusal
+%note
+F-B73-02. The reviewer's sentence. A database fault does not go to the rule on time.
+
+%% A25.F73-03 | exact | EV | §4.10, W-75
+%line
+| W-75 |
+%after
+for the same readable load with and without hidden changes.
+%insert
+ Idleness alone cannot establish private work.
+%note
+F-B73-03. From part B.
+
+%% A3.F73-03 | exact | D4 | §12.7, "Lost parts"
+%after
+For a deletion, report the failed surface and retry. Record the failure when the database is available.
+%insert
+ Search reports affected work as unevaluated when it detects damage in bytes it needs. An A merge that cannot read a carried part defers and retries. Neither detection queues a rebuild. An authorized rebuild can replace affected parts when it completes coverage for the eligible served version. The staged presence checks can admit damaged bytes.
+%note
+F-B73-03. From the Limits, "Search and merge".
+
+%% A5.F73-03 | exact | EV | §4.9, V-16
+%line
+| V-16 |
+%after
+a correct file visible before the deadline whose durable publication completes after it.
+%insert
+ X18 still measures end-to-end site-loss recovery against core §14.2 and D4 §§14.3–14.4, including canonical RPO, log RPO and RTO. V-16 supplies evidence about the WAL archive leg only.
+%note
+F-B73-03. From the paragraph below the row of C-14.3-6.
+
+%% A6.F73-03 | prose | EV | §7, first paragraph
+%after
+or that did not run is reported as a gap and blocks the gate.
+%insert
+ The cases T36, T46, W-18, T143, CAP-1, F1-man and T04 are checked again under the revised instructions before they count as passed. The changed cases V-3, CM-1, CM-6, W-23, Q4-1, Q4-5, V-60, BK-2 and T55 do not count as passed until they are tested in their changed form.
+%cause
+The cases are checked again under the revised instructions before they count as passed.
+V-3, CM-1, CM-6, W-23, Q4-1, Q4-5, V-60, BK-2 and T55 change; T36, T46 and W-18 are extended. Until then these cases do not count as passed.
+%note
+F-B73-03. From "Not changed, only to be followed" and "Effect". The draft names the cases.
+
+%% A7.F73-03 | prose | EV | §4.3, note T145, end
+%line
+**Record and shares.**
+%after
+and to the union in (b).
+%insert
+
+
+**What closes T145, and what it does not cover.** A run with fewer records or plans is a regression test and closes no part. Before T145 closure, verify renewal and honest unavailable coverage on the candidate, with the 60-second deadline and barrier invalidation preserved. Every incomplete exact comparison fails. T145 does not cover: plans with a stated language; ranking, concurrent writers, a crash, response pages or work limits; that the product reports a word as incomplete where a rule cannot represent it; and speed: latency over F-ENV is W-27. Only the English analyzer meets the full size.
+%cause
+A run with fewer records or plans is a regression test and closes no part.
+Before T145 closure, verify renewal and honest unavailable coverage on the candidate, with the 60-second deadline and barrier invalidation preserved. Every incomplete exact comparison fails.
+No plan has a stated language.
+No ranking, no concurrent writers, no crash, and no response pages or work limits.
+Only the English analyzer meets the full size.
+That the product reports a word as incomplete where a rule cannot represent it.
+Latency over F-ENV is W-27.
+%note
+F-B73-03. From the sentence below the note, "Before T145 can close" and "What T145 does not cover".
+
+%% A8.F73-03a | exact | D4 | §5.4, point 6
+%line
+6. **No way back.**
+%after
+a restore that is not proven is never a way to undo an upgrade.
+%insert
+ The log has no version of its own; a change of its entries needs its own rule.
+%note
+F-B73-03. From the Limits.
+
+%% A8.F73-03b | exact | D4 | §5.4, point 6
+%line
+6. **No way back.**
+%after
+a change of its entries needs its own rule.
+%insert
+ A check that fails under §5.4 permits no other kind of migration.
+%note
+F-B73-03. From "Limit of the recovery image". The rest of that paragraph limits other documents (§7).
+
+%% A14.F73-03 | prose | D4 | §14.2, "A result that cannot be sealed or opened"
+%after
+No result is kept in the clear.
+%insert
+ Earlier clear result rows have no acceptance or conversion rule here.
+%cause
+Earlier clear result rows. This amendment gives them no new acceptance or conversion rule.
+%note
+F-B73-03. From "Why no result needs an exception to sealing".
+
+%% A15.F73-03a | exact | D4 | "How to read this text"
+%after
+with the applicable ratified changes and activation conditions.
+%insert
+ Each approved text needs its own implementation and acceptance before use.
+%note
+F-B73-03. From the head of the technical part. Amendment 21 says it of itself, and the record of D-236 of Amendment 11.
+
+%% A15.F73-03b | exact | EV | front matter, "How to read core citations"
+%after
+with the applicable ratified changes and activation conditions.
+%insert
+ Each approved text needs its own implementation and acceptance before use.
+%note
+F-B73-03. As in D4.
+
+%% A15.F73-03c | exact | D4 | §15, "Removals"
+%after
+Apply the removal, cache, send and holder-clearance rules in force.
+%insert
+ Neither expiry, eviction nor the observed exit of one process proves that the host erased copies.
+%note
+F-B73-03. From the Limits.
+
+%% A16.F73-03a | exact | D4 | §11.3, "Caps of a build"
+%line
+- *Work:* 1,000 distinct commits
+%after
+and 10,000 eligibility checks, each of one change (**initial default**).
+%insert
+ The number may change; a finite cap must stay.
+%note
+F-B73-03. From the Limits.
+
+%% A16.F73-03b | exact | D4 | §11.3, "Caps of a build"
+%line
+- *Time:* 200 ms elapsed
+%after
+including a late final fit.
+%insert
+ The last safety checks, the protection notices, the incomplete reply and the delivery may end later; this text sets no time for them.
+%note
+F-B73-03. From the Limits, "Two kinds of time".
+
+%% A16.F73-03c | exact | D4 | §11.3, "Caps of a build"
+%line
+- *Time:* 200 ms elapsed
+%after
+this text sets no time for them.
+%insert
+ Retrieval in `get_context` is no part of the projection build and keeps its own limits.
+%note
+F-B73-03. From the read-through.
+
+%% A16.F73-03d | prose | EV | §4.10, W-77
+%line
+| W-77 |
+%before
+ Mutants: the notice chosen by operation alone
+%insert
+ F-B28-01 and F-B28-02 close in the program only with the code and W-75 to W-77.
+%cause
+F-B28-01 and -02 get their text here. They close in the program only with the code and W-75 to W-77.
+%note
+F-B73-03. From the Limits.
+
+%% A17.F73-03a | exact | EV | §4.13, BK-10 (c)
+%line
+| BK-10 VOID-REPLAY |
+%after
+using permitted proof or separate acknowledgment before replay.
+%insert
+ BK-3 remains the direct witness for local-log proof when the loss control uses acknowledgment.
+%note
+F-B73-03. From the Limits. "The loss control" is this run.
+
+%% A17.F73-03b | exact | D4 | §14.4, step 3, "Containment"
+%after
+runs against the latest committed state and decides such an entry `void` (D-150).
+%insert
+ For a prior restore hold, follow the explicit §14.2(d) rule and BK-10(h).
+%note
+F-B73-03. From the Limits. The draft says that the older words of step 3 summarize ordinary start too broadly.
+
+%% A17.F73-03c | exact | D4 | §14.4, step 3, "A blocked check"
+%after
+A later `restore resolve --reissue` follows its own rule below.
+%insert
+ Load, proof, final recording, permanent failure and recovery after loss of all usable sources are outside the step 3 pause.
+%note
+F-B73-03. From the Limits.
+
+%% A18.F73-03 | exact | D4 | §12.5, "Opening"
+%after
+and that rows and plan are as it last saw them.
+%insert
+ Neither a `span` row nor the plan has a digest: a changed but valid class, origin or language is not noticed.
+%note
+F-B73-03. From the Limits.
+
+%% A20.F73-03 | exact | EV | §4.10, W-80
+%line
+| W-80 |
+%before
+ Mutants: the refusal stored as the result
+%insert
+ A repeated offer can still lose an earlier material gap ("Needs its own text"). W-80 concerns a fresh offer and does not close this.
+%note
+F-B73-03. From the Limits.
+
+%% A21.F73-03 | exact | D4 | §15, "Cached entries"
+%line
+  - **Cached entries.**
+%after
+Prove holder clearance separately before confirmation.
+%insert
+ Holder clearance is evidence of custody ending. Physical erasure remains unproved.
+%note
+F-B73-03. From the Limits.
+
+%% A23.F73-03 | prose | D4 | §14.5, "Protects now", after "Limits"
+%line
+  - **Limits.** An archive protects now
+%after
+otherwise it **could not be checked**.
+%insert
+
+  - **What credit does not prove.** The wall-clock estimate across a computer restart can be too young or too old if either the recorded entry date or the clock at the new start was wrong. Credit can outlast the stated elapsed limit or end early. Giving up a listing leaves prior credit and any recorded doubt as they were. After a stop before recording, credit can last until a later recorded fault or an age limit, even if the file is still missing or wrong. A fault that disappears before another check can go unreported. A later match in a file list does not prove that bad bytes were replaced. An old list can also miss a replacement of the same size, and a listed digest may describe the bytes received.
+%cause
+The wall-clock estimate across a computer restart can be too young or too old if either the recorded entry date or the clock at the new start was wrong. Credit can outlast the stated elapsed limit or end early.
+Giving up a listing leaves prior credit and any recorded doubt as they were. After a stop before recording, credit can last until a later recorded fault or an age limit, even if the file is still missing or wrong. A fault that disappears before another check can go unreported.
+A later match in a file list does not prove that bad bytes were replaced. An old list can also miss a replacement of the same size, and a listed digest may describe the bytes received.
+%note
+F-B73-03. Three items of the Limits, word for word, with a title of mine.

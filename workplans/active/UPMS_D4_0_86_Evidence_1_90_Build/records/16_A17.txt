@@ -1,0 +1,156 @@
+%% A17.D1 | exact | D4 | §14.4 step 3
+%old
+The log is processed once, in position order, against it:
+%new
+The log is processed once, in position order, against it. **A blocked check.** While carrying out this restore's step 3, pause at a required check whose result cannot yet be established because a read or write is blocked. This includes required checks at the final classification, purge and barrier gates before step 4. A later `restore resolve --reissue` follows its own rule below. The block establishes neither an outcome nor absence, damage, loss or inability to apply. Time elapsed is no proof. Keep the restored instance closed and report the block. Preserve independently established decisions, holds and restrictions. On continuing the same replay, first verify the effect of any write whose result is uncertain. Continue in position order, completing only work still needed. Until verified, neither repeat that write nor advance past it. Finish replay, the required purge and the barriers before step 4. Step 5 still requires the completed restore record. The branches:
+
+%% A17.D2 | exact | D4 | §14.4 step 3
+%old
+conflicts with a decision entry or cannot be read contains the scope. If no row is present, its outcome
+%new
+conflicts with a decision entry or is damaged contains the scope. If the row is proved absent, its outcome
+
+%% A17.D3 | exact | D4 | §14.4 step 3, `--reissue`
+%old
+and corrects, redacts or deletes it by a new request.
+%new
+and corrects, redacts or deletes it by a new request. A blocked check of a replacement proves no loss. Before disposition, report the blocked prerequisite, leave the entry unresolved and preserve its scope hold. Make no disposition on that cause. If a disposition is already durable, preserve it and report separately any block on the new request. Retry any existing new request by its own identity. The block itself changes no restriction and does not close other scopes.
+
+%% A17.D4 | exact | D4 | §14.4 step 3, last paragraph
+%old
+is in neither the restored state nor the log is applied all the same
+%new
+is proved absent from both the restored state and the log is applied all the same
+
+%% A17.D5 | exact | D4 | §14.4 step 3, last paragraph
+%old
+missing since restore ⟨id⟩" (core §12.4, restore closure).
+%new
+missing since restore ⟨id⟩" (core §12.4, restore closure). A redaction's replacement counts as absent, too, only when it is proved absent from both the restored state and the log.
+
+%% A17.D6 | exact | D4 | §14.4 step 3, last paragraph
+%old
+An entry that authenticates but cannot be applied keeps its scope closed.
+%new
+An entry that authenticates but is proved unable to be applied for a reason independent of any blocked check keeps its scope closed.
+
+%% A17.D7 | exact | D4 | §18, new row after `restore_unresolved`
+%old
+because an operation entry's outcome could not be established (§14.4) |
+%new
+because an operation entry's outcome could not be established (§14.4) |
+| `restore_incomplete{restore_id, cause?}` | Replay has entered §14.4 step 3 and a required check is blocked. The owner’s authorized restore command reports this code and restore identity. While step 2 awaits acknowledgment, preserve `restore_unproven{restore_id, interval}`. Preserve specific refusals at their own checks. At a reachable memory endpoint, refuse the request before memory admission, using this code after ordinary authentication and authorization. Apply §13.1 size-only accounting to the daemon’s envelope. If it cannot commit, return `release_unavailable` alone. Name the established cause as `key_store`, `log`, `database` or `storage`, or omit it. The identity and cause carry no raw diagnostic, path or payload. The restore identity grants no access. |
+
+%% A17.E1 | exact | EV | §4.5, Parts of T16(a), U4
+%old
+which has an identity and a scope of its own.
+%new
+which has an identity and a scope of its own. For each replacement run, use a valid selected archive and a schema-admitted stopped installation. The extra operation has no outcome row, no decision and no prior restore hold. The ordinary start for the safety archive decides it once against the intact store. Check that decision in the surviving log and the safety archive. In the replacement runs replay follows that decision and applies its effect at most once. Compare the exact unresolved entries and scopes from those runs independently.
+
+%% A17.E2 | exact | EV | §4.5, Parts of T16(a), U4
+%old
+Every operation without either, that one among them, is `restore_unresolved`
+%new
+Every operation without either is `restore_unresolved`
+
+%% A17.E3 | exact | EV | §4.5, Parts of T16(a), U4
+%old
+Once more, answer "unknown".
+%new
+In a separate stopped-instance replacement run, answer 'unknown' and withhold all other proof of the latest position. Include an operation in its own scope that an earlier restore had already left unresolved. Carry its authentic operation entry and earlier restore hold in the applied log, with no outcome row at the selected cut and no decision. It is distinct from the ordinary pending operation that the safety start decides.
+
+%% A17.E4 | exact | EV | §4.5, Parts of T16(a), end of U4
+%before
+- **U5, refused inputs.**
+%insert
+
+  **Separate loss control.** Fork the stopped state with the extra operation still undecided, before the safety start. Lose the canonical store and retain its authentic log with the entry but no decision. Restore the older archive to an empty destination. The replay state has no outcome row for that entry. Use a permitted proof, or obtain the separate §14.4 acknowledgment before replay. Independently check the exact `unresolved_entries` and corresponding `restore` log list and scopes. The extra operation is listed in both, its scope refuses even the owner’s ordinary access, and neither effect nor decision is made for it. Check these facts again after ordinary restart. This control makes no safety archive and has its own expected results.
+
+%.
+
+%% A17.E5 | exact | EV | §4.13, BK-10 (c)
+%old
+before its canonical commit, then restore an older archive with that surviving local log.
+%new
+before its canonical commit. Then lose the old canonical store without an admitted start. Keep its authentic log with the entry still undecided. Restore the older archive to an empty destination with that log, using permitted proof or separate acknowledgment before replay.
+
+%% A17.E6 | exact | EV | §4.8, X17, stimulus
+%old
+a mid-chain entry with a corrupt authentication code |
+%new
+a mid-chain entry with a corrupt authentication code; in a fourth, separate run, verify the operation and its scope and establish that its outcome row is present, then damage only that row |
+
+%% A17.E7 | exact | EV | §4.8, X17, oracle
+%old
+the third refuses the restore, since the entry cannot name its scope reliably |
+%new
+the third refuses the restore, since the entry cannot name its scope reliably. The fourth run contains the scope as `restore_unresolved`, records no new historical outcome for that operation, and keeps the scope closed until resolved. Observe which condition replay establishes for the row. Require present and damaged. An absent classification fails even if the scope remains closed |
+
+%% A17.E8 | exact | EV | §4.8, X17, mutants
+%old
+| Deciding `void` against the cut |
+%new
+| Deciding `void` against the cut; treating the damaged row as absent |
+
+%% A17.E9 | exact | EV | §4.9, V-61
+%old
+"Cannot be read" branch not stimulated | X17: unreadable idempotency row → scope contained. Mutant: unreadable treated as absent
+%new
+Damaged-row branch and blocked check not stimulated | Damage or block only the required outcome-row check. X17 verifies that replay establishes that the row is present and damaged and leaves the scope contained. A temporary block pauses replay without classifying the entry in W-68. Mutant: damaged or blocked treated as absent
+
+%% A17.E10 | exact | EV | Appendix B, C-14.4-7
+%old
+conflicting with a decision entry or unreadable: scope contained |
+%new
+conflicting with a decision entry or damaged: scope contained. For the distinct blocked-check case see C-18-27a |
+
+%% A17.E11 | exact | EV | Appendix B, C-14.4-7, note
+%old
+| X17, V-61 | covered | V-61 (1.3) exercises: "Cannot be read" branch not stimulated
+%new
+| X17, V-61 | covered | V-61 (1.3) exercises: damaged-row branch not stimulated
+
+%% A17.E12 | exact | EV | Appendix B, C-14.4-12
+%old
+then tombstones purge restored payloads |
+%new
+then tombstones purge restored payloads. For the distinct blocked-check case see C-18-27a |
+
+%% A17.E13 | exact | EV | Appendix B, C-14.4-13
+%old
+listed in `missing_references`, rendered "missing since restore" |
+%new
+listed in `missing_references`, rendered "missing since restore". For the distinct blocked-check case see C-18-27a |
+
+%% A17.E14 | exact | EV | Appendix B, C-14.4-14
+%old
+An entry that authenticates but cannot be applied keeps its scope closed |
+%new
+An entry that authenticates but is proved unable to be applied for a reason independent of any blocked check keeps its scope closed. For the distinct blocked-check case see C-18-27a |
+
+%% A17.E15 | exact | EV | Appendix B, C-14.4-19
+%old
+Tombstoned restored payload purged before serving |
+%new
+Tombstoned restored payload purged before serving. For the distinct blocked-check case see C-18-27a |
+
+%% A17.E16 | exact | EV | Appendix B, C-14.4-34
+%old
+applies neither the correction nor the redaction, and says so first |
+%new
+applies neither the correction nor the redaction, and says so first. For the distinct blocked-check case see C-18-27a |
+
+%% A17.E17 | exact | EV | Appendix B, C-18-27 and new row C-18-27a
+%old
+| C-18-27 | `restore_unresolved` | X17 | covered | closed by X17 (§4.8); was: S (X17) |
+%new
+| C-18-27 | `restore_unresolved` | X17 | covered | closed by X17 (§4.8); was: S (X17) |
+| C-18-27a | Step 3 pause and resumption, required read, decision write, purge and barrier gate, no false loss, reissue prerequisite, owner report and accountable memory refusal (§§13.1, 14.4, 18) | W-68 | open until witnessed | Amendment 17 |
+
+%% A17.R1 | exact | EV | §4.10, new row W-68
+%before
+| W-75 |
+%insert
+| W-68 | §§13.1, 14.4 step 3, 18; X17, T13 (e), BK-10 (h) | A restore that is blocked for now | Restore an archive to an empty destination. In a separate proof-withheld run check `restore_unproven` and its identity and interval before acknowledgment. After acknowledgment, in separate runs block a required read of a present outcome row, the required opening of a surviving sealed receipt, the append of its recovered decision, the check for a needed and surviving redaction replacement, and the purge of a restored tombstoned payload. In a separate run, complete the required purge and block establishment of a required barrier. Verify that neither the completed restore record nor serving is allowed until that barrier is established. Inject at the reached check before its result is established. For the append also lose the reply after durable writing. Observe attempted decision writes as well as durable entries. Require verification of the first write before any second attempt or any advance past it. When verification shows that the first write is durable, require one attempt in total. Require the authorized restore report to carry `restore_incomplete` and the same restore identity. If it gives a cause, require the established cause from the allowed set. Reject any raw diagnostic, path or payload. Require no hold, missing reference or new outcome inferred from the block. Require no completed restore record and no serving while blocked. On a reachable, authenticated and authorized memory path, check the accounted typed refusal, then separately fail only its accounting commit and require `release_unavailable` alone. Continue the same replay and compare effects, decisions, holds, missing references and purge with the undisturbed run, mapping restore identities. When Amendment 11 choice 1 is in force, use a replacement in the selected recovery state that remains eligible after replay. Check that a blocked read does not classify it as not recovered. Compare the exact protected `replacements_not_recovered[]` identities with the undisturbed run. Use separate controls for a proved absent outcome row, a damaged outcome row with a verified entry and scope, and a still-needed redaction replacement proved lost from every copy. Require `restore_unresolved` with no decision for each of the two rows, and the lost replacement in `missing_references`, with its original blocked and purged. Separately block a surviving replacement read before `--reissue` disposition and check the old hold, no new disposition or loss claim, and successful retry after repair. Mutants: treat a blocked check as absence, retry an already durable decision after a lost reply, or open with a required barrier unfinished. Further mutants: open with the required purge unfinished, refuse the blocked `--reissue` as `reissue_replacement_lost`, or send the typed refusal although its accounting failed. Joint mutant: record the blocked replacement as not recovered. |
+
+%.

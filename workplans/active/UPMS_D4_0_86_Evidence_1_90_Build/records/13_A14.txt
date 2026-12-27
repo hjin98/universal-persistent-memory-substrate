@@ -1,0 +1,548 @@
+%% A14.9a | exact | D4 | §14.2, head
+%old
+### 14.2 Log first, then the canonical store (Contract)
+%new
+### 14.2 Log first, then the canonical store (Contract)
+
+Use these proofs for requests of a log-writing kind, including before an entry. Admission means admission to the log. It is separate from a recorded outcome, delivery or removal of a restore hold.
+
+| State | What proves it |
+| --- | --- |
+| Not admitted | Serialized reconciliation proves no authenticated operation entry in either enabled copy, no canonical effect and no outstanding append that can still produce an entry. An uncertain append or a part by itself proves neither state. A stored terminal pre-entry result still follows §6.2 |
+| Admitted | The matching operation entry, authenticated in either enabled log copy |
+| Decided | The outcome independently established for this binding and every required decision durable. For a restore resolution R, both its commit and the old entry's disposition must be durable. A disposition establishes no historical commit or void for the old entry |
+
+For unresolved admission and existing results use §6.2. For delivery apply current authority, eligibility, bounds and §§13.1–13.2. For historical replay and hold exit use §14.4. Resume a matching admitted request only where §14.4 and §14.6 permit it. Complete the required entry copies before applying an effect that has not already occurred. A retry adds no second operation entry or effect.
+
+%% A14.9b | exact | D4 | §14.2, before "Existence by authenticated presence"
+%old
+**Existence by authenticated presence.** An entry exists if
+%new
+**The refusal.** Apply current authorization and the post-restore admission gate before disclosing any phase or result. Report the first required step that is blocked. For a blocked required local append or unresolved append reconciliation, use `recovery_log_unavailable` while the log blocks the request. An uncertain append makes no claim of absence. Keep the existing refusals for proved damage or failed authentication. A required append blocked by the off-site copy at 5 s returns `recovery_log_unavailable`. A required key-store access blocked by an outage returns `payload_unavailable{reason:kms}`. A data-replica failure returns `replica_unavailable` where that replica blocks the required step.
+
+On a dependency refusal include both `pending:true` and the request ID only if an authorized matching entry is authenticated and its required decision is still outstanding. The protocol reply identifier is separate. An authorized matching entry still awaiting a decision without a dependency refusal returns `pending` with its request ID. Disclose an `outcome` only if independently established for that binding and currently authorized. Include the pending pair if and only if the named condition is proved for this request. An unreconciled append without an authenticated matching operation entry gives neither field. A decided-result delivery refusal instead carries `result_available:false`, the authorized request ID and the independently proved outcome when disclosable. For a surviving unsealed deletion result, only the two authorized original result fields may accompany those delivery details. Add no pending pair.
+
+**The deadline.** Track both applicable fences from the barrier commit while resolving decisions and delivery. If either fence is unfinished at the original two-second deadline, select `barrier_deadline_failed` without waiting for a recovery-log append or result read. On a retry with that deadline past and a fence still unfinished, select the same code without another wait. In both cases apply authorization, post-restore admission and the reply accounting of §13.1 before sending. Once both fences are proved clear, apply the remaining decision and delivery checks on retry. Keep the restriction throughout. Once the barrier commits, hold provisional and lower-priority dependency replies while either fence remains open, up to the original deadline. At that deadline the fence refusal has only its code and the protocol reply identifier. Authorization and post-restore admission still come first.
+
+**More than one service.** Apply §§14.4–14.6 and the post-restore gate first. Honor authorized disable only under §14.5. A local commit alone does not prove required replica durability. A decision cannot proceed without that proof while the replica is required. Once durability and the decision facts are established, finish the decision on a usable log without waiting for a replica or result read that the decision does not need. A void still needs its own durable reason and receipt. Once every required earlier log position is durable, a key-service block on an earlier decision may delay a deletion barrier only if that earlier operation can change its authorization, confirmed targets or effects, schedule or cancellation, or required durability. Decide those prerequisites first under the ordinary rules. In particular, leave a scheduled deletion unexecuted while an earlier authenticated cancellation of that deletion is unresolved. An outage or the passage of its due time does not decide the cancellation. Resolve already committed prerequisites from durable outcome facts when they suffice. A deletion that advances under this rule must still meet the existing copy-accounting and completion rules in §§12.6 and 14.5. Preserve the original log order, restore holds and replay rules.
+
+**A result that cannot be sealed or opened.** No result is kept in the clear. Only a typed key-store outage at result sealing for a committed `deletion_barrier` lets the operation commit before its result is sealed (§15). A schedule or cancellation alone does not qualify. Deferred sealing does not delay enforcement, fencing or log decision. After the decisions are durable and both fences clear, if the result is still unsealed return `payload_unavailable{reason:kms}` with the two authorized original result fields, the `deletion_id` and the `status` of §14.1, and the delivery details above. This is a delivery refusal and carries no operation acknowledgement.
+
+Verify the authenticated entry and committed outcome against the surviving binding and result identity before deriving either field. Seal only that original result and replace the marker atomically. If the proof is unavailable or disagrees, use the applicable refusal and disclose no derived fields. Deliver the sealed result under current authorization, eligibility, release and bounds rules. If sealing is then blocked for a different reason, report that cause.
+
+For a surviving decided result blocked at opening, report the applicable cause with the delivery details above. Only established absence since restore gives the §14.4 missing-result receipt. Inaccessible and unsealed surviving rows follow the applicable refusal above.
+
+**Existence by authenticated presence.** An entry exists if
+
+%% A14.S1 | exact | D4 | §6.2, "Result records"
+%old
+including content-bearing fields such as a fresh preview or a key offer.
+%new
+including content-bearing fields such as a fresh preview or a key offer. Only the committed deletion-barrier case of §14.2 can record an explicit deferred-sealing marker instead of a sealed body.
+
+%% A14.S2 | exact | D4 | §6.2
+%old
+its envelope always sent
+%new
+its envelope sent subject to §§13.1 and 13.2
+
+%% A14.S3 | exact | D4 | §8.2 step 4
+%old
+its durable acknowledgement awaited; while the replica is unreachable, the capture is not acknowledged and returns `replica_unavailable` (core §13: "Capture or payload cannot commit: No saved acknowledgement; retry with the same identity").
+%new
+its durable acknowledgement awaited. If a live capture has passed the applicable admission checks, including the post-restore gate, and its required mirror or standby cannot acknowledge, give no saved acknowledgement. Select `replica_unavailable` for the blocked capture. Give neither pending field. (Core §13: "Capture or payload cannot commit: No saved acknowledgement; retry with the same identity".)
+
+%% A14.S4 | exact | D4 | §10.10
+%old
+and is always sent. The envelope of every read
+%new
+and is sent subject to §§13.1 and 13.2. The envelope of every read
+
+%% A14.S5 | exact | D4 | §12.3
+%old
+It is acknowledged (`applied`) only after the barrier fence completes; a stuck release right yields `barrier_deadline_failed` with the request pending (R1, T02).
+%new
+Acknowledge `applied` only after the barrier fence completes. At a missed deadline the restriction stays in force and the work stays pending. §14.2 gives the reply, its fields and precedence (R1, T02).
+
+%% A14.S6 | exact | D4 | §12.6, "Bulk deletions"
+%old
+by the requester's session or by direct entry moves it to `cancelled` before `execute_at`; a cancelled deletion never executes.
+%new
+by the requester's session or by direct entry, if timely, moves it to `cancelled`; a cancelled deletion never executes. In the serialized admission step, after validation and immediately before attempting the complete local operation append, sample the clock used for `execute_at`. Refuse a fresh cancellation if that time is at or after `execute_at`. Bind the sampled admission time to the authenticated cancellation entry. The cancellation is timely only once that exact entry is proved present with an admission time before `execute_at`. A delayed completion or lost acknowledgement does not change that time. An append proved absent and rolled back admits no cancellation. The controller and same-request retry use this evidence and reconcile an uncertain append before deciding whether it admitted a timely cancellation. Recheck the other preconditions before applying the cancellation.
+
+%% A14.S7 | exact | D4 | §12.6, "Bulk deletions"
+%old
+At or after `execute_at` the call is refused with `deletion_too_late` and the deletion proceeds, since an established barrier is never lifted (core §12.4). At `execute_at`, the purge controller re-evaluates the plan, the target-set digest, the effects and the authorization: if any differs, the deletion moves to `cancelled` with reason `preview_changed`, its fresh preview is stored as its result record, and nothing is deleted; otherwise its barrier commits as below.
+%new
+At or after `execute_at`, refuse an untimely cancellation with `deletion_too_late`. This refusal does not decide the scheduled deletion. At or after `execute_at`, the controller serializes the execution check with cancellation admission. Before starting the barrier, it reconciles any uncertain append that could have admitted a timely cancellation and decides each earlier timely cancellation. If the deletion is still scheduled, the controller re-evaluates the plan, target-set digest, effects and authorization. If any differs, the deletion moves to `cancelled` with reason `preview_changed`, its fresh preview is stored as its result record, and nothing is deleted. Otherwise its barrier commits as below.
+
+%% A14.S8 | exact | D4 | §12.6, "Lifecycle"
+%old
+The purge scheduler (§12.7) then cleans every surface.
+%new
+The purge scheduler (§12.7) then cleans every surface. The original operation result and the current deletion state are separate. A delivery refusal is never an acknowledgment of either.
+
+%% A14.S9a | exact | EV | §3, S-7
+%line
+| S-7 |
+%old
+on a retry and after a restart of the daemon, until clearance is proven.
+%new
+on a retry and after a restart of the daemon, until clearance is proven. Keep reply accounting usable in this deadline-code control. W-66 checks accounting failure with the fence held.
+
+%% A14.S9b | exact | EV | §4.11, ENC-1 (i)
+%line
+| ENC-1 KEYED-1 |
+%old
+on a retry and after a restart of the daemon, until clearance is proven.
+%new
+on a retry and after a restart of the daemon, until clearance is proven. Keep reply accounting usable in this deadline-code control. W-66 checks accounting failure with the fence held.
+
+%% A14.S10 | exact | D4 | §13.1
+%old
+an item that fails is removed and the response reassembled (core §8.2). If the release record cannot commit, the caller gets `release_unavailable` and nothing else (core §13, T63).
+%new
+an item that fails is removed and the response reassembled (core §8.2).
+
+%% A14.S11 | exact | D4 | §13.1
+%old
+If that entry cannot commit, the caller gets `release_unavailable` and nothing else, and the operation's recorded outcome and result record are unchanged,
+%new
+A refusal named elsewhere for a reply governed by this section selects the code for that reply. For every reply governed by this section, if the required release record or size-only accounting entry cannot commit, send only `release_unavailable` and the protocol reply identifier, with no further accounting entry (core §13, T63). Leave the operation's recorded outcome and result record unchanged.
+
+%% A14.S12 | exact | D4 | §13.1
+%old
+and a retry follows §6.2 under current release rules
+%new
+A retry follows §6.2 under current release rules
+
+%% A14.S13 | exact | D4 | §13.2
+%old
+If a right is still `sending` or `uncertain` at the deadline, the barrier fails with `barrier_deadline_failed`: the request stays pending and nothing is falsely acknowledged (core §9.4, T02).
+%new
+If a right is still `sending` or `uncertain` at the deadline, the restriction stays in force, the work stays pending and nothing is falsely acknowledged. §14.2 gives the reply, its fields and precedence (core §9.4, T02).
+
+%% A14.S14 | exact | D4 | §13.2 (workers)
+%old
+the barrier fails with `barrier_deadline_failed`: the request stays pending,
+%new
+apply §14.2 for the reply. The request stays pending,
+
+%% A14.S15 | exact | D4 | §14.1
+%old
+| `deletion_cancel` | Deletion identity, reason class (`requested`, `preview_changed`) |
+%new
+| `deletion_cancel` | Deletion identity, reason class (`requested`, `preview_changed`); for `requested`, its admission time (§12.6) |
+
+%% A14.S16 | exact | D4 | §14.1
+%old
+| `deletion_barrier` | Deletion identity, target unit identities |
+%new
+| `deletion_barrier` | Deletion identity, target unit identities. A committed barrier's original result is its bound deletion identity and status `requested`; later acknowledgement and purge state are delivery or lifecycle facts. A request that only refers to an earlier barrier creates no barrier and does not qualify for deferred sealing |
+
+%% A14.S17 | exact | D4 | §14.2 step 2
+%old
+No canonical transaction is open during this step.
+%new
+No canonical transaction is open during this step. Cancellation admission time and serialization follow §12.6.
+
+%% A14.S18 | exact | D4 | §14.2 step 4
+%old
+and the caller gets that result.
+%new
+and deliver the stored void result under §§6.2 and 13.1 and the refusal and delivery rules below.
+
+%% A14.S19 | exact | D4 | §14.2 step 3
+%old
+applies the operation and writes the idempotency row with the operation entry's position.
+%new
+applies the operation and writes the idempotency row with the operation entry's position. Only the committed deletion-barrier case of §14.2 can record an explicit deferred-sealing marker instead of a sealed body. Commit the restriction, outcome, idempotency binding and original result and receipt identities with that marker in one transaction. The marker contains no result fields.
+
+%% A14.S20 | exact | D4 | §14.2, outage of the log copy
+%old
+The owner may disable the replica, which completes pending entries with local durability (§14.5).
+%new
+The owner may disable the replica (§14.5). Disable removes the off-site log-copy requirement. Pending operations complete with local log durability when their other prerequisites are met.
+
+%% A14.S21 | exact | D4 | §14.2, outage of the log copy
+%old
+A resolver retries until the copy is reachable, then completes the pending step.
+%new
+When the log copy returns, the resolver retries the blocked log step and completes it when its other prerequisites are met. Apply §§6.2, 13.1, 13.2 and 14.2 to retries.
+
+%% A14.S22 | exact | D4 | §14.2, outage of the log copy
+%old
+the caller gets `recovery_log_unavailable{pending, request_id}`, which is not an acknowledgement.
+%new
+the caller gets the reply of ‘The refusal’ below, which is not an acknowledgement.
+
+%% A14.S23 | exact | D4 | §14.2, outage of the log copy
+%old
+commit and serve as usual, subject to the data replica (§14.3).
+%new
+continue only if their own durability, key access and release rules allow it (§§13, 14.3 and 15). No later append passes a missing required copy position. After the prefix is durable, apply §14.2's prerequisite rule to live decisions.
+
+%% A14.S24 | exact | D4 | §14.2, outage of the log copy
+%old
+A retry with the same `request_id` follows §6.2. While a known entry is unresolved, return `pending` under current authority. After log resolution, apply §§6.2, 13.1 and 13.2.
+%new
+A fence or delivery failure does not change the operation result.
+
+%% A14.S25 | exact | D4 | §14.3, before the table
+%old
+With the log copy and the data replica as separate services:
+%new
+The outage identifies a blocked step. Apply §13.1 to operation replies and §14.2 to log-writing requests, including before their log entry. With the log copy and the data replica as separate services:
+
+%% A14.S26 | exact | D4 | §14.3, log copy only
+%old
+| `pending`, never acknowledged until resolved | Continue | Continue |
+%new
+| Follow §14.2; never acknowledged until resolved | Continue subject to the operation's own durability, key and release checks. | Continue subject to the operation's own durability, key and release checks. |
+
+%% A14.S27 | exact | D4 | §14.3, data replica only
+%old
+Wait or fail: their canonical commit needs the replica
+%new
+Follow §14.2; their canonical commit needs the replica
+
+%% A14.S28 | exact | D4 | §14.3, data replica only, captures
+%old
+Not acknowledged: `replica_unavailable` (core §13, "Capture or payload cannot commit")
+%new
+Follow §8.2.
+
+%% A14.S29 | exact | D4 | §14.3, both
+%old
+| Both (for example a shared transport) | As above | As above | As above |
+%new
+| Both (for example a shared transport) | Follow §14.2 | As in data-replica-only outage | As in data-replica-only outage |
+
+%% A14.S30 | exact | D4 | §14.4 step 3, "Both choices"
+%old
+A retry of R with the same arguments returns R's result; with other arguments, it is `idempotency_conflict` (§6.2).
+%new
+A retry of R uses §6.2 and §§13.1, 13.2 and 14.2. Different logical arguments for the same request ID conflict. Each receipt or disposition that this step returns on a repeat is delivered under current authorization and the delivery rules of §§6.2, 13.1, 13.2 and 14.2.
+
+%% A14.S31 | exact | D4 | §14.4 step 3, `--reissue`
+%old
+A crash before or after it leaves the disposition in force, and the new request is retried by its own identity.
+%new
+A crash before or after it leaves the disposition in force, and the new request is retried by its own identity. On interruption, apply §14.2 to the binding of the step actually blocked. Proof about R does not establish admission, outcome or fences for the new request. A refusal of that request does not undo a durable disposition.
+
+%% A14.S32 | exact | D4 | §14.4 step 3, last paragraph
+%old
+returns the original result record when it survives; when it is missing since restore, the retry returns the receipt
+%new
+returns the original result record when it survives. Deliver it if available under §§6.2, 13.1 and 13.2. A blocked opening follows §14.2. Use the missing-since-restore receipt only on established absence: the retry then returns the receipt
+
+%% A14.S33 | exact | D4 | §14.4 step 3, `disposition`
+%old
+and result record are recreated from its request binding and decision, or, if the result record is missing since restore, from its receipt (SC-D445-01);
+%new
+is recreated from its request binding and decision. Deliver the surviving original result under §§6.2 and 14.2. On proved absence use the missing-result receipt below (SC-D445-01);
+
+%% A14.S34 | exact | D4 | §14.5, disable
+%old
+Those operations then complete with local durability (§14.2), and the protection statement weakens at that position.
+%new
+Disable removes the off-site log-copy requirement. Pending operations complete with local log durability when their other prerequisites are met. The protection statement weakens at that position.
+
+%% A14.S35 | exact | D4 | §15
+%old
+return `payload_unavailable{kms}`; barriers still apply;
+%new
+return `payload_unavailable{reason:kms}`; barriers still apply; log-writing requests follow §14.2;
+
+%% A14.S36 | exact | D4 | §18
+%old
+`cancel_deletion` at or after a scheduled deletion's `execute_at`; the deletion proceeds (§12.6)
+%new
+An untimely `cancel_deletion` at or after `execute_at` (§12.6). This refusal does not decide whether the deletion executes.
+
+%% A14.S37 | exact | D4 | §18
+%old
+| `barrier_deadline_failed` | §13.2 |
+%new
+| `barrier_deadline_failed` | §13.2. §14.2 gives the fields and precedence |
+
+%% A14.S38 | exact | D4 | §18
+%old
+| `recovery_log_unavailable{pending, request_id}` |
+%new
+| `recovery_log_unavailable` |
+
+%% A14.S39 | exact | D4 | §18
+%old
+This is not an acknowledgement. Same-request retry follows §§6.2 and 14.2.
+%new
+This is not an acknowledgement. Same-request retry follows §§6.2 and 14.2. `pending` is a provisional status (§14.2). §14.2 governs the optional fields and deadline precedence.
+
+%% A14.S40 | exact | D4 | §18
+%old
+§8.2, §15. Also a capture that the language identifier did not serve:
+%new
+§8.2, §15. For a blocked result, §14.2 gives the fields and precedence. Also a capture that the language identifier did not serve:
+
+%% A14.S41 | exact | D4 | §18
+%old
+A capture whose payload mirror or synchronous standby cannot acknowledge (§8.2, §14.3). Also, after a restore
+%new
+For a live capture blocked by its required mirror or standby, follow §8.2. Also a log-writing request that the data replica blocks. §14.2 gives the fields and precedence for live log-writing requests. Also, after a restore
+
+%% A14.S42 | exact | EV | §4.10, W-39
+%old
+a correction gets `recovery_log_unavailable{pending, request_id}`
+%new
+a correction with its authenticated local entry and absent off-site acknowledgement gets `recovery_log_unavailable` with the pending pair, and separately a cut without any authenticated operation entry gives it without the pair. Keep authorization, admission and reply accounting usable and exclude an unfinished fence in this operation-specific reply check. Keep the capture and release controls under their own dependencies
+
+%% A14.S43 | exact | EV | §4.5, BULK-1, the fourth
+%old
+let a fourth reach `execute_at` unchanged;
+%new
+let a fourth reach `execute_at` unchanged. Use a schedule with no earlier cancellation and with the execution prerequisites usable. Then
+
+%% A14.S44 | exact | EV | §4.10, W-8 (a)
+%old
+(a) A scheduled bulk deletion: a fresh `cancel_deletion`
+%new
+(a) Use a schedule with no earlier cancellation and with the execution prerequisites usable. A scheduled bulk deletion: a fresh `cancel_deletion`
+
+%% A14.S45 | exact | EV | §4.7, KMS-1
+%old
+return `payload_unavailable{kms}`; the barrier still commits and is enforced; purge reports incomplete work;
+%new
+return `payload_unavailable{reason:kms}`. With log and required data durability usable, the deletion barrier commits and is enforced and incomplete purge is reported. Apply §14.2's prerequisite rule to live decisions, with the ordering cases of W-66. For the deletion's unsealed result, result opening and missing-result branches run W-66. Then,
+
+%% A14.S46 | exact | EV | §4.5, RL-1 (a) to (c)
+%old
+(a) log-writing operations return `pending` and are never acknowledged; captures and the recall complete and are delivered; (b) and (c) captures `replica_unavailable` and recall `release_unavailable`, nothing acknowledged
+%new
+(a) to (c) no log-writing operation is acknowledged while blocked. (a) A correction with its authenticated local entry and absent off-site acknowledgement gets the log refusal with the pending pair, and separately a cut without any authenticated operation entry gives it without the pair. Keep authorization, admission and reply accounting usable and exclude an unfinished fence in this operation-specific reply check. Captures and the recall complete and are delivered, subject to each operation's own durability, key and release dependencies; (b) and (c) log-writing operations run W-67's confirmed and unconfirmed replica cuts. Run W-67's capture cuts and compare the actual replies under §§8.2 and 13.1. Recall `release_unavailable`, nothing acknowledged
+
+%% A14.S47 | exact | EV | §4.5, RL-1 (k)
+%old
+the stored retry result is that error,
+%new
+the interrupted void-decision reply before repair follows §14.2, the stored retry result is that error,
+
+%% A14.S48 | exact | EV | §4.5, RETRY-1 (b)
+%old
+(b) returns `pending`;
+%new
+(b) run both a resolver still working without a dependency refusal, which returns `pending` with the request ID, and an authenticated pending entry with a dependency refusal, as in W-66 or W-67. Compare exact fields, including required omissions;
+
+%% A14.S49 | exact | EV | §4.15, Q4-1 (l)
+%old
+the entry is not appended before every part is durable in both copies.
+%new
+the entry is not appended before every part is durable in both copies. Hold the final part's required copy before operation append. The live reply has no pending pair. Allow the operation entry and then block decision append. Require the pending pair. For the controller, which has no live client reply, check as W-66 says. Keep authorization, admission and reply accounting usable and exclude an unfinished fence in this operation-specific reply check.
+
+%% A14.S50 | exact | EV | §4.13, BK-6, the disable
+%old
+After the disable, pending operations complete locally after the `backup_config` entry, a disable marker
+%new
+After the `backup_config` entry, operations whose only blocker was off-site log durability complete locally. On a separate run retain a key-service blocker and require that disabling the replica does not complete that operation. After the disable, a disable marker
+
+%% A14.S51 | exact | EV | §4.13, BK-10 (g)
+%old
+and before `disposition(O1)`; restore a snapshot that precedes R with the log holding R's entries; retry R with the same arguments, then with O2 as its target, then with the choice `reissue`.
+%new
+and before `disposition(O1)`. On the intact copy finish both decisions. Block opening R's surviving result on an authorized live same-ID retry and require the §14.2 delivery refusal. Repair and require the original result under current release checks. On a separate copy restore the pre-R snapshot with the log holding `commit(R)` and `disposition(O1)`. Retry R with the same arguments and require the missing-result receipt after establishing that its original result body is absent. With R's request ID, changing the target to O2 or the choice to reissue gives `idempotency_conflict`. O2 stays unresolved. On a fresh copy of the contained state choose reissue with recoverable replacement material where needed. Block its child before the child's operation entry. Require a refusal under the child's binding, with neither R's admission nor R's outcome. The durable disposition stays in force.
+
+%% A14.S52 | exact | EV | §4.13, BK-10 (g), outcome
+%old
+After the restore, R's own idempotency row and result record are recreated separately from O1's `dispositioned` row. The same-argument retry returns R's original result; the retry with O2 and the one with `reissue` are each `idempotency_conflict`, and O2 stays unresolved.
+%new
+After the restore, R's own idempotency row is recreated separately from O1's `dispositioned` row. Each branch ends as (g) requires.
+
+%% A14.S53 | exact | EV | §4.13, BK-10 (i)
+%old
+and a new redaction of one succeeds |
+%new
+and a new redaction of one succeeds. A temporary child dependency refusal follows W-66 and does not prove lost replacement text |
+
+%% A14.S54 | exact | EV | §4.2, T02 (b)
+%old
+never acknowledged. After the deadline and before clearing the held right,
+%new
+never acknowledged. Pending here describes unfinished work. See §14.2 for the wire fields. Keep reply accounting usable in this deadline-code control. W-66 checks accounting failure with the fence held. After the deadline and before clearing the held right,
+
+%% A14.S55 | exact | EV | §4.8, X22
+%old
+once applicable fences clear and current release checks pass (§§6.2, 13.1, 13.2).
+%new
+once applicable fences clear and current release checks pass (§§6.2, 13.1, 13.2). Keep the blocked-copy ordering oracle. On a separate run with the prefix durable, use the KMS ordering cases from W-66.
+
+%% A14.S56 | exact | EV | Appendix B, C-8.2-9
+%old
+mirror copy awaited; unreachable gives `replica_unavailable`, no ack | RL-1(b) |
+%new
+mirror copy awaited. Live capture refusal and omissions under §§8.2 and 13.1 (RL-1, W-67). | RL-1(b), W-67 |
+
+%% A14.S57 | exact | EV | Appendix B, C-10.10-6
+%old
+not charged, always sent
+%new
+not charged, sent subject to §§13.1 and 13.2
+
+%% A14.S58 | exact | EV | Appendix B, C-12.3-5
+%old
+stuck right gives `barrier_deadline_failed`, pending | T02 |
+%new
+stuck right: deadline refusal and unfinished fence under §§13.2 and 14.2 | T02, W-66 |
+
+%% A14.S59 | exact | EV | Appendix B, C-12.6-14
+%old
+`cancel_deletion` by requester or direct entry before `execute_at`; never executes | BULK-1, X30, V-57 |
+%new
+A timely authenticated cancellation by the requester session or direct entry can apply after `execute_at`; a cancelled deletion never executes. | BULK-1, X30, V-57, W-66 |
+
+%% A14.S60 | exact | EV | Appendix B, C-12.6-14a
+%old
+refused `deletion_too_late`; the deletion proceeds | X30 |
+%new
+refused `deletion_too_late` unless timely; the refusal does not decide the deletion | X30, W-66 |
+
+%% A14.S61 | exact | EV | Appendix B, C-12.6-15
+%old
+At `execute_at` re-evaluation; any difference cancels with `preview_changed`, fresh preview stored | BULK-1 |
+%new
+At or after `execute_at`, reconcile uncertain admission and decide earlier timely cancellations before the recheck and barrier. A changed plan, target set, effect or authorization cancels with `preview_changed` and stores the fresh preview. | BULK-1, W-66 |
+
+%% A14.S62 | exact | EV | Appendix B, C-13.2-14
+%old
+Right still sending/uncertain at deadline: `barrier_deadline_failed`, pending, not acknowledged | T02(b), T02(d) |
+%new
+Right still sending/uncertain at deadline: deadline refusal and unfinished fence under §§13.2 and 14.2, not acknowledged | T02(b), T02(d), W-66 |
+
+%% A14.S63 | exact | EV | Appendix B, C-14.2-9
+%old
+Off-site no ack within 5 s: `recovery_log_unavailable{pending, request_id}` | RL-1(a) |
+%new
+Off-site no ack within 5 s gives the §14.2 log refusal, subject to the barrier deadline taking priority. Compare exact fields, including required omissions | RL-1(a), W-66 |
+
+%% A14.S64 | exact | EV | Appendix B, C-14.2-10
+%old
+later log operations queue | X22 |
+%new
+later log operations queue. No later append passes a missing required copy position. After the prefix is durable, apply §14.2's prerequisite rule to live decisions. | X22, W-66 |
+
+%% A14.S65 | exact | EV | Appendix B, C-14.2-11
+%old
+Unlogged operations commit and serve during a log-copy outage |
+%new
+Unlogged operations commit and serve during a log-copy outage, subject to each operation's own durability, key and release dependencies |
+
+%% A14.S66 | exact | EV | Appendix B, C-14.2-12
+%old
+The resolver completes the pending step for a known entry when the log copy returns. Retry follows §§6.2, 13.1 and 13.2.
+%new
+When the log copy returns, the resolver retries the blocked log step and completes it when its other prerequisites are met. Apply §§6.2, 13.1, 13.2 and 14.2 to retries.
+
+%% A14.S67 | exact | EV | Appendix B, C-14.2-13
+%old
+is decided `void` (D-150) | RL-1(d)–(j), RL-1(n) |
+%new
+is decided `void` (D-150). Apply §14.2's prerequisite rule to live decisions | RL-1(d)–(j), RL-1(n), W-66 |
+
+%% A14.S68 | exact | EV | Appendix B, C-14.2-14
+%old
+apply only while the online replica is enabled; otherwise local durability decides
+%new
+apply only while the online replica is enabled. When the off-site copy is disabled, the log decision requires local durability. Canonical and reply prerequisites still apply.
+
+%% A14.S69 | exact | EV | Appendix B, C-14.3-7
+%old
+Log-copy-only outage: log ops pending; captures and recall continue | RL-1(a) |
+%new
+Log-copy-only outage: log ops follow §14.2; use the two log-copy cuts in W-39. Captures and recall continue, subject to each operation's own durability, key and release dependencies | RL-1(a), W-39, W-66 |
+
+%% A14.S70 | exact | EV | Appendix B, C-14.3-8
+%old
+captures `replica_unavailable`, recall `release_unavailable` | RL-1(b) |
+%new
+recall `release_unavailable`; log ops at W-67's confirmed and unconfirmed replica cuts. Live capture refusal and omissions under §§8.2 and 13.1 (RL-1, W-67). | RL-1(b), W-67 |
+
+%% A14.S71 | exact | EV | Appendix B, C-14.3-9
+%old
+Both unreachable: as replica-only | RL-1(c) |
+%new
+Both unreachable: log ops at W-67's confirmed and unconfirmed replica cuts; recall as replica-only. Live capture refusal and omissions under §§8.2 and 13.1 (RL-1, W-67). | RL-1(c), W-66, W-67 |
+
+%% A14.S72 | exact | EV | Appendix B, C-14.4-32
+%old
+other arguments are `idempotency_conflict` | BK-10 (g) |
+%new
+other arguments are `idempotency_conflict`; delivery of R and a blocked child follow §14.2 | BK-10 (g), W-66 |
+
+%% A14.S73 | exact | EV | Appendix B, C-14.5-2
+%old
+entry first, pending operations complete locally, statement weakens at that position
+%new
+entry first, statement weakens at that position. After the `backup_config` entry, operations whose only blocker was off-site log durability complete locally. On a separate run retain a key-service blocker and require that disabling the replica does not complete that operation.
+
+%% A14.S74 | exact | EV | Appendix B, C-6.2-8
+%old
+RETRY-1(c) checks both the receipt and the unlogged cut-gap case
+%new
+RETRY-1(c) checks both the receipt and the unlogged cut-gap case. W-66 checks the unsealed result of a deletion, the blocked opening and late sealing under the same binding
+
+%% A14.S75 | exact | EV | Appendix B, C-15-10
+%old
+KMS down: `payload_unavailable{kms}`; barriers apply; incomplete purge reported | KMS-1 |
+%new
+KMS down: `payload_unavailable{reason:kms}`; barriers apply; apply §14.2's prerequisite rule to live decisions; incomplete purge reported | KMS-1, W-66 |
+
+%% A14.S76 | exact | EV | Appendix B, C-18-21
+%old
+`cancel_deletion` at or after `execute_at`; the deletion proceeds | X30 |
+%new
+an untimely `cancel_deletion` at or after `execute_at`; the refusal does not decide the deletion | X30, W-66 |
+
+%% A14.S77 | exact | EV | Appendix B, C-18-22
+%old
+| C-18-22 | `barrier_deadline_failed` | T02 |
+%new
+| C-18-22 | `barrier_deadline_failed`. Deadline code, fields and accounting precedence under §§13.1 and 14.2. | T02, W-66 |
+
+%% A14.S78 | exact | EV | Appendix B, C-18-26
+%old
+| C-18-26 | `recovery_log_unavailable{pending, request_id}` | RL-1(a) |
+%new
+| C-18-26 | `recovery_log_unavailable`, with the fields of §14.2 | RL-1(a), W-66, W-67 |
+
+%% A14.S79 | exact | EV | Appendix B, C-18-28
+%old
+| C-18-28 | `replica_unavailable` | RL-1(b) |
+%new
+| C-18-28 | `replica_unavailable`. Live capture refusal and omissions under §§8.2 and 13.1 (RL-1, W-67). | RL-1(b), W-67 |
+
+%% A14.S80 | exact | EV | Appendix B, C-18-33
+%old
+| C-18-33 | `payload_unavailable{reason}` | C-2, KMS-1 |
+%new
+| C-18-33 | `payload_unavailable{reason}` | C-2, KMS-1, W-66 |
+
+%% A14.R1 | exact | EV | §4.10, new rows W-66 and W-67
+%before
+
+### 4.11
+%insert
+| W-66 | §§6.2, 12.3, 12.6, 13.2, 14.1 to 14.4, 15, 18; KMS-1, RL-1, RETRY-1, Q4-1, X22, BK-10, C-6.2-8, C-12.3-5, C-12.6-14, -14a, -15, C-13.2-14, C-14.2-9, -10, -13, C-14.3-7, -9, C-14.4-32, C-15-10, C-18-21, -22, -26, -33 | A change during an outage | **Cases.** `correct`, `redact`, `set_session_grant`, `delete_confirm` and the controller's multipart barrier from Q4-1 (l); the key store, the log copy and the data replica down alone, in pairs and all three. Name the operation, prior durable facts and first required blocked step for each reachable case. Install each fault only after the named earlier steps are proven. For a later fault that cannot be reached yet, assert no reach and then remove the earlier blocker. Compare the actual wire reply and durable state against the independent expected phase. Observe live replies before releasing a held append. Use separate killed runs for restart state. With a part but no operation entry, omit the pending pair and any unproved outcome. With reply accounting usable, require the operation-specific code and exactly the §14.2 fields. Omit the pending pair on uncertain operation admission without an authenticated entry. Require it on a dependency refusal for an authenticated entry still awaiting its decision, subject to fence precedence. Separately fail the required release or accounting record and require only `release_unavailable` and the protocol reply identifier. Include an authenticated entry whose other copy is missing. After proven rollback and absence allow one new entry; after a present entry allow zero extra entries. Show zero effects for a void and one total effect for a successful request. Overlap a same-ID retry with a delayed append. Require conflict for changed arguments. Withdraw the operation right on a matching retry while retaining read access and require neither phase nor result disclosure. **Order.** With all required copies usable, stall sealing for an unrelated grant and an unrelated cancellation in separate runs. An otherwise eligible deletion commits and takes effect once. After the barrier's decision is durable, save separate copies before the earlier entry is decided. On one, repair the key service and restart ordinarily. Verify the restriction and one total barrier effect after restart. On the other, restore a cut from before both operations with the log that holds the earlier operation entry without a decision and the barrier with its durable decision. Verify the restriction and one total barrier effect before serving, and verify that the earlier entry stays restore-held. In a separate run admit a timely cancellation of that very deletion, stall its sealing and cross its due time. No barrier or purge may start while the cancellation is open or after it succeeds. While the earlier timely cancellation is blocked, send a different cancellation after the due time. Require no barrier or purge. Repair the earlier cancellation and require its original effect. In a further run leave the cancellation's append uncertain. With the caller silent, hold reconciliation across the due time. Prove that neither the controller nor a second late cancellation starts the barrier or purge while the first append is uncertain. On one copy recover the authenticated timely entry, complete its required copies and decide it. Require cancellation and zero barrier effects, including after restart. On another copy prove absence and rollback. With the plan and authority unchanged, allow one barrier. Separately delay validation-to-admission across the due time and require a late refusal with no cancellation entry. Show that an earlier grant affecting the barrier's authority is rechecked before any effect. In one of the unrelated-entry runs, start with a recorded archive that holds the deletion target. While the earlier entry is still blocked, verify that the barrier takes effect once and the archive remains listed under §§12.6 and 14.5. After the live surfaces are cleared, require neither `managed_complete` nor `complete` while that archive has no recorded exit basis. **Decision.** Leave only the committed result unreadable while a healthy log can finish the decision. No additional unwrap is needed to finish that decision. **Fences.** For deletion and separately for correction or redaction, put a prior right in `sending` or `uncertain`. In separate runs hold a sender and a worker across the actual barrier commit, with the decision append still blocked at two seconds. Hold a fence open through the original deadline with reply accounting usable and verify the deadline reply. Repeat the cut with reply accounting blocked and require only `release_unavailable` and the protocol reply identifier. In both runs the restriction remains in force and the work stays pending. Read the reply before releasing the held decision append. Retry before and after clearance and restart with no fresh deadline, no early completion and no second effect. Keep an on-time control and the independent worker-fence control from Amendment 4. Fail the dependency immediately after a proven barrier commit and hold the fence across the original deadline. Observe no premature dependency reply and the exact deadline envelope. After clearance, verify the remaining dependency reply. **Results.** Use a non-bulk confirmation and, separately, an already due scheduled deletion whose controller commits the barrier. A confirmation that only schedules is a negative control. Fail only the sealing. For both barrier paths, crash before and after the canonical transaction and before and after the decision. Check that any committed restriction survives independent of the key store and the marker is atomic with it. Assert the exact delivery refusal and permitted fields. Retry with a different logical request using an already confirmed preview as a negative control for a new barrier. Corrupt or withhold the bound proof independently. The controller has no live client reply; observe its durable result and retry the same controller binding, and use the confirmation for the live wire check. Change lifecycle status before sealing to catch a substituted status. From separate restored copies retry a surviving unsealed row, a surviving sealed row whose opening is blocked, and a proved missing row. Only the third gives the missing-since-restore receipt. For R and its child run BK-10 (g). Mutants: `pending` left out; `pending` before the entry or on a part alone; an outcome before independent evidence of it; the log error instead of the passed deadline; a dependency error while a fence is open before the deadline; a result field in the clear; a later status sealed as the result; R's phase given for the child; a barrier that waits for an unrelated open entry; a barrier that overtakes its own cancellation; a cancellation voided by the due time; a controller that passes over an uncertain append |
+| W-67 | §§8.2, 13.1, 14.2, 14.3, 18; W-39, RL-1, C-8.2-9, C-14.3-8, -9, C-18-26, -28 | A change while the data replica is out | Name the operation, prior durable facts and first required blocked step for each reachable case. Install each fault only after the named earlier steps are proven. Split the post-commit cases. In one, confirm replica durability before taking replica service away and finish the decision on the healthy log. At the replica-confirmed cut, block the decision log before its append on a separate run. With authorization, admission and reply accounting usable and no fence refusal due, require `recovery_log_unavailable` with the pending pair. At the unconfirmed cut prove that required replica durability is missing and no decision becomes durable. Require `replica_unavailable` with the §14.2 fields when the reply can be accounted for and no fence refusal takes priority. Use an isolated durability fault to keep accounting usable for the operation-specific reply checks. With the standby unavailable and required reply accounting blocked, require only `release_unavailable` and the protocol reply identifier. Keep the same checks on the durable state in both runs. For the replica-confirmed cut independently prove the log decision can complete while the result still cannot be released. Require no acknowledgement. With reply accounting usable, require the operation-specific code and exactly the §14.2 fields. Omit the pending pair on uncertain operation admission without an authenticated entry. Require it on a dependency refusal for an authenticated entry still awaiting its decision, subject to fence precedence. Separately fail the required release or accounting record and require only `release_unavailable` and the protocol reply identifier. Isolate a capture's mirror failure with accounting usable. Repeat with the standby cut that prevents accounting. Test the capture rule in both cases, independently of the log-writing request and post-restore admission checks. The post-restore gate exposes neither pending field. Compare the actual wire reply and durable state against the independent expected phase. Keep W-39's log-copy-only control with recall still served and test the correction under the authenticated-entry rule. The fence and retry checks of W-66 apply. Mutants that always emit pending, omit the request ID, or wait for the data replica when only the independent log decision remains must fail |
+
+%.
+
+%% A14.N1 | exact | EV | §4.10, after the table
+%before
+### 4.11
+%insert
+**Compatibility note for Profile 0.60 §6 P-3,** which stays as it is: For future P-3 runs of (a) to (c), use RL-1 and W-67 for the live replies, pending fields, and reply-accounting cuts under D4 §§13.1, 14.2 and 14.3. Keep P-3's other checks.
+
+For the accounting-failure checks in C-13.1-5, C-13.1-8, C-18-23, CM-8, X9, V-48, I-2, RETRY-1(e), RL-1, W-66 and W-67, apply §13.1 to the reply fields. Check that the refusal has only its code and protocol reply identifier. Keep the existing state, retry and send-owner checks.
+
+
+%.
+%note
+The place is chosen: behind the table with W-66 and W-67.

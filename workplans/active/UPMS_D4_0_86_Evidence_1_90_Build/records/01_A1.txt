@@ -1,0 +1,145 @@
+%% A1.1a | exact | D4 | §9.7 item 2, table
+%after
+   | Model, tokenizer, numeric form | `multilingual-e5-small` as pinned in §22, its tokenizer, `float32` | The same |
+%insert
+
+   | What is counted and embedded | The text as written | The text's **body**: the text without white space at its start and end |
+
+%% A1.1b | exact | D4 | §9.7 item 2, after the table
+%after
+   | Rendering vectors | None | Yes (§9.4) |
+%insert
+
+
+   Under version 2, wherever items 3 and 4 and §9.4 count the tokens of a stored text or rendering, cut it into windows or embed it, they take its body. Regions, units, positions, chunks and excerpts are those of the text as written. This rule belongs to the version's identity (item 1). Version 2 without it was never served; no plan, delta or continuation uses vectors of that identity, also not while the new ones are built. After all cutting, the whole model input of each passage is counted, special tokens included. A passage of more than the model's 512 positions is not embedded and is reported as §10.5 states; the other passages of the same text are embedded.
+
+%% A1.2a | exact | D4 | §9.7 item 3, Regions
+%after
+ none is before it, and never forms a region
+%insert
+, except that a text of white space only, if it is not empty, is one region and one chunk
+
+%% A1.2b | exact | D4 | §9.7 item 3, Regions
+%after
+the indentation of a line with text stays with that line.
+%insert
+ A line of white space only that is one of a heading's source lines, or inside a fenced code block, stays with it.
+
+%% A1.3 | exact | D4 | §9.7 item 3, Units inside a region
+%old
+   - **Units inside a region**, from the largest: blocks (a table, a list item, a paragraph ended by a blank line, its link reference definitions included, a heading, a code block, an HTML block, a thematic break; a quotation is read as the blocks in it, and a block that a region boundary divides is a smaller block in each region); sentences inside a paragraph, heading, HTML block or list item (a sentence ends after any run of `。`, `！`, `？` and `；`, and what lies between such ends is divided at UAX #29's sentence boundaries); lines inside a code block, a table (a one-column table included), or text with no sentence boundary. A list item includes the items nested in it; one that does not fit is split into its own text and its nested items, each run of its text between nested items being one unit. Closing quotation marks and brackets (Unicode categories Pe and Pf, `"` and `'`), the characters UAX #29 ignores, and the spaces and line end after a sentence's last mark stay with the sentence. The Unicode version belongs to the chunker's identity (item 1).
+%new
+
+   - **Units inside a region**, from the largest. The Unicode version belongs to the chunker's identity (item 1); version 2 uses Unicode 18.0.0.
+     - **Blocks**, as CommonMark reads them: a table, a list item with the items nested in it, a paragraph with its link reference definitions (definitions that leave no text of a paragraph are a paragraph too), a heading, a code block, an HTML block, a thematic break. A quotation is read as the blocks in it, and a block that a region boundary divides is a smaller block in each region. A list item ends where CommonMark's parsing strategy closes it: before the line that closes it, or at the end of the text. Blocks of white space only are left out. Each run of lines that then belongs to no block, and is not white space only (a list marker or quotation markers alone on a line), is one unit.
+     - **Sentences**, inside a paragraph, heading, HTML block or list item. A sentence ends after any run of `。`, `！`, `？` and `；`, and what lies between such ends is divided at UAX #29's sentence boundaries. Closing quotation marks and brackets (Unicode categories Pe and Pf, `"` and `'`), the characters UAX #29 ignores, and the spaces and line end after a sentence's last mark stay with the sentence.
+     - **Lines**, inside a code block, a table (a one-column table included), a run of lines that belongs to no block, or text with no sentence boundary.
+
+     A unit that does not fit is divided by the first of these rules that applies: a list item with nested items, into the items directly inside it and its own text, each run of its own text before, between or after these items being one unit; a unit that holds blocks, into these; any other, into its sentences or lines. White space between units is no unit, and neither is a sentence or line of white space only, nor such lines at the start of a block or of a run of lines.
+
+%% A1.4 | exact | D4 | §9.7 item 3, Coverage
+%old
+whitespace between units belongs to the preceding chunk
+%new
+white space that belongs to no unit goes to the chunk before it in the same region, or to the region's first chunk if none is before it there, and white space at the start and end of a unit cut into windows goes to its first and last window
+
+%% A1.5a | exact | D4 | §9.7 item 4
+%after
+white space at the chunk's start aside
+%insert
+ (a chunk of white space only is taken whole)
+
+%% A1.5b | exact | D4 | §9.7 item 4
+%after
+the heading path shortened from its root
+%insert
+: the channel, then, if any heading is left, ` | ` and the headings joined by ` > `, each as written. The whole header is counted, without special tokens. While it has more than 48 tokens, the heading nearest the root is dropped, except the deepest one. If the header with the deepest heading alone still has more, that heading is shortened from its start: the places where the sources of its last 48 tokens begin, or of all its tokens if it has fewer, are tried in order, and it begins at the first one with which the header fits. If none fits, the header is the channel alone
+
+%% A1.6 | exact | D4 | §10.1, `semantic_text`
+%after
+Absent, the similarity route embeds `query_text`.
+%insert
+ When `semantic_text` is absent and the model input for `query_text` is longer than the model's 512 positions, the similarity route is not evaluated, and the answer says so (§10.4). The exact routes are not affected.
+
+%% A1.7a | prose | EV | §4.12, CH-1, oracle
+%old
+no chunk exceeds 256 tokens of the version's tokenizer
+%new
+no chunk's body (D4 §9.7 item 2) exceeds 256 tokens of the version's tokenizer
+%cause
+CH-1's "no chunk exceeds 256 tokens" counts the chunk's body
+
+%% A1.7b | prose | EV | §4.12, CH-1, setup
+%old
+chunker parameters, rendering vectors) and run
+%new
+chunker parameters, rendering vectors, the rule of D4 §9.7 item 2 on what is counted and embedded) and run
+%cause
+the constituents changed in turn include the rule of point 1
+
+%% A1.7c | prose | EV | §4.12, CH-2, oracle
+%old
+a line break and the chunk text; the two same-text
+%new
+a line break and the chunk text's body (D4 §9.7 item 2), and no model input exceeds 512 positions; the two same-text
+%cause
+CH-2's and CH-3's expected vectors of version 2 are computed from the body, and both check that no model input exceeds 512 positions.
+
+%% A1.7d | prose | EV | §4.12, CH-3, oracle
+%old
+with one vector per expected window. After each
+%new
+with one vector per expected window; the expected vectors are computed from the body (D4 §9.7 item 2), and no model input exceeds 512 positions. After each
+%cause
+CH-2's and CH-3's expected vectors of version 2 are computed from the body, and both check that no model input exceeds 512 positions.
+
+%% A1.7e | prose | EV | Appendix B, C-9.7-9
+%line
+| C-9.7-9 |
+%old
+listed in the manifest), chunk text;
+%new
+listed in the manifest), the body of the chunk text;
+%cause
+In row C-9.7-9, "chunk text" is its body.
+
+%% A1.7f | prose | EV | §4.12, Q2-1, setup
+%line
+| Q2-1 SEMTEXT-1 |
+%old
+one above 256 tokens |
+%new
+one above 256 tokens; a search without `semantic_text` whose `query_text` is too long for the model, and the same with a short `semantic_text` added |
+%cause
+Q2-1 gains a search without `semantic_text` whose `query_text` is too long for the model
+with a short `semantic_text` added, similarity is evaluated
+
+%% A1.7g | prose | EV | §4.12, Q2-1, oracle
+%line
+| Q2-1 SEMTEXT-1 |
+%old
+`plan_invalid{reason: semantic_text_too_long}` |
+%new
+`plan_invalid{reason: semantic_text_too_long}`; with the `query_text` too long for the model the exact items are returned and similarity is stated as not evaluated, and with a short `semantic_text` added, similarity is evaluated |
+%cause
+the exact items are returned and similarity is stated as not evaluated; with a short `semantic_text` added, similarity is evaluated
+
+%% A1.7h | prose | EV | §4.12, CH-1, setup
+%line
+| CH-1 CHUNK-1 |
+%old
+and run a plan before A is rebuilt |
+%new
+and run a plan before A is rebuilt; also start from a published segment, a delta entry and a live continuation of version 2's earlier identity (without the rule of D4 §9.7 item 2 on what is counted and embedded), change to the present identity, and, while the new version is built, run a new search whose plan binds the present version 2, and that continuation |
+%cause
+CH-1 also starts from a published segment, a delta entry and a live continuation of version 2's earlier identity, and then changes to the identity of this amendment.
+
+%% A1.7i | prose | EV | §4.12, CH-1, oracle
+%line
+| CH-1 CHUNK-1 |
+%old
+scans or reports the rest as §9.3 states |
+%new
+scans or reports the rest as §9.3 states. While the new version 2 is built, neither the new search nor the continuation uses a vector of the earlier identity, and the search states what is not yet embedded |
+%cause
+neither uses a vector of the earlier identity, and the search states what is not yet embedded

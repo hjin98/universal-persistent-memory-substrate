@@ -1,0 +1,30 @@
+%% A27.T1 | exact | D4 | §15, "Removals and opened material", Effects
+%after
+Apply the governing preparation, regeneration, durability and post-commit confirmation rules, including §13.2's synchronous withdrawal.
+%insert
+
+
+    For a rebuild or index-key rotation, apply the clock and removal rules at staging admission to the part and its inputs in every scope. Bind the exact sealed bodies to the existing segment row, with the part’s ranges, analysis generations, program, key version and recorded input identities. Include rendering sources and E2 referents. The exception requires that admitted row.
+
+    In the publishing transaction check each staged part against current authority in every contributing scope. Require its bound bodies and authorized wraps, current job and catalog, applicable program, key and processor permission. Check durable removals and restrictions, including after cleanup has been credited. Suppression alone does not bar index publication (§12.4). Compare the recorded inputs and dependencies to what may be published now. Withhold unproved parts. An unrelated epoch advance leaves the part usable. Discard invalid parts and reoffer eligible survivors. Order the check with changes through commit. On rotation check both exact tiers, then switch atomically. Reconcile an uncertain commit before retrying.
+
+    Later notes and renderings follow §§9.3–9.5. A text replacement or retraction, or withdrawal of a rendering or its source, bars publication of affected entries. After a language tag changes, the old exact entries keep their generation and give no coverage, statistics or result for that span. The current generation goes to the delta under §12.3. Keep the existing rebuild coverage rule. Give waiting barriers priority and qualify the switch under I-5’s existing acknowledgement target.
+
+    At the switch durably record pending body removals and resume them after restart. Retired bodies never serve searches. Delay extends no key use or retention (core §14.2, D4 §15). Retired bodies may leave in later commits, before any deletion in their scope or one they affect across scopes reaches `purged_live`.
+
+%% A27.T2 | exact | EV | §4.5, parts of T180, U3
+%old
+| U3 Renewal | While the inputs are live, separately verify, reseal and commit an intermediate staging record as renewal controls. Let the earlier input deadline pass before the new publication submission. Separately try verification or resealing after expiry wherever that act needs the expired material. Rebuild from reopened inputs, once with one input removed. Reopen a published record | A new submission for publication of the expired output is refused. Refuse any newly checked verification or resealing that needs an expired input. Sealing, verification or an intermediate commit supplies no new lifetime. The rebuilt output is published, nothing of the removed input is, and the record opens | A new key, seal or staging commit renews old work |
+%new
+| U3 Renewal | While the inputs are live, separately verify, reseal and commit an intermediate staging record as renewal controls. Let the earlier input deadline pass before the new publication submission. Separately try verification or resealing after expiry wherever that act needs the expired material. Rebuild from reopened inputs, once with one input removed. Reopen a published record | Except under U12, refuse a new submission for publication of the expired output. Refuse any newly checked verification or resealing that needs an expired input. Sealing, verification or an intermediate commit supplies no new lifetime. The rebuilt output is published, nothing of the removed input is, and the record opens | A new key, seal or staging commit renews old work |
+%note
+The amendment quotes one sentence of the oracle and gives the row again; only that sentence changes.
+
+%% A27.T3 | exact | EV | §4.5, parts of T180, new part U12
+%line
+| U11 |
+%after
+expiry reported as damage |
+%insert
+
+| U12 Sealed parts | **1. Keep.** In X27 and ENC-1(d) let the staging attempt expire. Publish after an unrelated same-scope deletion and, separately, an E1 language-tag change. **2. Refuse.** In each tier delete, and separately correct by replacing, a staged input before the switch. Retry its stale selection after purge credit. Separately remove an E2 referent in another scope before staging admission. **3. Time.** At the bound workload queue a deletion during the switch | **1.** Same eligible parts publish atomically without reopening. Old analysis gives no coverage. **2.** No withdrawn bytes or coverage enter. Inspect bodies and catalog. **3.** Apply I-5, timing queue wait and acknowledgement separately. Keep U2 for covered admissions | Restart of survivors, resurrection, hidden barrier delay |

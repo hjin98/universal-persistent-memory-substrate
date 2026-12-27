@@ -1,0 +1,122 @@
+%% A11.T2.1 | exact | D4 | §14.4, step 1
+%old
+The archive's cut and creation time are shown before the owner confirms.
+%new
+**The first confirmation.** Before the first confirmation to restore a selected archive into service, privately validate that archive and show its verified identity, cut, creation time and the fixed warning. Confirm before loading canonical state, making a safety archive, replacing credentials or changing the live instance. If the selection or cut changes, ask again. Decline or end of input stops before any of those actions. Preparing this confirmation consults no other archive and uses no live-instance data. A test restore and a base-backup restore have no such confirmation. The live owner's authentication and required proof or separate acknowledgement keep their own rules. The fixed warning is the same whatever the archive or any log holds: *"This backup may leave out cleaned notes. This check cannot tell whether any are kept elsewhere or whether all removals are known. It has checked no other backup. You can cancel and start a separate restore with a file you choose. That restore checks its own history and may ask you to accept a gap. If a safety backup of the present instance is made, it reflects what that instance held and may contain the fault you are trying to escape."*
+
+%% A11.T2.2 | exact | D4 | §14.4, step 3
+%old
+A redaction whose replacement is in neither still applies: the original's barrier is established and its payload purged before serving, and the replacement is listed as missing, so removed text never returns and the retained text is stated as lost (D-205 A3).
+%new
+**An absent replacement of a committed redaction** follows this rule and not the general one before it. This exception governs the replacement reference and every projection of it. Establish the original's barrier and purge restored live surfaces before service. Classify after replay. For a still-needed replacement absent after replay, record not recovered unless loss is independently established under D-205 A3. In that case record missing instead. A later effective removal leaves no replacement gap. A distinct needed reference to the same identity still follows its own rule and confers no right to disclose a protected replacement gap. A present record whose text is unavailable follows the ordinary unavailable-text rule (§8.2). A short or unchecked log does not establish loss. Keep not-recovered identities in the protected restore record, outside `missing_references`. Record independently established loss in `missing_references`. For either outcome disclose details or counts only when current entitlement to the replacement and each disclosed field is established. To such a reader render ‘cleaned text not recovered at restore ⟨id⟩’ for not recovered and ‘cleaned text missing since restore ⟨id⟩’ for established loss. Without that entitlement the reader gets the same response as without the gap. Do not expose the raw list of protected gaps. Keep the request's result and receipt (§6.2, Amendment 13 Text S) and the unproven-interval warning under their own rules.
+
+%% A11.T2.3 | exact | D4 | §5.2, `restore_record`
+%old
+`acknowledged_at?`, `missing_references[]`,
+%new
+`acknowledged_at?`, `missing_references[]`, `replacements_not_recovered[]` (protected identities; shown only as §14.4 step 3 allows),
+
+%% A11.T2.4 | exact | D4 | §14.1, `redaction`
+%old
+where no copy of the replacement survives, §14.4 lists it as missing (D-205 A3)
+%new
+an absent replacement is reported as §14.4 step 3 states, as an exception to the general rule on missing records
+
+%% A11.T3.1 | exact | EV | §4.5, T04
+%line
+| T04 |
+%old
+Retained spans survive only via the replacement, byte-identical; removed
+%new
+Retained spans survive only via the replacement, byte-identical. Run two proved restores. One cut holds the verified replacement, still eligible after replay. The other cut predates it and the applied log proves its commit. Check byte-identical retained text in the first and the exact protected not-recovered identity in the second. Hold purge before opening and check refusal of the original and old derivations. A redaction outside the applied history creates no replacement gap. Removed
+
+%% A11.T3.2 | exact | EV | §4.5, T04, the addition of Amendment 6
+%line
+| T04 |
+%old
+a replacement that survives in a copy is kept; one that is lost is listed as missing and not reconstructed
+%new
+the two proved restores of evidence T04, with the outcomes stated there
+
+%% A11.T3.3 | exact | EV | §4.8, X12
+%line
+| X12 RESTORE-DEL |
+%old
+purged before serving; its replacement is re-established where a copy of its payload survives, and is otherwise listed as missing since the restore
+%new
+purged before serving. The selected cut lacks the replacement record. Independently establish the committed redaction in the applied log. Check the exact replacement gap outside the generic missing references
+
+%% A11.T3.4 | exact | EV | §4.13, BK-1
+%line
+| BK-1 ARCH-RT |
+%old
+and their missing replacement payloads are listed as `missing_references`
+%new
+and the correction's missing replacement is listed in `missing_references`. For the redaction: The selected cut lacks the replacement record. Independently establish the committed redaction in the applied log. Check the exact replacement gap outside the generic missing references. After wiping the instance, prove the applied head through a permitted witness or explicitly acknowledge the unproven interval before checking the restored state
+
+%% A11.T3.5 | exact | EV | §4.5, U4
+%line
+- **U4,
+%old
+Once with that copy kept, and once with every copy of the replacement destroyed after it is written and before the replay.
+%new
+At the command boundary keep that cut and log fixed, with the safety archive the only remaining copy of the replacement in one branch and unavailable after publication in the other. Make the safety archive unavailable without establishing its destruction.
+
+%% A11.T3.6 | exact | EV | §4.5, U4, expected result
+%line
+- **U4,
+%old
+Independently derive and compare by identity both unresolved lists, missing references and missing-result notices under §14.4 step 3 from the cut, log and copies surviving in that branch. The replacement is served where a copy survives and is listed as missing where none does. In both cases the original is blocked and purged before serving. With "unknown" the instance stays closed before the acknowledgement, and is contained and open to the owner alone after it (§14.6).
+%new
+Independently derive the exact unresolved entries and scopes, generic missing references, protected replacement gap and original result receipt from the fixture's cut and applied log. Both branches record the same replacement as not recovered. Hold purge and verify serving stays closed until the required purge finishes. Check refusal of the original and old derivations. With the unknown witness, verify closure before separate acknowledgement, the owner's permitted read in an unaffected scope afterwards, and continued refusal in the unresolved scope.
+
+%% A11.T3.7 | exact | EV | Appendix B, C-14.4-13
+%line
+| C-14.4-13 |
+%old
+Missing needed record: entry applied,
+%new
+Missing needed record, except the redaction replacement reference governed by C-14.4-35: entry applied,
+
+%% A11.T3.8 | exact | EV | Appendix B, new row C-14.4-35
+%line
+| C-14.4-34 |
+%after
+| covered | added for D4 0.78 |
+%insert
+
+| C-14.4-35 | The first confirmation and its fixed warning follow §14.4 step 1. After replay, the exact still-needed absent replacement is not recovered and outside the generic missing references, except when loss is independently established. Later effective removal leaves no replacement gap. Show a gap only when current entitlement to the replacement and disclosed fields is proved. The result receipt and the unproven-interval warning are checked separately. Witness both labels, separately. With each label require its exact entitled response and the same unauthorized text, fields, counts and status as the view without that gap. For established loss use a separate fixture with evidence that every copy was lost. | W-42, T04, X12, BK-1, U4 | open until the named command cases pass; for U4 also the gate below | added for Amendment 11 |
+
+%% A11.T3.9 | exact | EV | §4.10, new row W-42
+%before
+| W-43 |
+%insert
+| W-42 | §14.4 steps 1 and 3 | The fixed warning, and who sees a gap | **(a) Warning.** Hold archive A₁ after its snapshot, redact note N to R, and finish A₁ with that decision in its log; build A₂ afterwards. Restore A₁, a separate older archive whose own and applied logs contain no redaction, A₁ over a live instance, and A₂. For every run expected to serve, prove the applied log or acknowledge the unproven interval separately where allowed. At the first archive confirmation compare the exact fixed warning and the verified archive identity, cut and creation time. Observe archive lookup and reads used to prepare the offer. The command consults only the selected archive and no live-instance data for the offer. Exercise a changed selection or cut before loading. Show the newly validated offer and require a fresh confirmation before any of the actions gated by the first yes. Withhold confirmation by refusal and by end of input. Check that canonical loading, safety archiving, credential replacement and live changes have not begun. After the whole restore of A₂, R has its exact bytes under the applied controls. A test restore and a base-backup restore show no such confirmation. In the base-backup run, provide a later applied log that proves R's commit; R is its gap. **(b) Gap.** The cut predates R and R₂. Supply each named decision in the applied history. Start with a branch in which N → R is committed and R is still needed. The selected cut holds N and lacks R. Verify that a reachable A₂ holds R's verified record and bytes. Restore the selected cut with the committed redaction in the applied log. Require R absent from the restored records, the exact protected gap for R outside `missing_references`, and no read of A₂ to obtain R's record or text. Hold the required purge of N and show that service stays closed. Release it and verify that N is purged from the live stores before opening, and that N and its old derivations are refused. Check log proof and repair of known records under their own rules. With a committed second redaction, the protected replacement gap contains R₂ alone. With effective deletion of R it is empty. With a schedule whose deadline has yet to arrive it contains R alone. With a void instead of the first redaction it is empty. Derive and compare the exact gap and generic missing references separately. Check established loss and unavailable text for a present record separately from a still-needed absent replacement. **(c) Readers.** For the reader check, independently establish the replacement's scope and applicable restrictions from the selected state and applied log. After scope review where needed, use fresh, otherwise usable sessions. An entitled reader sees the specified sentence. Without established entitlement, compare the same readable view with and without the hidden gap, including the text and structured response. Check that neither names it, counts it or changes status because of it. Witness both labels, separately. With each label require its exact entitled response and the same unauthorized text, fields, counts and status as the view without that gap. For established loss use a separate fixture with evidence that every copy was lost. Mutants: a warning only when the log shows a redaction (a); another archive opened for the warning (a); R taken from A₂ (b); R's replacement gap in `missing_references` (b); every reader refused (c); a count shown without entitlement (c) |
+
+%.
+
+%% R11.1 | prose | EV | §4.5, below U4 and its loss control
+%after
+This control makes no safety archive and has its own expected results.
+%insert
+
+
+  **The gate of U4.** Donor recovery is not a condition of T04, X12 and U4. T04, X12 and U4 use the selected recovery state and applied log. U4 still requires the stopped-instance safety-start witness. The first archive confirmation comes before any later proof or replacement confirmation. Use the stopped-instance start and the separate store-loss control. The safety start decides the ordinary pending operation once and its safety archive contains the decision. The loss control publishes no safety archive. The two safety-copy branches retain the exact protected replacement-gap and purge checks. The separate unknown-witness branch retains its acknowledgment check. Neither a serving-instance warning run nor the loss control substitutes for the stopped-instance witness.
+%cause
+With Amendment 11 choice 1 adopted, donor recovery ceases to be a condition of T04, X12 and U4.
+Once both are ratified, use Amendment 17's stopped-instance start and separate store-loss control. The safety start decides the ordinary pending operation once and its safety archive contains the decision. The loss control publishes no safety archive. The two safety-copy branches retain Amendment 11's exact protected replacement-gap and purge checks. The separate unknown-witness branch retains its acknowledgment check. Neither a serving-instance warning run nor the loss control substitutes for the stopped-instance witness.
+Under ratified Amendment 11 choice 1, T04, X12 and U4 use the selected recovery state and applied log. U4 still requires the stopped-instance safety-start witness. The first archive confirmation comes before any later proof or replacement confirmation.
+%note
+The record of D-236 adopts this paragraph with the replacement of Amendment 17 (its line on both amendments) already applied. Both are ratified: the two conditions are met and left out, with the sentence on the time before Amendment 17. The record also says that SC-P36R-01 and the evidence for U4 stay open until the command is witnessed; C-14.4-35 says so for the evidence.
+
+%% R11.2 | prose | EV | Appendix B, C-14.4-35, status
+%line
+| C-14.4-35 |
+%old
+for U4 also the gate below
+%new
+for U4 also the gate of U4 in §4.5
+%cause
+The gate of U4.
+%note
+In the amendment the paragraph stands below this row; here it stands with U4.

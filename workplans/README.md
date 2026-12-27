@@ -1056,7 +1056,7 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_86.md` | Evidence specification candidate | 1.86: Q4-8 restated; proposed, review requested |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_86_Change_History.md` | Change map | From its predecessor candidate |
 | `UPMS_D4_0_84_Evidence_1_86_Independent_5_Sol_Review.md` | Review record (GPT-6.2 Sol, cross-family) | **NO-PASS** for D4 0.84 and evidence 1.86: F-084-01 to -04; F-083-01 to -05 closed as reported. |
-| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_85.md` | D4 specification candidate | 0.85: every search answer over the eligible population commits a release record; proposed, review requested |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_85.md` | D4 specification candidate | 0.85: every search answer over the eligible population commits a release record; ratified by D-209, superseded by 0.86 (D-242) |
 | `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_85_Change_History.md` | Change map | From its predecessor candidate |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_87.md` | Evidence specification candidate | 1.87: Q4-8 extended to charge, fence, control and estimate; proposed, review requested |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_87_Change_History.md` | Change map | From its predecessor candidate |
@@ -1064,7 +1064,7 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_88.md` | Evidence specification candidate | 1.88: Q4-8 and CM-8 repaired, bound with D4 0.85; proposed, review requested |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_88_Change_History.md` | Change map | From its predecessor candidate |
 | `UPMS_D4_0_85_Evidence_1_88_Independent_7_Sol_Review.md` | Review record (GPT-6.2 Sol, cross-family) | D4 0.85 **PASS**; evidence 1.88 **PASS with repairs**: F-088-01, one row of Appendix B. |
-| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_89.md` | Evidence specification candidate | 1.89: the repair of F-088-01, bound with D4 0.85; for the owner to ratify |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_89.md` | Evidence specification candidate | 1.89: the repair of F-088-01, bound with D4 0.85; ratified by D-209, superseded by 1.90 (D-242) |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_89_Change_History.md` | Change map | From its predecessor candidate |
 | `UPMS_Owner_Ratification_D4_0_85_Evidence_1_89_2026-12-22.md` | Owner ratification record | D-209: D4 0.85, evidence 1.89 and the reading of D1 F-46.3 accepted-current; no code accepted |
 | `UPMS_Slice_1a_Core_Search_Waiting_Spans_Implementation_Report_2026-12-22.md` | Implementation report (GPT-6.2 Sol) | The search code for D-209: exact counts, short lists, one checked release. Raises a Serious Challenge on the embedding count. Not accepted; Claude review requested. |
@@ -1429,6 +1429,15 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_D4_0_85_Amendment_28_Sol_Confirmation_2026-12-27.md` | Check of draft 4 by its author (Codex) | NO-PASS for one direction of the code list; its words are in draft 5 |
 | `UPMS_D4_0_85_Amendment_28_Draft_5_2026-12-27.md` | Amendment (Codex, with the words of the reviews), core §4.3, D4 and evidence | **points 1 to 8 ratified by D-240, point 9 by D-241**; earlier drafts superseded |
 | `UPMS_Owner_Ratification_D4_0_85_Amendment_28_2026-12-27.md` | Owner ratification record | D-240: points 1 to 8 of Amendment 28 accepted-current; D-241: point 9, with core §4.3; no code or test accepted |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_86.md` | D4 specification | **0.86, ratified by D-242: the D4 text in force**; carries the D4 texts of Amendments 1 to 23 and 25 to 28 |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_90.md` | Evidence specification | **1.90, ratified by D-242: the evidence text in force** |
+| `UPMS_D4_0_86_Evidence_1_90_Change_Map_2026-12-27.md` | Change map (Claude) | explains each changed place; section 7 lists the changes to other documents that stay in the amendments |
+| `UPMS_D4_0_86_Evidence_1_90_Build/` | Build script and its records (Claude) | `apply.py --check` rebuilds both texts and the map |
+| `UPMS_D4_0_86_Evidence_1_90_Sol_Review_2026-12-27.md` | Outside review (Codex) of the first build | NO-PASS, ten findings |
+| `UPMS_D4_0_86_Evidence_1_90_Sol_Review_2_2026-12-27.md` | Outside review (Codex) of the second build | NO-PASS, four findings |
+| `UPMS_D4_0_86_Evidence_1_90_Sol_Review_3_2026-12-27.md` | Outside review (Codex) of the third build | NO-PASS, five findings |
+| `UPMS_D4_0_86_Evidence_1_90_Sol_Review_4_2026-12-27.md` | Outside review (Codex) of the fourth build | PASS with named words |
+| `UPMS_Owner_Ratification_D4_0_86_Evidence_1_90_2026-12-27.md` | Owner ratification record | D-242: D4 0.86 and evidence 1.90 accepted-current; no code or test accepted |
 | `UPMS_D4_0_85_Amendment_8_Draft_1_2026-12-24.md` | Proposed amendment (Claude), D4 and evidence; limits the scope of D3 0.3 | Superseded by draft 2 before any outside review. Upgrades in place with all pending steps in one transaction (D-218); the versions table; undecided entries after a refused start; eleven commands added to §20 |
 | `UPMS_D4_0_85_Amendment_8_Draft_2_2026-12-24.md` | Proposed amendment (Claude), D4 and evidence; limits the scope of D3 0.3 | NO-PASS in Codex's review (F-A8-01 to -08); superseded by draft 3. Repairs ten weak points of draft 1: the fallback is archive and log, checked at the target; a mark keeps an interrupted instance closed; the versions table names existing steps |
 | `UPMS_D4_0_85_Amendment_8_Sol_Review_2026-12-25.md` | Outside review (Codex Sol) of draft 2 | NO-PASS; one Serious Challenge (the fallback was called possible without proof), seven further findings; answered in draft 3 |

@@ -1,0 +1,355 @@
+%% A21.T2 | exact | D4 | §15, after the item on purge
+%after
+until the KMS is qualified (R11 item 3; profile §3.6).
+%insert
+
+- **Removals and opened material.** Core §9.4 gives what a removal stops, for which purpose, and the one private act.
+  - **Authority for each act.** It covers every input on which a UPMS-derived result depends. Authored provenance alone does not withdraw an authored record. Refresh or refuse a stale authorization. While a relevant cut is unresolved, refuse acts that it would prohibit. Resume those acts only after proving that the same cut rolled back and checking again. A reused position is no proof.
+  - **The one private act.** Resuming after a pause at a checked instruction may use its one allowance. Returning from a wait that requires a new check cancels the old allowance. This exception changes only removal authority. Apply the key and opened-content lifetime and eviction rules already in force. No holder clearance grants a new right to send. A private act must satisfy both applicable rules, this one and the clock, on the same check. Neither permission grants a second act.
+  - **Cached entries.** At commit, invalidate existing entries for the barrier unit's data keys, its scope's index and hub keys, and the keys and opened copies of every segment holding a representation of the unit, including a segment with surviving material. These entries may remain resident until the holder can discard them. They admit no new use. A still-authorized use of an affected key needs a fresh authorized unwrap. This changes no independent authority to handle a separately kept copy. Prove holder clearance separately before confirmation. Only core §9.4's exact prechecked private act may use an invalidated entry already held.
+  - **Effects.** Order the effective authorization of each opening, installation, handoff, publication, release and durable effect at the boundary that can enforce it against the barrier. For a send, the ordering point against the barrier is admission under §13.2. The write under that same right may follow the barrier, within the right's existing limits. The only exception for an opening is the local unsealing expressly allowed in core §9.4. That check cannot authorize any other opening or effect. A private-act check cannot admit an effect. A submission must pass the clock rule at admission and the removal rule at the controlling effect boundary. A timely admission cannot carry a withdrawn authorization through that boundary. Submission before a barrier never licenses an effect that the barrier disallows at that boundary. After submission determine its actual outcome under the existing commit and recovery rules. Preserve a proved lawful outcome. Uncertainty licenses no repeat or contrary decision. Ordering a prepared effect against the barrier does not wait for holder clearance. Apply the governing preparation, regeneration, durability and post-commit confirmation rules, including §13.2's synchronous withdrawal.
+
+%% A21.T3.1 | exact | D4 | §2, Send owner
+%old
+A release has crossed the boundary only when its send owner has written it (§13)
+%new
+A release has crossed the boundary only when its send owner has written it (§13). Admission against a barrier occurs at the transition to `sending`, which can precede the first byte. Existing bounds and completion and exit rules still apply.
+
+%% A21.T3.2 | exact | D4 | §2, Release right
+%old
+barriers wait for older release rights
+%new
+barriers fence older held and committed rights over the affected scope and wait for clearance of older sending or uncertain rights over that scope
+
+%% A21.T3.3 | exact | D4 | §13.2
+%after
+A release crosses the controlled boundary only when its **send owner** writes it (§2).
+%insert
+ Admission against a barrier occurs at the transition to `sending`, which can precede the first byte. Existing bounds and completion and exit rules still apply.
+
+%% A21.T3.4 | exact | D4 | §13.2
+%old
+regenerates affected hub lines synchronously (§11.2)
+%new
+synchronously withdraws every affected hub line (§11.2)
+
+%% A21.T3.5 | exact | D4 | §13.2
+%after
+then waits until no such right is `sending` or `uncertain`.
+%insert
+ The barrier may publish a prepared replacement hub line at the same cut if publication is authorized at that cut. If required inputs or keys are unavailable, keep the old line withdrawn and regenerate any line still due from currently authorized inputs under §15 when possible. Do not delay an eligible deletion barrier for that regeneration.
+
+%% A21.T3.6 | exact | D4 | §11.2
+%old
+the projection runs synchronously for barrier commits (§13.2) and for suppression and its lifting, not only through the outbox.
+%new
+withdrawal is synchronous at a barrier (§13.2). Regenerate under that section. The projection still runs synchronously for suppression and its lifting.
+
+%% A21.T3.7 | exact | D4 | §13.2 (workers)
+%old
+`upmsd` accepts a drop acknowledgement only from the bound worker process and only for the identified barrier epoch and its affected leases. The worker acknowledges after discarding those leases and their dependent plaintext and preventing installation or use of all late replies for those leases. Confirmed exit of the bound process also clears its leases; `upmsd` may end the process. A closed connection or a signal sent is not enough.
+%new
+Register each holder before it can receive or open a covered key or protected content, and order that authorization against the barrier. This applies even without a lease. Bind clearance to the holder's identity and the affected barrier epoch. Clearance covers the holder's entire affected custody for that epoch, including material it received, opened or inherited without a lease. If a separate recipient can use a key or opened content, register that recipient before the transfer can take effect. Accept clearance only after that holder has discarded the affected keys and content, cancelled its unused affected checks and prevented use or installation of late replies, or after its own confirmed exit. A parent's exit proves only the parent's clearance. The send fence alone covers fixed send-only bytes bound to a particular release right. Those bytes may only be sent under that right. They cannot be rebound, reused for computation or used to create a reply. A fenced right can never send them. The same holder's source bytes and private acts stay under the holder fence. Until both fences clear, continue the applicable restriction on affected releases across retries and restart. `upmsd` may end the process. A closed connection or a signal sent is not enough.
+
+%% A21.T3.8 | exact | D4 | §13.2
+%old
+for the send owners and for the workers.
+%new
+for the send owners and for the holders, workers included.
+
+%% A21.T3.9 | exact | D4 | §9.6, A
+%old
+The cache is also dropped at shutdown and, for a segment, at any barrier affecting it
+%new
+The cache is also dropped at shutdown, and a barrier immediately invalidates the segment entries specified in §15, “Cached entries”
+
+%% A21.T3.10 | exact | D4 | §10.3, step 1
+%after
+Estimates, counts and continuation offers use only eligible statistics (D2 §7.2 item 3).
+%insert
+ The discarded private act in core §9.4 supplies nothing to retrieval or its coverage.
+
+%% A21.T3.11 | exact | D4 | §15
+%old
+drops from the cache, before any new release, the unwrapped index and hub keys of its scope and the keys of every segment holding a representation of it (core §14.2: "barrier invalidation before any new release").
+%new
+immediately invalidates the cached index and hub keys of its scope and the keys and decrypted copies of every segment holding a representation of it (core §14.2; “Cached entries” below).
+
+%% A21.T3.12 | exact | D4 | §15
+%old
+Their wrapped forms survive and are unwrapped again on next use, so
+%new
+Their wrapped forms survive. A new use requires a fresh authorized unwrap ordered after the barrier, and a fresh decryption if it needs opened bytes. Reject a held reply tied to the invalidated authorization, even for a use that would be allowed on fresh material. So
+
+%% A21.T3.13 | exact | D4 | §15
+%old
+and drops them at any barrier on their unit (core §14.2).
+%new
+and a barrier on their unit immediately invalidates them (core §14.2; “Cached entries” below).
+
+%% A21.T3.14 | exact | D4 | §15
+%old
+Nothing reads a purged unit, and each earlier backup
+%new
+The live instance never uses the purged unit's key. A separately saved copy may be handled only under the authorized backup, isolated verification or closed-restore rules for that copy. Each earlier backup
+
+%% A21.T3.15 | exact | D4 | §15, “Removals” (Amendment 15)
+%old
+Apply the barrier, cache-drop, send and holder-clearance rules in force at the time of use.
+%new
+Apply the removal, cache, send and holder-clearance rules in force.
+
+%% A21.T3.16 | exact | D4 | §18, `release_revoked`
+%old
+before its send owner began sending
+%new
+before the right entered `sending`
+
+%% A21.T3.17 | exact | D4 | §24, R-45
+%old
+Nothing reads such a key, and a backup that holds
+%new
+The live instance never uses the purged unit's key. A separately saved copy may be handled only under the authorized backup, isolated verification or closed-restore rules for that copy. A backup that holds
+
+%% A21.T4.0 | exact | EV | §4, new paragraph after its opening one
+%after
+this table adds the concrete trajectory and oracle.
+%insert
+
+
+**Unreachable states.** For T02 R, S-7, ENC-1, KMS-1, C-15-4 and W-90, replace only a cut or state that a design satisfying the contract excludes, and show why it cannot occur. Keep every applicable reachable check and its controls, using a reachable cut to show the same required behavior where one exists. A missing test hook, an unexercised path or a failure to reach a state the contract requires gives no credit. No run requires a particular internal design.
+
+%% A21.T4.1 | exact | EV | §4.2, T02 (a)
+%old
+the barrier fences the right and acknowledges;
+%new
+the barrier fences the right and acknowledges when every applicable fence clears. For a sender that also holds affected source material or an affected check, run W-90 R4 before crediting holder clearance;
+
+%% A21.T4.2 | exact | EV | §3, S-7
+%old
+and are dropped at any barrier on their unit;
+%new
+and a barrier on their unit immediately invalidates affected cache entries (D4 §15, “Cached entries”);
+
+%% A21.T4.3 | exact | EV | §3, S-7, exercise
+%old
+and across a barrier;
+%new
+and across a barrier. **Cache control.** First prove a hit on the named live entry. Commit the barrier while the entry would otherwise still be live. Before holder clearance, show locally that a new check cannot use that exact entry for the withdrawn use and, where a key serves both purposes, for an otherwise eligible survivor using that key. Exercise the survivor control for shared index, hub and mixed-segment entries. A deleted unit's own data key needs the withdrawn-use control. Record invalidation separately from any refusal to release. If the implementation removes the entry at commit, prove it is already unreachable there. After clearance, refuse the withdrawn use while its wrapped key is still available. For the shared-key fixtures, also verify a fresh authorized unwrap on the survivor. Run W-90 R1, R2 and R4;
+
+%% A21.T4.4 | exact | EV | §3, S-7, mutant
+%old
+a key cache without the barrier drop;
+%new
+A new check admits an invalidated entry, or its old private check admits any second act or effect;
+
+%% A21.T4.5a | exact | EV | §3, S-7
+%line
+| S-7 |
+%after
+on a retry and after a restart of the daemon, until clearance is proven.
+%insert
+ For the restart apply the restart cut of W-90 R2.
+
+%% A21.T4.5b | exact | EV | §4.11, ENC-1 (i)
+%line
+| ENC-1 KEYED-1 |
+%after
+on a retry and after a restart of the daemon, until clearance is proven.
+%insert
+ For the restart apply the restart cut of W-90 R2.
+
+%% A21.T4.6 | exact | EV | §4.11, ENC-1 (e), setup
+%old
+then a barrier on a cached segment;
+%new
+then a barrier on a cached segment with the cache control of S-7. Use a mixed segment and also verify fresh decryption;
+
+%% A21.T4.7 | exact | EV | §4.11, ENC-1 (i), setup
+%old
+then a barrier on a unit of their scope and a shutdown, reading the test-only key-cache introspection of `upmsd` and every worker throughout;
+%new
+then a barrier on a unit of their scope with the cache control of S-7, reading the test-only key-cache introspection of `upmsd` and every worker throughout. Then exercise shutdown and verify that nothing remains cached;
+
+%% A21.T4.8 | exact | EV | §4.11, ENC-1 (e), oracle
+%old
+(e) results equal across the cache states,
+%new
+(e) Results match the reference for the current eligible population at each cache state,
+
+%% A21.T4.9 | exact | EV | §4.11, ENC-1 (e), oracle
+%old
+the affected segment dropped from the cache at the barrier;
+%new
+the oracle of that cache control before and after clearance;
+
+%% A21.T4.10 | exact | EV | §4.11, ENC-1 (i), oracle
+%old
+the barrier removes the scope's index and hub keys and the affected segments' keys from every cache before the next release while their wrapped forms remain,
+%new
+the oracle of that cache control before and after clearance, in every cache, for the scope's index and hub keys and the affected segments' keys,
+
+%% A21.T4.11 | exact | EV | §4.11, ENC-1, mutants
+%old
+a cache surviving a barrier;
+%new
+an invalidated entry admitted on a new check;
+
+%% A21.T4.12 | exact | EV | §4.11, ENC-1, mutants
+%old
+a derived key kept through a barrier;
+%new
+a derived key used on a new check after a barrier that invalidated it;
+
+%% A21.T4.13 | exact | EV | §4.7, KMS-1, setup
+%old
+In both runs: Before the barrier, prove the target readable.
+%new
+In a removal run commit a barrier while the key store is available. Use a survivor that needs a key invalidated by this barrier. Prove a hit on the named entry before the barrier, then apply S-7's cache control at the cut while the entry would otherwise be live. Stop the key store before trying a survivor read that needs a fresh authorized unwrap. Keep it down through the refusal. Run the part of that control after clearance once the key store is back. Clear the applicable fences with the KMS still down, then try an otherwise eligible survivor read requiring a fresh unwrap. Keep authorization and reply accounting usable. In a separate unaffected scope use an independently authorized entry with a proved live copy. In each run: Before the barrier, prove the target readable.
+
+%% A21.T4.14 | exact | EV | §4.7, KMS-1, setup, new-deletion run
+%after
+observe commit, enforcement and purge.
+%insert
+ Include an affected hub line with no replacement prepared. Verify its immediate withdrawal and its lawful regeneration after recovery where a line is still due.
+
+%% A21.T4.15 | exact | EV | §4.7, KMS-1, result
+%old
+In both runs: The surviving unit is read after a fresh unwrap.
+%new
+In the removal run require the applicable KMS refusal, continued enforcement of the restriction and a report of the held incomplete purge. Require the live hit, then require refusal of a new check on that copy when its lifetime ends. In each run: The surviving unit is read after a fresh unwrap.
+
+%% A21.T4.16 | exact | EV | §4.7, KMS-1, mutants
+%old
+an earlier barrier forgotten after recovery;
+%new
+an earlier barrier forgotten after recovery; the survivor served from the invalidated entry;
+
+%% A21.T4.17 | exact | EV | §8, D1
+%old
+| T02, I-2, T13, T156 |
+%new
+| T02, I-2, T13, T156, W-90 |
+
+%% A21.T4.18 | exact | EV | §8.1
+%old
+T13 (c), BK-1, BK-8, BK-11 |
+%new
+T13 (c), BK-1, BK-8, BK-11, W-90 |
+
+%% A21.T4.19 | exact | EV | §4.4, OV2, Required
+%old
+Affected lines are removed or regenerated before the next release
+%new
+For correction, deletion and redaction, observe withdrawal at the barrier before any read or outbox work can supply it. A replacement published at that cut must be authorized there. For the session grant narrowing, affected lines are removed or regenerated before the next release.
+
+%% A21.T4.20 | exact | EV | Appendix B, C-3.2-9
+%old
+Workers receive data keys only for units their job names | S-7 | structural
+%new
+Workers receive data and derived keys only for their attempt's named inputs | S-7, ENC-1(i), W-90 R4 | structural; the new duties specified pending exercise
+
+%% A21.T4.21 | exact | EV | Appendix B, C-9.6-5b
+%old
+Cache dropped at shutdown and, per segment, at a barrier
+%new
+Cache dropped at shutdown; affected entries invalidated at once by a barrier, proved before and after holder clearance as in ENC-1(e)
+
+%% A21.T4.22 | exact | EV | Appendix B, C-15-4
+%old
+dropped at any barrier on the unit
+%new
+affected entries invalidated at once by a barrier on the unit, proved before and after holder clearance as in S-7
+
+%% A21.T4.23 | exact | EV | Appendix B, C-15-11
+%old
+dropped from caches by a barrier on a unit of their scope before any new release,
+%new
+affected cache entries invalidated at once by a barrier on a unit of their scope, proved before and after holder clearance as in ENC-1(i),
+
+%% A21.T4.24 | exact | EV | Appendix B, C-11.2-3
+%old
+| C-11.2-3 | Line with corrected/deleted/redacted source regenerated before next release (synchronous) | OV2, T36 | covered |  |
+%new
+| C-11.2-3 | A correction, deletion or redaction barrier withdraws every affected hub line at commit. A prepared replacement may be published there if authorized. If required inputs or keys are unavailable, leave the old line withdrawn and regenerate any line still due from currently authorized inputs when possible. An eligible deletion barrier proceeds without waiting for that regeneration. | OV2, T36, KMS-1 | specified pending exercise | T36 retains its exact replacement check with usable inputs. |
+
+%% A21.T4.25 | exact | EV | Appendix B, C-13.2-10
+%old
+| C-13.2-10 | Barrier: restriction, epoch advance, eligibility cache invalidation, sync hub regeneration, fence, wait | T02, OV2 | covered |  |
+%new
+| C-13.2-10 | At commit publish the restriction, advance the affected epoch, invalidate cached eligibility, withdraw affected hub lines and fence older held or committed rights over affected scopes. Confirm after the applicable durability, holder clearance and send clearance checks in §13.2. | T02, OV2, KMS-1, W-66, W-90 | specified pending exercise | Prior coverage applies to unchanged duties. |
+
+%% A21.T4.26a | exact | EV | Appendix B, C-13.2-14, note
+%line
+| C-13.2-14 |
+%after
+The worker's branch: S-7, ENC-1(i)
+%insert
+. For holder, restart and clearance duties use W-90 R4. Specified pending exercise.
+%note
+The amendment calls this note empty. Since Amendment 4 (A4) it names the worker's cases; the sentence is put behind them.
+
+%% A21.T4.26b | exact | EV | §8, line under the table
+%before
+Recoverable payload and tombstone state, and purge
+%insert
+For holder, restart and clearance duties use W-90 R4. Specified pending exercise.
+
+
+%.
+
+%% A21.T4.27 | prose | EV | Appendix B, preamble
+%after
+C-15-4 and C-15-11, “covered” and “structural” hold for the unchanged duties only.
+%insert
+ The same holds for C-3.2-9 and C-9.6-5b.
+%cause
+In the other C rows above “covered” and “structural” hold for the unchanged duties only.
+%note
+The other C rows of the table of Text 4 are C-3.2-9, C-9.6-5b, C-15-4 and C-15-11; the last two are named already.
+
+%% A21.R1 | exact | EV | §4.10, new row W-90
+%before
+
+**Compatibility note for Profile 0.60 §6 P-3,**
+%insert
+| W-90 | Core §§9.4, 12.4, 15 (D1), 15.1; D4 §§13.2, 15; Amendment 4 point 1; T02 | What a removal stops | The parts R1 to R5 below, with real processes. Use `use.in_wait`, `use.after_check` before the act starts or is submitted, `use.mid_act` and `use.after_submit`. Arm each for one named act. Show that every gate used fired. Where the checked-but-not-started state cannot be reached, observe the controlling check and act boundary independently and prove that ordering prevents the late start while the barrier can commit. Effects are counted from bytes and durable records. A control that must succeed stands beside each refusal. For a silent cut, stop or kill the responder before any reply is admitted, and independently verify that no acknowledgement reaches the caller. For an admitted send whose sender and output are usable, let it finish within §13.2's bounds and observe what it writes. For an interrupted send, observe the bytes actually written, if any, and the right's state. Withhold confirmation until that right finishes or its sender's exit is confirmed under §13.2. On authorized retry or restart, prove the binding, effect and any restriction that the named cut leaves in force. Success requires an observed lawful effect or confirmation at the named boundary. For combined evidence, first vary the time and removal cuts independently, then apply both to the same act and observe the applicable outcome. Run U2 of T180 with R1 and in its orderings, and U7 with R5. Mutants: as stated with each part |
+
+%.
+
+%% A21.R2a | prose | EV | §4.10, parts of W-90, title line
+%before
+### 4.11
+%insert
+**Parts of W-90.**
+
+
+%.
+%cause
+The parts R1 to R5 below, with real processes
+%note
+Place and title line are chosen, in the form of Amendment 8.
+
+%% A21.R2b | exact | EV | §4.10, parts of W-90, table
+%before
+### 4.11
+%insert
+| Part | What is done | Required | Fault caught |
+| --- | --- | --- | --- |
+| R1 Order at the boundary | Commit a barrier between the check and a private act, and during that act. For the log append, SQL commit and publication, exercise each reachable ordering of admission, effect and barrier. Where a submitted effect can still be ordered after the barrier, hold it across the cut and refuse it if withdrawn. Where serialization excludes that ordering, independently prove the ordering and exercise refusal on the reachable pre-admission cut. Pass an unaffected submission through the applicable cuts | Observe the permitted act and its disposal, or independently prove prevention without delaying the barrier. The next check refuses. The unaffected submission succeeds. Refusal at admission has no effect. Establish a submitted effect's outcome independently. Refuse a withdrawn effect whose controlling boundary follows the barrier. Preserve a proved lawful pre-barrier effect | A check that covers two acts; a submission taken as permission |
+| R2 Removal | For each custody kind of R4, hold a checked act before its start, and separately during it, and hold one in a wait that requires a new check. Commit a removal, then resume. Try each affected effect of core §9.4, also from an old snapshot, a late key reply and a stored result with a live key. Restart. Run loss of reply after a proved commit and rollback before commit in separate runs. Keep an affected check refused while the outcome is uncertain and after a proved commit. For rollback, prove that the original cut rolled back despite reuse of its position, then show a fresh authorized check succeeding | For each holder kind, exercise the reachable live cuts. With the removal's ordinary commit prerequisites usable, observe commit and enforcement while the holder is still held. If a registered holder can survive the daemon restart, keep one uncleared through it and prove continued restriction and no confirmation until clearance. Otherwise prove that restart establishes each affected holder's exit or discard before confirmation. Include loss of connection without proof of exit as a separate live cut. A daemon thread's confirmed process exit counts as clearance for that thread only. Refuse a new affected effect at its controlling boundary. Preserve a proved lawful pre-barrier effect and allow an already admitted send under its existing limits. The act after the wait is refused. Separately, where the checked act can still be unstarted when the holder learns of the commit, give it that notice with its inputs still held and its other checks usable. On resumption show that the old check cannot start the act. If that cut is unreachable, show why under §4. Acts that the cut would prohibit resume only after its proved rollback and a new check. Where the removal path reaches restore or upgrade holds or registry-session loss, exercise each separately and prove the restriction remains in force. On authorized restart, also require an unrelated allowed request to succeed | A commit that waits; a second act; output kept; only the output's key looked at; a position taken as proof |
+| R3 Other purposes | After a removal: a history read of a corrected revision; search by vector after a language-tag correction; a note whose source is deleted; T145's merge with a purge held; the archive cuts of BK-1 and one between barrier and purge; the archive before a restore; Amendment 8 T16(a) U3 and U4 and its comparison; a proved and an unproved restore. Offer an output of each to ordinary reading. Keep the successful controls in time. In a separate post-removal run expire a covered input at a reachable ordinary use check in each applicable path. If a path has no such check, run its lawful sealed-only or exempt control under U5 and U9 of T180. U5 keeps its own clock-only runs | Require fresh authorized history and unaffected vectors after clearance. Require the authored note without the deleted source. Compare the full survivor merge and its pruning to T145. Verify both a cut already holding a blocked unit and a cut overtaken during copying, the pre-restore safety copy, and Amendment 8's private verification and comparison. Preserve each path's pins, exact comparison and closures. Before serving, a proved restore purges units covered by restored deletion tombstones, including redaction originals, and applies restored corrections while preserving their authorized history. For both restores, apply every restriction held in the restored log and refuse ordinary reading of the corresponding withdrawn inputs. In a separate unproved-interval case omit the later removal from the available log. Verify closure and the gap warning before acknowledgement. After acknowledgement verify the recorded gap and apply the containment and tier rules. Judge ordinary reading against the restored restriction and caller's current rights. Refuse outputs that have only special-purpose authority. In the current live state, separately observe lawful ordinary reading of the unaffected authored note, eligible vectors and complete survivor merge. At a required expired check refuse the covered act. Keep the applicable pin, closure and single-transaction rules. Require the positive use and complete comparison on the in-time control or when the act is exempt. If a discarded private act leaves eligible search work unchecked and a lawful search reply can still be released, report that work as unevaluated. Otherwise use the applicable refusal or silence rule. The discarded act's output contributes no result, count, estimate, completeness or absence claim | A rule that blocks authorized work, or carries its authority into another use |
+| R4 Holders | T02 (a) with a sender that holds only the fixed bytes, then one that also holds source text or an unused check. Exercise each reachable custody kind, including custody without a lease. For a named kind the implementation excludes, show that it cannot receive, open or inherit protected material. Where clearance can be claimed by acknowledgement, reject a claim of partial discard, a wrong holder and a wrong epoch. Where the path clears by exit alone, prove those claims cannot clear custody. Race registration and receipt or opening for a holder without a lease, including a child where one can inherit custody. Show either registered custody included in the fence or refusal before any material becomes usable. | Refuse a new affected effect at its controlling boundary. Preserve a proved lawful pre-barrier effect and allow an already admitted send under its existing limits. Hold the fixed bytes alone under the now-fenced right and observe confirmation and zero affected bytes; on a live, otherwise usable `begin_send` for the fenced right, require `release_revoked`. Hold an applicable fence open through the original deadline. With a live authorized responder and usable reply accounting, require the applicable deadline reply. In the stopped-responder run require no acknowledgement. After an authorized retry or restart, prove continued enforcement and no confirmation while the fence remains open. Keep the independent W-66 accounting-failure control and require its exact `release_unavailable` envelope there. Release a late reply and prove it is neither accepted nor installed. Observe disposal or the holder's own exit, then lawful confirmation | The holder excused with its answer; a parent's exit counted for its child; fixed bytes sent under another right; a partial discard taken as clearance |
+| R5 Rights | Remove a source of a finished answer: with its right unused, and with its send already admitted under §13.2. End a worker at the barrier (W-41). Hold an admitted send before its first byte and separately after the first byte. Allow each to finish within its limits and withhold confirmation until send clearance. Fence a held right and a committed right in separate runs, including a right over the affected scope whose source survives. After clearance ask again for that source | The affected unused right is refused even after clearance; each admitted send finishes and confirmation comes only after it; each fenced right sends nothing; the surviving source is served under a new right; the worker's own confirmed exit clears it | Clearance taken as a new right to send; an admitted send cut off, or confirmed over; a surviving source blocked for good |
+
+
+%.
+
+%% A21.R2c | exact | EV | §4.10, below the parts of W-90
+%before
+### 4.11
+%insert
+The F-A12-04 and F-D3-14 mappings and executions remain due before qualification.
+
+
+%.

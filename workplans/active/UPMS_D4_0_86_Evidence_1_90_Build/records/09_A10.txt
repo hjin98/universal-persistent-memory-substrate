@@ -1,0 +1,130 @@
+%% A10.1a | exact | D4 | §12.6
+%old
+or when it deletes a whole scope (§24 reading R-12).
+%new
+or when it deletes a whole scope: in at least one scope that it touches, it removes every live event, checkpoint, rendering and coordination record that the requester can read there, and there is at least one (§24 reading R-12). What goes with a target counts as removed. No other kind of record counts, such as key entries, controls, results, releases or tombstones. The preview shows whether the deletion is bulk and its delay, and the `confirmation_token` binds both. They are judged again at a re-delivery and at the confirmation, and a change is `preview_changed`. After the confirmation of a scheduled deletion they stay as confirmed.
+
+%% A10.1b | exact | D4 | §24, R-12
+%old
+"Bulk" means plan-selected targets, more than 100 units, or a whole scope |
+%new
+"Bulk" means plan-selected targets, more than 100 units, or a whole scope. The 100 count the units named; a whole scope is judged by what the requester can read |
+
+%% A10.1c | exact | EV | §4.10, new row W-40
+%before
+| W-41 |
+%insert
+| W-40 | §12.6, R-12 | The boundary of a whole scope | Explicit deletions of (a) the only event of a scope that also holds an applied rendering of it; (b) the same with one independent note beside it; (c) by an agent session, all it can read, beside a record it cannot; (d) the only coordination record of a scope, whose key entry stays → (a), (c), (d) `scheduled`, (b) at once; (c) answers as it does without the hidden record. The preview states bulk and delay. (e) Preview one of two readable notes, remove the other, confirm; (f) preview the only note, add another, confirm → `preview_changed` both times, and the fresh preview states the new classification. On parallel copies of (e) and (f) re-deliver the old preview by reference → `preview_changed` without a token. (g) Add an unrelated note with no new dependency during the hour → the deletion still runs at its time. Mutants: a rendering, a key entry or a hidden record counted as left; the change of (e) not noticed |
+
+%.
+%note
+Rows are put in the order of their numbers.
+
+%% A10.3a | exact | D4 | §9.1
+%old
+- `zh-Hans` (and `zh` with script `Hans`): dictionary word segmentation
+%new
+- `zh-Hans` (and `zh` with script `Hans`, or with script `Hani` where the characters do not tell the script): dictionary word segmentation
+
+%% A10.3b | exact | D4 | §9.1
+%old
+a query whose language is `und` is analyzed under every pilot language's rule and the fallback, and the routes are unioned.
+%new
+a query whose language is `und` is analyzed under every pilot language's rule and the fallback, one that is `zh` with script `Hani` under the Chinese rule and the fallback, and the routes are unioned.
+
+%% A10.4a | exact | D4 | §12.2
+%old
+The latest checkpoint of a task is the one projected.
+%new
+For each reader, the checkpoint of a task that is projected is the latest one, by any author, that this reader may read and that is not suppressed. It is chosen before the task's state and the context are derived. Continuing a task (`get_context` with a `task_ref`) starts from it, for the checkpoint shown and for the changes since it. A checkpoint that the reader may not read, or that is suppressed, changes nothing in the answer.
+
+%% A10.4b | exact | D4 | §11.1
+%old
+- the latest checkpoint of each open task;
+%new
+- the latest checkpoint (§12.2) of each task that is open by it, with its time; an agent session gets once, with or without an open task, the line "a newer checkpoint that you cannot read may exist";
+
+%% A10.4c | exact | D4 | §11.1
+%old
+since the reader's last checkpoint watermark,
+%new
+since the watermark of the last checkpoint that the reader's principal wrote, for any task and in any session, that the reader may read and that is not suppressed, which the overlay names with its task (when a task is continued, since the watermark of that task's checkpoint by §12.2 instead),
+
+%% A10.5a | exact | D4 | §13.2
+%old
+The acknowledgement target is 2 s (core §14.2).
+%new
+The acknowledgement target is 2 s (core §14.2), counted from the request (**proposed reading**; the core does not say from when). For every barrier the time from the request to the acknowledgement or the failure is reported, and in it, apart, the waiting for its turn, the writing up to the commit, and the time from the commit to the cleared fence; a phase that was not reached is `null`. The deadline below runs from the commit and is reported by itself.
+
+%% A10.5b | exact | EV | §5, I-5
+%old
+| I-5 Release-record latency | Commit latency of release records and barrier acknowledgements with the real off-site target |
+%new
+| I-5 Release-record latency | Commit latency of release records and barrier acknowledgements with the real off-site target, for each barrier with the times that §13.2 names, failed ones included. Beside the usual load, redactions of texts of 12,000, 60,000 and 180,000 spans, which are reported and not judged by the 2 s, each with a small non-bulk deletion waiting behind it, which is judged as every other barrier is |
+
+%% A10.6a | exact | D4 | §11.1
+%old
+permission and grant changes;
+%new
+permission changes, and grant changes: the owner sees those of every session, an agent session only its own, each in the scopes they may read;
+
+%% A10.6b | exact | D4 | §11.1
+%old
+with a count of earlier changes; pageable.
+%new
+with an exact count of earlier changes in the second case and `null`, "not counted", in the first; pageable.
+
+%% A10.6c | exact | D4 | §11.1
+%old
+Nothing unprocessed is presented as known.
+%new
+Nothing unprocessed is presented as known. The text of a line carries the key, the time and the kind of change that its data carry, and only fields permitted for that line; a locator carries time, source and author alone.
+
+%% A10.6d | exact | D4 | §20
+%old
+storage growth by month, queue depth, coverage statistics,
+%new
+storage growth by month, the number of live event revisions and the bytes of all protected payloads, protected columns and records other than events included, each beside its bound of core §14.2, queue depth, for each kind of work with a job that is due the time since the oldest such job became due and, from 60 s on, the time since a worker last asked for that kind (since the first due time, if none ever asked), for each kind of work how often its worker ended itself over its leases in the last 300 s with the last reason (`null` at zero), coverage statistics,
+
+%% A10.R1 | exact | EV | §4.10, new rows W-45
+%before
+
+### 4.11
+%insert
+| W-45 | annex R13 | What a save does before it is acknowledged | On the qualified host, idle, with the online replica disabled and the local recovery log on the profile's disk: 20 direct entries, 20 notes and 20 corrections, half of 1 KiB and half of 100 KiB, the same ones in a store that holds 100 records at the start and in one that ends at no more than 100,000. Each is acknowledged within 2 s. From the request to the acknowledgement no index segment, summary, extraction, merge or embedding is started or written, and no payload of another record is read. Statements, rows and bytes are reported for each operation, in pairs for the two stores, with the sum of used space apart; no limit on their growth is set. Mutants: a save that builds an index segment; one that starts a merge; one that reads every payload in one statement |
+
+%.
+
+%% A10.R2 | exact | EV | §4.10, new rows W-46
+%before
+
+### 4.11
+%insert
+| W-46 | §9.1, §9.5; D2 §3 | Chinese text whose script cannot be told | With the tags of the real splitter: a shared note with "部署", an explicit `zh-Hans` note with it, an explicit `zh-Hant` note with it, and a second `zh-Hant` note that holds a shared run of at least three characters. Query "部署" → the first two, with exact byte ranges, from postings of words or pairs; the traditional note is not found, and coverage names it as not evaluated for this word. Query the shared run → the second `zh-Hant` note, by the fallback alone; with the fallback disabled for the query this hit is lost. Assert tags and postings. An index of the old analyzer is never read by the new one, nor the reverse. Report index size and results before and after. Mutants: the new rule for notes only; for queries only; no fallback for the query |
+
+%.
+
+%% A10.R3 | exact | EV | §4.10, new rows W-47 and W-48
+%before
+
+### 4.11
+%insert
+| W-47 | §§11.1, 12.2; X21 | A hidden checkpoint | A task whose readable checkpoint is followed by a hidden one that closes it, with a visible change between the two, against the same task without the hidden one → for the agent session the same lines, counts and start of the overlay, opaque positions aside, and the visible change is listed. The owner sees the task closed. Separately: a closing checkpoint that the agent may read → closed for both; a suppressed one; no readable checkpoint → the changes of 7 days. In each case, and with no open task, the agent session gets the warning exactly once. Mutants: the hidden one removes the line of the task; it moves the start; no warning without an open task |
+| W-48 | §§11.1, 12.2; OVL-1 | The two starting points | The caller writes checkpoint A for a task; a visible change follows; another principal writes B for the same open task; another visible change follows. The caller can read all of it. `get_context` with the task → B, and the changes since B, without the one between A and B. The overview → it starts at A, names A and its task, and lists the change between. Then the caller writes C for another task in another session → the overview starts at C, and the continuation still at B. A caller without a checkpoint of its own → the overview lists 7 days. Mutants: the continuation filters by author first; B starts the overview |
+
+%.
+
+%% A10.R4 | exact | EV | §4.10, new rows W-49 to W-55
+%before
+
+### 4.11
+%insert
+| W-49 | §11.1; V-36 | Changed grants (a) | Changes for two sessions → the owner sees both, each session its own, in the controls and in the overlay. Mutant: the filter in one of the two places only |
+| W-50 | §11.1; OVL-1 | Earlier changes (b) | Without a checkpoint → the exact count; with one → `null`. Mutant: 0 |
+| W-51 | §11.1 | Text and data of a line (c) | Every kind of line, a locator of an event with several classes and a page that overflows, read to its end → key, time and change in the text equal those in the data; the locator shows time, source and author and nothing else. Mutants: the time left out; a key added to a locator |
+| W-52 | §20 | Inventory (d) | After captures, a checkpoint, a coordination record, a correction, a deletion that is purged and one that is not → both numbers equal an independent inventory of the store, payloads that are not events included. T97 reads them from `upms status`. Mutant: event texts only |
+| W-53 | §20 | Work that stands still (e) | With a controlled clock: no worker, read at 59 s and at 60 s; a worker for one kind only; two due jobs, of which one is finished → the age is then that of the other; a worker that asks and finishes nothing → its asking is recent and the age grows; no due job → nothing is shown. Mutants: finishing one job resets the age; any worker counts for every kind |
+| W-54 | §20 | Ends over leases (f) | No end; three ends for two reasons; 300 s later → `0` and `null`; 3 and the last reason; `0` and `null`. Mutant: another kind of exit counted |
+| W-55 | §16 | Removals first (g) | Several saves that have waited more than 60 s behind a held lock, and saves that have given way for just under and just over 60 s, with two removals waiting → both removals commit before any of these saves. Mutant: the exception after 60 s |
+
+%.

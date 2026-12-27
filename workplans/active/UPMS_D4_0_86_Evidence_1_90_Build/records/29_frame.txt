@@ -1,0 +1,70 @@
+%% F.1 | frame | D4 | title
+%old
+# UPMS D4 Specification: Slice 1a-core, Candidate 0.85
+%new
+# UPMS D4 Specification: Slice 1a-core, Candidate 0.86
+
+%% F.2 | frame | D4 | front matter, revision paragraph
+%before
+**Date:** 22 December 2026
+%insert
+
+**Revision 0.86** is a consolidation, not a revision of meaning: revision 0.85 and the parts of its ratified amendments that belong to this text, in one text. Compiled by Claude (AI, Opus 5.6). `UPMS_D4_0_86_Evidence_1_90_Change_Map_2026-12-27.md` names the amendment and the owner's decision for each change, and the open questions.
+
+
+%.
+
+%% F.3 | frame | D4 | front matter, date
+%old
+**Date:** 22 December 2026
+%new
+**Date:** 27 December 2026
+
+%% F.4 | frame | D4 | front matter, status
+%old
+**Status:** PROPOSED. Not accepted, not ratified. It specifies
+%new
+**Status:** PROPOSED consolidation, not ratified. In force until the owner ratifies it: `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_85.md` and `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_89.md`, read with Amendments 1 to 23 and 25 to 28 (of 27, part A only). This text specifies
+
+%% F.5 | frame | D4 | front matter, bound with
+%old
+`UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_87.md` (the acceptance evidence)
+%new
+`UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_90.md` (the acceptance evidence)
+%note
+0.85 names 1.87; evidence 1.88 and 1.89 say that they take its place there.
+
+%% F.6 | frame | EV | title
+%old
+# UPMS Executable Evidence Specification: Slice 1a-core, Candidate 1.89
+%new
+# UPMS Executable Evidence Specification: Slice 1a-core, Candidate 1.90
+
+%% F.7 | frame | EV | front matter, revision paragraph
+%before
+Change maps: `UPMS_Evidence_Specification
+%insert
+**Revision 1.90** is bound with D4 0.86. It is a consolidation, not a revision of meaning: revision 1.89 and the parts of the ratified amendments that belong to this text, in one text. Compiled by Claude (AI, Opus 5.6). `UPMS_D4_0_86_Evidence_1_90_Change_Map_2026-12-27.md` names the amendment and the owner's decision for each change, and the open questions. Appendix B is not counted again.
+
+
+%.
+
+%% F.8 | frame | EV | front matter, date
+%old
+**Date:** 22 December 2026
+%new
+**Date:** 27 December 2026
+
+%% F.9 | frame | EV | front matter, status
+%old
+**Status:** PROPOSED. Not accepted, not ratified. No case
+%new
+**Status:** PROPOSED consolidation, not ratified. In force until the owner ratifies it: `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_85.md` and `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_89.md`, read with Amendments 1 to 23 and 25 to 28 (of 27, part A only). No case
+%note
+The rest of the line stays as it was; it is a statement of 1.89 that this work did not check against the code.
+
+%% F.10 | frame | EV | front matter, bound with
+%old
+**Bound with:** `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_85.md`
+%new
+**Bound with:** `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_86.md`

@@ -1,0 +1,112 @@
+%% A23.R | exact | D4 | §14.5, "Protects now"
+%old
+- **Protects now.** A published archive protects now only while the same file's presence is verified. Base each statement of current protection on evidence that establishes the file's presence and identity for that statement. If either cannot be established, do not count the file. Keep the past success and the latest attempt separately. "Verified off-machine archive", here, in §14.3, in core §§12.7 and 14.2 and in Profile 0.60's Recovery row, means one on a `remote` target that protects now.
+%new
+- **Protects now.** The protection statement reports what was last seen of an archive, and when. For it alone, these looks replace the demand of "Verified" to re-establish presence and identity. Publication, retention, upgrade, restore and deletion keep their own checks.
+  - **Which archives.** Those with proof under "Published" and no recorded exit, on a target still configured at the place of their publication. An **off-machine archive** is one on a `remote` target that was established at publication to be off this machine under the existing target rules. A sync folder stays declared.
+  - **Two dated facts.** *Read:* all bytes at the final name were read and had the published size and SHA-256. The verification of the final name at publication counts, also by an accepted provider digest; the status says which. *Listed:* a complete listing of the target showed the name with the published size and no different SHA-256. Publication alone does not supply it. Use the expected size and digest only if established from evidence tied to the publication. If either cannot be established, give neither date credit and show that reason. A comparison whose expected value is missing is failed. Each fact shows the start date of the good look that was entered last, among those that still count, and says nothing about any later time.
+  - **Results.** Use a result only if it is bound to the archive's recorded place of publication and final name. An unresolved binding is a failed look. A look is *bad* if it definitely finds other bytes, another size or SHA-256, or no such file. A complete listing without the name finds no such file; so does a definite answer that the folder does not exist there. A look that ends without a good or bad result, as after an unclear answer, has *failed*: show it with its time; it changes nothing else.
+  - **Listings and several archives.** A completed listing gives a separate result for each archive that had already reached its final name at that target when the listing was entered, even if proof of publication comes later or the file has since vanished. If the archive first reached its final name after entry, the listing has no effect on it. If that order is unclear, report a failed look for that archive. A listing given up before it yields a good or bad result is a failed look and raises no doubt. Once it yields a good or bad result, keep the result for recording while the service runs, including after a failed attempt to record it, subject to the discard rules under “Doubt.”
+  - **Doubt.** All looks share one entry order, which survives a restart; each takes its place in it before it is sent. A read is also entered durably before it is sent. Close each look once: record a result together with any doubt it raises, for all affected archives in one change, or that the look was given up. A listing cut off by a stop before its result was recorded raises no doubt and needs no closure record. Before serving protection or entering new looks at startup, close all reads left open as given up. Discard any later delivery for a closed look, and any from before the last start.
+
+    A bad result or a given-up read puts each affected archive in doubt. An instance restore and a recorded target removal or move also put affected archives in doubt, as part of the same change. Discard looks from before that restore, removal or move, including later deliveries and after a return to the old target. Other configuration changes leave looks usable.
+
+    Doubt ends when a good read and a good listing entered after its latest record are both on record. A good look entered earlier gives no credit, whenever its result arrives. A bad result of a still-open look raises doubt when recorded, even after newer good looks. A recorded bad result stands through later given-up reads until doubt ends, or until a restore, removal or move discards it. Use entry order for doubt and elapsed time for age. Show the clock dates at entry and apply the future-date rule under "Limits".
+  - **Limits.** An archive protects now while it is out of doubt and usable elapsed age from entry is at most 30 days for *Read* and five minutes for *Listed*. These are initial defaults, applied when the statement is made. Time asleep or stopped counts. In the same computer boot as entry, use elapsed time since entry. For a look from a previous boot, take its age from the wall clock at the first service start in this boot and add elapsed time since that start. Use that same basis after any service restart in this boot. If the wall time at that first start was unavailable or earlier than entry, the old look is unusable in this boot. A fact is also unusable whenever its date is ahead of the current wall clock or its age cannot be established within its limit. A **verified off-machine archive**, here, in §14.3, in core §§12.7 and 14.2 and in Profile 0.60's Recovery row, is an off-machine archive that protects now. One that does not is **found bad** while a recorded bad result stands; otherwise it **could not be checked**.
+  - **Work.** Look in the background, never for a question. Aim at one listing per target each minute. Give each archive a turn for a full read when its *Read* is missing, unusable, older than its latest doubt or nearing expiry, and no newer archive on that target protects now; but not while its expected size or digest cannot be established. After a failed or bad read, wait a finite time longer than a listing interval before retrying. Increase that wait after each further failed or bad read while the file's listed presence, size and reported SHA-256 stay the same. A change in one of those file facts can bring the read forward. Give other archives their turns during the wait. No slow target or long read holds up a listing or another target. If a file is too large for the supported bounds, say so.
+
+%% A23.P1 | exact | D4 | §2, glossary
+%old
+What the instance would lose if this machine were lost, computed from the configuration and the inventory (§14.5)
+%new
+What the instance knows about loss of this machine, with the dates of its last looks at the archives (§14.5)
+
+%% A23.P2 | exact | D4 | §14.3, archives only
+%old
+Recovery up to the newest verified off-machine archive (core 6.29 §12.7, §14.2)
+%new
+What the protection statement reports (§14.5; core §12.7)
+
+%% A23.P3 | exact | D4 | §14.3, archives only
+%old
+A restore from that archive (§14.4);
+%new
+A restore from a file that passes §14.4;
+
+%% A23.P4 | exact | D4 | §14.5, "Protection statement"
+%old
+from the backup configuration and the inventory, as
+%new
+from the backup configuration, the inventory and the recorded looks, as
+
+%% A23.P5 | exact | D4 | §14.5, "Protection statement"
+%old
+- the newest verified off-machine archive;
+%new
+- the newest verified off-machine archive; without one, the newest that could not be checked; without that, the newest off-machine archive. With it, its dates, the kind of its full check, and any doubt or last failed look, with cause and time;
+
+%% A23.P6 | exact | D4 | §14.5, "Protection statement"
+%old
+whether one of core §12.7's three warnings holds.
+%new
+which of core §12.7's four warnings hold.
+
+%% A23.P7 | exact | D4 | §14.5, "Protection statement"
+%old
+L0 budget (§11.1).
+%new
+L0 budget (§11.1). Status and L0 use the same conditions; several warnings share that one line. Show no time of a look for a conclusion drawn from the configuration or the records alone.
+
+%% A23.P8 | exact | D4 | §24, R-10
+%old
+the archive or `none` row instead (core 6.29 §12.7)
+%new
+the applicable non-replica row instead (core §12.7, D4 §14.5)
+
+%% A23.P22 | exact | EV | Appendix B, C-14.5-17
+%line
+| C-14.5-17 |
+%old
+and the three warnings, including the L0 line
+%new
+under D4 §14.5, with both dates, the kind of full check, doubts and failed looks, the four warnings and the single L0 line
+
+%% A23.P23a | exact | EV | §4.13, BK-2
+%line
+| BK-2
+%old
+After restart accept completion once all required evidence is durable, with current protection only if the file verifies.
+%new
+After restart, allow completion once all required publication evidence is durable. Withhold a usable listing in one run and require publication history without current protection for the new copy. Then supply the checks required by §14.5 and require current protection.
+
+%% A23.P23b | exact | EV | Appendix B, C-14.5-23
+%line
+| C-14.5-23 |
+%old
+After restart accept completion once all required evidence is durable, with current protection only if the file verifies.
+%new
+After restart, allow completion once all required publication evidence is durable. Withhold a usable listing in one run and require publication history without current protection for the new copy. Then supply the checks required by §14.5 and require current protection.
+
+%% A23.P24 | exact | EV | §4.13, BK-2, two remote targets
+%line
+| BK-2
+%old
+Publish to A, then cause
+%new
+Publish to A. Before asserting current protection, give A both usable checks under §14.5, and keep them usable through any assertion after restart. Then cause
+
+%% A23.P25 | exact | EV | §4.13, BK-6, mutants
+%line
+| BK-6
+%old
+while resynchronization is incomplete
+%new
+while resynchronization is incomplete; a listing renews the read date; a good listing alone ends a doubt; a failed look changes a date or counts as absence; an open read is forgotten; a cut-off listing raises doubt; a look entered before a doubt gives credit
+
+%% A23.B6 | exact | EV | §4.13, BK-6
+%line
+| BK-6
+%old
+With one published off-machine archive and no replica, make that archive unreachable, and separately absent, without another publication. Require the last success to stay on record and current protection to stop counting that archive
+%new
+Use a controlled clock and, for off-machine cases, a provider binding classified as off-machine. **N** is "no verified off-machine archive", **C** "protection could not be checked". Keep past successes visible. In every run compare both status commands and the one L0 warning line within budget, with no line where no warning applies. For single-archive fault runs, begin with one proved publication away from this machine, both dates current and no replica or other off-machine copy. The runs on publication, several copies and retention state their own setups. In the first "Several archives" run, stop after the separate assertions for the two copies while the newest still protects. In every other doubt test with a copy still eligible, arrange that no newer archive on its target protects now before retrying. Enter the new checks after the latest doubt. Sample before retry, after only one new good check, and after both new good checks are recorded and usable. Require no credit at the first two samples and credit at the last. For a move, require no credit for the old publication at the new place. Where the program prevents an overlap of the same kind, hold the first look until its result is recorded and verify that the second cannot enter early; test the crossing of a read and a listing separately. **Nothing published off this machine,** replica disabled: start with a configured remote target; let its first backup fail; publish only to a place on this machine, as a local target and through a remote adapter; restore without surviving proof of publication, with a valid file on the target. Each gives N without the time of a look, beside any recorded failure. **New archive.** From empty, publish with a good listing entered after the final name exists, once with read-back and once with an accepted provider digest: dates and kind shown, protection at once, no second read. Without that listing, or with one past its limit at the end: C. Enter a listing before the final name exists and complete it after publication, once with and once without the name: neither changes the archive. Enter one with the final name in place but publication still unproved: once publication is proved, it supplies its own date. Seed a proved publication for which the expected digest cannot be recovered from evidence tied to that publication. Keep its file and place usable, with no newer protecting copy. Observe a due read turn. Require the past success to remain, C with the missing-digest reason, neither date credited and no full read started. **Failed looks.** Let one date at a time reach its limit while the refresh fails, for the listing also by an incomplete answer and an access error shaped like a missing folder. The failed attempt is shown with its time, and both good dates are unchanged. Protection holds at the limit; just after it, before any new look: C. Keep the recorded target configured. In separate runs supply a matching listing and an omission from a different place for an otherwise current look. Require a failed look with its time, unchanged good dates, and no new doubt. **Clock.** Expire the listing while the read is current, then step the clock back so that both dates would appear current: C without a new result. Separately step back until the read date lies ahead, and keep the clock steady with the listing usable: a new read starts and recovers credit before the old date arrives. With no open look, no doubt and no refresh, restart the computer with a correct wall clock. In separate runs for Read and Listed, keep the other fact usable and require credit at the tested fact’s limit and C just after it. Separately put the tested fact’s date ahead of the wall clock at the first start and require it to be unusable even after the clock is corrected in that boot. In the correct-clock listing run, after expiry step the wall clock back so the listing would appear within five minutes and its date would still be in the past. Require C before and after a service restart in the same boot. In a separate correct-clock listing run, while the listing still counts, move the wall clock forward so it would appear expired. Restart only the service, with no new look. Require the same dates and credit before and after that restart, credit at five minutes measured on the first-start basis, and C just after it. Keep the Read usable throughout. In separate runs for Read and Listed, withhold the wall time at the first service start. Make it available later with a value at which the tested fact would otherwise count. Require C before and after a service restart in that boot, with the other fact usable and no new look. **Bad results.** Make the read due before its date expires, corrupt the bytes and see the read complete. Separately omit the name; remove the folder, with a definite answer; show another size; show another SHA-256. Each gives doubt and N. After a bad read the same listed facts bring no new read at the next tick; after a repaired omission a new read starts, though the old one is a day old. With a bad result on record, give up a new read: N until doubt ends. **Open looks.** Kill the service after a read met bad bytes, before the result is on record: doubt and C after the restart. Keep three previously checked copies, two on one target and one on another. Hold a read of one, stop the service before its result, and interrupt startup again during settlement. Before any new look, require doubt for that copy alone and unchanged credit for the other two. Separately hold a listing for both copies of one target and stop: after the restart no doubt, and both dates and the credit as before while they are within their limits. Run the stop once with no answer and once after a complete omission arrives but before it is recorded. After each restart, submit a late result from the old start, once matching and once omitting the file. Dates, doubt and credit stay as they were before the listing while their ages are usable. With the service kept running in a separate run, fail the first recording of a complete omission and then let recording succeed. Require doubt and N from that omission before releasing another listing. With no look open, a restart keeps dates and credit before any request; a recorded bad result stands. For the clean service restart, keep the elapsed ages establishable and within their limits. **Late results.** Run each same-kind overtake only where the program allows that overlap. Otherwise use the serialization control for that kind. In all programs run the crossing of a read and a listing, and deliver a late result for a given-up look. A good look entered before a doubt and ended after it does not help to end it. An omission delivered after a later good listing gives doubt. An older good read delivered last leaves the newer date. Hold an observed bad result of a still-open look, let a newer good read and a newer good listing give credit, then deliver it: doubt and N. A given-up read gives doubt and a given-up listing none; the later result of either changes nothing. **Restore, removal, move.** After an instance restore with surviving proof, and after the target is removed and added again: doubt and C. Deliver an earlier result, good and bad: it changes neither date, doubt nor warning. Move the target with a look in flight: N without the time of a look; good looks there earn nothing without a publication. Change only the schedule: both dates and the credit stay, and the old-backup warning follows the new period. **Turns.** During a read longer than the listing interval, a listing of the same target finishes in time; then the read counts. Beside a target that stalled first, a healthy one refreshes its listing before expiry, and neither N nor C appears. While a bad newest archive waits, an older sound one is read and protects now. **Several archives.** On one target keep two eligible copies. Return a complete listing that matches the newest and reports a different size for the older copy. Inspect both copy results. Require a new listing date and continued credit for the newest, doubt and no credit for the older, and neither N nor C. The newest bad and an older one past its read limit, also beside a declared folder: C, the older one's row and dates, and the declaration. An old archive with both dates current and a failed attempt: both conditions on one line. **Retention control.** Where retention must read the bytes, corrupt a required successor that protects now, behind an unchanged listing: removal is withheld. With it intact, the predecessor leaves by its own recorded exit

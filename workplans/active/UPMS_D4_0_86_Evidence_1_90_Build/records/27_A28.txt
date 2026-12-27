@@ -1,0 +1,237 @@
+%% A28.P1.1a | exact | EV | §4.10, W-66
+%line
+| W-66 |
+%old
+Separately withhold the decision after commit, exceed the fence deadline, change arguments, supersede the revision with `manage` still absent, change owner by fixture or retry under a restore hold.
+%new
+Separately withhold the decision after commit, change arguments, supersede the revision with `manage` still absent, change owner by fixture or retry under a restore hold.
+
+%% A28.P1.2a | exact | EV | §4.10, W-66
+%line
+| W-66 |
+%after
+Restore `manage`: ordinary delivery.
+%insert
+ Hold an earlier send open while the change commits (`release.mid_send`): require the bare acknowledgment without a wait for that send, and no deadline code. A test that gives the change a fence by fixture checks a defence only and does not count for this row.
+
+%% A28.P1.1b | exact | EV | §4.5, RETRY-1 (e)
+%line
+| RETRY-1 |
+%old
+Separately withhold the decision after commit, exceed the fence deadline, change arguments, supersede the revision with `manage` still absent, change owner by fixture or retry under a restore hold.
+%new
+Separately withhold the decision after commit, change arguments, supersede the revision with `manage` still absent, change owner by fixture or retry under a restore hold.
+
+%% A28.P1.2b | exact | EV | §4.5, RETRY-1 (e)
+%line
+| RETRY-1 |
+%after
+Restore `manage`: ordinary delivery.
+%insert
+ Hold an earlier send open while the change commits (`release.mid_send`): require the bare acknowledgment without a wait for that send, and no deadline code. A test that gives the change a fence by fixture checks a defence only and does not count for this row.
+
+%% A28.P2 | exact | EV | §4.10, W-93 (c)
+%line
+| W-93 |
+%old
+Every other read and an export: the state, no byte of the text.
+%new
+Every other read: the state, no byte of the text.
+
+%% A28.P3.1 | exact | D4 | §13.1
+%old
+ Any other response without memory content (an envelope-only response, a write acknowledgement), other than a `search` answer that §10.5 gives a release record, commits instead a **size-only accounting entry** with its `E_ref`, carrying no content, before it is handed to the send owner, so that the release accounting of §10.10 covers every result. A refusal
+%new
+
+
+This section covers replies to owner operations, agent sessions and captured turns. Authentication, `begin_send`, `end_send`, the index worker's protocol and refusals before an agent session exists or before a captured turn is tied to a session of its owner are outside this accounting rule. The codes `release_unavailable`, `release_revoked` and `fenced` need no entry.
+
+Keep the release-record rules. Every other reply needs a size-only entry with its `E_ref` before send, except as listed below. The entry carries no content. A same-request retry follows the original binding under §6.2 and current release rules. If required accounting fails, send only `release_unavailable` and the protocol reply identifier.
+
+These replies need no entry. Each gives only what its caller may know; a refusal for missing authorization names nothing else:
+
+- Content-free diagnostics from `ping`, `status`, `hostcheck`, `explain-capture`, backup status, backup inventory without a rescan and rebuild status. Each follows its own admission rules.
+- The reauthenticated replies to `restore acknowledge` and `restore attest-continuity` while the restore stays closed or while the instance is open and the §18 gate is still closed for the new secondary. Report the restore identity, state and facts established by the durable restore record. Once open and past the gate, the reply needs an entry.
+- A direct owner's refusal that is not itself a stored result, unless §14.2 governs it or an admitted operation replies with an envelope. Give its code and the applicable §18 fields, including for a backup refusal such as `archive_failed`. Give no saved acknowledgment and make no claim that nothing was saved. At the early log-conflict gate send only `recovery_log_unavailable{reason: log_conflict}` and the protocol reply identifier.
+
+A backup rescan, a recovery-kit offer, the outside-copy question and the views shown by `restore resolve` and `restore review` before a choice each need a size-only entry. Deletion status retains its ordinary release rules. The entry holds no kit, code or secret. If the entry cannot commit, withhold the report, offer, question or view. Any durable effect stands.
+
+When the pinned encoding file is missing, refuse every operation that needs a reply entry at admission with `release_unavailable` before it writes, and keep the listed diagnostics available (I-74).
+
+A refusal
+%.
+
+%% A28.P3.2 | exact | D4 | §13.1
+%old
+Leave the operation's recorded outcome and result record unchanged. A retry follows §6.2 under current release rules.
+%new
+Leave the operation's recorded outcome and result record unchanged.
+%note
+The sentence on the retry is the second old text of point 3; the new text has it as "A same-request retry follows the original binding under §6.2 and current release rules."
+
+%% A28.P3.3 | exact | D4 | §14.4, step 2
+%after
+Step 3 then runs with the latest available log, and the instance opens under containment (§14.6).
+%insert
+ The owner's restore acknowledgment and continuity attestation replies follow §13.1 while the restore stays closed or has opened and is waiting at the §18 gate.
+
+%% A28.P3.4 | exact | D4 | §18, `recovery_log_unavailable`
+%line
+| `recovery_log_unavailable` |
+%after
+§14.2 governs the optional fields and deadline precedence.
+%insert
+ At the early log-conflict gate the direct owner's refusal follows §13.1. Admitted backup configuration follows its ordinary delivery rules.
+
+%% A28.P3.5 | exact | D4 | §18, `replica_unavailable`
+%line
+| `replica_unavailable` |
+%old
+`status`, `hostcheck` and the backup's status, inventory and configuration still answer.
+%new
+`status`, `hostcheck`, backup status and backup inventory without a rescan still answer. Refuse a rescan until the gate opens. Backup configuration keeps its own admission and delivery rules, including an authorized disable under §14.5. While the gate is closed, a reply entry can commit only if the standby and the keys are ready.
+
+%% A28.P3.6 | exact | D4 | §18, `restore_incomplete`
+%line
+| `restore_incomplete
+%old
+Apply §13.1 size-only accounting to the daemon’s envelope. If it cannot commit, return `release_unavailable` alone.
+%new
+The direct owner's early refusal follows §13.1. Apply §13.1 size-only accounting to the daemon's envelope and to a captured turn's refusal. If the required entry cannot commit, return only `release_unavailable` and the protocol reply identifier.
+
+%% A28.P3.7 | exact | EV | Appendix B, C-13.1-7
+%line
+| C-13.1-7 |
+%old
+A response without memory content, other than a page carrying the notice (W-77, awaited) or a `search` answer under §10.5,
+%new
+A response without memory content, other than a page carrying the notice (W-77, awaited), a `search` answer under §10.5, or a reply excepted by §13.1,
+
+%% A28.P3.8 | exact | EV | §4.11, CM-8 ORDER-1
+%line
+| CM-8 ORDER-1
+%after
+and the retry returns the acknowledgement with its entry committed before send
+%insert
+. Prove each fault was reached. Block accounting and check each diagnostic allowed in that state. For each restore control check the reply and durable facts while closed, after opening with the gate closed, and after the gate opens. At the early conflict check exact fields and entries for an authorized direct owner, an agent and a captured turn. Test admitted backup configuration separately, including a refused change, replay of a known result at the gate and an authorized disable. Check what stands and require an entry for any configuration acknowledgment. With the pinned encoding file absent, check diagnostics and pre-write refusal. Also check that a restore decision admitted while closed stands if it opens directly to service and its reply cannot be recorded. For each newly accounted form prove its entry precedes send. Fail its entry and require no report, kit, question, token or pre-choice view. Check durable effects separately, including rescanned findings and first kit creation. Verify that the entry holds no kit material.
+
+%% A28.P3.9 | prose | EV | §4.10, W-68
+%line
+| W-68 |
+%after
+then separately fail only its accounting commit and require `release_unavailable` alone.
+%insert
+ Check the direct owner's early refusal separately, and use a captured turn to check required accounting. Require an agent's `session_open` to give `restore_incomplete` without an entry.
+%cause
+In W-68 check the direct owner's early refusal separately, and use a captured turn to check required accounting. Require an agent's `session_open` to give `restore_incomplete` without an entry.
+
+%% A28.P3.10 | prose | EV | §4.10, W-91
+%line
+| W-91 |
+%before
+ *Mutants:* no archive on record ends
+%insert
+ Check the question's entry and keep the answer's §14.2 checks.
+%cause
+In W-91 check the question's entry and keep the answer's §14.2 checks.
+
+%% A28.P3.11 | prose | EV | §4.13, BK-6
+%line
+| BK-6 PROT
+%after
+Regaining credit earlier keeps L0 quiet.
+%insert
+ An admitted configuration whose entry cannot commit gives bare `release_unavailable`.
+%cause
+BK-6 expects bare `release_unavailable` for an admitted configuration whose entry cannot commit.
+
+%% A28.P4 | exact | D4 | §5.4, table of schema steps, new row
+%before
+| The steps of this code up to some step below 40, none left out |
+%insert
+| Every step of this code up to 45 or a later one, none left out, with a later step still missing | `REJECT` | `MIGRATE` | `MIGRATE` |
+
+%.
+
+%% A28.P5.1 | exact | D4 | §18, `replica_unavailable`
+%line
+| `replica_unavailable` |
+%old
+Also, after a restore with the online replica enabled, every read, capture and change of the memory until the new secondary is ready, with the first `reason` that applies: `log_copy_unavailable` (the off-site log copy is missing, unreachable or not yet level), `replacement_standby_required` (no new standby), `secondary_kms_unavailable` (its key service is not ready).
+%new
+After a restore with the online replica enabled, refuse memory reads, captures and changes until the new secondary is proved. If the log copy is unproved, give `log_copy_unavailable`. Otherwise, if the standby is unproved, give `replacement_standby_required`. Otherwise, if the keys are unproved, give `secondary_kms_unavailable`. With all three proved, give `replacement_standby_required` while final secondary proof is still required. Omit the reason if the observation is stale, absent or for a different replacement.
+
+%% A28.P5.2 | exact | EV | §4.10, W-39
+%line
+| W-39 |
+%old
+No new standby; a standby without its key service; both missing; the log copy unreachable besides → `replacement_standby_required`, `secondary_kms_unavailable`, `replacement_standby_required`, `log_copy_unavailable`, each for a read, a capture and a change, none with a pending request; each of the five operations that A9 excepts answers.
+%new
+For owner reads, captures and changes, check exact reasons and precedence with a missing, silent or behind standby, missing keys with a proved standby, and a missing log copy together with either fault. With all three parts proved, withhold final proof with an incomplete mirror and separately at the final check. Require the standby reason in both cases. With stale, absent or different-replacement evidence omit the reason. Require no pending pair. Check that the replies that §18 excepts still answer. An agent whose entry cannot commit gets only `release_unavailable` and the protocol identifier.
+
+%% A28.P6 | exact | EV | §4.10, W-67
+%line
+| W-67 |
+%old
+For the replica-confirmed cut independently prove the log decision can complete while the result still cannot be released. Require no acknowledgement.
+%new
+For the replica-confirmed cut independently prove the log decision can complete while the result still cannot be released. While the reply's entry cannot commit, require `release_unavailable` alone and no acknowledgement.
+
+%% A28.P7 | exact | D4 | §18, `barrier_deadline_failed`
+%line
+| `barrier_deadline_failed` |
+%old
+§13.2. §14.2 gives the fields and precedence
+%new
+The restriction is in force. Confirmation awaits proof that the affected earlier sends and index workers holding old keys have cleared (§13.2). An authorized retry of the same request still has to pass the remaining decision and delivery checks in §14.2. That section gives the fields and precedence.
+
+%% A28.P8 | exact | EV | §4.10, W-67
+%line
+| W-67 |
+%old
+Isolate a capture's mirror failure with accounting usable. Repeat with the standby cut that prevents accounting. Test the capture rule in both cases, independently of the log-writing request and post-restore admission checks.
+%new
+Run the mirror cut with accounting usable and the standby cut with accounting blocked, on owner direct captures and captured turns. Keep those cuts separate from the log-writing request and the post-restore gate. Make each cut before canonical commit and separately after local commit but before publication. Prove the required replica step was blocked at each cut. A blocked direct capture gives `replica_unavailable` without an entry. A captured turn gives a recorded `replica_unavailable` in the mirror cut and `release_unavailable` alone with the protocol reply identifier in the standby cut. Read what was saved from durable state. Require no saved acknowledgment and neither pending field in these replies.
+
+%% A28.P9.1 | exact | D4 | §6.2
+%old
+Every mutating call carries `request_id` (client-chosen, unique per principal) and, where it changes an existing record, `expected_revision`. For an existing binding
+%new
+Every mutating call subject to the request-binding rule carries `request_id` (client-chosen, unique per principal) and, where it changes an existing record, `expected_revision`. These direct owner controls are exempt from the client request-ID requirement: `approve`, `scope_key_rotate`, `backup_run`, `backup_reconcile`, `restore_acknowledge`, `restore_attest_continuity`, `restore_repair_payloads`, `restore_prepare_live`, `backup_inventory` with a rescan and `backup_kit`. Preserve each command's internal bindings and recovery rules. A lost or refused reply can leave the outcome unknown. Inspect state before repeating an unbound call, since it can have another effect.
+
+`deletion_outside_answer` takes no client-chosen request ID. It uses the identity for each deletion carried in its confirmation token and reuses it on retry under §12.6. The work of `init`, `upgrade`, `restore --archive` and `restore test` outside the serving service follows its own sections. When an archive restore prepares a live instance through the service, that call uses the `restore_prepare_live` exception above.
+
+For an existing binding
+%.
+
+%% A28.P9.2 | exact | D4 | §6.2, "Result records"
+%old
+Store the first terminal operation result, including a terminal error, under its original binding.
+%new
+For a call subject to the request-binding rule, store the first terminal operation result, including a terminal error, under its original binding. Keep §12.6's binding and result rules for each accepted outside-copy answer.
+
+%% A28.P9.3 | exact | EV | §4.10, W-11
+%line
+| W-11 |
+%old
+Call without one → refused, nothing committed (D4 names no code: route the gap to D4)
+%new
+For calls that require a client-chosen ID, omit it and require refusal without commit (D4 names no code). For each listed owner control, cut before the effect and separately after the effect but before delivery. Verify durable state and the specified repeat outcome. Include first and later kit offers and continuity's internal binding. Repeat an outside-copy answer with the same token and check each deletion's original binding and result.
+
+%% A28.P9.4 | exact | EV | §4.10, W-11
+%line
+| W-11 |
+%old
+Every mutating call carries `request_id`
+%new
+Every mutating call subject to client request binding carries `request_id`
+%note
+Point 9 quotes both cells as old and gives one new text, which stands in the trajectory cell. For the first cell the words of its new N-11 are used.
+
+%% A28.P9.5 | exact | EV | Appendix B, N-11
+%line
+| N-11 |
+%old
+§6.2: Every mutating call carries `request_id`
+%new
+§6.2: Every mutating call subject to client request binding carries `request_id`. W-11 also checks the listed owner controls and the outside-copy token.

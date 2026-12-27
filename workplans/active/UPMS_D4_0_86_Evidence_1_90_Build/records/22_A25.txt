@@ -1,0 +1,123 @@
+%% A25.A1 | exact | D4 | §10.10, the allowance bullet
+%after
+Its estimated content size is that later page's where the allowance cannot hold it, and the first page's otherwise.
+%insert
+ For a later `get_overview` or `get_context` page, after coverage and class checks and any notice charge, apply this rule instead. If only `max_content` prevents the smallest page in the call's layer, offer `call: repeat_without_max_content` with its `estimated_content_ref` and the request's `task_ref`. The caller omits `max_content` and keeps its token and other arguments.
+
+    For an `excerpt` call, if only `index` fits the class and remaining allowance at the pending row, restart at `index` without `max_content`. Estimate its first page, or use `null` when hits or coverage are unavailable without another search. A known first page must fit too. If the allowance is short, offer §10.6 escalation for the pending page, also if only a known first page is short. Keep `page_over_limits` for a page no permitted layer holds. Carry relaxed bounds through continuations. Retry under current rights, allowance and ordinary charges.
+
+%% A25.A2 | exact | D4 | §10.10, the zero-`max_content` bullet
+%after
+which also serves an answer that has structure and no item (`C_ref` 0, `G_ref` > 0).
+%insert
+ For a later overview or context page apply the repeat rule of §10.10.
+
+%% A25.A3 | exact | D4 | §24, R-41
+%line
+| R-41 |
+%after
+leaves no call, and the envelope then states `recovery_unavailable` with its reason
+%insert
+. For a later overview or context page apply the repeat rule of §10.10.
+
+%% A25.A4 | exact | D4 | §10.10
+%old
+a recovery offered on a later page starts at the operation's first page, and the pages before are sent again (reading R-40).
+%new
+a repeat uses the caller's token. Other recoveries start at the first page and send earlier pages again (R-40).
+
+%% A25.A5 | exact | D4 | §24, R-40
+%old
+A recovery call never carries a continuation token, so a recovery offered on a later page starts at the operation's first page: the earlier pages are sent and charged again.
+%new
+A recovery call carries no continuation token. The §10.10 repeat uses the caller's token. Other recoveries start at the first page and charge earlier pages again.
+
+%% A25.A6 | exact | EV | Appendix B, C-10.3-22
+%line
+| C-10.3-22 |
+%old
+and starts at the first page:
+%new
+and starts at the first page except for the §10.10 repeat:
+
+%% A25.A7 | exact | EV | §4.14, Q3-9 (g), trajectory
+%line
+| Q3-9 RF-1
+%after
+(g) `get_history` and `get_evidence` from a continuation page with nothing fitting.
+%insert
+ Also test later overview and context pages whose only obstacle is `max_content`.
+
+%% A25.A8 | exact | EV | §4.14, Q3-9 (g), oracle
+%line
+| Q3-9 RF-1
+%old
+A recovery with no continuation token, carrying `task_ref`, within the envelope, starting at the first page.
+%new
+The recovery fits the envelope and carries `task_ref` without a continuation token. History and evidence restart. Overview and context repeat with the caller's token and deliver the pending page.
+
+%% A25.A9 | exact | EV | §4.14, Q3-9 (k), trajectory
+%line
+| Q3-9 RF-1
+%after
+and followed verbatim, its arguments not repaired by the case.
+%insert
+ A repeat is followed by sending the same request without `max_content`.
+
+%% A25.A10a | exact | EV | §4.14, Q3-9 (q), new
+%line
+| Q3-9 RF-1
+%after
+(p3) as (p2) with the allowance below both pages
+%insert
+. Excerpt too costly → `index` restart, null price for an unknown first window, measured price without a query. Follow offers to the blocked page: serve or escalate after at most one unknown offer. Notice leaves neither layer affordable → escalate. Known first page too costly → escalate for the pending page. Follow approval there. Check first-page recovery, `coverage_unavailable`, `page_over_limits` and charges.
+%note
+The amendment gives trajectory and oracle of (q) in one text; it stands undivided in the trajectory cell.
+
+%% A25.A10d | prose | EV | §4.14, Q3-9 (q), new
+%line
+| Q3-9 RF-1
+%old
+both pages. Excerpt too costly
+%new
+both pages. (q) Excerpt too costly
+%cause
+**Q3-9(q), new.**
+
+%% A25.A10b | prose | EV | Appendix B, C-10.10-21
+%line
+| C-10.10-21 |
+%old
+never dropping required coverage or repeating the request | Q3-9 | covered |
+%new
+never dropping required coverage or repeating the request, except for the §10.10 repeat | Q3-9, (q) included | partial |
+%cause
+Add (q) and §10.10's exception to C-10.10-21. Both changed claims are partial.
+
+%% A25.A10c | prose | EV | Appendix B, C-10.3-22
+%line
+| C-10.3-22 |
+%old
+| Q3-9 | covered |
+%new
+| Q3-9 | partial |
+%cause
+Both changed claims are partial.
+%note
+The two changed claims are C-10.3-22 and C-10.10-21.
+
+%% A25.B1 | exact | D4 | §11.3, "The earlier count and the cutoff"
+%old
+Use the same public outcome for all caps.
+%new
+Use the same stale and partial marks and, when a cap prevents delivery of a pending page, the same generic incomplete refusal, without naming the cap; the last complete readable projection may keep its pages, and a compact reply from unfinished work carries no continuation.
+
+%% A25.B2 | exact | EV | §4.10, W-75
+%line
+| W-75 |
+%before
+ **Report,** without a pass mark
+%insert
+ Compare marks and refusals across caps, including release. Fail a dropped row that qualifies and fits.
+%note
+The amendment gives no place inside W-75; put at the end of the run on release.

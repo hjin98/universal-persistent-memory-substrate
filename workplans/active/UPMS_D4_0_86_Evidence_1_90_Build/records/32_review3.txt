@@ -1,0 +1,205 @@
+%% F.E1 | frame | EV | §5, I-6
+%line
+| I-6 Tool-mediated operation |
+%old
+whether UPMS's side of core 6.34 §10.4.2 as amended by Amendments 14 and 16 holds in the running integration
+%new
+check the following tool-mediated requirements in the running integration (core 6.34 §10.4.2)
+%note
+F-B74-01. The reviewer's words. The case keeps its own scope.
+
+%% A19.F74-02a | exact | D4 | §24, R-22
+%line
+| R-22 |
+%old
+a failed or interrupted backup leaves earlier copies intact
+%new
+On each target, a failed or interrupted publication leaves its earlier published copies intact.
+%note
+F-B74-02.
+
+%% A23.F74-02b | exact | D4 | §14.3, no off-machine method
+%line
+| Loss of this machine, no off-machine method |
+%old
+None
+%new
+No off-machine recovery established
+%note
+F-B74-02.
+
+%% A15.F74-03a | prose | D4 | "How to read this text"
+%old
+Each approved text needs its own implementation and acceptance before use.
+%new
+Each text approved by Amendment 15 needs its own implementation and acceptance before use.
+%cause
+Each approved text needs its own implementation and acceptance before use.
+%note
+F-B74-03. The reviewer's words.
+
+%% A15.F74-03b | prose | EV | front matter, "How to read core citations"
+%old
+Each approved text needs its own implementation and acceptance before use.
+%new
+Each text approved by Amendment 15 needs its own implementation and acceptance before use.
+%cause
+Each approved text needs its own implementation and acceptance before use.
+%note
+F-B74-03. The reviewer's words.
+
+%% A16.F74-03c | prose | D4 | §11.3, "Caps of a build"
+%old
+The last safety checks, the protection notices, the incomplete reply and the delivery may end later; this text sets no time for them.
+%new
+The last safety checks, the protection notices, the incomplete reply and the delivery may finish after the 200 ms projection cap and follow their own limits.
+%cause
+The last safety checks, the protection notices, the incomplete reply and the delivery may end later; this text sets no time for them
+%note
+F-B74-03. The reviewer's words.
+
+%% A14.F74-03d | prose | D4 | §14.2, "A result that cannot be sealed or opened"
+%old
+Earlier clear result rows have no acceptance or conversion rule here.
+%new
+Amendment 14 gives earlier clear result rows no new acceptance or conversion rule.
+%cause
+Earlier clear result rows.
+This amendment gives them no new acceptance or conversion rule.
+%note
+F-B74-03. The reviewer's words.
+
+%% A5.F74-04a | exact | EV | §4.9, V-16
+%line
+| V-16 |
+%after
+V-16 supplies evidence about the WAL archive leg only.
+%insert
+ Keep the old failures as results under the old oracle.
+%note
+F-B74-04.
+
+%% A17.F74-04b | prose | D4 | §14.4, step 3, "A blocked check"
+%after
+Keep the restored instance closed and report the block.
+%insert
+ No command ends a restore whose required check remains permanently blocked.
+%cause
+A block that never ends keeps the instance closed. No command ends such a restore.
+%note
+F-B74-04. The reviewer's words.
+
+%% F.E2 | frame | D4 | "How to read this text"
+%old
+"R n" the retrieval annex, "D2 §n" D2 1.11 (D2 candidate 1.14 for §2's `X(τ)` and `G`, §7.3, §7.4 and §10.7), "D1" D1 1.22.
+%new
+"R n" the retrieval annex, "D1" D1 1.22. "D2 §n" means the cited rule in D2 1.18 (D-208).
+%note
+Review 3, "D2". The reviewer's sentence.
+
+%% F.E3 | frame | D4 | §10.10, task allowance
+%old
+D2 1.13 §7.3
+%new
+D2 1.18 §7.3
+%note
+Review 3, "D2". §7.3 is the same in 1.13 and 1.18.
+
+%% F.E4 | frame | D4 | §10.10, first sentence
+%old
+a `search` answer also has a structure part (core 6.34 §10.4.2 item 2 as amended by Amendments 14 and 16)
+%new
+a `search` answer also has a structure part (core 6.34 §10.4.2 item 2)
+%note
+Second look at F.C9. The place states the core's own first sentence, and Amendment 16 found that it still fits.
+
+%% F.E5 | frame | D4 | §24, R-33
+%line
+| R-33 |
+%old
+Core 6.34 §10.4.2 item 2 as amended by Amendment 16 gives the structure part its place
+%new
+Core 6.34 §10.4.2 item 2 gives the structure part its place
+%note
+Second look at F.C36. The core gave it its place, not the amendment.
+
+%% F.E6 | frame | EV | §4.13, heading
+%old
+core 6.34 T174 to T179 and B1; T175, T177, T178 and B1 as amended by Amendments 19, 22, 23 and 26)
+%new
+core 6.34 T174 to T179 and B1; T175 and T177 as amended by Amendment 19, T178 as amended by Amendments 23 and 26)
+%note
+Second look at F.C42. The cases here do not test all that Amendment 22 put into T177 and B1. W-91 does that.
+
+%% F.E7 | frame | EV | §4.14, Q3-1
+%line
+| Q3-1 STRUCT-1 |
+%old
+core 6.34 §10.4.2 as amended by Amendments 14 and 16
+%new
+core 6.34 §10.4.2
+%note
+Second look at F.C43. The case does not test what the amendments added.
+
+%% F.E8 | frame | EV | §8, B1
+%line
+| B1 (core 6.34
+%old
+B1 (core 6.34 as amended by Amendment 22)
+%new
+B1 (core 6.34)
+%note
+Second look at F.C45. As F.E6.
+
+%% F.E9 | frame | EV | §8, T174 to T179
+%line
+| T174 to T179 (core 6.34
+%old
+T175, T177 and T178 as amended by Amendments 19, 22, 23 and 26)
+%new
+T175 and T177 as amended by Amendment 19, T178 as amended by Amendments 23 and 26)
+%note
+Second look at F.C51. As F.E6.
+
+%% F.E10 | frame | EV | Appendix B, C-10.10-2
+%line
+| C-10.10-2 |
+%old
+core 6.34 §10.4.2 item 2 as amended by Amendments 14 and 16
+%new
+core 6.34 §10.4.2 item 2
+%note
+Second look at F.C52. As F.E4.
+
+%% A6.F74-06a | prose | EV | §7, first paragraph
+%old
+The cases T36, T46, W-18, T143, CAP-1, F1-man and T04 are checked again under the revised instructions before they count as passed. The changed cases V-3, CM-1, CM-6, W-23, Q4-1, Q4-5, V-60, BK-2 and T55 do not count as passed until they are tested in their changed form.
+%new
+The cases T36, T46, W-18, T143, CAP-1, F1-man and T04 are checked again under the instructions as Amendment 6 revised them before they count as passed. Amendment 6 changes the tests V-3, CM-1, CM-6, W-23, Q4-1, Q4-5, V-60, BK-2 and T55 and extends T36, T46 and W-18. Until the tests are changed in this way, these cases do not count as passed.
+%cause
+The cases are checked again under the revised instructions before they count as passed.
+V-3, CM-1, CM-6, W-23, Q4-1, Q4-5, V-60, BK-2 and T55 change; T36, T46 and W-18 are extended. Until then these cases do not count as passed.
+%note
+Second look at A6.F73-03. The amendment is named, and the second sentence says no more than the draft.
+
+%% A16.F74-06b | prose | D4 | §11.3, "Caps of a build"
+%old
+The number may change; a finite cap must stay.
+%new
+The number of eligibility checks may change; a finite cap must stay.
+%cause
+The number may change; a finite cap must stay.
+%note
+Second look at A16.F73-03a. The draft speaks of the 10,000 checks, not of the 1,000 commits.
+
+%% A20.F74-06c | prose | EV | §4.10, W-80
+%line
+| W-80 |
+%old
+A repeated offer can still lose an earlier material gap ("Needs its own text").
+%new
+A repeated offer can still lose an earlier material gap (Amendment 20, "Needs its own text").
+%cause
+A repeated offer can still lose an earlier material gap ("Needs its own text").
+%note
+Second look at A20.F73-03. The quoted heading stands in the amendment, not here.

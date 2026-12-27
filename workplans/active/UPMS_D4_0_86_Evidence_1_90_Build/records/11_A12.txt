@@ -1,0 +1,193 @@
+%% A12.1a | exact | D4 | §9.1
+%old
+never as not found (core §5.9, T60).
+%new
+never as not found (core §5.9, T60). **Parts of Chinese words.** For an eligible span using the Chinese analyzer, a lexical atom containing Han that is anything other than one normalized run of at least two Han characters, ignoring punctuation and spaces at its ends, can miss text that is present. If the atom has no confirmed match and can still affect the answer, treat it as unknown for that span, including under negation and when postings are pruned. Report the affected part as not evaluated for that atom. Keep confirmed hits and state absence only for a fully evaluated plan under §10.4. Use the existing analyzer for an atom without Han. Use `atom_not_representable` only for reader-eligible spans. Retain other coverage limits and disclose incomplete totals even when some hits survive. The answer adds: "Some Chinese fragments can be missed. Try two or more consecutive Chinese characters within one passage."
+
+%% A12.1b | exact | D4 | §10.4
+%old
+Otherwise it states no absence and reports what was not evaluated.
+%new
+Otherwise it states no absence and reports what was not evaluated. A span for which §9.1 leaves an atom unknown counts as not evaluated here while the atom can still affect the answer, in a pruned segment too.
+
+%% A12.2a | exact | D4 | §9.1
+%old
+A query is analyzed by the same version, in each language its text is tagged with;
+%new
+A query is analyzed by the same version. Lexical query terms in served reads are analyzed under every pilot language's rule and the fallback, whatever language they are tagged with, and the routes are unioned. A check inside the program may name a language instead;
+
+%% A12.2b | exact | D4 | §9.1
+%old
+a query whose language is `und` is analyzed under every pilot language's rule and the fallback, one that is `zh` with script `Hani` under the Chinese rule and the fallback, and the routes are unioned.
+%new
+then a term is analyzed under that language's rule, under all rules for `und`, and under the Chinese rule and the fallback for `zh` with script `Hani`. How a stored span is taken apart depends on the span's own tag alone. Each exact hit cites a place verified under the versioned analyzer, which can fold or stem words.
+
+%% A12.3a | exact | D4 | §9.1, heading
+%old
+### 9.1 Analyzer, version 1 (Contract: the specification is versioned and stable; changing it creates analyzer version 2)
+%new
+### 9.1 Analyzer, version 2 (Contract: the specification is versioned and stable. Changes to the versioned analyzer rules create a new analyzer identity. Version 2 is version 1 with the rule of D-221 for `zh` with script `Hani`)
+
+%% A12.3b | exact | D4 | §9.1, item 4
+%old
+4. **Rule-based E2 extraction, version 1**:
+%new
+4. **Rule-based E2 extraction, version 2** (the rules of version 1; the number changed once, so that E2 is rebuilt with analyzer version 2, D-221; from now on it changes only with the extraction's own rules):
+
+%% A12.3c | exact | D4 | §14.6, processors
+%old
+E0, E1 (analyzer version 1 runs no processor, §9.1)
+%new
+E0, E1 (analyzer version 2 runs no processor, §9.1)
+
+%% A12.3d | exact | D4 | §24, R-24
+%old
+E1 under analyzer version 1, rule-based E2
+%new
+E1 under analyzer version 2, rule-based E2
+
+%% A12.5a | exact | D4 | §10.8
+%old
+and the 25%/75% split applies at either layer.
+%new
+and the 25%/75% split applies at either layer. At `index`, a checkpoint row and any line naming a checkpoint as the start include that checkpoint’s recorded author, including on a payload-unavailable locator. The attribution rules for other lines still apply.
+
+%% A12.5b | exact | EV | §4.5, TE-02
+%old
+A shorter form keeps the same marks.
+%new
+A shorter form retains every applicable kind, status, interpretation and attribution mark required by the governing text. W-59 distinguishes A’s start marker from B’s checkpoint line and includes a copy where A appears only as the start. Assert the marks in both forms through recovery to `index`.
+
+%% A12.7 | prose | D4 | §16, processing queue
+%after
+Priority order: barriers and purge; capture; indexing; embedding.
+%insert
+ Removals always go before saves; saves are capture and coordination writes, including new coordination key offers.
+%cause
+removals always go before saves (D-221, default g)
+In default g, saves are capture and coordination writes, including new coordination key offers.
+%note
+Amendment 12 changes a line of the package table of Amendment 10 (default g), for which no sentence of D4 was given. The definition is put beside the priority order to which default g refers.
+
+%% A12.8a | exact | D4 | §11.1
+%old
+since the watermark of that task's checkpoint by §12.2 instead),
+%new
+since the watermark of that task's checkpoint by §12.2 instead) (L1 selects the reader’s latest eligible own checkpoint in the shown scope. If there is none, apply the seven-day fallback in that scope.),
+
+%% A12.8b | exact | D4 | §10.8
+%old
+nothing is silently dropped (O3; §24 reading R-9) |
+%new
+nothing is silently dropped (O3; §24 reading R-9). Without `task_ref`, use the L0 overview start. For its task, select the latest checkpoint by any author that the reader has read rights to and that is not suppressed, under §12.2. Lead with it and search its objective only when its state is established open. A payload-unavailable checkpoint can keep its authorized locator. Explicit continuation still starts from the checkpoint selected under §12.2, including a readable close. At the seven-day fallback there is no checkpoint-selected task, no promoted checkpoint and no task-objective search. |
+
+%% A12.8c1 | exact | D4 | §11.1
+%old
+The L0 coverage line always includes:
+%new
+Each agent overview or context page carrying content includes the fixed checkpoint warning once in data and once in text. Reserve its room before packing. If no lawful content page fits, use bounded recovery. Once core question 5 and its required follow-through take effect, its full placement and fit rule governs even if 8c was declined. It covers empty pages, requires only the status sentence on a direct answer carrying readable coordination content, and leaves a bare recovery envelope without a notice. The L0 coverage line always includes:
+
+%% A12.8c2 | exact | D4 | §11.1
+%old
+an agent session gets once, with or without an open task, the line "a newer checkpoint that you cannot read may exist";
+%new
+the agent warning "a newer checkpoint that you cannot read may exist" follows §11.1’s placement and fit rule;
+
+%% A12.8c3 | exact | EV | §4.10, W-47
+%old
+In each case, and with no open task, the agent session gets the warning exactly once.
+%new
+Assert the warning where §11.1 places it, including with no open task. Keep the visibility comparison.
+
+%% A12.8d | exact | D4 | §11.3
+%old
+and no current consistency token (core §10.5.3, T46, T56).
+%new
+and no current consistency token (core §10.5.3, T46, T56). `as_of` is the observed UTC read time of a current view. It asserts neither commit order nor historical completeness. It is null for a stale or deadline-cut view. Report the opaque position if established, and retain coverage and restore-gap notices. A completed page with more rows to follow may still be current.
+
+%% A12.8e | exact | D4 | §12.2
+%old
+the checkpoint plus changes since it (core §10.2).
+%new
+the checkpoint plus changes since it (core §10.2). `get_context` names the actual starting checkpoint in the projected content, in data and text. If its payload is unavailable, use an authorized locator. The operation may omit `checkpoint_watermark`.
+
+%% A12.R1 | exact | EV | §4.10, new row W-56
+%before
+
+### 4.11
+%insert
+| W-56 | §§9.1, 10.4; D1 F-46 | Parts of Chinese words | One note "完成，然后部署", all tiers built, tagged by the real splitter and, on a copy, corrected to `zh-Hans`. Positive hits: "然后部署" and "部署。". Mixed or one-Han fragments: "成，然后", "成，" and "部" → not evaluated, with the added sentence, in data and text. Assert the two real span tags on separate copies. On the served path, test each mixed or one-Han fragment as one lexical atom and negate only those three unknown atoms for the negative refusal checks. With `回滚`, the positive plan states absence and `NOT 回滚` matches the note. Check the original byte ranges of both positive hits, excluding the trailing full stop from the Han range. Use `OR` for the known-hit and undecided-atom case, with a separate eligible possible match to show why the total is incomplete. Verify the actual postings skip and the delta separately. Compare the hidden-only fixture with absence at equal work, in both forms, and fail any hidden count or hint. A mutant that treats all negations as undecided must fail. Run with 2 declined and with it adopted. Verify each legal prune independently under D2 §3.3 and check coverage separately. The reference must distinguish a known nonmatch from an atom left unknown. Further mutants: a skipped span counted as evaluated; the rule for one of the two tags only |
+
+%.
+
+%% A12.R2 | exact | EV | §4.10, new row W-57
+%before
+
+### 4.11
+%insert
+| W-57 | §9.1 | The rules of a search | A note "部署" whose tag the owner corrected to `en`, one tagged `zh-Hans`, and one tagged `ko` that holds "部署完成"; a search whose words the real splitter tags `zh`/`Hani` → "部署" gives the first two at their exact bytes, "部署完成" gives the third. Assert the real query tag, all three byte ranges and the any-rule-only hits. Mutant: the search uses only the rules of its own tag |
+
+%.
+
+%% A12.R3 | exact | EV | §4.10, new row W-59
+%before
+
+### 4.11
+%insert
+| W-59 | §§10.8, 11.1; TE-02 | The author at `index` | Two checkpoints A and B of one task by two authors, as in W-48. `get_context` with the task and `detail=index` → B's line with B's author; `get_overview` with `detail=index` → the start marker with A's author, apart from B's line with B's author; on a copy A appears only as the start. The same after the answer to a bound at which the leading `excerpt` does not fit has offered `index` and the caller follows it (Amendment 2). Each in the data and in the text, and with the payload of the checkpoint unavailable. Every line that §11.1 gives an author keeps it. A hidden checkpoint gives no author (W-47). Mutants: the author only at `excerpt`; A's author on B; the start marker without its author |
+
+%.
+
+%% A12.R4 | exact | EV | §4.10, new row W-62
+%before
+
+### 4.11
+%insert
+| W-62 | §16; W-55 | What gives way | The trajectory of W-55 with a note, a coordination record, a close and a fresh key offer waiting beside two removals → both removals commit before all four, by commit position. A removal whose confirmation has to make a changed preview, with a second removal waiting → it makes the preview and ends. Confirm the fresh preview on a separate copy, and that each save later commits once. Mutants: a fresh key offer goes first; the preview inside a confirmation waits for a removal |
+
+%.
+
+%% A12.R5 | exact | EV | §4.10, new row W-63 (a)
+%before
+
+### 4.11
+%insert
+| W-63 (a) | §§11.1, 12.2 | The start of one area | The reader has checkpoints in two scopes, the later one in the second → L1 of the first starts at the one there, L0 at the later one, L1 of a third scope at 7 days. Test 8a and 8e separately. Mutant: L1 starts at the later one |
+
+%.
+
+%% A12.R6 | exact | EV | §4.10, new row W-63 (b)
+%before
+
+### 4.11
+%insert
+| W-63 (b) | §§10.8, 12.2 | The task page without a task | `get_context` without a task → the start of L0, and first the latest checkpoint of that task that the reader may read and that is not suppressed, also by another author, with hits for its objective if it is open. Add a latest readable close over an older open checkpoint. Require neither a promoted checkpoint nor a search of the older objective in taskless context. Require the close in explicit continuation. On separate copies make the latest checkpoint hidden, suppressed, and payload-unavailable. Compare checkpoint selection for hidden and suppressed copies with absence at equal work. Require no open lead or objective when the selected checkpoint’s status cannot be read. On the unavailable copy, make the newest permitted checkpoint’s payload unreadable over an older open checkpoint. Assert no lead and no search for the older objective. Keep the authorized locator where it would otherwise be shown. Keep the hidden and suppressed comparisons and the explicit continuation control. At the seven-day fallback there is no checkpoint-selected task, no promoted checkpoint and no task-objective search. Exercise this with 8b alone, with an eligible checkpoint by another author but none of the caller’s own. Keep the distinct named-task control. Mutant: a closed one leads |
+
+%.
+
+%% A12.R7 | exact | EV | §4.10, new row W-63 (e)
+%before
+
+### 4.11
+%insert
+| W-63 (e) | §§10.8, 12.2 | The name of the start | Each `get_context` with a start names it in data and text, by a locator if its payload is unavailable. Mutant: the name left out |
+
+%.
+
+%% A12.R8 | exact | EV | §4.10, new row W-64
+%before
+
+### 4.11
+%insert
+| W-64 | §11.1; W-47 | The warning | W-64 checks initial, continuation, source, deadline-cut and no-open-task pages, the owner control, and the recovery-only result when no lawful page fits. It retains W-47’s separate hidden-checkpoint checks. With 8c alone require one checkpoint sentence in each form on each content page and no warning in a bare recovery reply. With core Q5’s recommended rule in force, alone and with 8c, require the two sentences once per form on overview and context pages, including empty pages, only the status sentence in a direct answer with readable coordination content, the notice with recovery when it fits but a permitted item does not, and no notice when only the envelope fits. Keep the owner and equal-work hidden controls. Fail a checkpoint-only notice under effective Q5. Mutants: first page only; data only |
+
+%.
+
+%% A12.R9 | exact | EV | §4.10, new row W-65
+%before
+
+### 4.11
+%insert
+| W-65 | §11.3; core §10.5.1 | The time of a page | At the outgoing L0, L1 and context data and text, test current, stale, pre-snapshot, post-snapshot and final-packing expiry separately. Check the UTC observation on a current page across a backward clock step and an in-flight commit. Assert null and no current consistency token on stale or deadline-cut pages, position unavailable before a cut is established, and the actual opaque position after it. Add a current paged result with continuation and a current restored snapshot whose historical gap is still disclosed. A mutant that uses a commit timestamp or keeps the time at final-packing expiry fails. |
+
+%.

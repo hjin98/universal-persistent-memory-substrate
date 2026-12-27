@@ -1,0 +1,243 @@
+%% A6.1a | exact | D4 | §10.10, Content
+%old
+a key offer and a preview count as recall,
+%new
+a key offer, a preview, `expand`, `get_evidence`, `get_history` and `deletion_status` count as recall,
+
+%% A6.1b | prose | EV | Appendix B, C-10.10-4
+%line
+| C-10.10-4 |
+%old
+Key offer and preview count as recall;
+%new
+Key offer, preview, `expand`, `get_evidence`, `get_history` and `deletion_status` count as recall;
+%cause
+a key offer, a preview, `expand`, `get_evidence`, `get_history` and `deletion_status` count as recall
+with the rows of Appendix B that name them
+
+%% A6.2a | exact | D4 | §10.8, "Layers are ordered"
+%old
+the envelope states the layer served.
+%new
+a read that releases a layer states it in the envelope as this section maps it, a `search` page with structure only included. An answer that is the envelope alone, and an operation outside the layer table, states `detail: null`.
+
+%% A6.2b | prose | EV | §4.11, CM-1, result
+%line
+| CM-1 BOUND-1 |
+%old
+otherwise its fallback by the layer order);
+%new
+otherwise its fallback by the layer order), or `null` where D4 §10.8 states it;
+%cause
+CM-1 and CM-6 follow.
+An answer that is the envelope alone, and an operation outside the layer table, states `detail: null`
+
+%% A6.2c | prose | EV | §4.11, CM-6, setup
+%line
+| CM-6 LAYER-1 |
+%after
+any longer exact excerpt of that hit.
+%insert
+ Run the mappings with data that fit and an ample allowance, and then repeat them at a task allowance of zero, where the answer is the envelope alone with `detail: null`.
+%cause
+CM-6 runs its mappings with data that fit and an ample allowance, and then repeats them at a task allowance of zero, where the answer is the envelope alone with `detail: null`.
+
+%% A6.2d | exact | EV | §4.11, CM-6, mutants
+%line
+| CM-6 LAYER-1 |
+%after
+`get_context` omitting retrieval at one layer
+%insert
+; `null` on every page; the requested layer stated on a refusal
+
+%% A6.3a | exact | D4 | §5.1, observed time
+%after
+with a precision field (`exact`, `day`, `interval`, `unknown`).
+%insert
+ `observed_at` is required and may be null. It is null if and only if the precision is `unknown`; no value stands in for an unknown time.
+
+%% A6.3b | exact | D4 | §5.2, row `event`, constraints
+%after
+where `source_message_id` is present (core §9.1)
+%insert
+. `observed_at` is required and may be null. It is null if and only if the precision is `unknown`; no value stands in for an unknown time.
+
+%% A6.3c | exact | D4 | §11.1, recent events
+%after
+- recent events with attribution:
+%insert
+ An event is recent at the projection cut if its commit time is not earlier than 168 hours before the time of the cut. Its observed time and precision are shown under the existing rules of attribution, null and `unknown` included.
+
+%% A6.3d | prose | EV | §4.9, V-3
+%line
+| V-3 |
+%old
+a commit-time filter on October excludes the first.
+%new
+a commit-time filter on October excludes the first. Check membership in the overview at the cutoff and just before it, with old, unknown and future observed times.
+%cause
+V-3 reads both fields, keeps the filter on October, and checks membership in the overview at the cutoff and just before it, with old, unknown and future observed times.
+
+%% A6.4 | exact | EV | §4.10, W-23, change cell
+%line
+| W-23 |
+%old
+X16: mixed "部署 deployment" query matches zh-only and en-only spans. Mutant: first language only
+%new
+X16 with the real splitter and analyzer: index a zh-Hans record "部署", an en record "deployment" and a mixed record. The query "部署 deployment" generates the analyses of both languages and their lexical routes, with no exact hit on these records. The same in reverse order. With "部署" and the alternative "deployment", both single-language records are in the exact results. Similarity proposals are checked separately. The fixtures are indexed and eligible and the plan is not cut. Mutants: only the first language of each text is analyzed; the words of one text are matched across spans.
+
+%% A6.5a | exact | EV | §4.13, BK-2, setup
+%line
+| BK-2 COPY-POL |
+%old
+Stall an upload for 10 min while capturing at 1 event/s.
+%new
+During an upload that is blocked throughout, 600 captures are issued on independent monotonic deadlines, one each second, over 600 s. Each is durably acknowledged within 2 s of its issue, the last one included; the stall lasts until the last acknowledgement.
+
+%% A6.5b | exact | EV | §4.13, BK-2, setup
+%line
+| BK-2 COPY-POL |
+%after
+lasts until the last acknowledgement.
+%insert
+ A shorter run with a moved clock may stay as an ordinary regression and does not count for the case.
+
+%% A6.5c | prose | EV | §4.13, BK-2, result
+%line
+| BK-2 COPY-POL |
+%old
+captures are acknowledged within their latency target.
+%new
+each capture is durably acknowledged within 2 s of its issue, the last one included.
+%cause
+The latency target of the captures becomes a number:
+Each is durably acknowledged within 2 s of its issue, the last one included
+
+%% A6.6a | exact | EV | §4.15, Q4-1, setup
+%line
+| Q4-1 LOG-PARTS |
+%old
+Retry the request in each |
+%new
+Retry the request in each. Q4-1 (c) alone permits a fixture written while the daemon is stopped, after the durable entry and before the restart. It changes only the effective grant, by a consistent later revision. The sole failed precondition is the withdrawn right, shown by comparison with the authorized twin, through the real startup, decision and retry. This witnesses recovery only. |
+
+%% A6.6b | prose | EV | §4.15, Q4-5, setup
+%line
+| Q4-5 TAGS |
+%old
+run detection again; read history.
+%new
+pause a real deferred detection after it has admitted the span, correct the same span, resume with a detector result that differs, and require that the correction and its generation survive; read history. If admission excludes that race, a real rescan by the worker leaves the corrected span out while it processes an uncorrected one, and the report states the smaller coverage.
+%cause
+In Q4-5 "run detection again" is replaced by a race: pause a real deferred detection after it has admitted the span, correct the same span, resume with a detector result that differs, and require that the correction and its generation survive.
+
+%% A6.6c | exact | EV | §4.15, Q4-5, mutants
+%line
+| Q4-5 TAGS |
+%after
+detection that keeps the fallback's generation
+%insert
+; a stale detection overwrites the correction
+
+%% A6.7a | exact | D4 | §13.2, bound of a send
+%old
+(a tool result is at most its content bound plus the envelope bound of §10.10, written with a 1 s timeout, after which it exits)
+%new
+(a tool result is at most the sum of its parts, each within its bound in §10.10: content, the structure part of a `search` answer, and the envelope; written with a 1 s timeout, after which it exits)
+
+%% A6.7b | exact | EV | §4.9, V-60
+%line
+| V-60 |
+%old
+each send-owner write ≤ its content bound plus 256; at a zero allowance the write is the envelope alone and nonempty; with content exactly at its bound the envelope is still written in full.
+%new
+Count the exact released parts as §10.10 does. `C_ref` is at most the class limit and the requested limit, if one is given; `G_ref` is at most the applicable structure limit, and zero outside `search`; both together stay within the remaining allowance; `E_ref` is between 1 and 256. The write is their sum. At a zero allowance the envelope alone is sent. At the content limit the envelope is still sent whole. X15 also exercises a structure larger than the content cap, a page of structure only, and an allowance that binds both parts together.
+
+%% A6.7c | exact | EV | §4.9, V-60, mutants
+%line
+| V-60 |
+%old
+the whole write capped at the content bound
+%new
+the structure is not counted; the whole write is capped at the content bound
+%note
+The older mutant "unbounded write" stays; the amendment does not remove it.
+
+%% A6.7d | prose | EV | Appendix B, C-13.2-11
+%line
+| C-13.2-11 |
+%old
+≤ content bound plus envelope bound,
+%new
+≤ the sum of its parts, each within its bound in §10.10 (content, the structure part of a `search` answer, and the envelope),
+%cause
+C-13.2-11 and V-60 follow:
+a tool result is at most the sum of its parts, each within its bound in §10.10: content, the structure part of a `search` answer, and the envelope
+
+%% A6.8 | exact | EV | §4.4, T55, result
+%line
+| T55 (single author) |
+%after
+**[D-123 for the decision-status rendering]**
+%insert
+. The named pair needs an eligible, open first key of the same kind; the offer comes before the second decision; both keys carry the cue for each other; no conflict is reported between them. Record which criterion of D4 §12.1 applied and, for the similarity, the pinned score and threshold. If the named pair is missed, T55 fails and the calibration is reopened.
+
+%% A6.9a | prose | EV | §4.4, T36, result
+%line
+| T36 |
+%old
+Answers match the reference projection's facts;
+%new
+Answers match the reference projection's facts, an independent complete replay for all facts of D4 §11, not commitments only;
+%cause
+An independent complete replay for all facts of D4 §11, not commitments only
+
+%% A6.9b | prose | EV | §4.4, T46, result
+%line
+| T46 |
+%old
+the reference projection agrees
+%new
+the reference projection, an independent complete replay for all facts of D4 §11, not commitments only, agrees
+%cause
+An independent complete replay for all facts of D4 §11, not commitments only
+
+%% A6.9c | exact | EV | §4.10, W-18
+%line
+| W-18 |
+%after
+refuses nonessential ingestion at once.
+%insert
+ An empty file may stand only for the starting fill of 8 GiB. Captures, indexing, embedding and maintenance do the growing, side by side, and the peak is measured. The separate refusal at 2 GiB stays.
+
+%% A6.9d | exact | EV | §4.3, T143, stimulus
+%line
+| T143 |
+%old
+with one segment skipped for budget |
+%new
+with one segment skipped for budget. The answers of D4 §§10.4 and 16, with a complete negative control and separate cuts for candidates and work |
+
+%% A6.9e | exact | EV | §4.3, CAP-1, stimulus
+%line
+| CAP-1 |
+%old
+that reaches the 2 s work budget |
+%new
+that reaches the 2 s work budget. The answers of D4 §§10.4 and 16, with a complete negative control and separate cuts for candidates and work |
+
+%% A6.9f | exact | EV | §4.3, F1-man, result
+%line
+| F1-man |
+%after
+as no rule lets a processor satisfy a tag
+%insert
+. D4 §§8.1 and 9.2: restrictions set by the writer are not inherited; both jobs' input lists and the exclusions are checked
+
+%% A6.9g | exact | EV | §4.5, T04, result
+%line
+| T04 | D3 |
+%after
+is refused before anything is staged
+%insert
+. Core T04 with D4 §§14.2 and 14.4: a replacement that survives in a copy is kept; one that is lost is listed as missing and not reconstructed

@@ -1,0 +1,185 @@
+%% A4.F72-01a | prose | EV | §4.5, RETRY-1, setup (c)
+%line
+| RETRY-1 |
+%old
+with the result record surviving and with it missing;
+%new
+with the result record surviving and with it missing; separately restore a cut before the committed coordination write, with its binding and result absent, retry under the same principal and request identity, and read the gap in a search or a history;
+%cause
+If the cut predates the write, the retry is a new request and the gap is reported.
+RETRY-1 (c) covers the coordination write, under the same principal and binding, with the gap read in a search or a history.
+%note
+F-B72-01. The oracle had this case, the setup did not make it.
+
+%% A4.F72-01b | prose | EV | §4.5, RETRY-1, oracle (c)
+%line
+| RETRY-1 |
+%old
+(a) and, except as the sentences on (c) below state it, (c) return the original outcome
+%new
+(a) and the original-result or receipt branches of (c) return the original outcome
+%cause
+If the cut predates the write, the retry is a new request and the gap is reported.
+%note
+F-B72-01. Names the branches of (c) that the shared oracle covers.
+
+%% R11.F72-02 | exact | EV | §4.5, the gate of U4
+%after
+Neither a serving-instance warning run nor the loss control substitutes for the stopped-instance witness.
+%insert
+ F-B11-05, SC-P36R-01 and the evidence for U4 stay open until the command itself is witnessed.
+%note
+F-B72-02. From §5 of the record of D-236.
+
+%% A10.F72-03a | prose | D4 | §16, processing queue
+%old
+Removals always go before saves; saves are
+%new
+Among waiting requests, removals always go before saves. Saves are
+%cause
+Removals always go before saves, as the rules in force say (D4 §16).
+A removal can still wait for one write that has begun
+%note
+F-B72-03. "Among waiting requests" is the reviewer's; it rests on the second sentence and on W-55 and W-62, which test work that waits.
+
+%% A10.F72-03b | prose | D4 | §16, processing queue
+%after
+including new coordination key offers.
+%insert
+ Waiting 60 s gives a save no priority. A removal can still wait for one write that has begun.
+%cause
+Today the program lets a save go first after 60 s; that exception goes
+A removal can still wait for one write that has begun
+%note
+F-B72-03. The review has "a write"; the ratified words are "one write".
+
+%% A14.F72-04a | prose | EV | §4.11, CM-1, oracle
+%line
+| CM-1 BOUND-1 |
+%after
+the release accounting equals the sum of every content part and envelope
+%insert
+. For the healthy-accounting envelope check, apply the envelope allowance after successful accounting. Use D4 §13.1 for the accounting refusal.
+%cause
+For core §10.4.2 item 2 and the healthy-accounting envelope checks in CM-1 and T17, apply the envelope allowance after successful accounting. Use §13.1 for the accounting refusal.
+%note
+F-B72-04. From the Limits of Amendment 14.
+
+%% A14.F72-04b | prose | EV | §4.3, T17, oracle
+%line
+| T17 |
+%after
+barriers and purge still serviceable at the reserve
+%insert
+. For the healthy-accounting envelope check, apply the envelope allowance after successful accounting. Use D4 §13.1 for the accounting refusal.
+%cause
+For core §10.4.2 item 2 and the healthy-accounting envelope checks in CM-1 and T17, apply the envelope allowance after successful accounting. Use §13.1 for the accounting refusal.
+%note
+F-B72-04. From the Limits of Amendment 14.
+
+%% A15.F72-05a | prose | D4 | §15, "A refusal for time", end
+%after
+ In §12.7's lost-part check the deadline alone leaves the segment and job in place. Report the failed surface and prove that an authorized retry can rewrite it.
+%insert
+ If no authorized attempt can finish an exact upgrade comparison or a required publication, refuse and preserve existing data, applicable holds and any proved committed outcome. Missing search work stays unevaluated. This rule authorizes no partial durable checkpoint.
+%cause
+It is not settled whether exact upgrade comparisons or the largest required publications can finish. If no authorized attempt can, refuse and preserve existing data, applicable holds and any proved committed outcome. Missing search work stays unevaluated.
+No partial durable checkpoint is authorized here.
+%note
+F-B72-05. From the Limits of Amendment 15. "Here" became "This rule", since the staging rule of Amendment 27 now stands in the same section and keeps its own authority.
+
+%% A15.F72-05b | prose | D4 | §5.4, point 4
+%after
+A difference, or a check that cannot be made, ends the transaction and is reported.
+%insert
+ If no authorized attempt can finish the comparison, “A refusal for time” (§15) applies.
+%cause
+It is not settled whether exact upgrade comparisons or the largest required publications can finish. If no authorized attempt can, refuse and preserve existing data
+%note
+F-B72-05. Pointer.
+
+%% A21.F72-06 | exact | EV | §4.10, W-90
+%line
+| W-90 |
+%before
+ Mutants: as stated with each part |
+%insert
+ At qualification show that no late private act can start on a check that lost its required session or registry authority or was invalidated by restart or restore. Where this cannot be shown, use a path that prevents the late start.
+%note
+F-B72-06. From the Limits of Amendment 21.
+
+%% A28.F72-07 | exact | EV | §4.11, CM-8 ORDER-1
+%line
+| CM-8 ORDER-1 |
+%after
+Prove each fault was reached.
+%insert
+ For F-B66-07 use `bare` at both accounting fixture boundaries and prove both controls reach the fault.
+%note
+F-B72-07. From the paragraph "Evidence" of point 3, which names no row for this sentence. `bare` is the name of a setting in the test code; the evidence does not define it.
+
+%% A16.F72-08 | prose | D4 | front matter, "How to read this text"
+%after
+core §14.2's query limits and context allocation), "D1" D1 1.22.
+%insert
+ For rules carried from the ratified amendments, read "core" as core 6.34 and its Amendment 1 with the applicable ratified changes and activation conditions.
+%cause
+`UPMS_Architecture_Manual_Review_Candidate_6_34.md` (the core)
+This text brings question 5 of the core's Amendment 1 (D-223) into use, and none of its other four questions.
+%note
+F-B72-08. In the reviewer's words. The amendments name core 6.34 as their core, and say which questions of its Amendment 1 they bring into use. No single pointer is changed.
+
+%% A21.F72-09 | prose | EV | §4.10, parts of W-90, R3
+%old
+T16(a)'s private verification and comparison
+%new
+the private verification and comparison of D4 §5.4
+%cause
+Amendment 8's private verification and comparison
+| Offline upgrade's comparison | Amendment 8 authorizes it, in its one transaction |
+%note
+F-B72-09. Corrects the pointer A21.Z3: the draft says "Amendment 8", not its T16(a). The review adds "upgrade points 3 and 4"; no draft names the points, so they are not in the text.
+
+%% A16.F72-10 | prose | D4 | §18, `budget_limited`
+%old
+| `budget_limited` is a response status. For a delivery with no item that fits, apply §§10.10 and 11.1. Send the bounded recovery with the notice page when required and it fits. Otherwise send the recovery envelope alone. For terminal search execution, apply §16 and serve checked items and their page continuations within the delivery bounds. | §10.10 |
+%new
+| `budget_limited` | Response status. For a delivery with no item that fits, apply §§10.10 and 11.1. Send the bounded recovery with the notice page when required and it fits. Otherwise send the recovery envelope alone. For terminal search execution, apply §16 and serve checked items and their page continuations within the delivery bounds. |
+%cause
+`budget_limited` is a response status. For a delivery with no item that fits, apply §§10.10 and 11.1.
+%note
+F-B72-10. The same words, divided between the two columns. The old second cell, "§10.10", is named in the rule itself.
+
+%% A22.F72-Q1a | prose | D4 | §12.6, "Completion"
+%old
+when Amendment 22 takes effect
+%new
+when this installation begins applying the outside-copy answer requirement
+%cause
+A deletion already recorded as `complete` when Amendment 22 takes effect needs no new answer on adoption.
+%note
+Q1 of the review. For the owner to confirm.
+
+%% A22.F72-Q1b | prose | EV | Appendix B, C-12.6-27
+%line
+| C-12.6-27 |
+%old
+Adopting Amendment 22 leaves a previously recorded completion and existing copy holds in place.
+%new
+When this installation begins applying the outside-copy answer requirement, a previously recorded completion and existing copy holds stay in place.
+%cause
+Adopting Amendment 22 leaves a previously recorded completion and existing copy holds in place.
+%note
+Q1 of the review. For the owner to confirm.
+
+%% A22.F72-Q1c | prose | EV | §4.10, W-91 (c)
+%line
+| W-91 |
+%old
+Start under the old rule and observe `complete` with no outside-copy answer, then adopt.
+%new
+Start under the old rule, before this installation begins applying the outside-copy answer requirement, and observe `complete` with no outside-copy answer, then let it begin.
+%cause
+Start under the old rule and observe `complete` with no outside-copy answer, then adopt.
+%note
+Q1 of the review. For the owner to confirm.

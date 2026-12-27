@@ -1,0 +1,333 @@
+%% A15.T2a | exact | D4 | §15, after the item on the recovery key pair
+%after
+A new recovery key pair applies to later archives only, and the earlier ones keep their key.
+%insert
+
+- **Use of keys and opened content.** Core §14.2 (Amendment 1) gives the check, the one start of the 60 s and what renews them.
+  - **Covered** are every key that protects stored memory or anything derived from it, and all that is opened with one, in every process, restore, archive and upgrade included: protected fields, registry values, stored plans and results too. A key is not covered in its use to wrap other keys, to authenticate the log, the server or tokens, or to sign archives. A caller's input has no deadline of its own.
+  - **One check for each act.** Before each use, and again after each wait, the holder checks the deadline and the authorization of the act. A check covers one act and no later handoff or submission. Accepting or installing a returned key or opened copy for a covered use is a new act. Check the receiving attempt and applicable input deadlines before accepting or installing it. A late return for that use supplies no new lifetime. The authorized archive-key exception in core §14.2 applies to receiving and using those keys solely for their archive jobs. Ordinary protected material still follows the clock. Start another attempt only as the operation's existing atomicity and comparison rules permit. Reopen its inputs or take a still-live cached copy without extending its deadline. Refuse work that cannot finish under those rules.
+  - **Effects.** At the boundary that accepts a covered submission, admission requires its own still-live check. A check made by the caller before a pause does not admit a later submission. An admitted effect may finish after the deadline if its other conditions still hold. Establish what actually happened under the commit and recovery rules. Preserve every proved lawful outcome. Finishing or recording a staging effect renews no input.
+  - **A finished answer.** Once all bytes and sources are fixed, the answer becomes send-only after a successful check of the still-live attempt and all input deadlines. Later handoff and send of those exact bytes need no key-time check. Reassembly, substitution, or a change in the sources requires a new in-time check. The answer still needs current rights, a live session, applicable registry authority and §13.2 admission and fences.
+  - **A refusal for time.** A time refusal alone adds reason `key_deadline`. If no entry exists it binds no request. With a proved entry, preserve its binding. An unresolved decision stays unresolved under its existing rules. A proved final outcome, including a terminal error or void, keeps its result and receipt identities. If time blocks delivery, report the applicable refusal under the current reply and release rules. If entry existence or the outcome is uncertain, reconcile under §6.2 before claiming absence, returning a final outcome or repeating an effect. In `--reissue` use the dependency refusal for the blocked step, retain the unresolved hold and never claim the replacement is lost on this ground. In `upms upgrade` use `schema_unsupported{reason:key_deadline}` for a pre-commit time refusal and keep the batch and recovery-mark rules. In Amendment 3's lost-part check the deadline alone leaves the segment and job in place. Report the failed surface and prove that an authorized retry can rewrite it.
+  - **Removals.** Expiry and a completed answer give no new authority after a removal. Apply the barrier, cache-drop, send and holder-clearance rules in force at the time of use.
+
+%% A15.T2b | exact | D4 | §15, new top-level item at the end
+%before
+
+## 16. Resources and backpressure
+%insert
+- **The common rule.** Bind every protected input to its identity and applicable epoch. Check current authority at the boundary for the exact act. Preserve the recorded outcome of every proved lawful effect. On uncertainty reconcile under the existing rules before retrying.
+
+%.
+
+%% A15.T3.1 | exact | D4 | §3.2
+%old
+held for at most the key-cache bound of 60 s and revoked
+%new
+used under §15 and revoked
+
+%% A15.T3.2 | exact | D4 | §15
+%old
+A lease ends with its use, and at the latest 60 s after the unwrap that authorized it; a worker that still holds the key or its plaintext then exits.
+%new
+A lease ends with its use, at its own earlier limit or at the deadline of §15, whichever is first. The worker then drops the key and its plaintext at the first safe opportunity, or exits.
+
+%% A15.T3.3 | exact | D4 | §9.6, index keys
+%old
+cached unwrapped for at most 60 s, like a data key (§15)
+%new
+cached unwrapped and used like a data key (§15)
+
+%% A15.T3.4 | exact | D4 | §9.6, A
+%old
+**Every decrypted copy expires at most 60 s after the KMS unwrap of the key that decrypted it**, and so at most 60 s after its own decryption (core §14.2: "Plaintext and key caches ≤ 60 s TTL plus barrier invalidation before any new release"), however often it is used: access never extends its life, and a decryption that completes after its unwrap's deadline is discarded unused. A segment is used again after expiry only by unwrapping its key anew and decrypting it again, so after the KMS revokes a key no copy decrypted under it is used more than 60 s later. A response already assembled from a copy before its deadline is released under §13.2's ordinary rules; UPMS makes **no claim** that no such result is sent after a revocation (§24 reading R-14);
+%new
+**Every decrypted copy is used under §15, “Use of keys and opened content”**, however often it is used. After its deadline a segment is used again only by unwrapping its key anew and decrypting it again;
+
+%% A15.T3.5 | exact | D4 | §9.6, process memory
+%old
+Unwrapped keys and decrypted copies live at most 60 s (§15; the cache above).
+%new
+§15 limits the use of unwrapped keys and decrypted copies, not their presence in memory.
+
+%% A15.T3.6 | exact | D4 | §12.3, bare `zh`
+%after
+A later successful retry starts one generation.
+%insert
+ If the §15 time check prevents classification before the operation entry, return `payload_unavailable{reason:key_deadline}` under the same binding and retry rule.
+
+%% A15.T3.7 | exact | D4 | §14.4 step 3, `--reissue`
+%after
+and a new `execute_at` for a bulk deletion.
+%insert
+ “A refusal for time” (§15) applies to each step.
+
+%% A15.T3.8 | exact | D4 | §15
+%old
+are cached unwrapped for at most 60 s from their unwrap like data keys
+%new
+are cached unwrapped and used like data keys
+
+%% A15.T3.9 | exact | D4 | §15
+%old
+caches unwrapped keys for at most 60 s
+%new
+caches unwrapped keys under “Use of keys and opened content” below
+
+%% A15.T3.10 | exact | D4 | §15, item on the key store's outage
+%old
+- KMS unavailable: new unwraps are denied, so new reads of affected payloads
+%new
+- If the key store is unavailable, a step that needs a fresh unwrap gets the applicable dependency refusal with reason `kms`. Already opened authorized material follows the ordinary time and barrier checks. A finished answer follows the release rules above. Reads that need such an unwrap
+
+%% A15.T3.11 | exact | D4 | §15, item on the key store's outage
+%old
+purge may remain incomplete and is reported (core §13).
+%new
+this holds for a new barrier as before, every committed barrier stays in force, and incomplete purge is reported (core §13). A new restriction and its result follow §14.2.
+
+%% A15.T3.12 | exact | D4 | §18, `payload_unavailable`
+%after
+For a bare-zh correction, §12.3 gives the retryable classification refusals and their reasons.
+%insert
+ `key_deadline`: a refusal for time (§15).
+
+%% A15.T3.13 | exact | D4 | §18, `schema_unsupported`
+%old
+A refusal of `upms upgrade` adds `reason`
+%new
+A refusal of `upms upgrade` adds `reason`, `key_deadline` for time (§15)
+
+%% A15.T3.14 | exact | D4 | §24, R-14
+%old
+Core §14.2's "≤ 60 s TTL" applies to each decrypted copy from the KMS unwrap of the key that decrypted it, and so also from its decryption; a background refresh that unwraps the key from the KMS again and decrypts anew starts a new copy, so a frequently used segment stays available while the KMS still authorizes it; the 60 s bound applies to the use of copies, not to the release of responses already assembled from them | The row's purpose is that revocation (barriers, the KMS) takes effect within 60 s; a refresh needs a fresh unwrap | If the reviewer reads the row as forbidding any continuous plaintext presence, background refresh is removed and expired segments are decrypted on demand only (§9.6), with the latency cost reported
+%new
+Core §14.2's 60 s limit the use of keys and copies, not their presence, and count from the start of the attempt (§15). A background refresh is a new attempt that reopens its source. A finished answer follows D4 §15 and the release rules it cites | A denied fresh unwrap makes no new copy. A previously opened, still-authorized copy keeps its existing deadline. A barrier withdrawing that use applies at once under its own rule. | None beyond §15
+
+%% A15.T4.1 | exact | EV | §2.3
+%old
+`barrier.before_ack`,
+%new
+`barrier.before_ack`, `use.in_wait`, `use.after_check` (before the act starts or is submitted), `use.mid_act`, `use.after_submit`, each armed for one named act,
+
+%% A15.T4.2 | exact | EV | §3, S-7
+%line
+| S-7 |
+%old
+unwrapped keys live at most 60 s
+%new
+unwrapped keys pass no new use check after their deadline (D4 §15)
+
+%% A15.T4.3 | exact | EV | §3, S-7, exercise
+%line
+| S-7 |
+%old
+inspect the production build's interfaces and symbols for the introspection
+%new
+inspect the production build's interfaces and symbols for the introspection. With an independently timed attempt, observe a live hit succeeding, then refuse a new check at expiry on the same cached entry. Observe disposal separately at the first safe opportunity
+
+%% A15.T4.4 | exact | EV | §4.11, ENC-1 (c)
+%old
+(c) the KMS unavailable;
+%new
+(c) the KMS unavailable and no live authorized copy for the routes exercised;
+
+%% A15.T4.5 | exact | EV | §4.11, ENC-1 (e)
+%old
+a refresh whose decryption is stalled 50 s after its unwrap and the KMS revoked 1 s after the unwrap;
+%new
+hold the refresh across the measured attempt deadline and run a separate in-time control, the KMS revoked 1 s after the unwrap;
+
+%% A15.T4.6 | exact | EV | §4.11, ENC-1 (e), oracle
+%old
+every decrypted copy gone within 60 s of the unwrap that authorized it however often used, each later use preceded by a fresh unwrap that the KMS logs; with the KMS revoked, no copy decrypted under the key is used more than 60 s after revocation, the stalled refresh's decryption completing after its unwrap's deadline is discarded, and one completing before it is used only until that deadline;
+%new
+a live hit uses its unchanged deadline; after expiry a new check refuses and the entry leaves at the first safe opportunity; fresh use after expiry needs an independently authorized reopen, whose unwrap the KMS logs; with the KMS revoked, a refresh that ends late is discarded and one that ends in time is used under its own deadline;
+
+%% A15.T4.7 | exact | EV | §4.11, ENC-1 (i), oracle
+%old
+no cached copy of any derived key is ever older than 60 s from its unwrap (introspection), a denied refresh leaves the key absent from the cache,
+%new
+a live hit uses its unchanged deadline; after expiry a new check refuses and the entry leaves at the first safe opportunity (introspection); a denied refresh installs nothing and extends no deadline,
+
+%% A15.T4.8 | exact | EV | §4.11, ENC-1, mutants
+%old
+a copy used after its unwrap's deadline;
+%new
+a new check accepts expired material;
+
+%% A15.T4.9 | exact | EV | §4.11, ENC-1, mutants
+%old
+a derived key cached indefinitely while refreshed periodically;
+%new
+a refresh extends an existing copy's deadline;
+
+%% A15.T4.13 | exact | EV | §4.10, W-41
+%old
+one process ends at its lease's deadline, one at a barrier,
+%new
+expire one lease, prove its next use refused, then make the process exit and observe that exit before reassignment; one process ends at a barrier,
+
+%% A15.T4.14 | exact | EV | §4.10, W-58
+%after
+A further retry delivers the same result and changes none of those counts.
+%insert
+ Before the operation entry of a new bare-zh correction, make only the time check prevent classification. Require `payload_unavailable{reason:key_deadline}`, no binding, result or correction effect, and one generation on an authorized successful retry.
+
+%% A15.T4.15 | exact | EV | §8.1, §15 keys
+%old
+| §15 keys | S-7, KMS-1,
+%new
+| §15 keys | S-7, KMS-1, T180,
+
+%% A15.T4.16 | exact | EV | Appendix B, C-3.2-10
+%old
+Worker-held data keys live at most 60 s
+%new
+Worker-held keys are used under §15 (T180)
+
+%% A15.T4.17 | exact | EV | Appendix B, C-9.6-1a
+%old
+Index key cached unwrapped ≤ 60 s from its unwrap
+%new
+Index key used under §15 (T180)
+
+%% A15.T4.18 | exact | EV | Appendix B, C-9.6-5a
+%old
+Each decrypted copy expires ≤ 60 s after the unwrap that authorized it; access never extends it; late decryptions discarded; no copy used more than 60 s after revocation; reuse needs a fresh unwrap
+%new
+A live hit uses its unchanged deadline (T180); access never extends it; late decryptions discarded; fresh use after expiry needs an independently authorized reopen
+
+%% A15.T4.19 | exact | EV | Appendix B, C-15-4
+%old
+Unwrapped-key cache ≤ 60 s,
+%new
+Unwrapped-key cache used under §15 (T180),
+
+%% A15.T4.20 | exact | EV | Appendix B, C-15-11
+%old
+cached ≤ 60 s from unwrap,
+%new
+used under §15 (T180),
+
+%% A15.J1 | exact | EV | §4.7, KMS-1, setup, joint text of Amendments 14 and 15
+%line
+| KMS-1 |
+%old
+Stop the KMS; read payloads; commit a deletion barrier; restart the KMS
+%new
+First commit a deletion barrier and stop the key store. Keep read authorization and reply accounting usable. Try a fresh unwrap, an independent authorized live hit and a new check on that copy at expiry. Recover the key store. In a separate run stop the key store before attempting a new authorized deletion. Keep the log and required data durability usable and observe commit, enforcement and purge. Keep the clock readable and all applicable deadlines live through the checks that reach the typed key-store outage at sealing. The clock must not be the first blocker in this run. Run the live-decision and result cases in W-66. In both runs: Before the barrier, prove the target readable. Hold a required purge step so that a copy and key needed by the tested read survive through recovery. After the key store returns, prove those prerequisites still exist and try a new live read of the target using a caller who otherwise has read access. In the same run read a surviving unit that needs a fresh unwrap.
+%note
+In place of the setup of Amendment 15 alone (its Text 4, KMS-1).
+
+%% A15.J2 | exact | EV | §4.7, KMS-1, result, joint text
+%line
+| KMS-1 |
+%old
+New reads of affected payloads return `payload_unavailable{reason:kms}`. With log and required data durability usable, the deletion barrier commits and is enforced and incomplete purge is reported. Apply §14.2's prerequisite rule to live decisions, with the ordering cases of W-66. For the deletion's unsealed result, result opening and missing-result branches run W-66. Then, after restart reads resume
+%new
+In the first run a read needing a fresh unwrap returns `payload_unavailable{reason:kms}`. The independent live hit succeeds and a new check on the expired copy refuses. The earlier barrier stays enforced and the held purge is reported incomplete. In the second run the new deletion barrier commits and is enforced and incomplete purge is reported. Apply §14.2's prerequisite rule to live decisions. For ordering, unsealed result, result opening and missing-result cases apply W-66. Require passing evidence before closing F-B33-01. In both runs: The surviving unit is read after a fresh unwrap. The deleted unit is refused by the barrier while the held purge is still reported incomplete.
+%note
+In place of A14.S45 and of the result of Amendment 15 alone.
+
+%% A15.J3 | exact | EV | §4.7, KMS-1, mutants, joint text
+%line
+| KMS-1 |
+%old
+Serving cached plaintext past 60 s; skipping barriers while the KMS is down
+%new
+A new check accepts expired plaintext; an earlier barrier forgotten after recovery; skipping barriers while the KMS is down
+%note
+In place of the mutants of Amendment 15 alone.
+
+%% A15.J4 | exact | EV | Appendix B, C-15-10, claim, joint text
+%line
+| C-15-10 |
+%old
+KMS down: `payload_unavailable{reason:kms}`; barriers apply; apply §14.2's prerequisite rule to live decisions; incomplete purge reported
+%new
+KMS down: `payload_unavailable{reason:kms}` for a read needing a fresh unwrap. An authorized live hit succeeds within its deadline and a new check at expiry refuses. An earlier barrier stays enforced. An eligible new deletion commits and is enforced with required durability usable. Apply §14.2's prerequisite rule to live decisions and report incomplete purge.
+%note
+In place of A14.S75 and of the claim of Amendment 15 alone.
+
+%% A15.J5 | exact | EV | Appendix B, C-15-10, tests and status, joint text
+%line
+| C-15-10 |
+%old
+| KMS-1, W-66 | covered |
+%new
+| KMS-1, W-66 | specified pending exercise |
+%note
+In place of A14.S75 and of the status of Amendment 15 alone.
+
+%% A15.R1 | exact | EV | §4.5, new row T180
+%before
+
+**Parts of T16(a).**
+%insert
+| T180 USE-60 | Core §§14.2, 15.1; D4 §15 | The parts below, with real processes and one injected elapsed clock, separate from SQL time | As stated with each part. Every gate is shown to have fired. The harness independently observes each attempt's start and input deadlines. Each attempt deadline is at most 60 seconds after its own start. At each covered check require the earlier of that attempt deadline and its applicable input deadlines. Effects are counted from bytes and durable records. A control that must succeed stands beside each refusal. For a silent cut, stop or kill the responder before any reply is admitted, and independently verify that no acknowledgement reaches the caller. If a send was already admitted, observe its delivery under §13.2. On authorized retry or restart, prove the binding, effect and any restriction that the named cut leaves in force. Success requires an observed lawful effect or confirmation at the named boundary | As stated there |
+
+%.
+%note
+Last row of the table of §4.5.
+
+%% A15.R2a | prose | EV | §4.5, parts of T180, title line
+%before
+### 4.6 Declarations and capture integration
+%insert
+**Parts of T180.**
+
+
+%.
+%cause
+The parts below, with real processes and one injected elapsed clock
+%note
+The place, behind the parts of T16(a), and the title line, in the form of Amendment 8, are chosen.
+
+%% A15.R2b | exact | EV | §4.5, parts of T180, table
+%before
+### 4.6 Declarations and capture integration
+%insert
+| Part | What is done | Required | Fault caught |
+| --- | --- | --- | --- |
+| U1 Clock | In a read, a save, a redaction and a worker step, hold each reachable wait (database, payload store, key store, replica). Begin one attempt with only a cache hit, one by making a key. Measure the start immediately before the first covered boundary, including a stalled first request. Check just before, at and after the earlier of the attempt and input deadlines. Stall the first key reply across the deadline, then verify that it is neither accepted nor installed and cannot seed a later hit. Use separate in-time controls and fixtures in which each of the two deadlines comes first. Make the clock unreadable before the first covered request and again on return from a wait | In time the work goes on. At the deadline, after it and without a clock the next use is refused | No check after a wait; a late reply kept for the next attempt; a start at the unwrap; only one of the two deadlines counted |
+| U2 One act, one effect | Pass the deadline at three separate cuts: in a pause between the caller's check and admission; after admission, before the effect ends; between the check and a private act, and during that act. Do the first two for the log append, the SQL commit and the publication | Before the admission check, expiry refuses the submission with zero effects. After proved in-time admission, release the stall with all other prerequisites usable and require one lawful effect to finish late and survive authorized retry. A private act paused after its check may start late or finish late in the two separate cases. Require the next act to get its own refusal. Observe admissions, effects and replies independently | A check that covers two acts; a caller's old check taken as admission; a lawful late commit called failed; every open submission aborted at expiry |
+| U3 Renewal | While the inputs are live, separately verify, reseal and commit an intermediate staging record as renewal controls. Let the earlier input deadline pass before the new publication submission. Separately try verification or resealing after expiry wherever that act needs the expired material. Rebuild from reopened inputs, once with one input removed. Reopen a published record | A new submission for publication of the expired output is refused. Refuse any newly checked verification or resealing that needs an expired input. Sealing, verification or an intermediate commit supplies no new lifetime. The rebuilt output is published, nothing of the removed input is, and the record opens | A new key, seal or staging commit renews old work |
+| U5 Time in authorized maintenance | In separate runs without a concurrent removal, list the reachable ordinary protected uses during authorized archive copying, closed restore and Amendment 8 T16(a)'s U3 and U4. Expire an input at a required covered check in each path that has one, and run the same path in time. Where a path only copies, loads or compares sealed bytes, show that it needs no ordinary protected use and keep its successful control. Keep the separate combined expiry and post-removal cases for when both rules apply | At the reached expired check, refuse the covered act. Keep any required archive pin. Keep restore closed while its required proof or containment is unfinished. If time prevents a required upgrade check, refuse the upgrade under its single-transaction and recovery-mark rules. In the in-time upgrade control prove the complete comparison | An upgrade committed on a partial comparison; a restore opened, or a pin dropped, because time ran out |
+| U7 Finished answer | Advance past expiry only after the completion check, deny fresh unwrap and require exactly the fixed bytes on an otherwise authorized send. Separately let a build begin in time and end late. Reassemble, substitute and change a source after the check, once in time and once late. Separately deny each missing authorization, and allow a send already admitted under §13.2 to finish | After expiry exactly the checked bytes leave. The late build and each late change are refused; a change in time leaves only after a new check. Each missing authorization refuses the send. The admitted send finishes | A start in time counted as a finish; an admitted send cut off; changed bytes sent on the old check |
+| U8 Refusal | Let only the time check fail: before the entry, with a known entry, with its existence unknown, after the commit; in `--reissue`; in `upms upgrade`; in the lost-part check of X32. Cross the torn and one-copy append, canonical commit and decision cuts with a stopped process. On a separate run, block delivery of a proved terminal error or void by time alone | In each live run require the reply and fields allowed at that cut. Use the common silent-cut oracle in separate stop or kill runs. Independently compare the binding, entry, decision, result, receipt, hold and part where applicable. Count the named operation's effects against its proved outcome. Before entry on a fresh, unbound request, require the applicable refusal and no binding or terminal result. With an existing or uncertain entry, require the outcome warranted by reconciliation and no duplicate effect. A pre-commit upgrade returns `schema_unsupported{reason:key_deadline}` and preserves batch and mark semantics. Reissue returns the blocked step's dependency refusal with `key_deadline` and retains the unresolved hold. After commit, verify the same result and receipt identities, blocked delivery if applicable, and the recorded outcome on authorized same-request retry. For the terminal error or void, verify the same terminal result and binding on an authorized retry with time available. In X32 the deadline alone leaves the segment and job in place. Report the failed surface and prove that an authorized retry can rewrite it | Expiry read as loss or as a decision; a final outcome turned back into pending; a claim of no binding without proof |
+| U9 Archive keys | Exercise each authorized archive-key act with the clock unreadable. Exercise it also with an expired attempt or input deadline wherever that state can reach the act. Where it cannot, show why and show that the act needs no live protected-content attempt. Where the same operation has a reachable ordinary protected use, exercise it separately with expired time, with the clock unreadable, and in time. Otherwise exercise those ordinary-use controls on a maintenance path that has one, using U5. For each archive key, attempt any reachable use outside its authorized archive job, or show that the service exposes no such path. | The authorized archive-key act passes the time gate in every applicable case. The ordinary act is refused at its time gate when time has expired or the clock is unreadable, and passes the in-time control. No use outside the key's authorized job is allowed. | The exemption spreads |
+| U10 Everywhere | For each covered boundary on the independent list, exercise an otherwise authorized in-time control. Exercise expiry wherever that boundary can encounter an expired attempt or input. Record why any expiry cut cannot arise. At a first request or creation with no earlier applicable deadline, observe the start there and test a late return separately as in U1. Attended: suspend a host, and separately stop a process, past the deadline. For the attended sleep and process-stop cases, begin with a proved live attempt. Observe the pause independently, resume it past its deadline and try its next covered act without first reopening its inputs | Account for every listed boundary. An otherwise authorized in-time check admits the named act. A check reached with an expired attempt or input refuses it. In both attended cases the next covered use is refused. Expiry, stop, exit and first further use are observed as core T180 says | A clock that stands still in sleep |
+
+
+%.
+
+%% A15.N1a | exact | EV | §4.5, below the parts of T180
+%before
+### 4.6 Declarations and capture integration
+%insert
+T180 is specified, not exercised.
+
+
+%.
+
+%% A15.N1b | exact | EV | §4.5, below the parts of T180
+%after
+T180 is specified, not exercised.
+%insert
+ An injected elapsed clock by itself supplies no attended suspend proof. The F-A12-04 and F-D3-14 mappings and executions remain due before qualification.
+%note
+The first sentence of this paragraph, on U4, U6 and the removal cases of draft 7, speaks of the amendment's own drafts and is left out.
+
+%% A15.N2 | prose | EV | Appendix B, preamble
+%before
+Counts, computed from the rows below: covered 737
+%insert
+In the rows C-3.2-10, C-9.6-1a, C-9.6-5a, C-15-4 and C-15-11, “covered” and “structural” hold for the unchanged duties only.
+
+
+%.
+%cause
+In the C rows, C-15-10 aside, “covered” and “structural” hold for the unchanged duties only.
+%note
+"The C rows" are those of the table of Text 4; they are named here, since the text no longer stands beside that table.
