@@ -1,0 +1,9 @@
+%% A14.P1 | prose | CORE | §10.4.2 item 2, the control envelope
+%after
+and is always sent, so that a limitation is stated even when no content fits (D1 F-46).
+%insert
+ Apply the envelope allowance after successful accounting. Use D4 §13.1 for the accounting refusal.
+%cause
+For core §10.4.2 item 2 and the healthy-accounting envelope checks in CM-1 and T17, apply the envelope allowance after successful accounting. Use §13.1 for the accounting refusal.
+%note
+From "Limits". The evidence has its half in CM-1 and T17

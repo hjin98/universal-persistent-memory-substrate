@@ -1,0 +1,37 @@
+%% A11.T1a | exact | CORE | §12.4, "Restore closure"
+%old
+- **A surviving copy of a redaction's replacement** is what this rule accepts. Make bounded checks of known eligible sources, including any safety archive made for this restore, and recover the exact committed replacement before service whenever a verified copy is found. Record unchecked sources, and keep service closed if a missing check prevents required proof, containment, the promised recovery point or minimum service. Use the committed record at its replay position, or verify its exact binding to that position and history from a donor. Accept separate bytes and a usable key only when they verify against that binding. A donor does not move the restore cut or supply later rights or state. Replay controls in order and apply containment. Purge the original from the restored live surfaces before service. The ordinary live purge target still applies outside this restore. Never rebuild the replacement from the original.
+%new
+- **A redaction's replacement.** A restore does not fill an absent redaction replacement record from another copy or reconstruct it from the original. Recover that replacement only as part of the selected recovery state, under its committed record and the replayed controls. Another archive requires a new whole restore. Recovery-log sources, required proof, known-record payload repair, containment, recovery point, minimum service and pre-service purge still follow their own rules.
+- **The first confirmation.** Before the first confirmation to restore a selected archive into service, privately validate that archive and show its verified identity, cut, creation time and the fixed warning. Confirm before loading canonical state, making a safety archive, replacing credentials or changing the live instance. If the selection or cut changes, ask again. Decline or end of input stops before any of those actions. Preparing this confirmation consults no other archive and uses no live-instance data. A test restore and a base-backup restore have no such confirmation. The live owner's authentication and required proof or separate acknowledgement keep their own rules.
+- **In the replay.** Replay controls in order and apply containment. Purge the original from the restored live surfaces before service. The ordinary live purge target still applies outside this restore.
+
+%% A11.T1b | exact | CORE | §12.4, "What the restore reports"
+%old
+An unverified surviving payload does not establish loss. If the text was not recovered and an unchecked source could still supply it, mark the gap and report “not recovered”.
+%new
+An unverified surviving payload does not establish loss, and a restore need not search for unverified text. Classify a committed redaction's replacement here, after replay, and not under the general rule on missing records above. This exception governs the replacement reference and every projection of it. For a still-needed replacement absent after replay, record not recovered unless loss is independently established under D-205 A3. In that case record missing instead. A later effective removal leaves no replacement gap. A distinct needed reference to the same identity still follows its own rule and confers no right to disclose a protected replacement gap. A present record whose text is unavailable follows the ordinary unavailable-text rule. Keep the request's result and receipt and the unproven-interval warning under their own rules.
+
+%% A11.T1c | exact | CORE | §12.4, "Questions during a restore"
+%old
+**Questions during a restore** are asked as early and as few times as possible, and work that does not depend on the answer goes on. Check known eligible sources, record any that could not be checked, and recover any verified copy needed for the selected history before service. Only an untimed archive restore may wait for an optional copy or record the owner's explicit choice to continue without it. An archive restore is untimed only when the protection and profile in force set no time target for that incident. A missed target leaves the proof or allowed acknowledgement, containment, recovery point and minimum service requirements in force. All other restores close the optional prompt when the required work and proof are complete and open under the existing recovery guarantees. Report the gap under the recovery rules in force. Use ‘not recovered’ for an unresolved copy gap, and keep any established loss, unverified surviving text or effective deletion under its own label. Leave the owner decision blank unless the owner expressly chose to continue without the optional copy on an untimed archive restore. Later recovery needs a new restore until a separate import rule is accepted. New evidence about the log always follows the proof rules.
+%new
+**Questions during a restore.** Questions are asked as early and as few times as possible. Work that does not depend on an answer goes on. The elapsed-time rule, required proof or allowed acknowledgement, containment, recovery point and minimum service still apply. This redaction rule asks no optional-copy question and records no decision to continue without one. If a separately accepted rule provides an optional copy, only an untimed archive restore may wait for it or record an express choice to go on without it. Otherwise the prompt closes when the required work and proof are complete. Classify any resulting gap under the rule in force. An untimed archive restore is one whose protection and profile set no time target for the incident.
+
+%% A11.S1 | exact | CORE | §12.4, a payload without its record
+%old
+**A payload without such a binding** is not a surviving copy
+%new
+**A payload without its committed record** is not that replacement
+
+%% A11.S2 | exact | CORE | §12.5, "Restart, copies and restore"
+%old
+A donor is another copy from which a restore takes single records. An eligible donor supplies only state proved for the restored revision.
+%new
+Preserve a proved pending revision carried in the selected recovery state as pending. Applicable opening and archive work remain subject to their fences.
+
+%% A11.S3 | exact | CORE | §12.4, "Recovery time"
+%old
+Only the optional question about another copy may be skipped at opening.
+%new
+An optional question may be skipped only under the separately accepted rule that provides it.

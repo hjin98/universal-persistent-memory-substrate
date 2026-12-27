@@ -1,0 +1,87 @@
+%% A23.P1 | exact | CORE | §12.7, "Triggers"
+%old
+; what bounds the loss is the newest verified off-machine archive, whatever the schedule.
+%new
+. The protection statement below reports what is known about loss of this machine.
+
+%% A23.P2 | exact | CORE | §12.7, "Protection statement"
+%old
+and currently verified protection, with the last successful publication shown separately:
+%new
+and, for archives, from dated looks (D4 §14.5). The last successful publication is shown separately:
+
+%% A23.P3 | exact | CORE | §12.7, the table, head
+%old
+| Enabled | Survives |
+%new
+| Enabled | Protection shown |
+
+%% A23.P4 | exact | CORE | §12.7, the table, first row
+%old
+| Nothing, or only targets on this machine | Process failure and restart | Everything |
+%new
+| No off-machine archive that is verified or could not be checked, and no declaration | Process failure and restart | No off-machine recovery established |
+
+%% A23.P5 | exact | CORE | §12.7, the table, declared copy
+%old
+| Archive with only owner-declared off-machine targets, such as a sync-client folder |
+%new
+| An owner-declared off-machine copy, such as in a sync-client folder, and no off-machine archive that is verified or could not be checked |
+
+%% A23.P6 | exact | CORE | §12.7, the table, verified archive
+%old
+| Loss of this machine, up to the newest verified off-machine archive | Everything committed after that archive, including deletions, restrictive controls and objections |
+%new
+| The newest verified off-machine archive: its cut, the date and kind of its full check, and the date of its listing. A basis for an estimate, not a promise that a restore will work | Changes after the saved point may be lost, including deletions, restrictive controls and objections. More may be lost if the backup cannot be used |
+
+%% A23.P7 | exact | CORE | §12.7, the table, new row
+%old
+| Online replica | Loss of this machine or its site |
+%new
+| No verified off-machine archive, but one that could not be checked (D4 §14.5) | Process failure and restart | Not known; its last looks are shown |
+| Online replica | Loss of this machine or its site |
+
+%% A23.P8 | exact | CORE | §12.7, below the table
+%old
+The statement is shown on
+%new
+Use the online replica row while the replica counts. Otherwise use the newest verified off-machine archive, even if others could not be checked; without one, the row for one that could not be checked; without that, the declared row if it applies, else the first. Always show a declaration as such.
+
+The statement is shown on
+
+%% A23.P9 | exact | CORE | §12.7, the warnings
+%old
+carries one warning line, in three cases:
+%new
+carries one warning line, in four cases:
+
+%% A23.P10 | exact | CORE | §12.7, the first two warnings
+%old
+is enabled and no verified off-machine archive exists (an owner-declared copy does not count);
+%new
+is enabled, there is no verified off-machine archive and one could not be checked: "protection could not be checked";
+- no online replica is enabled and there is no off-machine archive that is verified or could not be checked: "no verified off-machine archive" (an owner-declared copy does not count);
+
+%% A23.P11 | exact | CORE | §14.2, Recovery
+%line
+| Recovery |
+%old
+the recovery point for loss of this machine is the newest verified off-machine archive.
+%new
+for loss of this machine, what the protection statement reports (§12.7).
+
+%% A23.P12 | exact | CORE | §15.1, T178
+%line
+| T178 |
+%old
+in three cases: no online replica is enabled and no verified off-machine archive exists (including when the first upload fails verification); the newest verified off-machine archive is older than twice its period; or the latest attempt failed, shown with the last success.
+%new
+in the four cases of §12.7, also when the first upload fails verification.
+
+%% A23.P13 | exact | PROFILE | §2, Recovery
+%line
+| Recovery |
+%old
+recovery from machine loss up to the newest verified off-machine archive.
+%new
+for machine loss, what the protection statement reports (core §12.7).

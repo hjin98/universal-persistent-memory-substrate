@@ -1,0 +1,71 @@
+%% A19.S1 | exact | CORE | §12.7, "Triggers"
+%old
+so that a single copy stops holding the deleted content.
+%new
+so that a single copy stops holding the deleted content, subject to retention and the copy's applicable exit rules.
+
+%% A19.S2 | exact | CORE | §12.7, "Copy policy", single copy
+%old
+one current archive per target, replaced by each new archive.
+%new
+one current archive per target after successful retention.
+
+%% A19.S3 | exact | CORE | §12.7, "Copy policy"
+%old
+A backup that fails or is interrupted leaves the earlier copies intact.
+%new
+On each target, a failed or interrupted publication leaves its earlier published copies intact. Retention on that target requires a successful publication and the required newer copies to be verified present. Report retention failures separately.
+
+%% A19.S4 | exact | CORE | §12.7, "Copy policy", dated copies
+%old
+the target keeps the latest N, with N ≥ 1 set by the owner.
+%new
+after successful retention the target keeps the latest N, with N ≥ 1 set by the owner. Under either policy, removal requires the full number of newer published names to be verified present under D4 §14.5.
+
+%% A19.S5 | exact | CORE | §12.7, "Protection statement"
+%old
+and their last verified success:
+%new
+and currently verified protection, with the last successful publication shown separately:
+
+%% A19.S6 | exact | CORE | §12.7, "Archives and deletion"
+%old
+a single copy, by its next verified replacement;
+%new
+a single copy, by verified removal under the target's retention policy after publication of its successor;
+
+%% A19.S7 | exact | CORE | §13, archive target unreachable
+%line
+| Archive target unreachable
+%old
+the protection statement shows the last verified archive; commits continue (§12.7)
+%new
+the protection statement shows the last verified archive; commits continue (§12.7). Show past success separately from current protection under D4 §14.5.
+
+%% A19.S8 | exact | CORE | §15.1, T175
+%line
+| T175 |
+%old
+and each older copy is removed only after its successor is verified
+%new
+and each older copy is removed only after its successor is published. Fail a predecessor removal, make a required successor missing or unconfirmed and retry. Require the predecessor to stay. Restore the required newer copies and retry without another publication. Require each excess name to leave by its own recorded exit
+
+%% A19.S9 | exact | CORE | §15.1, T177
+%line
+| T177 |
+%old
+The deletion trigger's verified replacement removes the single copy.
+%new
+With retention available, the deletion-triggered publication is followed by verified removal of the single predecessor. If retention is blocked, keep that predecessor listed. The existing exit bases and separate accounting for provider-held copies continue to apply.
+
+%% A19.P1 | prose | CORE | §13, archive target unreachable
+%line
+| Archive target unreachable
+%after
+Show past success separately from current protection under D4 §14.5.
+%insert
+ Read the rest of this row with that section too.
+%cause
+F-A19-63 (broad words in core §13 and R-22: read them with §14.5)
+%note
+From "Limits"

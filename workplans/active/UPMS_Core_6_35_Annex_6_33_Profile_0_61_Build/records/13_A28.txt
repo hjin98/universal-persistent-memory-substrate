@@ -1,0 +1,5 @@
+%% A28.P9 | exact | CORE | §4.3, last paragraph
+%old
+Every mutation has a principal- and tenant-scoped request identity, an expected revision where applicable, and same-request, same-payload idempotency; reusing an identity with different arguments is an explicit conflict.
+%new
+Every mutation through the service has a principal- and tenant-scoped request identity and same-request, same-payload idempotency, except the direct owner controls that D4 §6.2 exempts. Require an expected revision where applicable. For a bound request, reusing its identity with different arguments is an explicit conflict. Mutations outside the service follow their own sections.

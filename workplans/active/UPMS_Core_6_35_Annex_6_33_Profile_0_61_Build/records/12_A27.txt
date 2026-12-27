@@ -1,0 +1,13 @@
+%% A27.1 | exact | CORE | §14.2, the check before use
+%after
+Sealing, verification and committing an intermediate staging record renew nothing.
+%insert
+ Under D4 §15 a rebuild or index-key rotation may publish the exact sealed parts without reopening their inputs if an earlier staging commit was admitted in time. Start a fresh attempt immediately before the first covered act or, for a sealed-only switch, at admission. Check that attempt at admission. Every covered act keeps its applicable input deadlines.
+
+%% A27.2 | exact | CORE | §15.1, T180, end
+%line
+| T180 |
+%after
+Require evidence U11.
+%insert
+ Require evidence U12.

@@ -1,0 +1,54 @@
+%% A15.T1.3 | exact | CORE | §14.2, the check before use
+%old
+Before first requesting or making a stored-content key, set the attempt deadline at most 60 seconds ahead.
+%new
+An attempt starts immediately before it first requests, makes or uses a stored-content key or anything opened with one, a cache hit included. Its deadline is set then, at most 60 seconds ahead.
+
+%% A15.T1.4 | exact | CORE | §14.2, the check before use
+%old
+Every opened copy and derivative keeps the earliest input deadline. Only independently reopened, currently authorized material in a new attempt gets a new lifetime. Check internal use, cache reuse, handoffs, durable effects and release.
+%new
+Every opened copy and uncommitted derivative keeps the earliest of its attempt deadline and its applicable input deadlines. Only independently reopening currently authorized stored content under its governing publication or commit rule can renew protected work. Sealing, verification and committing an intermediate staging record renew nothing. Check every new covered use, handoff, submission and release. Only the exact fixed bytes that passed the finished-answer check may be handed on and sent without a further key-time check under D4 §15.
+
+%% A15.T1.5 | exact | CORE | §14.2, the check before use
+%old
+A late committed effect stands and its recorded outcome governs retries.
+%new
+At the boundary that accepts a covered submission, admission requires its own still-live check. A check made by the caller before a pause does not admit a later submission. An admitted effect may finish after the deadline if its other conditions still hold. Establish what actually happened under the commit and recovery rules. Preserve every proved lawful outcome. Finishing or recording a staging effect renews no input.
+
+%% A15.T1.6 | exact | CORE | §14.2, the check before use
+%old
+Only the per-archive key and its recovery key may last for that archive operation.
+%new
+Only the archive content key and the recovery private key are exempt from time and unreadable-clock refusals when used for their authorized archive operations.
+
+%% A15.T1.7 | exact | CORE | §14.2, the check before use
+%old
+ Work already handed to the host may finish. A later handoff needs its own check or the completed-answer exception.
+%new
+
+%.
+%note
+Deleted, with the space before it
+
+%% A15.T1.8 | exact | CORE | §15.1, T180
+%line
+| T180 |
+%after
+with all barrier and release checks still in force.
+%insert
+ At the deadline run the failed supervisor, blocked channel and stalled interpreter separately. Compare authorized restart with restore and upgrade holds and registry-session loss. Require an unrelated allowed request after an authorized restart. Observe expiry, any stop request, any exit, and first further use independently.
+
+%% A15.T1.9 | exact | ANNEX | R11, item 1
+%old
+caches (§14.2: at most 60 s)
+%new
+caches (used and dropped under core §14.2)
+
+%% A15.T3 | exact | PROFILE | §3.6, key cache
+%line
+| Key cache |
+%old
+At most 60 s, with barrier
+%new
+Used under D4 §15, with barrier

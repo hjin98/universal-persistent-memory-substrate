@@ -461,7 +461,7 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_51_Change_History.md` | Change map | D4 0.50 → 0.51 |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_53.md` | Evidence specification candidate | Evidence 1.53: BK-11 checkpoints C1 to C4, scratch branch oracle, P planted before its canonical commit, start-up trace against the mutant |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_53_Change_History.md` | Change map | Evidence 1.52 → 1.53 |
-| `UPMS_Pilot_Profile_Binding_Candidate_0_60.md` | Profile candidate | Profile 0.60: §6 summary names P-13's library-level run and P-15's pass; no binding change |
+| `UPMS_Pilot_Profile_Binding_Candidate_0_60.md` | Profile candidate | Profile 0.60: §6 summary names P-13's library-level run and P-15's pass; no binding change; superseded by 0.61 (D-243) |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_60_Change_History.md` | Change map | Profile 0.59 → 0.60 |
 | `UPMS_Review_Request_D4_0_51_Evidence_1_53_Profile_0_60.md` | Review request (OpenAI Astra) | The repair of the D4 0.50 review |
 | `UPMS_D4_0_51_Evidence_1_53_Astra_Review.md` | Review record (OpenAI Astra) | **PASS** for D4 0.51 with evidence 1.53 and profile 0.60 as a documentary package fit for the owner's ratification; F-D450-01 to 05, F-D449-03 and 04 closed; nonblocking F-D451-01 (profile §3.5 still calls P-15 unprobed), carried to the next profile revision; SC-R6A-01 open under D-173 until implementation; not ratification, implementation acceptance or Gate 0 |
@@ -1438,6 +1438,28 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_D4_0_86_Evidence_1_90_Sol_Review_3_2026-12-27.md` | Outside review (Codex) of the third build | NO-PASS, five findings |
 | `UPMS_D4_0_86_Evidence_1_90_Sol_Review_4_2026-12-27.md` | Outside review (Codex) of the fourth build | PASS with named words |
 | `UPMS_Owner_Ratification_D4_0_86_Evidence_1_90_2026-12-27.md` | Owner ratification record | D-242: D4 0.86 and evidence 1.90 accepted-current; no code or test accepted |
+| `UPMS_Architecture_Manual_Review_Candidate_6_35.md` | Architecture manual (core) | **6.35, ratified by D-243: the core in force**, read with D-244, points 6(a), 7 and 8 |
+| `UPMS_Architecture_Manual_Review_Candidate_6_33_Annex_Retrieval_Scale.md` | Retrieval-and-scale annex | **6.33, ratified by D-243: the annex in force** |
+| `UPMS_Pilot_Profile_Binding_Candidate_0_61.md` | Pilot profile | **0.61, ratified by D-243: the profile in force**, its Recovery row read with D-244, point 7d |
+| `UPMS_Core_6_35_Annex_6_33_Profile_0_61_Change_Map_2026-12-27.md` | Change map (Claude) | explains each changed place of the three texts |
+| `UPMS_Core_6_35_Annex_6_33_Profile_0_61_Build/` | Build script and its records (Claude) | `apply.py` with `--check` rebuilds the three texts and the map |
+| `UPMS_Core_6_35_Annex_6_33_Profile_0_61_Sol_Review_1_2026-12-27.md` | Outside review (Codex) of the consolidation, round 1 | NO-PASS |
+| `UPMS_Core_6_35_Annex_6_33_Profile_0_61_Sol_Review_2_2026-12-27.md` | Outside review (Codex) of the consolidation, round 2 | NO-PASS |
+| `UPMS_Core_6_35_Annex_6_33_Profile_0_61_Sol_Review_3_2026-12-27.md` | Outside review (Codex) of the consolidation, round 3 | NO-PASS |
+| `UPMS_Core_6_35_Annex_6_33_Profile_0_61_Sol_Review_4_2026-12-27.md` | Outside review (Codex) of the consolidation, round 4 | PASS with named words |
+| `UPMS_Owner_Ratification_Core_6_35_Annex_6_33_Profile_0_61_2026-12-27.md` | Owner ratification record | D-243: core 6.35, annex 6.33 and pilot profile 0.61 accepted-current; no code or test accepted |
+| `UPMS_D4_0_86_Amendment_1_Draft_1_2026-12-27.md` | Proposed amendment (Claude, mostly in Codex's wording) | superseded |
+| `UPMS_D4_0_86_Amendment_1_Sol_Review_1_2026-12-27.md` | Outside review (Codex) of draft 1 | NO-PASS |
+| `UPMS_D4_0_86_Amendment_1_Draft_2_2026-12-27.md` | Proposed amendment (Claude, mostly in Codex's wording) | superseded |
+| `UPMS_D4_0_86_Amendment_1_Sol_Review_2_2026-12-27.md` | Outside review (Codex) of draft 2 | NO-PASS as a whole |
+| `UPMS_D4_0_86_Amendment_1_Draft_3_2026-12-27.md` | Proposed amendment (Claude, mostly in Codex's wording) | superseded |
+| `UPMS_D4_0_86_Amendment_1_Sol_Review_3_2026-12-27.md` | Outside review (Codex) of draft 3 | NO-PASS as a whole; points 1 to 5 PASS |
+| `UPMS_D4_0_86_Amendment_1_Draft_4_2026-12-27.md` | Proposed amendment (Claude, mostly in Codex's wording) | superseded |
+| `UPMS_D4_0_86_Amendment_1_Sol_Review_4_2026-12-27.md` | Outside review (Codex) of draft 4 | NO-PASS as a whole |
+| `UPMS_D4_0_86_Amendment_1_Draft_5_2026-12-27.md` | Proposed amendment (Claude, mostly in Codex's wording) | superseded |
+| `UPMS_D4_0_86_Amendment_1_Sol_Review_5_2026-12-27.md` | Outside review (Codex) of draft 5 | PASS with named words |
+| `UPMS_D4_0_86_Amendment_1_Draft_6_2026-12-27.md` | Proposed amendment (Claude, mostly in Codex's wording) | **ratified by D-244**, all eight points, with 6(a) |
+| `UPMS_Owner_Ratification_D4_0_86_Amendment_1_2026-12-27.md` | Owner ratification record | D-244: Amendment 1 of D4 0.86 and evidence 1.90, points 1 to 8 with 6(a), accepted-current; no code or test accepted |
 | `UPMS_D4_0_85_Amendment_8_Draft_1_2026-12-24.md` | Proposed amendment (Claude), D4 and evidence; limits the scope of D3 0.3 | Superseded by draft 2 before any outside review. Upgrades in place with all pending steps in one transaction (D-218); the versions table; undecided entries after a refused start; eleven commands added to §20 |
 | `UPMS_D4_0_85_Amendment_8_Draft_2_2026-12-24.md` | Proposed amendment (Claude), D4 and evidence; limits the scope of D3 0.3 | NO-PASS in Codex's review (F-A8-01 to -08); superseded by draft 3. Repairs ten weak points of draft 1: the fallback is archive and log, checked at the target; a mark keeps an interrupted instance closed; the versions table names existing steps |
 | `UPMS_D4_0_85_Amendment_8_Sol_Review_2026-12-25.md` | Outside review (Codex Sol) of draft 2 | NO-PASS; one Serious Challenge (the fallback was called possible without proof), seven further findings; answered in draft 3 |

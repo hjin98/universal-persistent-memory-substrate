@@ -1,0 +1,46 @@
+%% A26.A1 | exact | CORE | §14.2, the check before use
+%after
+Every opened copy and uncommitted derivative keeps the earliest of its attempt deadline and its applicable input deadlines.
+%insert
+ A verdict allowed by D4 §15 may outlast that deadline.
+
+%% A26.A2 | exact | CORE | §15.1, T180, end
+%line
+| T180 |
+%after
+Keep the existing retry rules for a restored cut.
+%insert
+ Require evidence U11.
+
+%% A26.D1 | exact | CORE | §12.7, the first warning
+%old
+- no online replica is enabled, there is no verified
+%new
+- no online replica counts, there is no verified
+
+%% A26.D2 | exact | CORE | §12.7, the second warning
+%old
+- no online replica is enabled and there is no off-machine
+%new
+- no online replica counts and there is no off-machine
+
+%% A26.D3 | exact | CORE | §12.7, after the warnings
+%before
+The warning never blocks work.
+%insert
+Status warns at once. L0 omits the first two warnings if the same enabled replica counted less than five elapsed minutes ago in this service run. Time asleep counts.
+
+
+%.
+
+%% A26.P1 | prose | CORE | §15.1, T178
+%line
+| T178 |
+%after
+in the four cases of §12.7, also when the first upload fails verification.
+%insert
+ Apply the BK-6 oracle, "exactly in the warned cases, apart from the L0 wait of §12.7", and keep its comparisons from Amendment 23.
+%cause
+BK-6 oracle replaces “exactly in the warned cases” with “exactly in the warned cases, apart from the L0 wait of core §12.7”. Keep A23's comparisons.
+T178 and C-14.5-17 use this oracle.
+

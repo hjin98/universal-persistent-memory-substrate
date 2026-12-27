@@ -1,0 +1,242 @@
+%% F.1 | frame | CORE | title and date
+%old
+# UPMS Architecture Manual (Review Candidate 6.34)
+
+Dec 3, 2026 · drafted by Claude (AI, Opus 5.5) for @Sam
+%new
+# UPMS Architecture Manual (Review Candidate 6.35)
+
+Dec 27, 2026 · compiled by a Claude agent (AI, Opus 5.6) from core 6.34 (Dec 3, 2026, drafted by Claude, Opus 5.5, for @Sam) and its ratified amendments
+
+%% F.2 | frame | CORE | §1, status
+%old
+**Status: proposed D3 architecture, review candidate 6.34; not accepted-current and not implementation-qualified.** Core 6.32 with retrieval-and-scale annex 6.32 and anonymous-review annex 6.7 stays accepted-current until this revision is ratified (`UPMS_Owner_Ratification_D205_Package_2026-12-03.md`).
+%new
+**Status: PROPOSED consolidation of the D3 architecture, review candidate 6.35; not ratified and not implementation-qualified.** In force until the owner ratifies it: core 6.34 (D-208) with its Amendment 1 (D-223), both read with the changes that Amendments 11, 12, 14, 15, 16, 19, 21, 22, 23, 26, 27 (part A) and 28 of D4 0.85 and evidence 1.89 make to them; retrieval-and-scale annex 6.32 (D-206) with the changes of Amendments 15 and 21; anonymous-review annex 6.7.
+
+%% F.3 | frame | CORE | §1, revision paragraph
+%after
+Its edits are in change history A.44 (`UPMS_Architecture_Manual_Candidate_6_34_Change_History.md`).
+%insert
+ **Revision 6.35** puts core 6.34, its Amendment 1 and the changes named above into one text (D-223, D-224, D-226 to D-228, D-230, D-232 to D-234, D-236, D-237, D-239 and D-241) and takes retrieval annex 6.33. It is meant to change no rule; `UPMS_Core_6_35_Annex_6_33_Profile_0_61_Change_Map_2026-12-27.md` names each changed place. In the rules of this core, "D1" is D1 1.22, "D2" is D2 1.18 (D-208), "D4" is D4 0.86 and "evidence" is evidence 1.90 (D-242). "Amendment n" is the ratified Amendment n of D4 0.85 and evidence 1.89. Older edition numbers in §§1 and 18 and in the appendices say what earlier revisions read.
+
+%% F.4 | frame | CORE | §1, the retrieval-and-scale annex
+%old
+(`UPMS_Architecture_Manual_Review_Candidate_6_32_Annex_Retrieval_Scale.md`, revision 6.32 of the annex of 6.21, changed only in T148 (6.26), in R11, R12 item 1 and T156 (6.28), and in R4, R6, R14, R15 and T159 (6.31))
+%new
+(`UPMS_Architecture_Manual_Review_Candidate_6_33_Annex_Retrieval_Scale.md`, revision 6.33 of the annex of 6.21, changed only in T148 (6.26), in R11, R12 item 1 and T156 (6.28), in R4, R6, R14, R15 and T159 (6.31), and in R5 and R11 item 1 (6.33))
+
+%% F.5 | frame | CORE | §1, last paragraph of the package
+%old
+the retrieval-and-scale annex is revision 6.28, changed only in T148 (6.26) and in R11, R12 item 1 and T156 (6.28).
+%new
+the retrieval-and-scale annex is revision 6.33, with the changes named above.
+%note
+Core 6.34 still named 6.28 here
+
+%% F.6 | frame | CORE | §10.4.2 item 2
+%old
+(D2 1.13 §7.3)
+%new
+(D2 1.18 §7.3)
+%note
+The section is the same, word for word
+
+%% F.7 | frame | CORE | §10.4.2 item 7
+%old
+Both are recorded and measured (D2 1.11 §10.7).
+%new
+Both are recorded and measured (D2 1.18 §10.7).
+%note
+1.18 also counts the structure part, as this item does
+
+%% F.8 | frame | CORE | §10.4.2 item 7, end
+%old
+not assumed (D2 1.11 §10.7; §15.2)
+%new
+not assumed (D2 1.18 §10.7; §15.2)
+
+%% F.9 | frame | CORE | §14.2, corpus envelope
+%old
+(D-120; D2 candidate 1.3 §13)
+%new
+(D-120; D2 1.18 §13)
+%note
+The section is the same, word for word
+
+%% F.10 | frame | CORE | §18.2, table of records
+%after
+`UPMS_Proposed_Decisions_6_7_Review_2026-11-05.md`) are superseded by D-94 |
+%insert
+
+| D-223, D-224, D-226 to D-228, D-230, D-232 to D-234, D-236, D-237, D-239, D-241 | The owner ratification records of the core's Amendment 1 and of Amendments 11, 12, 14 to 16, 19, 21 to 23, 26, 27 (part A) and 28 (`UPMS_Owner_Ratification_Core_6_34_Amendment_1_2026-12-25.md` and `UPMS_Owner_Ratification_D4_0_85_Amendment*.md`) | §§1, 4.3, 9.4, 10.4.2, 10.5.1, 10.5.3, 10.5.5, 12.4, 12.5, 12.7, 13, 14.2, 15, 15.1; annex R5, R11 |
+
+%% F.11 | frame | CORE | Appendix B, end
+%after
+- **Revision 6.29:** the same author's repair of Astra's review of 6.28, fitted to the existing text; it needs an independent check. For it, the author read §7.4 (processors).
+%insert
+
+- **Revision 6.35:** compiled by a Claude agent (AI, Opus 5.6) from ratified texts. It relies on no realized result and needs an independent check.
+
+%% F.12 | frame | CORE | §15.1, T173
+%old
+Context cost is measured (D2 1.11 §10.7)
+%new
+Context cost is measured (D2 1.18 §10.7)
+%note
+1.18 also counts the structure part
+
+%% F.13 | frame | CORE | §1.4, domain and parents
+%before
+**A D1 parent is now required.**
+%insert
+This subsection records why earlier revisions acquired D1 and D2 parents. The governing editions for this core are D1 1.22 and D2 1.18, as stated in §1.
+
+
+%.
+%note
+Codex's words
+
+%% F.14 | frame | CORE | §1.4, the D1 parent
+%old
+The parent is the D1 formulation candidate 1.20
+%new
+At that revision the parent was the D1 formulation candidate 1.20
+
+%% F.15 | frame | CORE | §1.4, the D2 parent
+%old
+The parent is the D2 retrieval method 1.7
+%new
+At that revision the parent was the D2 retrieval method 1.7
+
+%% F.16 | frame | CORE | §1.4, D2 1.11
+%old
+this candidate's context modes also rely on the proposed D2 1.11 (§2 units, reference tokens and content size, §7.3, §10.7), which must be ratified with it
+%new
+the context modes also relied on the proposed D2 1.11 (§2 units, reference tokens and content size, §7.3, §10.7), which then awaited ratification
+
+%% F.20 | frame | ANNEX | title and status
+%old
+# UPMS Architecture Manual, Review Candidate 6.32: Retrieval-and-Scale Annex
+
+**Status: proposed D3 architecture, part of review candidate 6.32; not accepted-current and not implementation-qualified.** Revision 6.32 changes no rule: it names its core.
+%new
+# UPMS Architecture Manual, Review Candidate 6.33: Retrieval-and-Scale Annex
+
+**Status: PROPOSED consolidation of the D3 architecture, part of review candidate 6.35; not ratified and not implementation-qualified.** In force until the owner ratifies it: annex 6.32 (D-206) with the changes of Amendments 15 (D-227) and 21 (D-232) of D4 0.85 and evidence 1.89. Revision 6.33 puts these changes into R11 item 1 and R5 and is meant to change no rule (change map `UPMS_Core_6_35_Annex_6_33_Profile_0_61_Change_Map_2026-12-27.md`). Both texts have a condition of use, which core §1 states. "D1" is D1 1.22 and "D2" is D2 1.18; older edition numbers say what earlier revisions read. Revision 6.32 changed no rule: it named its core.
+
+%% F.21 | frame | ANNEX | status, the core it is read with
+%old
+; the annex of 6.28 stays accepted-current until it is ratified, and the core it is read with is that of candidate 6.32. Revision 6.28
+%new
+. Revision 6.28
+
+%% F.22 | frame | ANNEX | status, the core's file
+%old
+This annex is read with the core of candidate 6.32 (`UPMS_Architecture_Manual_Review_Candidate_6_32.md`)
+%new
+This annex is read with the core of candidate 6.35 (`UPMS_Architecture_Manual_Review_Candidate_6_35.md`)
+
+%% F.23 | frame | ANNEX | status, the review of revision 6.21
+%old
+, and is reviewed with the core, D1 1.20 and the D2 retrieval method candidate 1.3. It realizes D1 1.20 §16 (F-43 to F-55) and consumes D2 candidate 1.3
+%new
+. Revision 6.21 was reviewed with its core, D1 1.20 and D2 candidate 1.3. It realized D1 1.20 §16 (F-43 to F-55) and used that D2 method
+%note
+Codex's words, F-C635-06
+
+%% F.30 | frame | PROFILE | title
+%old
+# UPMS Pilot Profile Binding, Candidate 0.60
+%new
+# UPMS Pilot Profile Binding, Candidate 0.61
+
+%% F.31 | frame | PROFILE | Kind
+%old
+(F-D450-05 of `UPMS_D4_0_50_Evidence_1_52_Astra_Review.md`). Change maps: `UPMS_Pilot_Profile_Binding_Candidate_0_2_Change_History.md` to `UPMS_Pilot_Profile_Binding_Candidate_0_60_Change_History.md`.
+%new
+(F-D450-05 of `UPMS_D4_0_50_Evidence_1_52_Astra_Review.md`); revision 0.61 puts the changes of Amendments 15 (§3.6, key cache; D-227) and 23 (§2, Recovery; D-234) of D4 0.85 and evidence 1.89 into the text, names the current parents and companions beside the bound ones, adds short notes on later rules, and is meant to change no other binding. Change maps: `UPMS_Pilot_Profile_Binding_Candidate_0_2_Change_History.md` to `UPMS_Pilot_Profile_Binding_Candidate_0_60_Change_History.md`; for 0.61, `UPMS_Core_6_35_Annex_6_33_Profile_0_61_Change_Map_2026-12-27.md`.
+
+%% F.32 | frame | PROFILE | Date and Status
+%old
+**Date:** 20 November 2026
+**Status:** PROPOSED. Not accepted, not ratified. It binds nothing until the product owner accepts it after independent review.
+%new
+**Date:** 27 December 2026 (revision 0.60: 20 November 2026)
+**Status:** PROPOSED consolidation. Not accepted, not ratified. It binds nothing until the product owner accepts it after independent review. In force until then: profile 0.60 with the changes of Amendments 15 (D-227) and 23 (D-234).
+
+%% F.33 | frame | PROFILE | Author
+%old
+in a Claude Code session. No subagents were used.
+%new
+in a Claude Code session. No subagents were used. Revision 0.61 was compiled by a Claude agent (AI, Opus 5.6).
+
+%% F.34 | frame | PROFILE | Parents
+%old
+**Parents (accepted-current):** core 6.29 with
+%new
+**Parents now:** core 6.35 with the retrieval-and-scale annex 6.33, both proposed with this revision (until they are ratified, core 6.34 with its Amendment 1 and annex 6.32, as amended), and the anonymous-review annex 6.7; D4 0.86 and evidence 1.90 (D-242); D2 1.18 (D-208); D1 1.22; owner decisions D-121 to D-137 and D-163 to D-173. **Parents as revision 0.60 bound them:** core 6.29 with
+
+%% F.35 | frame | PROFILE | Parents, end
+%after
+Section references in rows those revisions wrote cite those texts and are not renumbered to core 6.29 here.
+%insert
+ The first list identifies the current authority and the architecture proposed with this revision. The original bindings and probe oracles of profile 0.60 keep their original editions unless a named owner decision changes them; so far these are D-227 (§3.6) and D-234 (§2, Recovery).
+%note
+Codex's words, with the two decisions named
+
+%% F.36 | frame | PROFILE | Companions
+%old
+**Companions:** `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_51.md`
+%new
+**Companions now:** D4 0.86 and evidence 1.90 (D-242). **Companions as revision 0.60 bound them:** `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_51.md`
+
+%% F.C2 | frame | PROFILE | §2, first sentence
+%old
+apply **unchanged**. This profile adds
+%new
+apply **unchanged**. Those are this profile's original bindings. Independently ratified changes to product rules apply under their own decisions. This profile adds
+%note
+Codex's words
+
+%% F.C6 | frame | PROFILE | §3.2, sizes
+%after
+the model's tokenizer is not used.
+%insert
+ Current accounting for content, structure and control follows D2 1.18 §2 and D4 §§10.10 and 13.1; the profile's reference tokenizer is the same.
+%note
+Codex's words
+
+%% F.C8 | frame | PROFILE | §3.3, similarity index
+%after
+and binding one needs a revision of this profile
+%insert
+. The current bench and adoption rule is evidence 1.90 §6.10
+%note
+Codex's words
+
+%% F.C10 | frame | PROFILE | §3.5, provider retention
+%old
+until the owner attests (core 6.29 §12.7)
+%new
+until the owner attests (core 6.29 §12.7) under the applicable listed-copy exit rule in D4 §12.6; the outside-copy answer is separate
+%note
+Codex's words
+
+%% F.C11 | frame | PROFILE | §5
+%after
+This profile neither sets nor narrows them.
+%insert
+ Apply D2 1.18's qualification duties under D-208. This profile sets no added ceiling or rate.
+%note
+Codex's words
+
+%% F.C12 | frame | PROFILE | §2, Recovery
+%line
+| Recovery |
+%old
+for machine loss, what the protection statement reports (core §12.7).
+%new
+for machine loss, what the protection statement under core 6.34 §12.7 as amended by Amendment 23 reports (D-234; D4 §14.5).
+%note
+Codex's words, F-C635-12: the row cites core 6.29, which does not have the changed statement

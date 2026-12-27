@@ -1,0 +1,21 @@
+# key | SHA-256 | file name | decision. The bases, then the drafts in the order of ratification, then owner records
+CORE | bb4b44c88f6f06c7c5ac680630bc4331a8e328853eff8c9ab8afd30d82160bc6 | UPMS_Architecture_Manual_Review_Candidate_6_34.md | D-208
+ANNEX | f8190d9bb3900c90dd6e236944fc046f3bc0e140df2d3dd1c786c83be1ae6c9b | UPMS_Architecture_Manual_Review_Candidate_6_32_Annex_Retrieval_Scale.md | D-206
+PROFILE | 5d459cbb6402920a27b0dbcad04fdaffc5da814354d7460ff0fcc39f816740fc | UPMS_Pilot_Profile_Binding_Candidate_0_60.md | 20 November 2026
+C1 | 86851467a4a78b4041ce66f913a08dc39c5f903397eaf2332f86c0e52de5d1c4 | UPMS_Core_6_34_Amendment_Draft_6_2026-12-25.md | D-223
+A12 | 82179327971d44b3d6b8f72eaa1f12280dbd46efaa188415380be343ca82a4e6 | UPMS_D4_0_85_Amendment_12_Draft_8_2026-12-25.md | D-224
+A14 | 2e1f2b201049fc785170f15316ccec469779ef6bafd912718d83a3fdf27c0410 | UPMS_D4_0_85_Amendment_14_Draft_11_2026-12-25.md | D-226
+A15 | 044e9d82ac010bfc9e6be0b7f01a0d2bdba1950b1d45ff81d7dfc229121dc382 | UPMS_D4_0_85_Amendment_15_Draft_11_2026-12-25.md | D-227
+A16 | ab2f902843644ebd627a31bc55b72738cc498e0ad5f944d283ae445e40cef2dc | UPMS_D4_0_85_Amendment_16_Draft_11_2026-12-25.md | D-228
+A19 | b546ebc33dce34c1922243204e1e8757cc515c7fe0e92efa0906a47a2f738f6e | UPMS_D4_0_85_Amendment_19_Draft_8_2026-12-25.md | D-230
+A21 | a2c67ba4259676636227a7d0b05f7dfe46bf001ba32b401932365c5b30a0fd12 | UPMS_D4_0_85_Amendment_21_Draft_5_2026-12-25.md | D-232
+A22 | 37307b642dba00f51cf9335d111834d7627a2c3b5f8767fb46f5f35e2019456c | UPMS_D4_0_85_Amendment_22_Draft_14_2026-12-26.md | D-233
+A23 | bb83a73d7756469e95fc93143a33586b63cf51f052798f596920acad67b5b763 | UPMS_D4_0_85_Amendment_23_Draft_13_2026-12-26.md | D-234
+A11 | 8ee44cbf30bd9c5355a3be5e6221df0272d6bec255acff91bd6e18276b42f9e5 | UPMS_D4_0_85_Amendment_11_Draft_8_2026-12-25.md | D-236
+A26 | c980bdf23a1077a27dfc90231ce047e908e38892a79dad858e3db3d1b7287311 | UPMS_D4_0_85_Amendment_26_Draft_6_2026-12-26.md | D-237
+A27 | 4d56d6c604060623c0eefdad0095c2a6925a570a8bf21d870a7ee25b037422f4 | UPMS_D4_0_85_Amendment_27_Draft_3_2026-12-26.md | D-239
+A28 | 97e8e293bcf717bb280d2af095322b4f49b23ff08720499cb6a0b8b15987681b | UPMS_D4_0_85_Amendment_28_Draft_5_2026-12-27.md | D-241
+D223 | 6d3df725bc2000679bf87eac571f4515cc4df767bcb6f8b91edcc686779d1de7 | UPMS_Owner_Ratification_Core_6_34_Amendment_1_2026-12-25.md | D-223
+D227 | 81770dcdfa97b73fa9cfe505098bcb9844b67736e2f8c1e207fa3e0e83e3190d | UPMS_Owner_Ratification_D4_0_85_Amendments_14_15_16_17_19_20_2026-12-26.md | D-227
+D236 | f5bf5f3ba9a9fa8ef7f47e5b2c8a69be22318060e526935858a8b8fb465c48bf | UPMS_Owner_Ratification_D4_0_85_Amendment_11_2026-12-26.md | D-236
+D238 | 22ae1f01cd8c807343f83a50f43f7cb9c57bd4f70a8056ee20f60c32b548ffe6 | UPMS_Owner_Ratification_D4_0_85_Amendment_18_2026-12-26.md | D-238

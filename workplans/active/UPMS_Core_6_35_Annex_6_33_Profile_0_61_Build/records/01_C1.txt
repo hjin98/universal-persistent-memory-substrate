@@ -1,0 +1,149 @@
+%% C1.Q1a | exact | CORE | §12.5, first paragraph
+%old
+Publishing the replacement and applying the original revision's deletion barrier happen atomically; no acknowledgement occurs until both are durable and the release fence is complete.
+%new
+Saving the complete replacement and applying the original revision's deletion barrier happen in one commit, the first commit; no acknowledgement occurs until both are durable and the release fence is complete. If that commit fails, neither takes effect. The first commit binds the verified bytes and recoverable key before the original can be purged. It also binds the exact replacement revision and all that is needed to finish it without the original's text or key: byte order and offsets, mapped provenance, the rules that form its spans, owner, home scope and restriction tags. After the first commit, the old text stays blocked even if acknowledgement fails. A retry returns the recorded outcome and, if the caller may see it, the current opening state.
+
+**Saved, waiting to open.** The span records of a long replacement may follow in later, bounded commits, the opening batches; D4 states from what size. Until the last of them, a reader entitled to know of the replacement is told "saved, waiting to open"; for any other reader it changes nothing.
+- **Reads.** Count eligible waiting revisions as unevaluated even without span rows, with an exact authorized count or unknown. Ordinary reads, exports and derived work never use their payload.
+- **Restart, copies and restore.** The work is durable and goes on after a restart. Preserve that binding, pending status and restart state in archives and replicas at the same cut. On restore resume under replayed controls and containment. A donor is another copy from which a restore takes single records. An eligible donor supplies only state proved for the restored revision.
+- **Opening batches.** Every opening batch, including publication, yields admission to queued barriers and rechecks effective controls before committing. An effective deletion cancels the work permanently.
+- **Completion.** The spans are checked against the saved bytes, their order and their provenance. The last commit publishes the canonical spans together and queues derived work. Search reports any remaining index gaps separately.
+- **Status.** While opening is blocked, show the elapsed wait and an authorized reason, or say the reason is unknown.
+- **Limit.** The restored log and §12.7 still bound the no-return claim.
+
+%% C1.Q1b | exact | CORE | §14.2, serving-block acknowledgement
+%old
+Target ≤ 2 s; no success while the fence is unfinished
+%new
+Target ≤ 2 s from the receipt of the confirmed request, or from when a scheduled removal is due, to the acknowledgement, the wait for its turn included; a miss is reported; no success while the fence is unfinished
+
+%% C1.Q1c | exact | CORE | §15.1, T04
+%line
+| T04 |
+%old
+crash between staging and commit, purge the original, restore an old backup
+%new
+crash between staging and commit, and for a long text also between the first commit and its opening, purge the original, restore an old backup and one made before the opening
+
+%% C1.Q1d | exact | CORE | §15.1, T04
+%line
+| T04 |
+%after
+removed spans and old UPMS-derived representations never return.
+%insert
+ A replacement that waits to open behaves as §12.5 states.
+
+%% C1.P1 | prose | CORE | §12.5, "Saved, waiting to open", the limit
+%after
+- **Limit.** The restored log and §12.7 still bound the no-return claim.
+%insert
+ Removals go before saves and before each step of an opening. The core promises no end for either wait.
+%cause
+Removals go before saves, and now also before each step of an opening. The core promises no end for either
+%note
+From the paragraph "Work without a promised end", which names no place
+
+%% C1.Q2a | exact | CORE | §12.4, "Restore closure"
+%after
+Dissent is therefore never lost silently; dissent whose context was lost is shown with what is missing, not as complete.
+%insert
+
+- **A surviving copy of a redaction's replacement** is what this rule accepts. Make bounded checks of known eligible sources, including any safety archive made for this restore, and recover the exact committed replacement before service whenever a verified copy is found. Record unchecked sources, and keep service closed if a missing check prevents required proof, containment, the promised recovery point or minimum service. Use the committed record at its replay position, or verify its exact binding to that position and history from a donor. Accept separate bytes and a usable key only when they verify against that binding. A donor does not move the restore cut or supply later rights or state. Replay controls in order and apply containment. Purge the original from the restored live surfaces before service. The ordinary live purge target still applies outside this restore. Never rebuild the replacement from the original.
+- **A payload without such a binding** is not a surviving copy, even if its key opens it. It is not served, and no record or right is made up for it. Retention and tombstones apply to it as before.
+- **What the restore reports.** Show affected record details only on established entitlement. An operator entitled to inspect the restore may see an unbound-object diagnostic under the existing custody rules. Keep missing record, unavailable text for a known record, unverified surviving text and effective deletion distinct. A source that could not be checked establishes no loss. When the loss of a replacement is established, list it as missing for readers entitled to know of it. An unverified surviving payload does not establish loss. If the text was not recovered and an unchecked source could still supply it, mark the gap and report “not recovered”. A found but unverified text keeps its own label. Service stays closed until the restore cleanup succeeds, and that wait counts toward any recovery time target. Archive copies still follow their rotation rules. T04 reports the applicable outcome under §12.4.
+%note
+Amendment 11 changes much of it: A11.T1a, A11.T1b, A11.S1
+
+%% C1.Q2b | exact | CORE | §15.1, T04
+%line
+| T04 |
+%old
+which is listed as missing where no copy of it survives
+%new
+whose recovery outcome is reported under §12.4
+
+%% C1.Q3a | exact | CORE | §14.2, Recovery
+%line
+| Recovery |
+%old
+RTO ≤ 4 h
+%new
+RTO ≤ 4 h, measured as §12.4 states
+
+%% C1.Q3b | exact | CORE | §12.4, after the restore paragraph
+%after
+Tombstones outlive every backup or export that could reintroduce the target; identity reuse is forbidden.
+%insert
+
+
+**Recovery time.** The four-hour target applies to a replica-protected site loss, even when recovery uses an archive. Measure elapsed time from loss of service to verified minimum service under retrieval annex R12, with discovery, work and waits included. If service has not returned by four hours, report a miss. If the start is unknown, report unknown and do not claim the target was met. Required proof and any acknowledgement allowed by §12.7 still govern opening. Only the optional question about another copy may be skipped at opening.
+
+**Questions during a restore** are asked as early and as few times as possible, and work that does not depend on the answer goes on. Check known eligible sources, record any that could not be checked, and recover any verified copy needed for the selected history before service. Only an untimed archive restore may wait for an optional copy or record the owner's explicit choice to continue without it. An archive restore is untimed only when the protection and profile in force set no time target for that incident. A missed target leaves the proof or allowed acknowledgement, containment, recovery point and minimum service requirements in force. All other restores close the optional prompt when the required work and proof are complete and open under the existing recovery guarantees. Report the gap under the recovery rules in force. Use ‘not recovered’ for an unresolved copy gap, and keep any established loss, unverified surviving text or effective deletion under its own label. Leave the owner decision blank unless the owner expressly chose to continue without the optional copy on an untimed archive restore. Later recovery needs a new restore until a separate import rule is accepted. New evidence about the log always follows the proof rules.
+%note
+Amendment 11 gives "Questions during a restore" anew: A11.T1c
+
+%% C1.Q4a | exact | CORE | §14.2, plaintext and key caches
+%line
+| Plaintext and key caches |
+%old
+≤ 60 s TTL plus barrier invalidation before any new release
+%new
+≤ 60 s, checked before each new use (rule below the table), plus barrier invalidation before any new release
+
+%% C1.Q4b | exact | CORE | §14.2, below the table
+%after
+Retention controllers, deadlines and the planned narrative and adapter lifetime rows of candidate 5 are removed (change history A.3).
+%insert
+
+
+**The 60 s are a check before use, not a limit on presence in memory.** Use a suspend-aware elapsed clock. Before first requesting or making a stored-content key, set the attempt deadline at most 60 seconds ahead. Check before each covered act and after every wait. Reject if expired or the clock is unreadable. A stop between the last check and its act, or during that act, can let that one act start or finish late. Check again before the next act. A hung process can retain unused material indefinitely. An immutable answer completed in time may leave after key withdrawal if current rights, session and all release fences permit it.
+
+**What the check covers.** Every opened copy and derivative keeps the earliest input deadline. Only independently reopened, currently authorized material in a new attempt gets a new lifetime. Check internal use, cache reuse, handoffs, durable effects and release. Drop expired cache entries at the first safe opportunity and discard expired uncommitted work, subject to the single-act exception. A late committed effect stands and its recorded outcome governs retries. Only the per-archive key and its recovery key may last for that archive operation. Other content stays covered during maintenance, restore and upgrade. An external recipient's copy is outside this clock. Work already handed to the host may finish. A later handoff needs its own check or the completed-answer exception. A worker lease ends at the earlier of its own limit and the deadline above. At the first safe opportunity the worker drops the affected key and plaintext or exits. Check worker use, publication and release as above. The clock exception cannot clear a barrier. Before confirming a barrier, prove worker clearance and send clearance separately. A request to stop a worker is insufficient. Apply the same use and eviction rule to R11’s key inventory.
+
+%% C1.Q4c | exact | CORE | §15.1, after T179
+%after
+A crash runs no shutdown archive, and the next start runs the missed scheduled archive |
+%insert
+
+| T180 | Hold the database, payload store and key store in turn while a read, save, redaction and worker step have material open. Stop a process and suspend the computer past the deadline. The next ordinary use check refuses. Observe late start and late finish of the single checked act separately, with all barrier and release checks still in force. Observe retained unused material separately. Test the completed-answer exception with and without current rights, session and cleared release fences. A stopped or hung process may give no reply. On a later authorized retry of the same request, report the recorded effect or that its outcome is still unknown. Keep the existing retry rules for a restored cut. |
+
+%% C1.Q5a | exact | CORE | §10.5.3
+%after
+A hub read applies the same deterministic projection function to every canonical commit beyond the hub's projection watermark
+%insert
+ that is eligible to affect the reader's projection (§10.5.5)
+
+%% C1.Q5b | exact | CORE | §10.5.3
+%old
+If the budget cannot cover the gap, every affected line, or the whole hub when the affected lines cannot be identified, is returned marked stale and partial, never with a current consistency token.
+%new
+Before packing pages, count only commits eligible to affect the reader's projection and that the reader may know about. Apply mandatory controls even when their source cannot be counted, and show only their authorized effects. Use one 200 ms elapsed cutoff for the whole projection build, including eligibility work, I/O and all L0 sections. Bound internal eligibility work independently of the public count. At the public count limit, the internal eligibility limit or the elapsed cutoff, including a wait that returns late, mark unfinished coverage stale and partial and issue no current token or freshness claim. Unfinished coverage is every affected line, or the whole hub when the affected lines cannot be identified. Report reply time separately. When both reads finish or both stop at the same readable point, hidden ordinary commits change no shown status, count, coverage, explanation, start point or continuation behavior. A hidden ordinary commit, including a checkpoint, can change the generic incomplete result only through the elapsed or internal work limit. Measure both effects for the owner. Freshness dates and continuation behavior use only the reader’s eligible view. The reply gives no count or detail about hidden work.
+
+%% C1.Q5c | exact | CORE | §14.2, read-time scan budget
+%line
+| Read-time scan budget |
+%old
+beyond it, affected lines are marked stale and partial
+%new
+what counts, and what happens at a cutoff, by §10.5.3
+
+%% C1.Q5d | exact | CORE | §10.5.5, first paragraph
+%after
+Areas the reader cannot read are not mentioned, not even as counts.
+%insert
+
+
+**What a reader's view is made from.** Derive overview, context and direct coordination status from the reader's eligible inputs before choosing checkpoints, status, successors or conflicts. Cached projections and catch-up must give that same view. Hidden ordinary updates leave the same readable view as their absence at the same resource outcome. Apply this reading to §6.9, CO1, OV1 and OV3. Preserve all existing barrier, suppression, archive and rights effects and their authorized notices. A protected correction or deletion still withholds affected material. These views report what is recorded in the reader's view. Canonical write checks and D1's objection and decision rules still apply.
+
+**The fixed notice.** “a newer checkpoint that you cannot read may exist. A status change or conflict that you cannot read may also exist.” Each agent overview or context page carries the fixed notice once in each form, including an empty page. If a direct answer to an agent carries readable coordination content, it carries only the status sentence of that notice. Reserve room for the required notice before packing. If the notice fits but no permitted item fits on a page that would have content, return the notice with bounded recovery and no content. If the notice cannot fit, return only the bounded recovery envelope. An envelope alone serves no page or readable status and carries no notice. The fixed notice never depends on a hidden record. Keep the existing objection and retrieval coverage statements.
+
+**Exception for writes (to AC1 and F3).** An agent allowed to change a readable record may also learn from a generic conflict refusal that its proposed change no longer fits. Accept that extra disclosure only for the sole human owner's own authorized sessions in the single-owner slice. Reveal no hidden act, actor, status or identity. Keep canonical validation and the rules for recording unauthorized conflicts. A shared slice must settle its write rule before enabling this behavior.
+
+%% C1.Q5e | exact | CORE | §15.1, T56
+%line
+| T56 |
+%after
+affected lines are marked stale and partial, and no current token is returned
+%insert
+. The same read with and without hidden ordinary commits in the gap, more than the budget's number among them, and with a hidden close of a readable obligation: the outcomes of §10.5.3, and the readable record can still be opened

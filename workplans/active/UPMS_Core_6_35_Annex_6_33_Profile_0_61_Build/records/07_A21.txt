@@ -1,0 +1,52 @@
+%% A21.T1a | exact | CORE | §9.4, second paragraph
+%after
+Restricted cleanup and audit transitions remain possible without re-serving content.
+%insert
+
+
+These rules apply to deletion, redaction and correction in Slice 1a-core.
+
+**What a removal stops.** After commit, authorize each act against the current restriction for that act's purpose. Apply the admitted-send rule below through completion of a send under that same right. Apart from that send and the strictly local act below, material withdrawn from a purpose cannot be newly opened, installed, handed on, published, released or made durable for it. Discard a late reply whose act is no longer authorized. Work expressly authorized for another purpose keeps its own eligibility, custody, time, closure and output rules. Its authority does not follow its inputs or outputs into a different use.
+
+**What may still finish.** The commit does not wait for affected holders to stop or clear. A holder may start or finish the single act for which it held a final check at the cut, on those exact inputs already in its own memory at the cut. This includes local unsealing only when both the bytes and the key were already in that holder's memory. A path may instead prevent the late start without waiting for holder clearance. The check is spent by that act, and cannot survive a wait requiring another check, loss of its session, restart or restore. It grants no fresh acquisition or acceptance of a reply withdrawn for that act. No act under this permission may start once the holder learns of the commit or has acknowledged clearance. A late act can neither change shared state nor supply input to another act, an outside processor, a handoff, a reply, an index or a durable record. Discard its output privately at the first safe opportunity. Only for the affected-input rules of §§9.2, 10.1 and 12.4, invariant D1 and annex R5 does this act count as no new use or derivation. This permission changes only the removal check for that one private act. All applicable time, wait, session, restore and other checks still apply. It grants no new check, holder, input or effect. Confirmation still requires both clearances.
+
+%% A21.T1b | exact | CORE | §9.4, the send
+%old
+A release either crosses the controlled boundary before the barrier, or revalidates after it and is rejected if affected. Before acknowledging
+%new
+In Slice 1a-core the send is admitted by the transition to `sending` under D4 §13.2, even if it has written no bytes. An admitted send may finish under its existing limits. At commit, fence every older right in `held` or `committed` over any affected scope. Confirm only when the applicable decision is durable and both holder clearance and send clearance are proved. A `sending` or `uncertain` right over an affected scope still blocks confirmation under §13.2. At the applicable deadline an unfinished fence leaves the restriction in force and the work pending. Use the applicable D4 reply rule. Elsewhere a release either crosses the controlled boundary before the barrier, or revalidates after it and is rejected if affected. Outside the Slice 1a-core rule above, before acknowledging
+
+%% A21.T1c | exact | CORE | §12.4, `serving_blocked`
+%line
+| serving_blocked |
+%old
+No later release or new UPMS derivation can use the target;
+%new
+The barrier rejects new affected releases and new affected derivations subject to §9.4's rules on admitted sends and the one discarded private act;
+
+%% A21.T1d | exact | CORE | §15, invariant D1
+%line
+| D1 |
+%old
+Barriers reject every later affected release and UPMS derivation, including after a restore that proves its log position;
+%new
+Barriers reject new affected releases and derivations, including after a restore that proves its log position. Apply §9.4's admitted-send and private-act rules at a live barrier. Neither a send right nor a private check from before restore can be resumed under those rules;
+
+%% A21.T1e | exact | CORE | §14.2, the check before use
+%old
+prove worker clearance and send clearance separately.
+%new
+prove holder clearance, workers included, and send clearance separately.
+
+%% A21.T1f | exact | ANNEX | R5
+%after
+Timing side channels are measured separately; no constant-time claim is made (§10.1).
+%insert
+ The discarded private act in core §9.4 supplies nothing to retrieval or its coverage.
+
+%% A21.T1g | exact | CORE | §15.1, after T02
+%after
+| T02 | Delete or correct after the release check but before sending; mid-stream; egress participant crash: no controlled release after an acknowledged barrier |
+%insert
+
+| T02 R | The removal witness W-90 runs under the removal rules in force, without the clock test. Evidence §4's rule on unreachable states applies. Observe the exact checked act starting or finishing after the cut, or prove prevention without delaying the commit. Observe disposal and absence of any other effect. Exercise each fence alone and both together. With a live responder able to answer, require the applicable deadline failure and pending outcome. With a stopped or dead responder, observe no acknowledgement, then verify on retry or restart any restriction that the cut leaves in force. Run the restart cut of W-90 R2. Run failed supervisor, blocked channel and stalled interpreter separately. Confirm only after lawful clearance and the ordinary durability and reply checks. |

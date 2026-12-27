@@ -1,0 +1,71 @@
+%% A22.T1a | exact | CORE | §12.4, `purged_live`
+%line
+| purged_live |
+%old
+Every live store, index, cache, hub and adapter satisfied; backups that still hold the content are listed with their rotation dates
+%new
+Every live surface has met its purge requirement. Status shows the listed copies, their applicable exit bases, any known rotation dates and the open dependent unresolved-copy entries.
+
+%% A22.T1b | exact | CORE | §12.4, `managed_complete`
+%line
+| managed_complete |
+%old
+Every copy UPMS wrote has left, and the way each left is named (§12.7); untracked copies may remain, and the status says so
+%new
+Live purge is complete, every listed copy has its required exit and no dependent unresolved-copy entry is open (D4 §12.6). Status warns that outside copies may remain.
+
+%% A22.T1c | exact | CORE | §12.4, `complete`
+%line
+| complete |
+%old
+The last listed backup has rotated or been verifiably purged, and no untracked copy can hold the content (§12.7)
+%new
+The deletion has reached `managed_complete`, and the tenant owner has given the outside-copy answer that D4 §12.6 requires. Its adoption rule governs deletions already complete.
+
+%% A22.T1d | exact | CORE | §12.4, "Backups"
+%old
+a deletion is reported honestly as `purged_live` until the backups that hold it have rotated
+%new
+after live purge, a deletion remains `purged_live` while any listed copy lacks its required exit, or any dependent unresolved-copy entry stays open (§12.7)
+
+%% A22.T1e | exact | CORE | §12.7, "Archives and deletion"
+%old
+`purged_live` lists every copy UPMS wrote that may hold the content, with how each one leaves:
+%new
+After live purge, deletion status shows the listed copies and how they leave under D4 §12.6. The archive-target exits are as follows:
+
+%% A22.T1f | exact | CORE | §12.7, completion
+%old
+When no copy is listed, the deletion is `managed_complete`. It becomes `complete` only when no untracked copy can hold the content: either no archive was written while the content existed, or the tenant owner attests that no copy made outside UPMS's targets remains.
+%new
+Apply §12.4 and D4 §12.6 for managed completion, the owner's outside-copy answer, and retention of already recorded completion.
+
+%% A22.T1g | exact | CORE | §12.7, the standing line
+%old
+"copies of archives made outside UPMS's targets may still hold it"
+%new
+"Backup material outside UPMS's accounting may still contain some or all of the deleted content or its wrapped data key."
+
+%% A22.T1h | exact | CORE | §15, invariant B1
+%line
+| B1 |
+%old
+deletion status lists every copy UPMS wrote, and `complete` is never reported while an untracked copy may hold the content
+%new
+deletion status lists every copy required by §12.7 and discloses the gaps covered by the outside-copy question. Report `complete` only under D4 §12.6, including its adoption rule
+
+%% A22.T1i | exact | CORE | §15.1, T177
+%line
+| T177 |
+%old
+With nothing listed, the deletion is
+%new
+When every listed copy has its required exit and no dependent unresolved-copy entry remains open, the deletion is
+
+%% A22.T1j | exact | CORE | §15.1, T177
+%line
+| T177 |
+%old
+It becomes `complete` only on the owner's attestation that no outside copy remains, or when no archive was written while the content existed.
+%new
+Verify that it remains `managed_complete` until the tenant owner's outside-copy answer under D4 §12.6, even in a separate run with no archive ever written, and that it then becomes `complete`.

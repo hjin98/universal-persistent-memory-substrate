@@ -1,0 +1,39 @@
+%% A16.D1 | exact | CORE | §1, the summary of 6.30
+%old
+sends them as a bounded **structure part** beside its content
+%new
+sends them in a bounded **structure part** under the rules of §10.4.2
+
+%% A16.D2 | exact | CORE | §10.4.2 item 2, the structure part
+%old
+Its **structure part** is sent with the content and carries no memory text. It holds the identities, counts and coverage, the cut statement and the continuation.
+%new
+Its **structure part** may accompany the control envelope with or without memory text. It contains no memory text. It holds identities, counts and coverage, the cut statement, an applicable fixed notice, and a continuation when one is served.
+
+%% A16.D3 | exact | CORE | §10.4.2 item 2, zero allowance
+%old
+When the allowance is zero, because the task budget is spent or the agent asked for less than any item needs, the response is the envelope alone, with status `budget_limited`, the counts, the scope statement for a read of records and the cheapest way forward (a narrower request, a smaller layer, a re-issue at a larger class, or escalation, annex R9 item 3); a continuation, refetch or retry at a zero balance gets the same answer, never content.
+%new
+When the task budget is spent or the requested limit excludes every item, return `budget_limited` with counts, the scope statement for a read of records and the applicable bounded recovery. Where the fixed-notice rule of §10.5.5 calls for a page and the notice and all required page material fit within their bounds in both forms, serve that page with no item. Otherwise send the envelope alone. Apply these same bounds and fit rules to a continuation, refetch or retry.
+
+%% A16.D4 | exact | CORE | §15.1, T169
+%line
+| T169 |
+%old
+at a zero allowance the response is the envelope alone with `budget_limited`, counts, the scope statement for a read of records and the cheapest way forward, and the same holds for a continuation, a refetch, a retry and a write result
+%new
+at a spent task allowance require the envelope alone. When task room remains but the requested content limit is too small for any item, require the notice-and-recovery page if §10.5.5 calls for it and the notice and all required page material fit in both forms. In that limited-request case, require the envelope alone if the notice page is inapplicable or does not fit. For these two allowance cases check `budget_limited`, counts, the scope statement for reads of records, and applicable recovery, including on a continuation, refetch, retry and write result
+
+%% A16.D5 | exact | CORE | §15.1, T169, the layer
+%line
+| T169 |
+%old
+an `index` response carries no text beyond its exact excerpts
+%new
+an `index` response's memory text is limited to the exact excerpts it serves. Check its envelope, structure, required coverage and applicable fixed notice under their own rules
+
+%% A16.D6 | exact | CORE | §10.5.5, the fixed notice
+%old
+If the notice fits but no permitted item fits on a page that would have content, return the notice with bounded recovery and no content. If the notice cannot fit, return only the bounded recovery envelope.
+%new
+If no permitted item fits on a page that would carry an item, return the applicable notice with required page material and bounded recovery when the whole reply fits in both forms. In that case send only the bounded recovery envelope if no notice applies or the notice page cannot fit. On other pages, if the required notice and required page material cannot fit together in both forms, send only the bounded recovery envelope.

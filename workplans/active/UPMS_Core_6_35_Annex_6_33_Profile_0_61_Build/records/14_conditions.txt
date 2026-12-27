@@ -1,0 +1,435 @@
+%% D223.K1 | prose | CORE | §1, conditions of use
+%after
+Section numbers are the core's, and each moved section leaves a stub here.
+%insert
+
+
+**Conditions of use.** The core's Amendment 1 (D-223) answered five questions. None of the answers is in use by that decision alone: each has the condition below. Until that condition is met, apply the rule previously in force. A qualification run applies the rule that it tests. This list says what each rule still waits for. "Condition of use: §1" beside a rule points here.
+%cause
+**No rule is in use by this record alone.**
+Until those texts are ratified, the present texts of D4, the evidence and the annex go on as they are.
+%note
+The sentence on a qualification run is mine: D-223, D-232 and D-238 ask for the checks before the use
+
+%% D238.K1 | prose | CORE | §1, conditions of use, question 1
+%after
+"Condition of use: §1" beside a rule points here.
+%insert
+
+- **Question 1, a redaction's replacement that is saved and waits to open (§§12.5 and 14.2, T04).** Its D4 and evidence texts are ratified (D-238). The service may claim the rules only after its code and evidence are accepted.
+%cause
+It supplies the texts that question 1 of D-223 (the core's Amendment 1) waited for.
+The service may claim the rules only after its code and evidence are accepted.
+
+%% C1.K1 | prose | CORE | §1, conditions of use, question 1
+%after
+The service may claim the rules only after its code and evidence are accepted.
+%insert
+ The times of the queue, the first commit, the fence and the opening stay apart, and so do the idle save rule and the fence deadline after the commit (D4 §§13.2 and 16; evidence I-5). The question opens again if the first step alone misses 2 s at 10 MiB, or if choice 2 in its cheaper form, the replacement prepared in private, meets it.
+%cause
+Keep separate queue, first-commit, fence and opening times, the idle save rule and the post-commit fence deadline.
+the first step alone misses 2 s at 10 MiB, or choice 2 in its cheaper form meets it.
+%note
+Choice 2 is "Prepare the cleaned note in private; then one short last step shows it and hides the old one"
+
+%% D238.K2 | prose | CORE | §1, conditions of use, question 1
+%after
+the replacement prepared in private, meets it.
+%insert
+ D-238 does not show that the first commit alone keeps the 2 s.
+%cause
+It does not prove that the first commit alone keeps the 2 s at 10 MiB.
+
+%% D236.K2 | prose | CORE | §1, conditions of use, question 2
+%after
+ D-238 does not show that the first commit alone keeps the 2 s.
+%insert
+
+- **Question 2, a redaction's replacement after a restore (§12.4, T04).** In force as Amendment 11 changed it (D-236).
+%cause
+Question 2 of D-223, as changed here, now has the D4 and evidence texts that it waited for, and is in force with them.
+
+%% A11.K2 | prose | CORE | §1, conditions of use, question 2
+%after
+In force as Amendment 11 changed it (D-236).
+%insert
+ Use it with D4 §§5.2, 14.1 and 14.4 and evidence T04, X12, U4, BK-1 and W-42, which were adopted together. These cases check the selected recovery state, the applied log and purge before service. The evidence stays open until witnessed, W-42 included.
+%cause
+Use amended question 2 with D4 §§5.2, 14.1 and 14.4 and evidence T04, X12, U4, BK-1 and W-42, adopted together. These cases check the selected recovery state, the applied log and purge before service. The evidence stays open until witnessed.
+Keep W-42 open.
+
+%% C1.K3 | prose | CORE | §1, conditions of use, question 3
+%after
+The evidence stays open until witnessed, W-42 included.
+%insert
+
+- **Question 3, recovery time and questions during a restore (§12.4; §14.2, Recovery).** Ratified, not in use. It still waits for its changes to D4 §§5.2 and 14.3 to 14.6 and to evidence X18, C-14.3-4, T156 and T176: the whole elapsed time, late, missing and invalid answers, and a newer log found late.
+%cause
+The D4 and evidence texts named under question 3 (F-D3-54)
+D4 §§5.2, 14.3 to 14.6 (order of the questions; the times of the loss, the start and each question). Evidence X18 with the whole elapsed time, C-14.3-4, T156 and T176: late, missing and invalid answers
+a newer log found late.
+
+%% A11.K3 | prose | CORE | §1, conditions of use, question 3
+%after
+late, missing and invalid answers, and a newer log found late.
+%insert
+ Test waits for an optional copy only if a separately accepted rule supplies one. Question 3 gives no right to another copy, and the rule in force under question 2 asks for none.
+%cause
+Test optional-copy waits only if a separately accepted rule supplies an optional copy.
+Q3 governs questions and time and changes no eligibility.
+This redaction rule adds no question about other copies.
+
+%% C1.K3b | prose | CORE | §1, conditions of use, question 3
+%after
+the rule in force under question 2 asks for none.
+%insert
+ Until its texts are ratified, the existing recovery targets, proof, admission and evidence rules apply. Once it is in use, the owner is shown the time without service, the questions and answers, and the gaps with their labels.
+%cause
+Until the texts below follow, they contradict the new rule where a contradiction is named, and the rule is not used.
+Time without service, questions and answers, the gaps with their labels
+%note
+D-236, §3, confirms that question 3 still waits
+
+%% D227.K4 | prose | CORE | §1, conditions of use, question 4
+%after
+the questions and answers, and the gaps with their labels.
+%insert
+
+- **Question 4, the check before use (§14.2, the caches row and the rule below the table; T180; annex R11, item 1; profile §3.6).** D-227 ratified Amendment 15 with its annex, worker-end, D4 and evidence texts.
+%cause
+| D-227 | `UPMS_D4_0_85_Amendment_15_Draft_11_2026-12-25.md`
+Each text is ratified at exactly this hash.
+
+%% D236.K4 | prose | CORE | §1, conditions of use, question 4
+%after
+with its annex, worker-end, D4 and evidence texts.
+%insert
+ D-236 says later that question 4 still waits for its texts, and names none. The owner has to reconcile the two records.
+%cause
+Questions 1, 3 and 4 still wait for their own texts.
+
+%% A15.K4 | prose | CORE | §1, conditions of use, question 4
+%after
+The owner has to reconcile the two records.
+%insert
+ In any case the required checks must pass, and each text approved by Amendment 15 needs its own implementation and acceptance before use. No record named here shows that this is done. Until question 4 takes effect, the previous limits apply; each of the places has its old words. The F-A12-04 and F-D3-14 mappings and executions remain due before qualification.
+%cause
+Question 4 of D-223 comes into use only after its named annex, worker-end, D4 and evidence companions are ratified and its required checks pass. Each approved text needs its own implementation and acceptance before use.
+The F-A12-04 and F-D3-14 mappings and executions remain due before qualification.
+
+%% C1.K4 | prose | CORE | §1, conditions of use, question 4
+%after
+The F-A12-04 and F-D3-14 mappings and executions remain due before qualification.
+%insert
+ Both fences and the deadline after the commit stay, before and after.
+%cause
+Both fences and the deadline after the commit stay (F-D3-51)
+
+%% A16.K5 | prose | CORE | §1, conditions of use, question 5
+%after
+Both fences and the deadline after the commit stay, before and after.
+%insert
+
+- **Question 5, what a hidden record may change (§§10.5.3 and 10.5.5; §14.2, the scan budget; T56).** Amendment 16 brought it into use (D-228). F-B28-01 and F-B28-02 close in the program only with the code and evidence W-75 to W-77.
+%cause
+This text brings question 5 of the core's Amendment 1 (D-223) into use, and none of its other four questions.
+They close in the program only with the code and W-75 to W-77.
+
+%% A21.K6 | prose | CORE | §1, conditions of use, removals
+%after
+close in the program only with the code and evidence W-75 to W-77.
+%insert
+
+
+One more text has a condition of its own. **What a removal stops (§9.4; §12.4, `serving_blocked`; §14.2, the clearance sentence below the table; §15, D1; T02 R; annex R5):** the text of Amendment 21 needs its own implementation and acceptance before use. It is no condition of question 4. Until then the removal rules of core 6.34 (§§9.4, 12.4 and 15) and annex 6.32 (R5) apply. Read those predecessor rules with the other decisions applicable to the operation. Use evidence W-90. At qualification show that no late private act can start on a check that lost its required session or registry authority or was invalidated by restart or restore. Where this cannot be shown, use a path that prevents the late start. The mappings and executions named under question 4 are due here too.
+%cause
+The text needs its own implementation and acceptance before use. It is no condition of question 4 of D-223.
+At qualification show that no late private act can start on a check that lost its required session or registry authority or was invalidated by restart or restore. Where this cannot be shown, use a path that prevents the late start.
+The F-A12-04 and F-D3-14 mappings and executions remain due before qualification.
+
+%% A11.M1 | prose | CORE | §12.4, "Questions during a restore"
+%old
+ This redaction rule asks no optional-copy question and records no decision to continue without one.
+%new
+%cause
+This redaction rule asks no optional-copy question and records no decision to continue without one.
+%note
+The sentence is in force now and moves out of the paragraph that waits: A11.M2
+
+%% A11.M2 | prose | CORE | §12.4, "A redaction's replacement"
+%after
+under its committed record and the replayed controls. Another archive requires a new whole restore.
+%insert
+ This rule asks no optional-copy question and records no decision to continue without one.
+%cause
+This redaction rule asks no optional-copy question and records no decision to continue without one.
+%note
+From the paragraph on questions, which waits for question 3
+
+%% A16.L1 | prose | CORE | §10.5.3, the budget
+%after
+Report reply time separately.
+%insert
+ D4 §11.3 sets the internal limit, which may change but stays finite, and names the last steps that may end after the cutoff.
+%cause
+The number may change; a finite cap must stay.
+The last safety checks, the protection notices, the incomplete reply and the delivery may end later; this text sets no time for them
+%note
+A reference; D4 §11.3 has the sentences
+
+%% A23.L1 | prose | CORE | §12.7, below the table
+%after
+Always show a declaration as such.
+%insert
+ Which archives are looked at (D4 §14.5) serves this statement alone. It changes no listed copy, exit or outside-copy answer for a deletion. A sound archive need not earn credit all the time, so protection can be unknown although the archive is good.
+%cause
+"Which archives" serves the protection statement alone. It changes no listed copy, exit or answer for a deletion.
+A sound archive need not earn credit all the time.
+
+%% K.1 | frame | CORE | §9.4, Slice 1a-core
+%old
+These rules apply to deletion, redaction and correction in Slice 1a-core.
+%new
+After Amendment 21 takes effect under §1, the next two paragraphs and the admitted-send rule apply only to live deletions, redactions and corrections in Slice 1a-core.
+%note
+Codex's words, F-C635-14
+
+%% K.2 | frame | CORE | §12.4, "Recovery time"
+%old
+**Recovery time.** The four-hour target
+%new
+**Recovery time under question 3.** Applies after the condition in §1 is met. The four-hour target
+%note
+Codex's lead for the paragraph on questions, used here too
+
+%% K.3 | frame | CORE | §12.4, "Questions during a restore"
+%old
+**Questions during a restore.** Questions are asked
+%new
+**Questions during a restore under question 3.** Applies after the condition in §1 is met. Questions are asked
+%note
+Codex's words
+
+%% K.4 | frame | CORE | §12.5, "Saved, waiting to open"
+%after
+**Saved, waiting to open.**
+%insert
+ Condition of use: §1.
+%note
+Pointer to the list in §1
+
+%% K.5 | frame | CORE | §14.2, Recovery
+%line
+| Recovery |
+%old
+RTO ≤ 4 h, measured as §12.4 states
+%new
+RTO ≤ 4 h; after question 3 takes effect (§1), measured as §12.4 states
+%note
+The target is in force; the new measure waits
+
+%% K.6 | frame | CORE | §14.2, plaintext and key caches
+%line
+| Plaintext and key caches |
+%old
+≤ 60 s, checked before each new use (rule below the table), plus barrier invalidation before any new release
+%new
+Before question 4 takes effect (§1): ≤ 60 s TTL plus barrier invalidation before any new release. After: ≤ 60 s, checked before each new use (rule below the table), plus barrier invalidation before any new release
+%note
+Old and new words side by side
+
+%% K.7 | frame | CORE | §14.2, the check before use
+%old
+**The 60 s are a check before use, not a limit on presence in memory.** Use a suspend-aware
+%new
+**After question 4 takes effect (§1), the 60 s are a check before use, not a limit on presence in memory.** Use a suspend-aware
+%note
+Pointer to the list in §1
+
+%% K.8 | frame | CORE | §15.1, T180
+%after
+| T180 |
+%insert
+ Question 4 witness (§1). Run the clock cuts with the applicable removal rule. In the combined W-90 cuts put Amendment 21 under test and apply both rules to the same act. Restart and restore keep their own authority checks.
+%note
+Codex's words, F-C635-19
+
+%% K.9 | frame | CORE | §15.1, T02 R
+%line
+| T02 R |
+%old
+The removal witness W-90 runs under the removal rules in force, without the clock test.
+%new
+To qualify Amendment 21 (§1), run the removal-only cuts of W-90 with the new removal rule under test and the applicable clock checks satisfied. Run W-90's separate clock and combined cuts as specified there, including U2 with R1 and U7 with R5.
+%note
+Codex's words, F-C635-19
+
+%% K.10 | frame | ANNEX | R11, item 1
+%old
+caches (used and dropped under core §14.2)
+%new
+caches (before question 4 of the core's Amendment 1 takes effect, core §1: at most 60 s, §14.2; after: used and dropped under core §14.2)
+%note
+Old and new words side by side
+
+%% K.11 | frame | PROFILE | §3.6, key cache
+%line
+| Key cache |
+%old
+Used under D4 §15, with barrier invalidation before any new release (core §14.2)
+%new
+Before question 4 of the core's Amendment 1 takes effect under core §1, at most 60 s. After it takes effect, used under D4 §15. In both cases, with barrier invalidation before any new release (core §14.2)
+%note
+Codex's words
+
+%% K.12 | frame | CORE | §12.4, `serving_blocked`
+%line
+| serving_blocked |
+%old
+The barrier rejects new affected releases and new affected derivations subject to §9.4's rules on admitted sends and the one discarded private act; acknowledged separately (barrier, §9.4)
+%new
+Acknowledged separately (barrier, §9.4). For a live Slice 1a-core deletion, redaction or correction after Amendment 21 takes effect (§1), the barrier rejects new affected releases and derivations subject to §9.4's admitted-send and discarded-private-act rules. In every other case no later release or new UPMS derivation can use the target.
+%note
+Codex's words, F-C635-14
+
+%% K.13 | frame | CORE | §15, invariant D1
+%line
+| D1 |
+%old
+Barriers reject new affected releases and derivations, including after a restore that proves its log position. Apply §9.4's admitted-send and private-act rules at a live barrier. Neither a send right nor a private check from before restore can be resumed under those rules; after an unproven restore, the interval is disclosed and the instance stays contained until the restore review (§12.7)
+%new
+For a live Slice 1a-core deletion, redaction or correction after Amendment 21 takes effect (§1), barriers reject new affected releases and derivations subject to §9.4's admitted-send and discarded-private-act rules. Every other barrier, and every barrier replayed by a restore that proves its log position, rejects every later affected release and UPMS derivation. No pre-restore send right or private check can be resumed under the exceptions. After an unproven restore, the interval is disclosed and the instance stays contained until the restore review (§12.7).
+%note
+Codex's words, F-C635-14, except "and every barrier replayed by a restore that proves its log position", which is mine: Amendment 21 puts the restore clause on all barriers, not on the others alone
+
+%% K.14 | frame | ANNEX | R5
+%old
+The discarded private act in core §9.4 supplies nothing to retrieval or its coverage
+%new
+After Amendment 21 takes effect under core §1, the discarded private act in core §9.4 supplies nothing to retrieval or its coverage
+%note
+Codex's words, F-C635-09
+
+%% K.15 | frame | CORE | §14.2, serving-block acknowledgement
+%line
+| Serving-block acknowledgement |
+%old
+Target ≤ 2 s from the receipt of the confirmed request, or from when a scheduled removal is due, to the acknowledgement, the wait for its turn included; a miss is reported; no success while the fence is unfinished
+%new
+Target ≤ 2 s. Apply the timing, reporting and case selection in force under D4 §13.2 and evidence I-5. Under question 1 (§1), measure to acknowledgement from receipt of the confirmed request or from when a scheduled removal is due, including the wait for its turn, and report a miss. No success while the fence is unfinished.
+%note
+Codex's words, F-C635-18
+
+%% K.16 | frame | CORE | §15.1, T04
+%line
+| T04 |
+%old
+Redact a middle span, crash between staging and commit, and for a long text also between the first commit and its opening, purge the original, restore an old backup and one made before the opening: retained spans survive only via the replacement, whose recovery outcome is reported under §12.4; removed spans and old UPMS-derived representations never return. A replacement that waits to open behaves as §12.5 states. This holds for a restore that proves its log position; an unproven restore is covered by T176
+%new
+Redact a middle span and crash between staging and commit. Purge the original. For question 2 run both proved restores in evidence T04: one with the verified, still-eligible replacement and one with an older cut whose applied log proves the redaction but whose selected recovery state lacks the replacement. Require byte-identical retained spans in the first and the protected not-recovered outcome in the second. Retained spans survive only via the replacement, whose recovery outcome is reported under §12.4. Removed spans and old UPMS-derived representations never return. When qualifying or checking question 1 (§1), also crash between the first commit and opening, restore a backup made while the replacement waits to open, and require the behavior in §12.5. T176 covers unproven restores.
+%note
+Codex's words, F-C635-15. The sentence "Retained spans survive only via the replacement …" is ratified (core 6.34, Amendment 1) and stays
+
+%% K.17 | frame | CORE | §12.7, below the table
+%after
+Use the online replica row while the replica counts
+%insert
+ (D4 §14.5)
+%note
+Pointer. The core uses "counts" for a replica and does not say when it does; D4 §14.5 does
+
+%% K.18 | frame | CORE | §9.4, the send
+%old
+In Slice 1a-core the send is admitted by
+%new
+For those removals after Amendment 21 takes effect, the send is admitted by
+%note
+Codex's words, F-C635-09
+
+%% K.19 | frame | CORE | §9.4, every other barrier
+%old
+ Elsewhere a release either crosses
+%new
+
+
+At every other barrier, including those removals before Amendment 21 takes effect, a release either crosses
+%note
+A paragraph of its own. Codex's words, F-C635-14
+
+%% K.20 | frame | CORE | §9.4, the send
+%old
+Outside the Slice 1a-core rule above, before acknowledging
+%new
+In those cases, before acknowledging
+%note
+Codex's words, F-C635-09
+
+%% K.21 | frame | CORE | §12.5, first paragraph
+%before
+Saving the complete replacement and applying the original revision's deletion barrier happen in one commit
+%insert
+Before question 1 takes effect under §1, publishing the replacement and applying the original revision's deletion barrier happen atomically, and neither is acknowledged until both are durable and the release fence is complete. After question 1 takes effect, apply the save and opening rules that follow. 
+%.
+%note
+The rule of 6.34, then the new one. Codex's words, F-C635-10
+
+%% A21.L1 | prose | CORE | §12.5, first paragraph
+%before
+Before question 1 takes effect under §1, publishing the replacement
+%insert
+For a Slice 1a-core redaction, apply the admission and clearance rules in force under §9.4. 
+%.
+%cause
+For Slice 1a-core use the admission and clearance rules of core §9.4.
+%note
+Codex's words, F-C635-15. Amendment 21 puts the sentence into an explanation of Amendment 1 that the core does not have
+
+%% K.22 | frame | CORE | §14.2, the check before use
+%old
+**What the check covers.**
+%new
+**What the check covers after question 4 takes effect (§1).**
+%note
+Codex's words, F-C635-11
+
+%% K.23 | frame | CORE | §14.2, the check before use
+%old
+Before confirming a barrier, prove holder clearance, workers included, and send clearance separately.
+%new
+For a live Slice 1a-core deletion, redaction or correction after Amendment 21 takes effect, prove holder clearance, workers included, and send clearance separately under §9.4 and D4 §13.2. For every other barrier under question 4, prove worker clearance and send clearance separately before confirming.
+%note
+Amendment 21's sentence, then Amendment 15's for the rest. Codex's words, F-C635-16
+
+%% K.24 | frame | CORE | §12.3, derived representations
+%old
+are withheld at the barrier and purged or regenerated
+%new
+are withheld at the barrier (§9.4) and purged or regenerated
+%note
+Mine. With Amendment 21 in use a send that was already admitted may still finish; §9.4 says which rule holds
+
+%% K.25 | frame | CORE | §9.4, the guarantee
+%old
+ The guarantee concerns **future releases from UPMS**
+%new
+
+
+The guarantee concerns **future releases from UPMS**
+%note
+Mine, a paragraph break and no new word. The sentence holds at every barrier and must not read as part of the rule for the others
+
+%% Z.1 | frame | CORE | §9.4, the send
+%old
+still blocks confirmation under §13.2.
+%new
+still blocks confirmation under D4 §13.2.
+%note
+Pointer. The core has no §13.2, and the same passage names "D4 §13.2" before
+
+%% Z.2 | frame | CORE | §12.7, the standing line
+%old
+its wrapped data key.". For the same reason
+%new
+its wrapped data key." For the same reason
+%note
+Two full stops met: one in the ratified line, one in the old sentence

@@ -685,3 +685,11 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** a reader had to combine 29 files to know one rule, and code reviews began to cite rules that a later amendment had changed.
 - **Affected:** D4 and evidence. The change map names 31 places where words were joined, chosen or completed; the contradictions C1 to C3 are carried unchanged. D1, D2 and D3 are unchanged.
 - **Disposition:** ratified by the owner on 27 December 2026. No code is accepted. The next consolidation is due for the core and its amended places.
+
+## One text for the core, the annex and the pilot profile, and the first amendment of D4 0.86 (27 December 2026)
+
+- **Previous:** core 6.34 with its Amendment 1, annex 6.32 and pilot profile 0.60, read with the places that twelve amendments of D4 0.85 changed. Three contradictions (C1 to C3) stood in D4 0.86 and evidence 1.90.
+- **Replacement (D-243, D-244):** core 6.35, annex 6.33 and profile 0.61 carry those places. Core §1 lists the rules that are ratified and not yet in use. Amendment 1 of D4 0.86 settles C1 to C3, brings W-64, W-56 and older summary sentences up to the newer decisions, and records that D-227 supplied the companion texts for the 60-second check.
+- **Changed meaning:** after a restore that cannot prove its log is complete, affected coverage and history answers name deletions, restrictive controls and objections among what may be missing (core §12.7), and no longer only the general gap (D4 §14.4 before).
+- **Trigger:** the core and D4 divided that warning differently, and a reader had to combine many files to know one rule.
+- **Disposition:** ratified by the owner on 27 December 2026. No code is accepted; the longer warning needs a program change and new tests. D1 and D2 are unchanged.

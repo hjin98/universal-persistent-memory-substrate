@@ -1,0 +1,7 @@
+%% A12.8d | exact | CORE | §10.5.1, row "L0 root hub"
+%line
+| L0 root hub |
+%old
+coverage and as-of |
+%new
+coverage and as-of position when established, with read time for a current view |
