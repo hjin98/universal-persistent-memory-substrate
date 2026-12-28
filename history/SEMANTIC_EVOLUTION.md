@@ -701,3 +701,11 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Changed meaning:** a phrase could match only inside one span (D2 §3.1), so a phrase across a border was called absent. Now a border where it could cross is "not evaluated" until it is read. The daily token limit of core §14.2 counts only models that write text and outside services.
 - **Trigger:** 543 of 2,400 phrases that stood across borders were called absent in a trial; a tag that the owner could never take back or delete; a limit that every ordinary day of searches would exceed.
 - **Disposition:** ratified by the owner on 27 December 2026. No code is accepted. Reading of borders has no date. Amendment 5 (search words that end after a day, records of opened backups) was set aside and is due before a second person is admitted. D1 is unchanged.
+
+## Amendment 7 of D4 0.86: fourteen points on what answers give away or leave out (27 December 2026)
+
+- **Previous:** reviews of the merged program found answers that gave away withheld references (a search hit on a checkpoint, the authority of a decision, the possible exposure in status), and answers that said too little (a restore gap without a known end, a replaced standby, a cut quotation, a cancelled deletion).
+- **Replacement (D-249, Amendment 7):** one rule for each point. The reference lists of checkpoints are in no index, for any reader; a hit cites the whole checkpoint.
+- **Changed meaning:** a release that was stopped before sending counts as possible exposure, but does not show that a decision had a view. The 30 seconds of a task pay for escalated calls only. A gap whose end cannot be placed is said to be open, also in key offers and deletion status.
+- **Trigger:** reviews F-B78, F-RP94, F-RP96 and F-GB77. Three points were SERIOUS CHALLENGES to the core (authority of a decision, open gaps, former secondary copies).
+- **Disposition:** ratified by the owner on 27 December 2026. No code is accepted. The index must be built once more. Former secondary copies are due before the first live standby or mirror. D1 and D2 are unchanged.
