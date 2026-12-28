@@ -2,11 +2,17 @@
 KMS-1 in the parts this increment builds, and profile 0.60 §6 P-8's scope-key operations)."""
 from __future__ import annotations
 
+import json
 import os
+import shutil
+import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import psycopg
+
+from psycopg.types.range import Range
 
 from upms import archive, crypto, keys, restore
 from upms.capture import capture_direct, parse_payload_ref
@@ -36,8 +42,8 @@ class ScopeKeys(RestoreCase):
     def scope(self) -> str:
         return self.ids["scope"]
 
-    def note(self, text: str = "rotation note") -> str:
-        r = capture_direct(self.committer, self.store, principal=self.owner, request_id=new_id(),
+    def note(self, text: str = "rotation note", request_id: str | None = None) -> str:
+        r = capture_direct(self.committer, self.store, principal=self.owner, request_id=request_id or new_id(),
                            scope=self.scope(), text=f"{MARKER} {text}".encode())
         self.assertEqual(r.outcome, "committed", r.result)
         return r.result["revision_id"]
@@ -48,6 +54,31 @@ class ScopeKeys(RestoreCase):
     def inventory(self) -> list[tuple]:
         return self.sql("SELECT key_id, key_version, subject_ref, wrapped_key, scope_key_ref, copies"
                         " FROM canonical.key_inventory WHERE tenant_id = %s ORDER BY key_id", (self.tenant,))
+
+    def test_a_retired_version_stays_while_a_copy_on_the_secondary_node_may_hold_it(self):
+        self.note("held by a physical base")
+        old = self.current_ref()
+        copies = {kind: new_id() for kind in ("base", "key_inventory_snapshot")}
+
+        def write(txn):
+            for kind, copy in copies.items():
+                txn.insert("backup_inventory", {
+                    "backup_id": copy, "kind": kind, "location": f"fixture/{kind}.age", "target": "secondary",
+                    "state": "current", "covered_positions": Range(txn.position, txn.position + 1), "may_exist": True,
+                    "state_at": txn.committed_at, "current_at": txn.committed_at, "cut_at": txn.committed_at,
+                    "key_rewrite_position": txn.position})
+        self.committer.internal(write)
+        keys.rotate_scope_key(self.committer, self.scope())
+        for copy in copies.values():                    # until the last of them has its exit
+            out = keys.destroy_scope_key(self.committer, old)
+            self.assertEqual(out["state"], "retired")
+            self.assertIn("physical_copies", out["deferred"])
+            keys.reclaim_scope_wrappers(self.committer)
+            self.assertTrue(self.kms.has_scope_key(old))
+            self.sql("UPDATE canonical.backup_inventory SET may_exist = false, state = 'removed',"
+                     " exit_basis = 'verified_removal' WHERE backup_id = %s", (copy,))
+        # An archive that another test of this class left can still hold it.
+        self.assertNotIn("physical_copies", keys.destroy_scope_key(self.committer, old).get("deferred", []))
 
     def decrypt_all(self, dsn: str, committer, store: ObjectStore) -> int:
         """Every event payload opens under its data key, unwrapped through the committer."""
@@ -132,6 +163,25 @@ class ScopeKeys(RestoreCase):
                                   (rev,))[0][0], rotated["live"])
         self.assertEqual(self.sql("SELECT count(*) FROM canonical.key_inventory WHERE scope_key_ref = %s",
                                   (old,))[0][0], 0)
+        self.assertGreater(self.decrypt_all(self.super_dsn, self.committer, self.store), 0)
+
+    def test_p37_a_capture_whose_scope_key_is_destroyed_before_its_commit_can_be_sent_again(self):
+        """F-B19-02: the capture let its key go before the file was staged, and asks for it at the commit."""
+        old, real, rotated = self.current_ref(), self.kms.wrap, []
+
+        def wrap(ref, key, context):
+            out = real(ref, key, context)
+            if not rotated and ref == old:
+                rotated.append(keys.rotate_scope_key(self.committer, self.scope()))
+                self.kms.destroy_scope_key(old)
+            return out
+
+        with mock.patch.object(self.kms, "wrap", side_effect=wrap):
+            with self.assertRaises(Exception) as refused:
+                self.note("raced", request_id=(request := new_id()))
+            self.assertEqual((getattr(refused.exception, "code", None), getattr(refused.exception, "fields", None)),
+                             ("payload_unavailable", {"reason": "key"}))
+            self.note("raced", request_id=request)
         self.assertGreater(self.decrypt_all(self.super_dsn, self.committer, self.store), 0)
 
     def test_rotation_with_the_kms_unavailable_changes_nothing(self):
@@ -219,6 +269,52 @@ class ScopeKeys(RestoreCase):
             keys.rotate_scope_key(self.committer, new_id())
         self.assertEqual(e.exception.code, "not_found_or_unauthorized")
 
+    def test_p37r2_a_store_that_cannot_be_read_or_written_is_unavailable_and_an_absent_key_is_not(self):
+        """D4 §15, core §13 (F-B26-01): every failure of the store is one typed error at its boundary."""
+        root = tempfile.mkdtemp(prefix="store")
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        store = crypto.LocalKeyStore(os.path.join(root, "kms.json"))
+        ref = store.create_scope_key()
+        store.put_secret("a/secret", b"s")
+        wrapped = store.wrap(ref, b"k" * 32, b"context")
+        with open(store._path) as f:
+            good = json.load(f)
+        reads = {"wrap": lambda: store.wrap(ref, b"k" * 32, b"context"), "unwrap": lambda: store.unwrap(ref, wrapped, b"context"),
+                 "export": lambda: store.export_scope_keys([ref])}
+        whole = {**reads, "has": lambda: store.has_scope_key(ref), "secret": lambda: store.get_secret("a/secret"),
+                 "create": store.create_scope_key,
+                 "destroy": lambda: store.destroy_scope_key(ref), "put": lambda: store.put_secret("b/secret", b"s"),
+                 "import": lambda: store.import_scope_keys({ref: "00" * 32})}
+
+        def unavailable(act):
+            with self.assertRaises(UpmsError) as caught:
+                act()
+            self.assertIsInstance(caught.exception, crypto.KmsUnavailable)
+            self.assertEqual(caught.exception.to_dict(), {"error": "payload_unavailable", "reason": "kms"})
+
+        damaged = [(None, whole), ("", whole), ("{", whole), ("[]", whole), ("[" * 100000, whole)]
+        damaged += [(json.dumps({**good, ref: value}), reads) for value in (None, 5, "xyz", "00" * 5)]
+        for content, calls in damaged:
+            for name, act in calls.items():
+                with self.subTest(name, content=content and content[:80]):
+                    os.unlink(store._path)
+                    if content is not None:
+                        with open(store._path, "w") as f:
+                            f.write(content)
+                    try:
+                        unavailable(act)
+                    finally:
+                        with open(store._path, "w") as f:
+                            json.dump(good, f)
+        for name in ("create", "destroy", "put"):
+            with self.subTest(name, content="full"), mock.patch.object(os, "replace", side_effect=OSError(28, "full")):
+                unavailable(whole[name])
+        self.assertEqual(store.unwrap(ref, wrapped, b"context"), b"k" * 32)
+        with self.assertRaises(crypto.ScopeKeyAbsent) as absent:
+            store.wrap(new_id(), b"k" * 32, b"context")
+        self.assertEqual(absent.exception.to_dict(), {"error": "payload_unavailable", "reason": "key"})
+        self.assertNotIsInstance(absent.exception, crypto.KmsUnavailable)
+
     # ---------------------------------------------------------------- destruction
 
     def test_destruction_waits_for_every_holder_then_removes_the_key(self):
@@ -239,7 +335,7 @@ class ScopeKeys(RestoreCase):
         # An archive cut after the rotation does not hold it, and it replaced the copy that did.
         self.retire_archives()
         out = keys.destroy_scope_key(self.committer, old)
-        self.assertEqual((out["state"], out["kms_removed"]), ("destroyed", True))
+        self.assertEqual((out["state"], out.get("kms_removed")), ("destroyed", True), out)
         self.assertFalse(self.kms.has_scope_key(old))
         self.assertEqual(self.sql("SELECT state, destroyed_position FROM canonical.scope_key_version"
                                   " WHERE scope_key_ref = %s", (old,))[0], ("destroyed", out["position"]))
@@ -321,7 +417,8 @@ class ScopeKeys(RestoreCase):
         aid = archive.new_archive_id()
         path = os.path.join(os.path.realpath(root), aid)
         os.makedirs(path, 0o700)
-        with open(os.path.join(path, "keys.bin"), "wb") as f:
+        archive.backup_work.mark_directory(path, "archive")
+        with open(os.path.join(path, "archive.age"), "wb") as f:
             f.write(b"staged key part")
         self.sql("INSERT INTO upms_meta.archive_staging (archive_id, tenant_id, staging_dir)"
                  " VALUES (%s, %s, %s)", (aid, self.tenant, path))
@@ -338,6 +435,20 @@ class ScopeKeys(RestoreCase):
         self.retire_archives()                                   # the next run clears it
         self.assertFalse(os.path.lexists(left))
         self.assertEqual(keys.destroy_scope_key(self.committer, mid)["state"], "destroyed")
+
+    def test_unrecorded_backup_work_holds_scope_key_destruction(self):
+        mid = keys.rotate_scope_key(self.committer, self.scope())["live"]
+        keys.rotate_scope_key(self.committer, self.scope())
+        work = os.path.join(os.path.realpath(self.tmp), "payload-repair-" + new_id())
+        os.mkdir(work, 0o700)
+        self.addCleanup(shutil.rmtree, work, ignore_errors=True)
+        archive.backup_work.mark_directory(work, "restore")
+        with open(os.path.join(work, "source.upmsarc"), "wb") as file:
+            file.write(b"synthetic interrupted recovery download")
+        with mock.patch.object(self.committer, "data_dir", self.tmp):
+            self.assertEqual(keys.destroy_scope_key(self.committer, mid).get("deferred"), ["archive_staging"])
+            archive.backup_work.remove_tree(work, "restore")
+            self.assertEqual(keys.destroy_scope_key(self.committer, mid)["state"], "destroyed")
 
     def test_staging_left_under_another_staging_root_is_removed_before_its_record(self):
         # F-I7R-01: a successor writer with another admitted staging root.
@@ -383,20 +494,19 @@ class ScopeKeys(RestoreCase):
         # F-I7S-01, the writer's own final check.
         from upms import backup
         self.note("final check")
-        real_publish, real_state = backup.Writer.publish, backup._staging_state
-        published = []
+        real_publish, published = backup.Writer.publish, []
 
         def publish(writer, *a):
             published.append(True)
             return real_publish(writer, *a)
 
-        def state(path):
-            if published:
-                raise UpmsError("archive_failed", reason="incomplete", detail="staging_not_cleared")
-            return real_state(path)
+        def lstat(path, **options):
+            if published and str(path).startswith(self.staging + os.sep):
+                raise PermissionError("staging out of reach")
+            return os.lstat(path, **options)
 
         with mock.patch.object(backup.Writer, "publish", publish), \
-                mock.patch.object(backup, "_staging_state", state):
+                mock.patch.object(backup, "os", SimpleNamespace(**{**vars(os), "lstat": lstat})):
             out = self.writer().run()
         self.assertEqual([o.state for o in out], ["current"])
         rows = self.sql("SELECT staging_dir FROM upms_meta.archive_staging")
@@ -517,24 +627,6 @@ class ScopeKeys(RestoreCase):
         self.assertEqual(self.q(restored["core"], "SELECT scope_key_ref, scope_id, version, state"
                                 " FROM canonical.scope_key_version WHERE tenant_id = %s ORDER BY 1", (self.tenant,)),
                          src)
-
-
-@unittest.skipUnless(PG_BIN, "UPMS_PG_BIN names the PostgreSQL binaries")
-class Backfill(TenantCase):
-    """Its own database: a second tenant here would put a second tenant's rows in ScopeKeys' archives."""
-
-    def test_backfill_adds_version_one_for_a_scope_without_one(self):
-        t2 = second_tenant(self.core_dsn)
-        self.addCleanup(t2["committer"].close)
-        sid, ref = self.sql("SELECT scope_id, scope_key_ref FROM canonical.scope WHERE tenant_id = %s",
-                            (t2["tenant"],))[0]
-        before = self.sql("SELECT * FROM canonical.scope_key_version WHERE scope_id = %s", (sid,))
-        self.assertEqual(before[0][0], ref)
-        self.sql("DELETE FROM canonical.scope_key_version WHERE scope_id = %s", (sid,))
-        with psycopg.connect(self.super_dsn, autocommit=True) as c:
-            self.assertEqual(keys.backfill_versions(c), 1)
-            self.assertEqual(keys.backfill_versions(c), 0)
-        self.assertEqual(self.sql("SELECT * FROM canonical.scope_key_version WHERE scope_id = %s", (sid,)), before)
 
 
 if __name__ == "__main__":

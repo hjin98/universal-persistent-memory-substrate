@@ -4,10 +4,16 @@ from __future__ import annotations
 import os
 import stat
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from threading import Barrier
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import psycopg
+from psycopg.types.json import Jsonb
 
-from upms import crypto
+from upms import capture, crypto
 from upms.capture import ClassRun, capture_direct
 from upms.errors import UpmsError
 from upms.ids import new_id
@@ -91,7 +97,28 @@ class Capture(TenantCase):
                 self.assertEqual(self.cap(text, rid).result, r.result)       # stored: a retry replays it
         self.assertEqual(self.staged_count(), before)
 
+    def test_a_token_beside_a_letter_of_another_script_is_recognized(self):      # D4 §8.2 step 2
+        """Chinese and Japanese text has no spaces, and an underscore often joins a token to its name."""
+        before = self.staged_count()
+        tokens = {"aws_access_key_id": "AKIAABCDEFGHIJKLMNOP", "github_token": "ghp_" + "a1" * 18,
+                  "slack_token": "xoxb-1234567890", "openai_style_secret_key": "sk-" + "a1" * 16}
+        for category, token in tokens.items():
+            for text in ("密钥是{}。", "密钥是{}请保存", "キー{}です", "ключ{}ключ", "KEY_{}", "{}_old", "({})"):
+                with self.subTest(category=category, text=text):
+                    self.assertEqual(self.cap(text.format(token).encode()).result,
+                                     {"error": "never_store_match", "category": category})
+            with self.subTest(category=category, text="a longer word"):
+                self.assertEqual(self.cap(f"mask{token}".encode()).outcome, "committed")
+        self.assertEqual(self.staged_count(), before)
+
     def test_quota(self):
+        with self.room(10):
+            self.assertEqual(self.cap(b"0123456789").outcome, "committed")
+            self.assertEqual(self.cap(b"x").result, {"error": "quota_exceeded"})
+
+    @contextmanager
+    def room(self, size):
+        """The scope's quota leaves ``size`` bytes."""
         scope = self.ids["scope"]
         used = self.sql("SELECT coalesce(sum(e.payload_bytes), 0) FROM canonical.event e JOIN canonical.record r"
                         " ON r.revision_id = e.revision_id WHERE r.home_scope = %s", (scope,))[0][0]
@@ -100,15 +127,45 @@ class Capture(TenantCase):
                  " SELECT scope_id, revision_no + 1, tenant_id, commit_position, committed_at,"
                  " eligible_processors, narrative_language, %s, default_session_grant"
                  " FROM canonical.scope_config WHERE scope_id = %s ORDER BY revision_no DESC LIMIT 1",
-                 (used + 10, scope))
+                 (used + size, scope))
         try:
-            self.assertEqual(self.cap(b"0123456789").outcome, "committed")
-            r = self.cap(b"x")
-            self.assertEqual(r.result, {"error": "quota_exceeded"})
+            yield
         finally:
             self.sql("DELETE FROM canonical.scope_config WHERE scope_id = %s AND revision_no ="
-                     " (SELECT max(revision_no) FROM canonical.scope_config WHERE scope_id = %s)",
-                     (scope, scope))
+                     " (SELECT max(revision_no) FROM canonical.scope_config WHERE scope_id = %s)", (scope, scope))
+
+    def test_quota_is_the_scopes_own_whatever_another_scope_holds(self):   # D4 §8.2 step 3: "the scope's quota"
+        model = self.cap(b"a row to copy").result["revision_id"]
+        elsewhere = new_id()
+        with psycopg.connect(self.super_dsn, autocommit=True) as c:
+            c.execute("SET session_replication_role = replica")            # a scope with events and nothing else
+            for table, changed in (("record", {"home_scope": "elsewhere"}), ("event", {"payload_bytes": 1 << 40})):
+                c.execute(f"INSERT INTO canonical.{table} SELECT (jsonb_populate_record(t, %s)).* FROM canonical.{table} t"
+                          " WHERE revision_id = %s", (Jsonb({"revision_id": elsewhere, **changed}), model))
+            try:
+                with self.room(10):
+                    self.assertEqual(self.cap(b"0123456789").outcome, "committed")
+                    self.assertEqual(self.cap(b"x").result, {"error": "quota_exceeded"})
+            finally:
+                for table in ("event", "record"):
+                    c.execute(f"DELETE FROM canonical.{table} WHERE revision_id = %s", (elsewhere,))
+
+    def test_quota_holds_for_captures_that_pass_the_first_check_together(self):    # D4 §16: before acknowledgement
+        both = Barrier(2, timeout=60)
+        with self.room(15), patch.object(self.store, "stage", side_effect=self.store.stage) as stage:
+            staged = self.store.stage.side_effect
+            stage.side_effect = lambda *args: (both.wait(), staged(*args))[1]
+            with ThreadPoolExecutor(2) as pool:
+                outcomes = list(pool.map(self.cap, (b"first ten.", b"second ten")))
+        self.assertEqual(sorted(r.outcome for r in outcomes), ["committed", "void"])
+        self.assertIn({"error": "quota_exceeded"}, [r.result for r in outcomes])
+
+    def test_quota_reads_no_record_of_an_event_while_there_is_room(self):          # annex R13: bounded work
+        with psycopg.connect(self.core_dsn, autocommit=True) as c:
+            statements = []
+            capture._quota(SimpleNamespace(execute=lambda *args: (statements.append(args), c.execute(*args))[1]),
+                           self.ids["scope"], 1)
+        self.assertEqual([query for query, _ in statements if "canonical.record" in query], [])
 
     def test_same_request_is_one_event(self):                              # T10 (a)
         rid, before = new_id(), self.sql("SELECT count(*) FROM canonical.event")[0][0]
@@ -163,6 +220,13 @@ class CaptureRepairs(TenantCase):
         return capture_direct(self.committer, self.store, principal=self.ids["owner"],
                               request_id=rid or new_id(), scope=scope or self.ids["scope"], text=text, **kw)
 
+    @contextmanager
+    def refused_by_the_disk(self):
+        """D4 §8.2 (F-B33-05): the capture is not acknowledged, and says that its text cannot be written now."""
+        with self.assertRaises(UpmsError) as refused:
+            yield
+        self.assertEqual(refused.exception.to_dict(), {"error": "payload_unavailable", "reason": "payload_io"})
+
     def perms(self, rights):
         n = self.sql("SELECT max(revision_no) FROM canonical.permission_revision WHERE scope_id = %s",
                      (self.ids["scope"],))[0][0] + 1
@@ -179,7 +243,7 @@ class CaptureRepairs(TenantCase):
         from unittest import mock
         rid = new_id()
         with mock.patch.object(ObjectStore, "publish", side_effect=OSError("disk")):
-            with self.assertRaises(OSError):
+            with self.refused_by_the_disk():
                 self.cap(b"committed but not published", rid)
         unit, digest, _ = self.sql("SELECT payload_ref FROM canonical.event ORDER BY commit_position DESC"
                                    " LIMIT 1")[0][0].split(":")
@@ -188,11 +252,19 @@ class CaptureRepairs(TenantCase):
         self.assertTrue(r.replayed)
         self.assertTrue(self.store.get(unit, digest))
 
+    def test_p42r2_initial_staging_io_is_a_retryable_payload_refusal(self):
+        from unittest import mock
+
+        rid = new_id()
+        with mock.patch.object(self.store, "stage", side_effect=OSError(5, "synthetic")), self.refused_by_the_disk():
+            self.cap(b"disk staging fixture", rid)
+        self.assertEqual(self.cap(b"disk staging fixture", rid).outcome, "committed")
+
     def test_f04_unrecoverable_payload_is_not_acknowledged(self):
         from unittest import mock
         rid = new_id()
         with mock.patch.object(ObjectStore, "publish", side_effect=OSError("disk")):
-            with self.assertRaises(OSError):
+            with self.refused_by_the_disk():
                 self.cap(b"lost staging", rid)
         for name in os.listdir(self.store.staging):
             os.unlink(os.path.join(self.store.staging, name))
@@ -214,9 +286,17 @@ class CaptureRepairs(TenantCase):
                  (used + len(text), scope))
         try:
             with mock.patch.object(ObjectStore, "publish", side_effect=OSError("disk")):
-                with self.assertRaises(OSError):
+                with self.refused_by_the_disk():
                     self.cap(text, rid)
-            r = self.cap(text, rid)                                  # quota is now full
+            # The quota is now full. The same request is still at work when this one first looks for it.
+            stored, looks = self.committer.stored, []
+
+            def first_look_early(*args, **options):
+                looks.append(args)
+                return None if len(looks) == 1 else stored(*args, **options)
+
+            with mock.patch.object(self.committer, "stored", first_look_early):
+                r = self.cap(text, rid)
             self.assertTrue(r.replayed)
             unit, digest, _ = self.sql("SELECT payload_ref FROM canonical.event WHERE revision_id = %s",
                                        (r.result["revision_id"],))[0][0].split(":")
@@ -238,7 +318,7 @@ class CaptureRepairs(TenantCase):
             return real_fsync(fd)
 
         with mock.patch("upms.objectstore.os.fsync", side_effect=fail_after_link):
-            with self.assertRaises(OSError):
+            with self.refused_by_the_disk():
                 self.cap(b"linked but not synced", rid)
         self.assertTrue(state["failed"])
         inodes = []

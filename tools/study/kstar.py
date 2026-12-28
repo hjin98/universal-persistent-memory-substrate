@@ -6,7 +6,7 @@ from itertools import combinations, product
 from math import isfinite
 from typing import Protocol
 
-from .records import digest, stratified
+from .records import digest, stratified, unique_index
 
 SIZE_COMPONENTS = ("returned_context", "internal_tokens", "structure")
 
@@ -68,6 +68,11 @@ class WitnessRunner(Protocol):
         """
 
 
+def _bundle_identities(bundles):
+    if len(set(map(frozenset, bundles))) != len(bundles):
+        raise ValueError("duplicate evidence bundle")
+
+
 def inventory(parts, eligible_spans, *, planted_bundles, judge):
     """Derive a retained bundle inventory from planted references or exhaustive eligible spans.
 
@@ -83,6 +88,7 @@ def inventory(parts, eligible_spans, *, planted_bundles, judge):
     for part in parts:
         if part in planted_bundles:
             bundles = planted_bundles[part]
+            _bundle_identities(bundles)
             if any(not set(bundle) <= eligible_spans.keys() for bundle in bundles):
                 raise ValueError("a planted bundle uses ineligible evidence")
             result[part] = [sorted(set(bundle)) for bundle in bundles]
@@ -244,6 +250,8 @@ def adjudicate(parts, span_costs, budget, runner: WitnessRunner, *,
         raise ValueError("missing reference evidence")
     if len({part.name for part in parts}) != len(parts):
         raise ValueError("duplicate part name")
+    for part in parts:
+        _bundle_identities(part.bundles)
     if any(span not in span_costs for part in parts for bundle in part.bundles for span in bundle):
         raise ValueError("bundle contains an uncosted span")
     if context_floor is not None and any(cost.returned_context for cost in span_costs.values()):
@@ -321,12 +329,13 @@ def _witnesses(runner, names, bundle_ids, union, budget, floor, attempts, sink):
         yield from runner.alternatives(names, bundle_ids)
 
     iterator = iter(constructions())
+    seen = set()
     while True:
         actual = None
         iteration_error = None
         try:
             construction = next(iterator)
-            digest(construction)
+            identity = digest(construction)
         except StopIteration:
             return
         except Exception as error:
@@ -340,9 +349,14 @@ def _witnesses(runner, names, bundle_ids, union, budget, floor, attempts, sink):
         try:
             if iteration_error is not None:
                 raise iteration_error
-            actual = runner.run(construction, names, bundle_ids, budget)
-            digest(actual)
-            verified = _verified(actual, names, union, budget)
+            if identity in seen:
+                actual = {"outcome": "duplicate_construction", "execution_digest": None}
+                verified = False
+            else:
+                seen.add(identity)
+                actual = runner.run(construction, names, bundle_ids, budget)
+                digest(actual)
+                verified = _verified(actual, names, union, budget)
         except Exception as error:
             try:
                 digest(actual)
@@ -361,13 +375,20 @@ def _witnesses(runner, names, bundle_ids, union, budget, floor, attempts, sink):
 
 
 def second_sample(rows, *, seed):
+    unique_index(rows, lambda row: row.get("request"), "kstar request")
     return stratified(rows, ("language", "class"), fraction=0.2, seed=seed)
 
 
-def disagreement(rows):
+def disagreement(rows, *, sample):
     from .reports import adjudication
 
-    assessed = [adjudication(row, values=None) for row in rows]
+    expected = unique_index(sample["items"], lambda row: row.get("request"), "sampled kstar request")
+    reviews = unique_index(rows, lambda row: row.get("request"), "kstar review")
+    if expected.keys() != reviews.keys():
+        raise ValueError("kstar reviews differ from the sampled requests")
+    assessed = [adjudication(reviews[request], values=None) for request in expected]
+    if any(row["first"]["value"] != expected[row["request"]]["kstar"] for row in assessed):
+        raise ValueError("kstar review differs from the sampled first judgment")
     disagreements = sum(row["disagreed"] for row in assessed)
-    return {"items": assessed, "disagreements": disagreements, "denominator": len(rows),
+    return {"items": assessed, "disagreements": disagreements, "denominator": len(rows), "sample_digest": digest(sample),
             "rate": disagreements / len(rows) if rows else None, "input_digest": digest(rows)}

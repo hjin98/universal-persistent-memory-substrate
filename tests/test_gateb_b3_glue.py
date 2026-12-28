@@ -1738,6 +1738,23 @@ class EndpointFixture(EndpointFixtureSupport):
                     self.assertEqual("b3_postgres_output_drain_unproved" in notes, fault == "postmaster_drain")
                     self.assertEqual("b3_postgres_stopped_state_unproved" in notes, fault == "stop")
 
+        launcher._stop_failed_postmaster = Mock(return_value=True)
+        broken = MagicMock(read=Mock(side_effect=OSError(errno.EIO, "read")))
+        broken.__exit__.return_value = False
+        for cause, opened in (("unreadable", Mock(side_effect=FileNotFoundError)), ("unreadable", lambda _: broken),
+                              ("digest_mismatch", lambda _: BytesIO(b"damaged"))):
+            with self.subTest(cause):               # D4 §14.4 step 1: also where the child gave up first
+                child = Mock(input_closed_early=True, notices=b"")
+                child.wait.return_value = child.poll.return_value = 1
+                launcher.start_anchor_restore = Mock(return_value=nullcontext(child))
+                source.open_part = opened
+                with (patch.object(capacity, "AnchorPace", return_value=MagicMock()),
+                      patch.object(helper, "child_output", return_value=()),
+                      patch.object(migrate, "migrate_connection"), self.assertRaises(archive.UpmsError) as refused):
+                    archive._test_restore(source, "", "", launcher)
+                self.assertEqual(refused.exception.to_dict(), {"error": "archive_failed", "reason": "verification_failed",
+                                                              "part": "db/tenant.dump", "cause": cause})
+
         wire = helper.LaunchHelper(None, os.getpid(), -1, None, None, anchor=launcher.anchor)
         stopped_child = Mock()
         stopped_child.output_drained.return_value = False

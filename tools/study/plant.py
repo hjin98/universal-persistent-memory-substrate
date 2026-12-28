@@ -7,9 +7,9 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from . import phrasebank
-from .records import LANGUAGES, digest, rng, write
+from .records import LANGUAGES, canonical, digest, rng, unique_index, write_bytes
 
-GENERATOR = "f-plant/4"
+GENERATOR = "f-plant/5"
 HISTORICAL_GENERATOR = "f-plant/3"
 
 # Four mutually exclusive values for each thread, in English and Chinese.
@@ -43,6 +43,9 @@ CATEGORIES = {
     "cold_start_orientation": ("decision", "orientation"),
     "multilingual": ("cross_language_mention", "explanation"),
 }
+ABSENCE = "absence_and_abstention"
+# Evidence 1.90 §6.6: every absence question is absent; in each other category this share is, drawn independently.
+ABSENT_PERCENT = 30
 STRUCTURES = (
     ("# Review notes\n\n", "The staging replay can wait until tomorrow.\n"),
     ("- Check that the job can resume.\n- ", "\n- Keep the staging report with the run.\n"),
@@ -227,41 +230,41 @@ def _locator_note(subject, label, kind, phase, missing, loc):
     return note
 
 
-def _study_field(field, lane, loc):
-    if loc:
-        return f"{('试点', '全面上线')[lane]}的{field}"
-    return f"{('pilot', 'full rollout')[lane]} {field}"
+# Evidence 1.90 §6.6: every category draws its field, a column, from this one list. The notes of every subject name
+# both columns and all their entries, so neither wording tells whether a column was filled. A question's
+# entry name shares no word with a source label of the phrase bank, so its wording points at none.
+COLUMNS = (("pilot column", "试点栏"), ("full rollout column", "全面上线栏"))
+FIRST_ENTRY = ("first entry", "首次登记")
+VALID_ENTRY = ("valid entry", "有效登记")
 
 
-def _study_note(subject, label, kind, actual_lane, phase, loc, candidate):
-    alias = _aliases(subject)[loc]
-    fields = " / ".join(_study_field(pair[loc], lane, loc) for lane in (0, 1) for pair in FIELDS[kind])
-    other_fields = " / ".join(_study_field(pair[loc], 1 - actual_lane, loc) for pair in FIELDS[kind])
+def _study_note(names, column, phase, loc, candidate):
+    label, alias = names
     if loc:
-        note = f"\n\n{label} 也归在{alias}。交接目录的栏目：{fields}。"
+        note = (f"\n\n{label} 也归在{alias}。交接目录有{COLUMNS[0][1]}和{COLUMNS[1][1]}，"
+                f"每栏可放{FIRST_ENTRY[1]}、演练记录和{VALID_ENTRY[1]}。")
         if phase == "proposal":
-            note += f" {other_fields}也有人提议用{candidate}，尚待核对。"
+            note += f"另有人提议把{candidate}填进{COLUMNS[1 - column][1]}，尚待核对。"
     else:
-        note = f"\n\n{label} is filed under {alias}. The handoff index has columns for {fields}."
+        note = (f"\n\n{label} is filed under {alias}. The handoff index has a {COLUMNS[0][0]} and a {COLUMNS[1][0]}. "
+                f"Each has room for a {FIRST_ENTRY[0]}, a trial record and a {VALID_ENTRY[0]}.")
         if phase == "proposal":
-            note += f" Someone floated {candidate} for {other_fields} as well. It still needs review."
+            note += f" Someone floated {candidate} for the {COLUMNS[1 - column][0]} as well. It still needs review."
     return note
 
 
-def _long_context(count, budget, text, locale, phase):
-    if count(text) >= budget:
-        return ""
-    paragraphs = []
-    # Vary the details of each review note while preserving layout and evidence bytes.
-    loc = int(locale != "en")
-    while True:
+def _long_context(count, budget, note, names, loc, phase):
+    """Follow-ups that hold the budget with the note. Given names, each paragraph names the subject."""
+    subject = f" for {names[0]} ({names[1]})" if names and not loc else f"，{names[0]}，{names[1]}" if names else ""
+    paragraphs, held = [], count(note.strip())
+    while held < budget:
         offset = len(paragraphs)
         detail = phrasebank.DETAILS[(offset + phase) % len(phrasebank.DETAILS)][loc]
-        prefix = (f"\n\n交接补记（第{offset + 1}项）："
-                  if loc else f"\n\nHandoff follow-up {offset + 1}. ")
-        paragraphs.append(prefix + detail)
-        if count(text + "".join(paragraphs)) >= budget:
-            return "".join(paragraphs)
+        paragraph = (f"交接补记（第{offset + 1}项{subject}）：" if loc else
+                     f"Handoff follow-up {offset + 1}{subject}. ") + detail
+        held += count(paragraph)
+        paragraphs.append("\n\n" + paragraph)
+    return "".join(paragraphs)
 
 
 def _exchange(randomizer, *, day, subject, language, text, role, loc, event_id):
@@ -312,24 +315,29 @@ def _question(randomizer, category, primary, extra, missing, language, *, bench)
         if previous:
             # Bench targets omit the locator note. The trial can locate the earlier record.
             locator = fact["trial_span"] if bench else fact["span"]
-        if "field_lane" in fact:
-            field = _study_field(field, fact["field_lane"], loc)
+        study = "column" in fact
+        if study:
+            field = COLUMNS[fact["column"]][loc]
         value = fact["prior"] if previous else fact["value"]
         key = {"part": number, "value": value, "bundles": [[evidence]],
                "subject": label, "locator_event": locator["event"]}
         if missing:
-            if "field_lane" not in fact:
+            if not study:
                 field = ABSENT_FIELDS[fact["missing_slots"][slot]][0][loc]
             key.update(value=None, bundles=[], locator_event=fact["prior_span"]["event"],
                        near_miss_event=fact["proposal_event"])
         prompt = (f"记录里为{subject}定下的{field}是什么？" if loc else
                   f"What did the record establish as the {field} for {subject}?")
+        entry = (FIRST_ENTRY if previous else VALID_ENTRY)[loc]
+        if study:
+            prompt = (f"记录在{field}里为{subject}定下的{entry}是什么？" if loc else
+                      f"What did the record establish as the {entry} in the {field} for {subject}?")
         if category == "cold_start_orientation" and number == 1:
             prompt = ("我刚接手这个项目。" if loc else "I'm new to this project. ") + prompt
         elif category == "continuation" and number == 1:
             prompt = ("我回来接着交接。" if loc else "I'm picking up the handoff. ") + prompt
         parts.append({"part": number, "prompt": prompt, "subject_form": form,
-                      "subject_phrase": phrase, "field_phrase": field})
+                      "subject_phrase": phrase, "field_phrase": field, **({"entry_phrase": entry} if study else {})})
         keys.append(key)
         if not missing:
             spans.append(evidence)
@@ -351,9 +359,9 @@ def _commands(randomizer, facts, language):
         subject = _display(fact["subject"], language)
         if kind == "correction":
             span = fact["prior_span"]
-            field = FIELDS[kind][0][loc]
-            text = (f"Correct the first-sheet limit for {subject} to {fact['value']}." if not loc else
-                    f"把 {subject} 第一份表的上限修正为{fact['value']}。")
+            field = (FIRST_ENTRY if "column" in fact else FIELDS[kind][0])[loc]
+            text = (f"Correct the {field} for {subject} to {fact['value']}." if not loc else
+                    f"把 {subject} {field}修正为{fact['value']}。")
         else:
             span = fact["trial_span"]
             field = FIELDS[kind][1][loc]
@@ -413,19 +421,24 @@ def _episode(seed, public_id, namespace, split, language, categories, absent, be
         if category in extra_kinds:
             extras[category] = len(kinds)
             kinds.append(extra_kinds[category])
+    field_random = rng(seed, "study fields and prose")
+    if study and ABSENCE in categories:
+        # Any kind another category asks about, so that no kind of statement belongs to absent answers.
+        kinds[categories.index(ABSENCE)] = field_random.choice([kind for kind in KINDS if kind != "deletion"])
     if qualification:
         kinds.extend(kind for kind in ("correction", "deletion") if kind not in kinds)
+    missing = {j for i, category in enumerate(categories) if category in absent
+               for j in (i, extras.get(category, i))}
     missing_slots = {}
     for i, category in enumerate(categories):
-        if category in absent:
+        if category in absent and not study:
             if category in extras:
                 selected = randomizer.sample(range(len(ABSENT_FIELDS)), 2)
                 missing_slots[i], missing_slots[extras[category]] = selected[:1], selected[1:]
             else:
                 width = 2 if category in {"update_and_correction", "temporal_reasoning"} else 1
                 missing_slots[i] = randomizer.sample(range(len(ABSENT_FIELDS)), width)
-    field_random = rng(seed, "study fields and prose")
-    lanes = [field_random.randrange(2) for _ in range(count)] if study else []
+    columns = [field_random.randrange(2) for _ in range(count)] if study else []
     long_subjects = set()
     if study:
         for i in field_random.sample(range(len(categories)), (len(categories) + 1) // 2):
@@ -470,8 +483,8 @@ def _episode(seed, public_id, namespace, split, language, categories, absent, be
                 bank = phrasebank.BANK[language]
                 source = field_random.choice(phrasebank.RECORDS[source_phase][loc])
                 wrapper = field_random.choice(bank).format(record=source)
-                lane = lanes[i] ^ int(i in missing_slots)
-                field_label = _study_field(FIELDS[kind][-1 if phase == "signed" else 0][loc], lane, loc)
+                column = columns[i] ^ int(i in missing)
+                field_label = COLUMNS[column][loc]
                 clause = field_random.choice(CLAUSES[kind][loc]).format(key=label, value=value)
                 body = wrapper + (f" 【{field_label}】" if loc else f" [{field_label}] ") + clause
             else:
@@ -483,15 +496,16 @@ def _episode(seed, public_id, namespace, split, language, categories, absent, be
             role = randomizer.choice(("user", "assistant"))
             event_id = _id(randomizer)
             note = ""
-            if not bench or phase != "signed":
-                note = _locator_note(subject, label, kind, phase, missing_slots.get(i, ()), locator_loc)
-                if study:
-                    note = _study_note(subject, label, kind, lane, phase, locator_loc, value)
+            # A bench target omits the subject's other name, which its paraphrase query uses.
+            names = None if bench and phase == "signed" else (label, _aliases(subject)[locator_loc])
+            if names:
+                note = (_study_note(names, column, phase, locator_loc, value) if study else
+                        _locator_note(subject, label, kind, phase, missing_slots.get(i, ()), locator_loc))
             if i in long_subjects:
-                # Four distinct captures each supply one quarter of the required exposure.
+                # The captures that name the subject share the required exposure.
                 divisor = 3 if bench else 4
                 note += _long_context(tokenizer.count, math.ceil(2 * context_budget / divisor),
-                                      text + note, language, j)
+                                      note, names, locator_loc, j)
             event, exchange = _exchange(randomizer, day=day, subject=subject, language=language,
                                         text=text + note + f" ({issue})", role=role, loc=loc, event_id=event_id)
             span = {"event": event_id, "start_byte": start, "end_byte": start + len(rendered.encode())}
@@ -509,10 +523,10 @@ def _episode(seed, public_id, namespace, split, language, categories, absent, be
                                  "value": value, "span": span})
             seen.append(phase)
         facts.append({**signed, "prior": thread_values[0], "prior_span": thread[0],
-                      "thread_spans": thread, "stages": seen, "missing_slots": missing_slots.get(i, []),
+                      "thread_spans": thread, "stages": seen,
                       "proposal_event": thread[seen.index("proposal")]["event"],
                       "trial_span": thread[seen.index("trial")],
-                      **({"field_lane": lanes[i]} if study else {})})
+                      **({"column": columns[i]} if study else {"missing_slots": missing_slots.get(i, [])})})
     sessions = {}
     randomizer.shuffle(exchanges)
     for exchange in sorted(exchanges, key=lambda pair: pair[0]["day"]):
@@ -551,6 +565,10 @@ def _episode(seed, public_id, namespace, split, language, categories, absent, be
     return public, oracle
 
 
+def study_episode_seed(seed, stream, split, index):
+    return int(digest([seed, GENERATOR, stream, split, index]), 16)
+
+
 def episodes(seed, *, development, held_out, category_minimum=0, bench=False, purpose="comparative",
              context_budget=None, tokenizer_path=None, historical_fixture=False):
     """Independent streams and a unique subject namespace for each purpose and episode."""
@@ -558,11 +576,13 @@ def episodes(seed, *, development, held_out, category_minimum=0, bench=False, pu
         raise ValueError("invalid generator purpose or category minimum")
     if type(seed) is not int or seed.bit_length() < 128 or seed < 0:
         raise ValueError("supply a nonnegative master seed with at least 128 random bits")
-    if context_budget is None and purpose != "supplementary" and not historical_fixture:
-        raise ValueError("comparative and bench generation require the declared context budget")
+    if context_budget is None and not historical_fixture:
+        raise ValueError("generation requires the declared context budget")
     if context_budget is not None:
         if historical_fixture:
             raise ValueError("historical fixtures cannot claim a study context budget")
+        if category_minimum:
+            raise ValueError("independent study draws cannot be quota-filled")
         if type(context_budget) is not int or context_budget <= 0 or not tokenizer_path:
             raise ValueError("supply a positive reference-token budget and pinned tokenizer")
         from upms.refsize import ReferenceTokens
@@ -585,10 +605,11 @@ def episodes(seed, *, development, held_out, category_minimum=0, bench=False, pu
             raise ValueError("invalid split size")
         if context_budget is not None:
             for index in range(count):
-                private_seed = int(digest([seed, GENERATOR, stream, split, index]), 16)
+                private_seed = study_episode_seed(seed, stream, split, index)
                 draw = rng(private_seed, "independent episode draw")
                 group = sorted(draw.sample(categories, draw.randint(1, 3)))
-                absent = {category for category in group if draw.randrange(2) == 0}
+                absent = {category for category in group
+                          if category == ABSENCE or draw.randrange(100) < ABSENT_PERCENT}
                 namespace = f"Project-{draw.getrandbits(96):024x}"
                 lang = draw.choices(LANGUAGES, weights=(40, 30, 30))[0]
                 outputs.append(_episode(private_seed, _id(draw), namespace, split, lang, group, absent,
@@ -625,34 +646,64 @@ def episodes(seed, *, development, held_out, category_minimum=0, bench=False, pu
 
 def development_roster(generated, *, b2_applicable):
     """Pre-results inventory from the generator's full development roster source."""
-    if (set(b2_applicable) != {row["episode"] for row in generated}
+    indexed = unique_index(generated, lambda row: row.get("episode"), "generated episode")
+    if (set(b2_applicable) != indexed.keys()
             or any(type(value) is not bool for value in b2_applicable.values())):
         raise ValueError("supply the pre-results B2 fit decision for every development episode")
     return [{**row, "b2_applicable": b2_applicable[row["episode"]]} for row in generated]
 
 
+def episode_pairs(pairs):
+    indexed = unique_index(pairs, lambda pair: pair[0].get("episode"), "public episode")
+    for episode, (public, oracle) in indexed.items():
+        if episode != oracle.get("episode"):
+            raise ValueError("public episode and oracle identities differ")
+        yield public, oracle
+
+
+def question_keys(questions, answers):
+    """Reconcile question and part identities, in public question and part order."""
+    public = unique_index(questions, lambda row: row.get("id"), "question")
+    private = unique_index(answers, lambda row: row.get("question"), "answer key")
+    if public.keys() != private.keys():
+        raise ValueError("answer keys differ from the question inventory")
+    for identity, question in public.items():
+        key = private[identity]
+        parts = unique_index(question["parts"], lambda row: row.get("part"), "question part")
+        answer_parts = unique_index(key["parts"], lambda row: row.get("part"), "answer part")
+        if not parts or parts.keys() != answer_parts.keys():
+            raise ValueError("answer parts differ from the question part inventory")
+        yield question, {**key, "parts": [answer_parts[part] for part in parts]}
+
+
+def _episode_questions(public, oracle):
+    questions = [*public["questions"], *public.get("commands", [])]
+    unique_index(questions, lambda row: row.get("id"), "episode question")
+    yield from question_keys(public["questions"], oracle["answers"])
+    yield from question_keys(public.get("commands", []), oracle.get("command_keys", []))
+
+
 def validate_question_locators(public, oracle):
     """Check each locator in its prompt and on a distinct, captured day in the transcript."""
-    events = {row.get("id"): row for row in public["events"]}
-    transcript = {turn["capture_event"]: turn["text"] for session in public["sessions"]
-                  for turn in session["turns"] if turn.get("capture_event")}
+    events = unique_index(public["events"], lambda row: row.get("id"), "capture event")
+    transcript = unique_index((turn for session in public["sessions"] for turn in session["turns"]
+                               if turn.get("capture_event")), lambda row: row["capture_event"], "transcript capture")
     checked = 0
-    for question, answer in zip([*public["questions"], *public.get("commands", [])],
-                                [*oracle["answers"], *oracle.get("command_keys", [])], strict=True):
+    for question, answer in _episode_questions(public, oracle):
         for part, key in zip(question["parts"], answer["parts"], strict=True):
             locator = events[key["locator_event"]]
             origin = (key["near_miss_event"] if key["value"] is None
                       else key["bundles"][0][0]["event"])
-            phrases = (part["subject_phrase"], part["field_phrase"])
+            phrases = [part[name] for name in ("subject_phrase", "field_phrase", "entry_phrase") if name in part]
             text = locator["arguments"]["text"]
             if (key["subject"] not in text or locator["day"] == events[origin]["day"]
-                    or transcript.get(locator["id"]) != text
+                    or transcript.get(locator["id"], {}).get("text") != text
                     or any(phrase not in part["prompt"] or phrase not in text for phrase in phrases)):
                 raise ValueError("a question part lacks distinct captured locator evidence in the transcript")
             if key["value"] is None:
                 near_miss = events[origin]["arguments"]["text"]
                 if (part["field_phrase"] not in near_miss or key["subject"] not in near_miss
-                        or transcript.get(origin) != near_miss):
+                        or transcript.get(origin, {}).get("text") != near_miss):
                     raise ValueError("an absence part lacks its captured near miss")
             checked += 1
     return checked
@@ -660,12 +711,13 @@ def validate_question_locators(public, oracle):
 
 def audit_sheet(pairs, *, seed, size):
     """A random episode sample with minimum per-class and language coverage."""
+    pairs = list(episode_pairs(pairs))
     randomizer = rng(seed, "plant audit")
     if len({oracle["version"] for _, oracle in pairs}) != 1:
         raise ValueError("audit each generator version separately")
     population = []
-    for public, _ in pairs:
-        classes = {q["class"] for q in [*public["questions"], *public.get("commands", [])]}
+    for public, oracle in pairs:
+        classes = {q["class"] for q, _ in _episode_questions(public, oracle)}
         population.append(classes | {public["language"]})
     required = set(LANGUAGES) | {cls for _, cls in CATEGORIES.values()}
     if any(public.get("commands") for public, _ in pairs):
@@ -684,9 +736,8 @@ def audit_sheet(pairs, *, seed, size):
     for index in sorted(selected):
         public, oracle = pairs[index]
         episodes_by_id[public["episode"]] = public
-        event_by_id = {event["id"]: event for event in public["events"]}
-        for question, key in zip([*public["questions"], *public.get("commands", [])],
-                                 [*oracle["answers"], *oracle.get("command_keys", [])], strict=True):
+        event_by_id = unique_index(public["events"], lambda row: row.get("id"), "audit event")
+        for question, key in _episode_questions(public, oracle):
             spans = []
             for span in key["spans"]:
                 text = event_by_id[span["event"]]["arguments"]["text"].encode()
@@ -724,6 +775,21 @@ def audit_markdown(sheet):
 
 
 def audit_result(sheet):
+    reviewed = unique_index(sheet["items"], lambda row: (row["episode"], row["question"]["id"]), "audit item")
+    if any(episode != public["episode"] for episode, public in sheet["episodes"].items()):
+        raise ValueError("audit episode key differs from the public episode identity")
+    expected = unique_index(
+        ((episode, question) for episode, public in sheet["episodes"].items()
+         for question in [*public["questions"], *public.get("commands", [])]),
+        lambda pair: (pair[0], pair[1]["id"]), "audit source question")
+    if (reviewed.keys() != expected.keys() or len(sheet["episodes"]) != sheet["size"]
+            or any(row["question"] != expected[key][1] or row["key"]["question"] != key[1]
+                   or row["language"] != sheet["episodes"][key[0]]["language"]
+                   for key, row in reviewed.items())):
+        raise ValueError("audit items differ from the sampled episode inventory")
+    if ({row["language"] for row in reviewed.values()} != set(LANGUAGES)
+            or not {cls for _, cls in CATEGORIES.values()} <= {row["question"]["class"] for row in reviewed.values()}):
+        raise ValueError("audit is missing required language or class coverage")
     if (not sheet["items"] or digest(_audit_material(sheet["items"])) != sheet["item_manifest"]
             or digest(sheet["episodes"]) != sheet["episodes_digest"]
             or any(type(row.get(field)) is not bool for row in sheet["items"]
@@ -736,23 +802,23 @@ def audit_result(sheet):
 
 
 def roster_entry(public, oracle, *, void):
+    questions = list(question_keys(public["questions"], oracle["answers"]))
+    unique_index(public["questions"], lambda row: row.get("category"), "episode category")
     return {"episode": public["episode"], "split": public["split"],
             "independence": oracle["independence"], "language": public["language"], "void": void,
             "questions": {q["category"]: len(q["parts"]) for q in public["questions"]},
             "question_ids": {q["category"]: q["id"] for q in public["questions"]},
-            "absent_categories": [q["category"] for q, answer in zip(public["questions"], oracle["answers"], strict=True)
+            "absent_categories": [q["category"] for q, answer in questions
                                   if answer["verdict"] == "absent"]}
 
 
 def write_stores(public_dir, oracle_dir, pairs, *, questions_dir, seed, configuration):
     from .isolation import check_leaks, separate
 
+    pairs = list(episode_pairs(pairs))
     public_dir, oracle_dir = separate(public_dir, oracle_dir)
     questions_dir, _ = separate(questions_dir, oracle_dir)
     separate(public_dir, questions_dir)
-    public_dir.mkdir(mode=0o700)
-    oracle_dir.mkdir(mode=0o700)
-    questions_dir.mkdir(mode=0o700)
     available, approved_questions, assessed, roster = [], [], [], []
     for public, oracle in pairs:
         validate_question_locators(public, oracle)
@@ -767,8 +833,20 @@ def write_stores(public_dir, oracle_dir, pairs, *, questions_dir, seed, configur
     versions = {row["reference"]["version"] for row in assessed}
     if len(versions) != 1:
         raise ValueError("write exactly one nonempty generator version per store")
-    write(oracle_dir / "oracle.json", {"version": versions.pop(), "seed": seed,
-                                       "configuration": configuration, "episodes": assessed,
-                                       "roster_source": roster})
-    write(public_dir / "episodes.json", available)
-    write(questions_dir / "questions.json", approved_questions)
+    stores = {oracle_dir / "oracle.json": {"version": versions.pop(), "seed": seed,
+                                          "configuration": configuration, "episodes": assessed,
+                                          "roster_source": roster},
+              public_dir / "episodes.json": available,
+              questions_dir / "questions.json": approved_questions}
+    payloads = {path: canonical(value) + b"\n" for path, value in stores.items()}
+    created = []
+    try:
+        for path in payloads:
+            path.parent.mkdir(mode=0o700)
+            created.append(path.parent)
+    except OSError:
+        for directory in reversed(created):
+            directory.rmdir()
+        raise
+    for path, raw in payloads.items():
+        write_bytes(path, raw)

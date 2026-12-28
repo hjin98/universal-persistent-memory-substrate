@@ -87,21 +87,20 @@ import subprocess
 import tarfile
 import time
 from dataclasses import dataclass, field, replace
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from io import BufferedReader, RawIOBase, TextIOWrapper
 from typing import Callable
 
 import psycopg
+from .db.serving import connect
 import pyrage
 import zstandard
-from cryptography.exceptions import InvalidSignature
+from cryptography.exceptions import InvalidSignature, InvalidTag
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from pyrage import x25519
 
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
-from . import crypto, recovery_log as rl
+from . import backup_work, crypto, recovery_log as rl
 from .capture import parse_payload_ref
 from .db import migrate
 from .errors import UpmsError
@@ -168,6 +167,7 @@ class Kit:
     def dumps(self) -> str:
         return ("UPMS recovery kit, format 1\n"
                 "Keep this offline. With an archive of this instance it opens every record in it.\n"
+                "Without it no archive under its recovery key can be restored.\n"
                 f"instance: {self.instance}\n"
                 f"recovery-key: {self.recovery_identity}\n"
                 f"signing-public-key: {self.signing_public_key}\n")
@@ -239,6 +239,8 @@ class Built:
     size: int
     sha256: str                     # of the whole archive file
     manifest: dict
+    config_revision: int | None = None
+    cut_history: str | None = None
 
 
 def _sha256_file(path: str) -> str:
@@ -373,7 +375,7 @@ def _pg_dump(pg_bin: str, conninfo: str, snapshot: str, out: str, selector: list
     try:
         p = subprocess.run([os.path.join(pg_bin, "pg_dump"), "-d", conninfo, f"--snapshot={snapshot}",
                             "--data-only", "-Fc", "--no-owner", "--no-privileges", *selector, "-f", out],
-                           capture_output=True, text=True, timeout=max(timeout, 1))
+                           capture_output=True, text=True, timeout=max(timeout, 1), pass_fds=backup_work.child_fds())
     except subprocess.TimeoutExpired:
         raise UpmsError("archive_failed", reason="incomplete", part="db", detail="deadline") from None
     if p.returncode != 0:
@@ -382,9 +384,8 @@ def _pg_dump(pg_bin: str, conninfo: str, snapshot: str, out: str, selector: list
 
 
 def _dump_canonical_snapshot(pg_bin, conninfo, snapshot, out, timeout):
-    # SC-I14AR-C01. The canonical dump includes key_inventory with all wrapped
-    # forms, including destroy_pending. Any future filtering belongs here, using
-    # this same exported snapshot for the replacement key_inventory rows.
+    # The dump includes key_inventory with every wrapped form that the live store holds. A purged unit's form has
+    # left it (purge.py; D4 §15, R-45).
     _pg_dump(pg_bin, conninfo, snapshot, out, ["-n", "canonical"], timeout=timeout)
 
 
@@ -426,7 +427,8 @@ def build(*, conninfo: str, tenant_id: str, instance: str, store: ObjectStore, k
           hook: Callable[[str], None] = lambda point: None,
           clock: Callable[[], float] = time.monotonic,
           archive_id: str | None = None, created: _dt.datetime | None = None,
-          pin_seconds: float = PIN_SECONDS, build_seconds: float | None = None) -> Built:
+          pin_seconds: float = PIN_SECONDS, build_seconds: float | None = None,
+          expected_config: dict | None = None) -> Built:
     """Build one signed archive in ``staging_root``; see the module docstring for the steps.
 
     The caller admits the whole build first (``Admission.require(staging_estimate(…))``). The
@@ -448,9 +450,10 @@ def build(*, conninfo: str, tenant_id: str, instance: str, store: ObjectStore, k
     if build_seconds is not None:
         budget = min(budget, build_seconds)
     deadline = clock() + budget
-    with psycopg.connect(conninfo, autocommit=True) as meta:
+    with connect(conninfo, autocommit=True) as meta:
+        with backup_work.directory(staging_root) as parent:
+            os.mkdir(archive_id, 0o700, dir_fd=parent)
         workdir = os.path.join(staging_root, archive_id)
-        os.mkdir(workdir, 0o700)
         # The pin is taken before the snapshot exists, so no removal can slip between them, and it
         # is held by this session's advisory lock for the build's whole life (F-I5R-07).
         key = pin_lock_key(archive_id)
@@ -471,15 +474,17 @@ def build(*, conninfo: str, tenant_id: str, instance: str, store: ObjectStore, k
                            prefix_deadline_s=prefix_deadline_s, poll_s=poll_s,
                            hook=hook, clock=clock, protection_view=protection_view,
                            archive_id=archive_id, created=created, name=name, meta=meta, pin_key=key,
-                           admission=admission, snapshot_disk=snapshot_disk, deadline=deadline)
+                           admission=admission, snapshot_disk=snapshot_disk, deadline=deadline,
+                           expected_config=expected_config)
         except BaseException:
-            shutil.rmtree(workdir, ignore_errors=True)
+            with suppress(OSError):
+                backup_work.remove_tree(workdir, "archive", private=True)
             raise
         finally:
             try:
                 meta.execute("DELETE FROM upms_meta.archive_pin WHERE archive_id = %s", (archive_id,))
                 meta.execute("SELECT pg_advisory_unlock(%s)", (key,))
-            except psycopg.Error:
+            except (psycopg.Error, UpmsError):
                 pass                     # a lost session has released its lock; the next build drops the row
     return built
 
@@ -501,6 +506,14 @@ def _check_deadline(clock, deadline, meta: psycopg.Connection | None = None, key
             raise UpmsError("archive_failed", reason="incomplete", detail="pin_lost")
 
 
+def _signs_for(signing_private: bytes, public: str) -> bool:
+    """Whether the stored signing key is the one whose public half the owner's kit holds."""
+    try:
+        return signing_public_hex(signing_private) == public
+    except ValueError:
+        return False
+
+
 def _encrypt_bytes(data: bytes, recipient: str) -> bytes:
     return pyrage.encrypt(data, [x25519.Recipient.from_str(recipient)])
 
@@ -508,10 +521,11 @@ def _encrypt_bytes(data: bytes, recipient: str) -> bytes:
 def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_private,
            recovery_public_key, workdir, pg_bin, prefix_deadline_s, poll_s, hook,
            clock, archive_id, created, name, meta, admission, deadline,
-           snapshot_disk=None, pin_key=None, protection_view=None) -> Built:
+           snapshot_disk=None, pin_key=None, protection_view=None, expected_config=None) -> Built:
     from .backup import protection
 
     parts = os.path.join(workdir, "parts")
+    _check_deadline(clock, deadline, meta, pin_key)
     for d in ("", "db", "payloads", "keys", "log", "config"):
         os.makedirs(os.path.join(parts, d), mode=0o700, exist_ok=True)
     # Step 1: the snapshot and its cut.
@@ -520,15 +534,18 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
     # missing (F-I5R-05). The commit-position cut stays the exact boundary.
     cut_at = meta.execute("SELECT clock_timestamp()").fetchone()[0]
     with (admission.sampled(workdir, snapshot_disk) as snapshot_admission,
-          psycopg.connect(conninfo, autocommit=True) as snap):
+          connect(conninfo, autocommit=True) as snap):
         snap.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         snapshot = snap.execute("SELECT pg_export_snapshot()").fetchone()[0]
         hook("archive.after_export")
+        _check_deadline(clock, deadline, meta, pin_key)
         cut = snap.execute("SELECT last_position FROM upms_meta.tenant WHERE tenant_id = %s",
                            (tenant_id,)).fetchone()[0]
         meta.execute("UPDATE upms_meta.archive_pin SET cut = %s WHERE archive_id = %s", (cut, archive_id))
         schema = [list(r) for r in snap.execute(
             "SELECT version, digest FROM upms_migration.record WHERE state = 'applied' ORDER BY version")]
+        cut_history = (snap.execute("SELECT history FROM upms_meta.archive_history(%s)", (tenant_id,)).fetchone()[0]
+                       if any(version == 47 for version, _ in schema) else None)
         tables = [r[0] for r in snap.execute(
             "SELECT table_name FROM information_schema.tables WHERE table_schema = 'canonical'"
             " AND table_type = 'BASE TABLE' ORDER BY table_name")]
@@ -538,21 +555,20 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
         _check_deadline(clock, deadline, meta, pin_key)
         dump = os.path.join(parts, "db", "canonical.dump")
         with snapshot_admission.staging(int(db_size)) as account:  # estimate, not a bound (I-31)
+            _check_deadline(clock, deadline, meta, pin_key)
             _dump_canonical_snapshot(pg_bin, conninfo, snapshot, dump, deadline - clock())
             account(os.path.getsize(dump))
         snapshot_admission.require(0)
         _check_deadline(clock, deadline, meta, pin_key)
         dump = os.path.join(parts, "db", "tenant.dump")
         with snapshot_admission.staging(int(db_size)) as account:
+            _check_deadline(clock, deadline, meta, pin_key)
             _pg_dump(pg_bin, conninfo, snapshot, dump,
                      ["-t", "upms_meta.tenant"], timeout=deadline - clock())
             account(os.path.getsize(dump))
         snapshot_admission.require(0)
         # Step 2: payloads referenced at the cut, except tombstoned units.
-        refs = [r[0] for r in snap.execute(
-            "SELECT e.payload_ref FROM canonical.event e WHERE e.tenant_id = %s AND NOT EXISTS"
-            " (SELECT 1 FROM canonical.tombstone t WHERE t.tenant_id = e.tenant_id"
-            "  AND t.logical_or_revision_id = e.revision_id) ORDER BY e.revision_id", (tenant_id,))]
+        refs = _payload_refs(snap, tenant_id)
         hook("archive.before_payloads")
         payload_bytes = 0
         units = []
@@ -576,8 +592,9 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
             " AND state <> 'destroyed'", (tenant_id, tenant_id))})
         try:
             scope_keys = kms.export_scope_keys(scope_refs)
-        except KeyError:
-            raise UpmsError("archive_failed", reason="incomplete", part="keys") from None
+        except KeyError as error:
+            raise UpmsError("archive_failed", reason="incomplete", part="keys",
+                            kind="scope_key", key_id=error.args[0]) from None
         # Step 5's configuration is read at the same snapshot.
         _check_deadline(clock, deadline, meta, pin_key)
         config = [{"revision_no": r[0], "replica_enabled": r[1], "targets": r[2],
@@ -586,10 +603,37 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
                       "SELECT revision_no, replica_enabled, targets, recovery_public_key,"
                       " signing_public_key FROM canonical.backup_config WHERE tenant_id = %s"
                       " ORDER BY revision_no", (tenant_id,))]
+        active = config[-1] if config else None
+        if (expected_config is not None and active != expected_config
+                or active is not None and recovery_public_key != active["recovery_public_key"]):
+            raise UpmsError("archive_failed", reason="configuration_changed")
+        signing_public = active["signing_public_key"] if active else signing_public_hex(signing_private)
+        if not _signs_for(signing_private, signing_public):
+            raise UpmsError("archive_failed", reason="incomplete", part="signing_key")
         if protection_view is None:
             protection_at_cut = protection(snap, tenant_id, now=cut_at)
         else:
             protection_at_cut = protection_view(snap, now=cut_at)
+        payload_digests = {}
+
+        def staged_payload(unit, digest):
+            with open(os.path.join(parts, "payloads", unit), "rb") as f:
+                data = f.read()
+            actual = hashlib.sha256(data).hexdigest()
+            payload_digests[f"payloads/{unit}"] = actual
+            return data, actual == digest
+
+        diagnostic = {}
+        checked = _check_cut(snap, tenant_id, scope_keys, refs, staged_payload, diagnostic=diagnostic,
+                             progress=lambda: _check_deadline(clock, deadline))
+        if not _cut_ok(checked, len(refs)):
+            if checked["scope_keys_missing"] or checked["wrapped_keys_invalid"]:
+                part = "keys"
+            elif checked["payloads"]["mismatched"] or checked["payloads"]["undecryptable"]:
+                part = "payloads"
+            else:
+                part = "sealed_records"
+            raise UpmsError("archive_failed", reason="incomplete", part=part, **diagnostic.get(part, {}))
         snap.execute("COMMIT")
     # The key part is encrypted to the recovery key before it is written: no unwrapped key is
     # ever on disk, even if the process dies before the archive is sealed (F-I5B-03).
@@ -609,6 +653,10 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
     _check_deadline(clock, deadline, meta, pin_key)
     admission.require(len(log_bytes))
     _write_file(os.path.join(parts, "log", "log.bin"), log_bytes)
+    log_meta = {"first": 1 if p else 0, "last": p, "undecided": undecided}
+    if not _log_ok(_check_log(log_bytes, log_key, log_meta)):
+        raise UpmsError("archive_failed", reason="incomplete", part="log")
+    log_digest = hashlib.sha256(log_bytes).hexdigest()
     del log_bytes
     closure = {"closure": "undecided", "positions": undecided} if undecided else {"closure": "closed"}
     # Step 5: configuration and instance identity.
@@ -616,24 +664,31 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
     config_bytes = json.dumps(config, sort_keys=True).encode()
     admission.require(len(config_bytes) + 4096)
     _write_file(os.path.join(parts, "config", "backup_config.json"), config_bytes)
+    _check_deadline(clock, deadline, meta, pin_key)
     _write_file(os.path.join(parts, "config", "instance.json"),
                 json.dumps({"instance": instance, "tenant_id": tenant_id}, sort_keys=True).encode())
     files = sorted(os.path.relpath(os.path.join(d, f), parts)
                    for d, _, fs in os.walk(parts) for f in fs)
-    digests = {f: _sha256_file(os.path.join(parts, f)) for f in files}
+    digests = {**payload_digests, "log/log.bin": log_digest}
+    for f in files:
+        _check_deadline(clock, deadline, meta, pin_key)
+        if f not in digests:
+            digests[f] = _sha256_file(os.path.join(parts, f))
     targets = config[-1]["targets"] if config else []
     manifest = {
         "format": FORMAT, "instance": instance, "tenant_id": tenant_id, "archive_id": archive_id,
         "cut": cut, "cut_at": cut_at.isoformat(), "created_at": created.isoformat(),
         "effective_mode": protection_at_cut["mode"],
-        "protection": {field: protection_at_cut[field]
-                       for field in ("replica_synchronized", "would_lose", "warnings")},
-        "log": {"first": 1 if p else 0, "last": p, "undecided": undecided},
+        "log": log_meta,
         "closure": closure, "schema": schema, "row_counts": counts,
         "payloads": len(units), "payload_units": units, "payload_bytes": payload_bytes,
         "parts": digests, "targets": [t["target_id"] for t in targets],
     }
+    if protection_at_cut["would_lose"]["row"] != "unknown" or manifest["effective_mode"] == "replica":
+        fields = ("replica_synchronized", "would_lose", "warnings", "replica_observation")
+        manifest["protection"] = {k: protection_at_cut[k] for k in fields if k in protection_at_cut}
     manifest_bytes = json.dumps(manifest, sort_keys=True).encode()
+    _check_deadline(clock, deadline, meta, pin_key)
     admission.require(len(manifest_bytes))
     _write_file(os.path.join(parts, "manifest.json"), manifest_bytes)
     hook("archive.before_encrypt")
@@ -649,13 +704,19 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
         with zstandard.ZstdCompressor(level=ZSTD_LEVEL).stream_writer(raw, closefd=False) as z:
             with tarfile.open(fileobj=z, mode="w|", format=tarfile.PAX_FORMAT) as tar:
                 for f in ["manifest.json"] + files:
+                    _check_deadline(clock, deadline, meta, pin_key)
                     info = tar.gettarinfo(os.path.join(parts, f), arcname=f)
                     info.uid = info.gid = 0
                     info.uname = info.gname = ""
                     info.mtime = 0
                     info.mode = 0o600
-                    with open(os.path.join(parts, f), "rb") as src:
+                    with open(os.path.join(parts, f), "rb") as source:
+                        expected = (hashlib.sha256(manifest_bytes).hexdigest()
+                                    if f == "manifest.json" else digests[f])
+                        src = _PartStream(source, expected, f)
                         tar.addfile(info, src)
+                        if src.hash.hexdigest() != expected:
+                            raise UpmsError("archive_failed", reason="verification_failed", part=f)
         raw.flush()
         os.fsync(raw.fileno())
     shutil.rmtree(parts)
@@ -665,23 +726,31 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
     with open(plain, "rb") as src, open(cipher, "wb") as dst:
         pyrage.encrypt_io(src, dst, [x25519.Recipient.from_str(recipient_or_raise(recovery_public_key))])
     os.unlink(plain)
-    digest = bytes.fromhex(_sha256_file(cipher))
-    signature = Ed25519PrivateKey.from_private_bytes(signing_private).sign(_sign_message(archive_id, digest))
+    _check_deadline(clock, deadline, meta, pin_key)
     out = os.path.join(workdir, name)
     _check_deadline(clock, deadline, meta, pin_key)
     admission.require(os.path.getsize(cipher) + 4096)
     header = json.dumps({"format": FORMAT, "archive_id": archive_id}, sort_keys=True).encode()
+    header = MAGIC + header + b"\n"
+    outer_hash, cipher_hash = hashlib.sha256(header), hashlib.sha256()
     with open(out, "wb") as dst, open(cipher, "rb") as src:
-        dst.write(MAGIC + header + b"\n")
-        shutil.copyfileobj(src, dst, 1 << 20)
+        dst.write(header)
+        for chunk in iter(lambda: src.read(1 << 20), b""):
+            dst.write(chunk)
+            cipher_hash.update(chunk)
+            outer_hash.update(chunk)
+        digest = cipher_hash.digest()
+        signature = Ed25519PrivateKey.from_private_bytes(signing_private).sign(_sign_message(archive_id, digest))
+        _verify_signature(archive_id, digest, signature, signing_public)
         dst.write(signature + TRAILER)
+        outer_hash.update(signature + TRAILER)
         dst.flush()
         os.fsync(dst.fileno())
     os.unlink(cipher)
     _check_deadline(clock, deadline, meta, pin_key)
     return Built(path=out, archive_id=archive_id, name=name, cut=cut, cut_at=cut_at, created_at=created,
-                 closure=closure, size=os.path.getsize(out), sha256=_sha256_file(out),
-                 manifest=manifest)
+                 closure=closure, size=os.path.getsize(out), sha256=outer_hash.hexdigest(),
+                 manifest=manifest, config_revision=active["revision_no"] if active else None, cut_history=cut_history)
 
 
 def recipient_or_raise(recipient: str) -> str:
@@ -750,12 +819,47 @@ class Validated:
             raise UpmsError("archive_failed", reason="verification_failed", part=KEYS_PART) from None
 
     def read_part(self, name: str) -> bytes:
-        with self.open_part(name) as part:
-            data = part.read()
-        if (self._selection_fd is not None
-                and hashlib.sha256(data).hexdigest() != self.manifest["parts"][name]):
-            raise UpmsError("archive_failed", reason="verification_failed", part=name)
-        return data
+        with checked_part(self, name) as part:
+            return part.read()
+
+
+@contextmanager
+def checked_part(v: Validated, name: str):
+    """A part of the validated archive as a stream; one that was lost or damaged since is refused."""
+    try:
+        file = v.open_part(name)
+    except OSError:
+        raise _unreadable(name) from None
+    with file:
+        part = _PartStream(file, v.manifest["parts"].get(name), name)
+        yield part
+        part.require_digest()
+
+
+def load_dump(v: Validated, name: str, pg_bin: str, conninfo: str) -> bool:
+    """Load one database part and say whether pg_restore took it.
+
+    It gets the very bytes whose digest is compared: it loads some damaged files without a word."""
+    from .upgrade import require_legacy_programs
+
+    require_legacy_programs()
+    with checked_part(v, name) as part, subprocess.Popen(
+            [os.path.join(pg_bin, "pg_restore"), "-d", conninfo, "--data-only", "--disable-triggers",
+             "--single-transaction"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            pass_fds=backup_work.child_fds()) as child:
+        try:
+            with child.stdin:
+                shutil.copyfileobj(part, child.stdin, 1 << 20)
+        except BrokenPipeError:
+            pass                                    # it stopped reading; its status and the digest tell why
+        except BaseException:
+            child.kill()
+            raise
+    return child.returncode == 0
+
+
+def _unreadable(name):
+    return UpmsError("archive_failed", reason="verification_failed", part=name, cause="unreadable")
 
 
 class _Range:
@@ -805,25 +909,30 @@ def read_header(path: str) -> tuple[str, int, int, bytes]:
     ``archive_signature_invalid``, since nothing in it can be authenticated."""
     size = os.path.getsize(path)
     with open(path, "rb") as f:
-        head = f.read(len(MAGIC) + MAX_HEADER)
-        if not head.startswith(MAGIC) or b"\n" not in head[len(MAGIC):]:
-            raise UpmsError("archive_signature_invalid", reason="framing")
-        line = head[len(MAGIC):].split(b"\n", 1)[0]
-        try:
-            header = json.loads(line)
-        except ValueError:
-            raise UpmsError("archive_signature_invalid", reason="framing") from None
-        start = len(MAGIC) + len(line) + 1
-        end = size - SIG_BYTES - len(TRAILER)
-        if not isinstance(header, dict) or header.get("format") != FORMAT \
-                or not isinstance(header.get("archive_id"), str) \
-                or _ARCHIVE_ID.fullmatch(header["archive_id"]) is None or end <= start:
-            raise UpmsError("archive_signature_invalid", reason="framing")
+        archive_id, start, end = _signed_header(f, size)
         f.seek(end)
         sig = f.read(SIG_BYTES)
         if f.read() != TRAILER:
             raise UpmsError("archive_signature_invalid", reason="framing")
-    return header["archive_id"], start, end, sig
+    return archive_id, start, end, sig
+
+
+def _signed_header(source, size):
+    if source.read(len(MAGIC)) != MAGIC:
+        raise UpmsError("archive_signature_invalid", reason="framing")
+    line = source.readline(MAX_HEADER)
+    if not line.endswith(b"\n"):
+        raise UpmsError("archive_signature_invalid", reason="framing")
+    try:
+        header = json.loads(line[:-1])
+    except ValueError:
+        raise UpmsError("archive_signature_invalid", reason="framing") from None
+    start, end = len(MAGIC) + len(line), size - SIG_BYTES - len(TRAILER)
+    if not isinstance(header, dict) or header.get("format") != FORMAT \
+            or not isinstance(header.get("archive_id"), str) \
+            or _ARCHIVE_ID.fullmatch(header["archive_id"]) is None or end <= start:
+        raise UpmsError("archive_signature_invalid", reason="framing")
+    return header["archive_id"], start, end
 
 
 def verify_signature(path: str, kit: Kit) -> str:
@@ -832,18 +941,35 @@ def verify_signature(path: str, kit: Kit) -> str:
 
 
 def verify_signed_copy(path: str, signing_public: str) -> str:
-    archive_id, start, end, sig = read_header(path)
+    with open(path, "rb") as source:
+        archive_id, digest, sig = signed_stream_fields(source, os.fstat(source.fileno()).st_size)
+    _verify_signature(archive_id, digest, sig, signing_public)
+    return archive_id
+
+
+def signed_stream_fields(source, size: int) -> tuple[str, bytes, bytes]:
+    """Read a signed archive's identity, ciphertext digest and signature in one pass."""
+    archive_id, start, end = _signed_header(source, size)
     h = hashlib.sha256()
-    with open(path, "rb") as f:
-        r = _Range(f, start, end)
-        for b in iter(lambda: r.read(1 << 20), b""):
-            h.update(b)
+    remaining = end - start
+    while remaining:
+        chunk = source.read(min(remaining, 1 << 20))
+        if not chunk:
+            raise UpmsError("archive_signature_invalid", reason="framing")
+        h.update(chunk)
+        remaining -= len(chunk)
+    sig = source.read(SIG_BYTES)
+    if source.read(len(TRAILER)) != TRAILER or source.read(1):
+        raise UpmsError("archive_signature_invalid", reason="framing")
+    return archive_id, h.digest(), sig
+
+
+def _verify_signature(archive_id: str, digest: bytes, sig: bytes, signing_public: str) -> None:
     try:
         Ed25519PublicKey.from_public_bytes(bytes.fromhex(signing_public)).verify(
-            sig, _sign_message(archive_id, h.digest()))
+            sig, _sign_message(archive_id, digest))
     except (InvalidSignature, ValueError):
         raise UpmsError("archive_signature_invalid") from None
-    return archive_id
 
 
 def _safe_member(name: str) -> bool:
@@ -874,15 +1000,27 @@ def check_manifest(m: object) -> None:
         and m.get("effective_mode") in ("none", "archive", "replica")
     if ok and "protection" in m:
         protection = m["protection"]
+        fields = {"replica_synchronized", "would_lose", "warnings"}
         ok = (isinstance(protection, dict)
-              and set(protection) == {"replica_synchronized", "would_lose", "warnings"}
+              and set(protection) - {"replica_observation"} == fields
               and isinstance(protection["replica_synchronized"], bool)
               and isinstance(protection["would_lose"], dict)
-              and protection["would_lose"].get("row") in ("replica", "verified_off_machine", "declared_only", "none")
+              and protection["would_lose"].get("row") in
+              ("replica", "verified_off_machine", "declared_only", "none", "unknown")
               and protection["replica_synchronized"] == (protection["would_lose"]["row"] == "replica")
               and (not protection["replica_synchronized"] or m["effective_mode"] == "replica")
+              and (protection["would_lose"]["row"] != "unknown" or m["effective_mode"] == "replica")
               and isinstance(protection["warnings"], list)
               and all(isinstance(warning, str) for warning in protection["warnings"]))
+        if ok and "replica_observation" in protection:
+            seen = protection["replica_observation"]
+            ok = (isinstance(seen, dict) and set(seen) == {"position", "started_at", "checked_at", "state"}
+                  and _is_int(seen["position"]) and seen["position"] <= m["cut"]
+                  and _is_time(seen["started_at"]) and _is_time(seen["checked_at"])
+                  and _dt.datetime.fromisoformat(seen["started_at"]) <= _dt.datetime.fromisoformat(seen["checked_at"])
+                  <= _dt.datetime.fromisoformat(m["cut_at"])
+                  and seen["state"] in ("verified", "incomplete") and m["effective_mode"] == "replica"
+                  and (not protection["replica_synchronized"] or seen["state"] == "verified"))
     log = m.get("log") if ok else None
     ok = ok and isinstance(log, dict) and set(log) == {"first", "last", "undecided"} \
         and _is_int(log["first"]) and _is_int(log["last"]) and isinstance(log["undecided"], list) \
@@ -890,9 +1028,11 @@ def check_manifest(m: object) -> None:
     c = m.get("closure") if ok else None
     ok = ok and (c == {"closure": "closed"} and not log["undecided"]
                  or c == {"closure": "undecided", "positions": log["undecided"]} and bool(log["undecided"]))
-    ok = ok and isinstance(m.get("schema"), list) and bool(m["schema"]) \
-        and all(isinstance(s, list) and len(s) == 2 and _is_int(s[0], 1) and isinstance(s[1], str)
-                for s in m["schema"])
+    if ok:
+        try:
+            migrate.step_list(m.get("schema"))
+        except ValueError:
+            ok = False
     ok = ok and isinstance(m.get("row_counts"), dict) \
         and all(isinstance(k, str) and _is_int(v) for k, v in m["row_counts"].items())
     ok = ok and _is_int(m.get("payloads")) and _is_int(m.get("payload_bytes")) \
@@ -949,7 +1089,7 @@ def _copy_column(pg_bin: str, dump: str, table: str, columns: list[str], *,
 
         require_legacy_programs()
         p = subprocess.run([os.path.join(pg_bin, "pg_restore"), "-f", "-", "--data-only", "-n", "canonical",
-                            "-t", table, dump], capture_output=True, text=True)
+                            "-t", table, dump], capture_output=True, text=True, pass_fds=backup_work.child_fds())
         if p.returncode != 0:
             raise UpmsError("archive_failed", reason="verification_failed", part="db/canonical.dump")
         return _copy_rows(p.stdout.split("\n"), table, columns)
@@ -1043,8 +1183,11 @@ class _PartStream:
         self.stream, self.digest, self.name = stream, digest, name
         self.hash = hashlib.sha256()
 
-    def read(self, size):
-        data = self.stream.read(size)
+    def read(self, size=-1):
+        try:
+            data = self.stream.read(size)
+        except OSError:
+            raise _unreadable(self.name) from None
         self.hash.update(data)
         return data
 
@@ -1054,7 +1197,7 @@ class _PartStream:
         while self.read(65536):
             pass
         if self.hash.hexdigest() != self.digest:
-            raise UpmsError("archive_failed", reason="verification_failed", part=self.name)
+            raise UpmsError("archive_failed", reason="verification_failed", part=self.name, cause="digest_mismatch")
 
 
 def _require_selection(launcher, fd):
@@ -1236,24 +1379,21 @@ def _test_restore(v, scratch_conninfo, pg_bin, launcher):
         return _restore_anchor(v, scratch_conninfo, launcher)
     migrate.migrate(scratch_conninfo, _restore_migrations(v))
     for part in ("db/tenant.dump", "db/canonical.dump"):
-        from .upgrade import require_legacy_programs
-
-        require_legacy_programs()
-        child = subprocess.run([os.path.join(pg_bin, "pg_restore"), "-d", scratch_conninfo, "--data-only",
-                                "--disable-triggers", "--single-transaction", v.part(part)],
-                               capture_output=True, text=True)
-        if child.returncode != 0:
+        if not load_dump(v, part, pg_bin, scratch_conninfo):
             raise UpmsError("archive_failed", reason="verification_failed", part=part, detail="pg_dump")
-    return check_test_restore(v, scratch_conninfo, launcher=None)
+    report = check_test_restore(v, scratch_conninfo, launcher=None)
+    from .restore import _migrate_loaded
+
+    # The cut is checked as archived; then the later steps must take its rows, as in a restore.
+    _migrate_loaded(scratch_conninfo, max(version for version, _ in v.manifest["schema"]))
+    return report
 
 
 def _restore_migrations(v):
-    known = {mig.version: mig.digest() for mig in migrate.MIGRATIONS}
-    for version, digest in v.manifest["schema"]:
-        if known.get(version) != digest:
-            raise UpmsError("schema_unsupported", schema_version=version)
-    target = max(version for version, _ in v.manifest["schema"])
-    return tuple(x for x in migrate.MIGRATIONS if x.version <= target)
+    """The steps that run before an archive's rows are loaded: the restore's own choice."""
+    from .restore import _archive_registry
+
+    return _archive_registry(v.manifest)
 
 
 def _restore_anchor(v, scratch_conninfo, launcher):
@@ -1276,15 +1416,14 @@ def _restore_anchor(v, scratch_conninfo, launcher):
                 pace = AnchorPace(checkpoint, launcher.anchor,
                                   postmaster_pid=launcher.postmaster_pid(launcher.anchor))
                 stream.enter_context(pace)
-                source = stream.enter_context(v.open_part(part))
+                checked = stream.enter_context(checked_part(v, part))
                 child = stream.enter_context(launcher.start_anchor_restore(slot))
-                checked = _PartStream(source, v.manifest["parts"][part], part)
                 for _ in child_output(child, checked, pace=pace):
                     pass
                 status = child.wait(timeout=10)
+                checked.require_digest()
                 if child.input_closed_early:
                     raise UpmsError("archive_failed", reason="verification_failed", part=part)
-                checked.require_digest()
                 if status != 0:
                     raise UpmsError("archive_failed", reason="verification_failed", part=part, detail="pg_dump")
                 pace.boundary()
@@ -1349,81 +1488,134 @@ def check_test_restore(v: Validated, scratch_conninfo: str, *, launcher=None) ->
         counts = {t: c.execute(f'SELECT count(*) FROM canonical."{t}"').fetchone()[0]
                   for t in m["row_counts"]}
         report["row_counts_match"] = counts == m["row_counts"]
-        refs = [r[0] for r in c.execute(
-            "SELECT e.payload_ref FROM canonical.event e WHERE NOT EXISTS"
-            " (SELECT 1 FROM canonical.tombstone t WHERE t.tenant_id = e.tenant_id"
-            "  AND t.logical_or_revision_id = e.revision_id)")]
-        bad = 0
-        for ref in refs:
-            unit, digest, _ = parse_payload_ref(ref)
-            try:
-                with v.open_part(f"payloads/{unit}") as f:
-                    matches = hashlib.file_digest(f, "sha256").hexdigest() == digest
-            except FileNotFoundError:
-                matches = False
-            if not matches:
-                bad += 1
-        # Every payload opens with the archived keys: the archived scope key unwraps the unit's
-        # data key from the restored key inventory, which decrypts the payload (F-I5B-12).
-        undecryptable = 0
-        for ref in refs:
-            unit, _, _ = parse_payload_ref(ref)
-            row = c.execute("SELECT key_id, key_version, wrapped_key, scope_key_ref, tenant_id"
-                            " FROM canonical.key_inventory WHERE subject_ref = %s AND key_kind = 'unit_data'"
-                            " ORDER BY key_version DESC LIMIT 1", (unit,)).fetchone()
-            try:
-                if row is None:
-                    raise ValueError("no key")
-                key_id, version, wrapped, scope_ref, tenant = row
-                scope_key = bytes.fromhex(keys["scope_keys"][scope_ref])
-                wrapped = bytes(wrapped)
-                data_key = AESGCM(scope_key).decrypt(
-                    wrapped[1:1 + crypto.NONCE_BYTES], wrapped[1 + crypto.NONCE_BYTES:],
-                    crypto.wrap_context(tenant, key_id, version, unit))
-                crypto.open_sealed(data_key, tenant, unit, "payload", v.read_part(f"payloads/{unit}"))
-            except Exception:
-                undecryptable += 1
-        report["payloads"] = {"referenced": len(refs), "in_archive": m["payloads"], "mismatched": bad,
-                              "undecryptable": undecryptable}
+        refs = _payload_refs(c, m["tenant_id"])
 
-        def unit_key(unit: str) -> bytes:
-            row = c.execute("SELECT key_id, key_version, wrapped_key, scope_key_ref, tenant_id"
-                            " FROM canonical.key_inventory WHERE subject_ref = %s AND key_kind = 'unit_data'"
-                            " ORDER BY key_version DESC LIMIT 1", (unit,)).fetchone()
-            key_id, version, wrapped, scope_ref, tenant = row
-            wrapped = bytes(wrapped)
-            return AESGCM(bytes.fromhex(keys["scope_keys"][scope_ref])).decrypt(
-                wrapped[1:1 + crypto.NONCE_BYTES], wrapped[1 + crypto.NONCE_BYTES:],
-                crypto.wrap_context(tenant, key_id, version, unit))
-        # Protected database fields open too: every sealed result record (F-I5R-10).
-        sealed_bad = sealed_n = 0
-        for rid, tenant, sealed in c.execute("SELECT result_id, tenant_id, sealed FROM canonical.result_record"
-                                             " WHERE sealed IS NOT NULL").fetchall():
-            sealed_n += 1
-            try:
-                crypto.open_sealed(unit_key(rid), tenant, rid, "result", bytes(sealed))
-            except Exception:
-                sealed_bad += 1
-        report["sealed_records"] = {"checked": sealed_n, "undecryptable": sealed_bad}
-        scope_refs = {r[0] for r in c.execute(
-            "SELECT scope_key_ref FROM canonical.scope UNION"
-            " SELECT scope_key_ref FROM canonical.key_inventory WHERE state <> 'destroyed'")}
-        report["scope_keys_missing"] = sorted(scope_refs - set(keys["scope_keys"]))
+        def payload(unit, digest):
+            name = f"payloads/{unit}"
+            return v.read_part(name), m["parts"].get(name) == digest
+
+        with c.transaction():
+            report.update(_check_cut(c, m["tenant_id"], keys["scope_keys"], refs, payload))
+        report["payloads"]["in_archive"] = m["payloads"]
         last = c.execute("SELECT last_position FROM upms_meta.tenant WHERE tenant_id = %s",
                          (m["tenant_id"],)).fetchone()
         report["cut_matches"] = last is not None and last[0] == m["cut"]
-    log = v.read_part("log/log.bin")
-    frames, end = rl.read_frames(log)
-    trailing = len(log) - end
-    chain = rl.authenticated_prefix(bytes.fromhex(keys["log_key"]), frames)
-    report["log"] = {"entries": len(frames), "authenticated": len(chain),
-                     "expected": m["log"]["last"], "trailing_bytes": trailing}
-    # A restored instance signs later archives with this key, so the owner's kit must verify it.
-    report["signing_key_matches_kit"] = (
-        signing_public_hex(bytes.fromhex(keys["archive_signing_key"])) == v.kit_signing_public_key)
-    report["ok"] = (report["row_counts_match"] and bad == 0 and undecryptable == 0 and sealed_bad == 0
-                    and len(refs) == m["payloads"]
-                    and not report["scope_keys_missing"] and report["cut_matches"]
-                    and len(chain) == len(frames) == m["log"]["last"]
-                    and report["log"]["trailing_bytes"] == 0 and report["signing_key_matches_kit"])
+    report["log"] = _check_log(v.read_part("log/log.bin"), bytes.fromhex(keys["log_key"]), m["log"])
+    report["signing_key_matches_kit"] = _signs_for(
+        bytes.fromhex(keys["archive_signing_key"]), v.kit_signing_public_key)
+    report["ok"] = (report["row_counts_match"] and report["cut_matches"]
+                    and _cut_ok(report, m["payloads"]) and _log_ok(report["log"])
+                    and report["signing_key_matches_kit"])
     return report
+
+
+def _payload_refs(conn, tenant_id):
+    return [r[0] for r in conn.execute(
+        "SELECT e.payload_ref FROM canonical.event e WHERE e.tenant_id = %s AND NOT EXISTS"
+        " (SELECT 1 FROM canonical.tombstone t WHERE t.tenant_id = e.tenant_id"
+        "  AND t.logical_or_revision_id = e.revision_id) ORDER BY e.revision_id", (tenant_id,))]
+
+
+def _check_cut(conn, tenant_id, scope_keys, refs, payload, *, progress=lambda: None, diagnostic=None):
+    """Check the same canonical cut in an exported snapshot or a loaded test restore."""
+    scope_refs = {r[0] for r in conn.execute(
+        "SELECT scope_key_ref FROM canonical.scope WHERE tenant_id = %s UNION"
+        " SELECT scope_key_ref FROM canonical.key_inventory WHERE tenant_id = %s"
+        " AND state <> 'destroyed'", (tenant_id, tenant_id))}
+    exported = {}
+    for ref in scope_refs & scope_keys.keys():
+        try:
+            key = bytes.fromhex(scope_keys[ref])
+        except (TypeError, ValueError):
+            continue
+        if len(key) == crypto.KEY_BYTES:
+            exported[ref] = key
+    wraps, cache = {}, crypto.KeyCache()
+
+    def unwrap(scope_ref, wrapped, context):
+        """For one use at once: no key waits for the next file or row (D4 §15)."""
+        return crypto.open_wrapped_key(lambda: exported[scope_ref], wrapped, context)
+
+    def opened(unit, purpose, sealed):
+        """Opens it, in an attempt of its own."""
+        cache.timed(lambda: crypto.open_sealed(unwrap(*wraps[unit]), tenant_id, unit, purpose, sealed))
+
+    missing = sorted(scope_refs - exported.keys())
+    if missing and diagnostic is not None:
+        diagnostic["keys"] = {"kind": "scope_key", "key_id": missing[0]}
+    invalid = 0
+    rows = conn.execute(
+        "SELECT key_id, key_version, subject_ref, wrapped_key, scope_key_ref, key_kind, state,"
+        " CASE WHEN state = 'retired' AND octet_length(wrapped_key) = 0"
+        " THEN to_jsonb(k)->>'wrapped_removed_position' END"
+        " FROM canonical.key_inventory k WHERE tenant_id = %s AND state <> 'destroyed'"
+        " ORDER BY key_version DESC", (tenant_id,))
+    for key_id, version, subject, wrapped, scope_ref, kind, state, removed in rows:
+        progress()
+        if not wrapped and (state == "destroy_pending" or state == "retired" and removed is not None):
+            continue                 # purge removed the wrap and retained the inventory row
+        try:
+            wrap = scope_ref, bytes(wrapped), crypto.wrap_context(tenant_id, key_id, version, subject)
+            if len(cache.timed(lambda: unwrap(*wrap))[0]) != crypto.KEY_BYTES:
+                raise ValueError("invalid archived data key length")
+        except (InvalidTag, KeyError, TypeError, ValueError):
+            invalid += 1
+            wrap = None
+            if diagnostic is not None:
+                diagnostic.setdefault("keys", {"kind": kind, "key_id": key_id, "key_version": version})
+        if kind == "unit_data" and state == "live":
+            wraps[subject] = wrap
+    bad = undecryptable = 0
+    for ref in refs:
+        progress()
+        unit, digest, _ = parse_payload_ref(ref)
+        try:
+            data, matches = payload(unit, digest)
+        except FileNotFoundError:
+            bad += 1
+            undecryptable += 1
+            continue
+        bad += not matches
+        try:
+            opened(unit, "payload", data)
+        except (InvalidTag, KeyError, TypeError, ValueError):
+            undecryptable += 1
+    sealed_bad = sealed_n = 0
+    with conn.cursor(name="archive_cut_results") as results:
+        results.itersize = 64
+        results.execute("SELECT result_id, sealed FROM canonical.result_record"
+                        " WHERE tenant_id = %s AND sealed IS NOT NULL", (tenant_id,))
+        for rid, sealed in results:
+            progress()
+            sealed_n += 1
+            try:
+                opened(rid, "result", bytes(sealed))
+            except (InvalidTag, KeyError, TypeError, ValueError):
+                sealed_bad += 1
+                if diagnostic is not None:
+                    diagnostic.setdefault("sealed_records", {"kind": "result", "result_id": rid})
+    return {"payloads": {"referenced": len(refs), "mismatched": bad, "undecryptable": undecryptable},
+            "sealed_records": {"checked": sealed_n, "undecryptable": sealed_bad},
+            "scope_keys_missing": missing, "wrapped_keys_invalid": invalid}
+
+
+def _cut_ok(report, payload_count):
+    return (report["payloads"]["referenced"] == payload_count
+            and not report["payloads"]["mismatched"] and not report["payloads"]["undecryptable"]
+            and not report["sealed_records"]["undecryptable"]
+            and not report["scope_keys_missing"] and not report["wrapped_keys_invalid"])
+
+
+def _check_log(data, key, expected):
+    frames, end = rl.read_frames(data)
+    chain = rl.authenticated_prefix(key, frames)
+    operations = {e.position for e in chain if e.body["kind"] in rl.OPERATION_KINDS}
+    decisions = {e.body["decides"] for e in chain if e.body["kind"] in rl.DECISION_KINDS}
+    return {"entries": len(frames), "authenticated": len(chain), "expected": expected["last"],
+            "trailing_bytes": len(data) - end,
+            "closure_matches": sorted(operations - decisions) == expected["undecided"]}
+
+
+def _log_ok(report):
+    return (report["entries"] == report["authenticated"] == report["expected"]
+            and report["trailing_bytes"] == 0 and report["closure_matches"])

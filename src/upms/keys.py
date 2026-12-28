@@ -19,7 +19,7 @@ and the KMS removal follows; ``complete_destructions`` finishes an interrupted r
 
 **Copies** (``inventory_copies``) lists every copy of one key version that is or may be
 recoverable: its wrapped form under each scope-key version it has had, each rotation candidate that
-may have wrapped it, the ``upmsd`` key cache while it holds the version, each archive in staging
+may have wrapped it, each process that holds it unwrapped now, each archive in staging
 and each archive copy that may still exist and was cut after the version was created (readings
 I-65, I-67, I-68).
 
@@ -37,26 +37,11 @@ from typing import Callable
 import psycopg
 from psycopg.types.json import Jsonb
 
-from . import archive, crypto, gateb_entry, reconcile
-from .committer import Committer, Txn
+from .db.serving import connect
+from . import archive, backup_work, crypto, gateb_entry, reconcile
+from .committer import Committer, Txn, cache_holders
 from .errors import UpmsError
 from .ids import new_id
-
-# The version-1 row of every scope that has none: migration 5 runs it on an existing database, and
-# a restore runs it after loading an archive of an earlier schema (reading I-41, I-61).
-BACKFILL_SQL = (
-    "INSERT INTO canonical.scope_key_version"
-    " (scope_key_ref, tenant_id, commit_position, committed_at, scope_id, version, state)"
-    " SELECT s.scope_key_ref, s.tenant_id, s.commit_position, s.committed_at, s.scope_id, 1, 'live'"
-    " FROM canonical.scope s WHERE NOT EXISTS (SELECT 1 FROM canonical.scope_key_version v"
-    "  WHERE v.tenant_id = s.tenant_id AND v.scope_id = s.scope_id)"
-    " ON CONFLICT DO NOTHING")
-
-FIRST_SCHEMA = 5          # the schema version that has scope_key_version
-
-
-def backfill_versions(conn: psycopg.Connection) -> int:
-    return conn.execute(BACKFILL_SQL).rowcount
 
 
 def versions(conn: psycopg.Connection, tenant_id: str, scope_id: str | None = None) -> list[dict]:
@@ -103,7 +88,7 @@ def rotate_scope_key(committer: Committer, scope_id: str, *,
     """
     kms = committer.kms
     tenant = committer.tenant_id
-    with psycopg.connect(committer.conninfo, autocommit=True) as c:
+    with connect(committer.conninfo, autocommit=True) as c:
         row = c.execute("SELECT scope_key_ref FROM canonical.scope WHERE scope_id = %s AND tenant_id = %s",
                         (scope_id, tenant)).fetchone()
     if row is None:
@@ -200,7 +185,7 @@ def _abandon(committer: Committer, ref: str) -> bool:
             (txn.position, ref, tenant)).rowcount)
 
     committer.internal(fn)
-    with psycopg.connect(committer.conninfo, autocommit=True) as c:
+    with connect(committer.conninfo, autocommit=True) as c:
         state = c.execute("SELECT state FROM canonical.scope_key_version WHERE scope_key_ref = %s"
                           " AND tenant_id = %s", (ref, tenant)).fetchone()
     if state is None or state[0] != "abandoned":
@@ -210,25 +195,44 @@ def _abandon(committer: Committer, ref: str) -> bool:
 
 # ==================================================================== destruction
 
-def _archive_copies_holding(conn: psycopg.Connection, tenant: str, created: int,
-                            retired: int | None) -> list[str]:
-    """Surviving archive copies whose cuts fall within the supplied version's copy interval."""
-    copies = [r[0] for r in conn.execute(
-        "SELECT backup_id FROM canonical.backup_inventory WHERE tenant_id = %s AND kind = 'archive'"
-        " AND may_exist AND lower(covered_positions) >= %s AND (%s::bigint IS NULL OR lower(covered_positions) < %s)"
-        " ORDER BY backup_id", (tenant, created, retired, retired)).fetchall()]
-    copies.extend(item["copy"] for item in reconcile.source_copies(conn, tenant, created, retired)
-                  if item["may_exist"])
-    return copies
+def _archive_filter(cut, created, removed, subject):
+    window, params = (("upms_meta.archive_unit_window(tenant_id, %s)", (subject,)) if subject is not None
+                      else ("int8range(%s::bigint, %s::bigint)", (created, removed)))
+    return (f"upms_meta.archive_covers(int8multirange(int8range({cut}, {cut}, '[]')), cut_history,"
+            f" int8multirange({window}), h.history, h.restored)", params)
 
 
-def _staging_holding(conn: psycopg.Connection, tenant: str, created: int, retired: int | None) -> list[str]:
-    """Archives in staging that may hold a version: their cut is not yet known, or lies in its
-    interval (reading I-68)."""
-    return [r[0] for r in conn.execute(
-        "SELECT archive_id FROM upms_meta.archive_staging WHERE tenant_id = %s AND (cut IS NULL OR"
-        " (cut >= %s AND (%s::bigint IS NULL OR cut < %s))) ORDER BY archive_id",
-        (tenant, created, retired, retired)).fetchall()]
+def _archive_rows(conn, tenant, created, retired, subject):
+    condition, params = _archive_filter("lower(covered_positions)", created, retired, subject)
+    return conn.execute(
+        "SELECT backup_id, archive_id, target, name, lower(covered_positions), state, closure,"
+        " cut_history IS NOT DISTINCT FROM h.history"
+        " FROM canonical.backup_inventory CROSS JOIN upms_meta.archive_history(%s) h"
+        " WHERE tenant_id = %s AND kind = 'archive'"
+        f" AND may_exist AND {condition} ORDER BY backup_id", (tenant, tenant, *params)).fetchall()
+
+
+def _archive_copies_holding(conn, tenant, created, retired, subject=None):
+    return [r[0] for r in _archive_rows(conn, tenant, created, retired, subject)] + [
+        item["copy"] for item in reconcile.source_copies(conn, tenant, created, retired) if item["may_exist"]]
+
+
+def _physical_copies_holding(conn, tenant, created, retired, attested=()):
+    """A base, a WAL segment or a snapshot on the secondary node that may hold what the version protected."""
+    return conn.execute(
+        "SELECT 1 FROM canonical.backup_inventory WHERE tenant_id = %s AND kind <> 'archive'"
+        " AND exit_basis IS NULL AND (upper_inf(covered_positions) OR upper(covered_positions) > %s)"
+        " AND (%s::bigint IS NULL OR coalesce(key_rewrite_position, lower(covered_positions)) IS NULL"
+        " OR coalesce(key_rewrite_position, lower(covered_positions)) < %s)"
+        " AND NOT (backup_id = ANY(%s)) LIMIT 1",
+        (tenant, created, retired, retired, sorted(attested))).fetchone() is not None
+
+
+def _staging_holding(conn, tenant, created, retired, subject=None):
+    """Staged archives whose cuts may cover the version (reading I-68)."""
+    condition, params = _archive_filter("cut", created, retired, subject)
+    return conn.execute("SELECT archive_id, cut FROM upms_meta.archive_staging CROSS JOIN upms_meta.archive_history(%s) h"
+                        f" WHERE tenant_id = %s AND {condition} ORDER BY archive_id", (tenant, tenant, *params)).fetchall()
 
 
 @gateb_entry.guarded(data_dir=lambda committer, *args, **kwargs: committer.data_dir)
@@ -241,8 +245,9 @@ def destroy_scope_key(committer: Committer, scope_key_ref: str) -> dict:
     F-I7P-06). Reasons: ``live`` (the scope wraps under it), ``rotation_pending`` (it is a
     rotation's candidate), ``protects_key_versions`` (a key version is wrapped under it),
     ``archive_pin`` (an archive build pins the tenant's keys), ``archive_staging`` (an archive in
-    staging may hold it) and ``archive_copies`` (an archive copy that may still exist holds it;
-    their ``backup_id`` values are listed). An abandoned candidate is returned as it is.
+    staging may hold it), ``archive_copies`` (an archive copy that may still exist holds it;
+    their ``backup_id`` values are listed) and ``physical_copies`` (a base, a WAL segment or a
+    snapshot on the secondary node may hold it). An abandoned candidate is returned as it is.
     """
     tenant = committer.tenant_id
 
@@ -278,21 +283,26 @@ def destroy_scope_key(committer: Committer, scope_key_ref: str) -> dict:
         staged = _staging_holding(conn, tenant, created, retired)
         if staged:
             reasons.append("archive_staging")
+        if not reasons and (work_reason or generation is not None and generation != backup_work.generation(conn, tenant)):
+            reasons.append("archive_staging")
         if reconcile.holds_keys(conn, tenant, created):
             reasons.append("unresolved_archive_copies")
         held = _archive_copies_holding(conn, tenant, created, retired)
         if held:
             reasons.append("archive_copies")
             out["archive_copies"] = held
+        if _physical_copies_holding(conn, tenant, created, retired):
+            reasons.append("physical_copies")
         if reasons:
             return {**out, "state": state, "deferred": reasons}
         conn.execute("UPDATE canonical.scope_key_version SET state = 'destroyed', destroyed_position = %s"
                      " WHERE scope_key_ref = %s AND tenant_id = %s", (txn.position, scope_key_ref, tenant))
         return {**out, "state": "destroyed", "position": txn.position}
 
-    out = committer.internal(fn)
-    if out["state"] == "destroyed" and not out.get("already"):
-        out["kms_removed"] = _remove(committer.kms, scope_key_ref)
+    with backup_work.custody(committer) as (work_reason, generation):
+        out = committer.internal(fn)
+        if out["state"] == "destroyed" and not out.get("already"):
+            out["kms_removed"] = _remove(committer.kms, scope_key_ref)
     return out
 
 
@@ -300,7 +310,7 @@ def destroy_scope_key(committer: Committer, scope_key_ref: str) -> dict:
 def reclaim_scope_wrappers(committer: Committer) -> None:
     """Retry retired wrappers when the inventory no longer holds their versions."""
     tenant = committer.tenant_id
-    with psycopg.connect(committer.conninfo, autocommit=True) as conn:
+    with connect(committer.conninfo, autocommit=True) as conn:
         if archive.pinned(conn, tenant):
             return
         ready = []
@@ -309,6 +319,7 @@ def reclaim_scope_wrappers(committer: Committer) -> None:
                 " WHERE tenant_id = %s AND state = 'retired' ORDER BY version", (tenant,)):
             if not (_archive_copies_holding(conn, tenant, created, retired)
                     or _staging_holding(conn, tenant, created, retired)
+                    or _physical_copies_holding(conn, tenant, created, retired)
                     or reconcile.holds_keys(conn, tenant, created)):
                 ready.append(ref)
     for ref in ready:
@@ -334,7 +345,7 @@ def complete_destructions(committer: Committer) -> list[str]:
     Meant for start-up, when no rotation is running. A rotation still running when it is called is
     refused safely: its activation finds its candidate abandoned and commits nothing."""
     tenant = committer.tenant_id
-    with psycopg.connect(committer.conninfo, autocommit=True) as c:
+    with connect(committer.conninfo, autocommit=True) as c:
         pending = [r[0] for r in c.execute(
             "SELECT scope_key_ref FROM canonical.scope_key_version WHERE tenant_id = %s AND state = 'pending'"
             " ORDER BY scope_key_ref", (tenant,)).fetchall()]
@@ -343,7 +354,7 @@ def complete_destructions(committer: Committer) -> list[str]:
             "UPDATE canonical.scope_key_version SET state = 'abandoned', destroyed_position = %s"
             " WHERE scope_key_ref = %s AND tenant_id = %s AND state = 'pending'",
             (txn.position, ref, tenant)).rowcount)
-    with psycopg.connect(committer.conninfo, autocommit=True) as c:
+    with connect(committer.conninfo, autocommit=True) as c:
         refs = [r[0] for r in c.execute(
             "SELECT scope_key_ref FROM canonical.scope_key_version WHERE tenant_id = %s"
             " AND state IN ('destroyed', 'abandoned') ORDER BY scope_key_ref", (tenant,)).fetchall()]
@@ -390,6 +401,10 @@ def inventory_copies(conn: psycopg.Connection, tenant_id: str, key_id: str, key_
     - ``candidate``: a rotation candidate (``pending``, or ``abandoned`` after a failed rotation)
       that may have wrapped it in an aborted activation, so a form wrapped under it may be in the
       database's files; with ``recoverable`` as above;
+    - ``cache``: an unwrapped copy held now, with its holder as ``identity``: ``upmsd``, or a
+      worker process that has a lease on it. Its own copies only the running ``upmsd`` knows; a
+      worker's lease is recorded with its attempt before the key leaves ``upmsd``, and the running
+      ``upmsd`` also knows which of them the worker has let go. Each ends within 60 s of its unwrap;
     - ``staging``: an archive in staging that may hold it (its ``cut`` once known);
     - ``archive``: an archive copy that may still exist and was cut after the key version was
       created, with its ``state`` and the scope-key version its key part wraps it under.
@@ -429,16 +444,15 @@ def inventory_copies(conn: psycopg.Connection, tenant_id: str, key_id: str, key_
             continue          # abandoned before this key version existed
         out.append({"kind": "candidate", "identity": ref, "state": vstate,
                     "recoverable": _recoverable(vstate, ref, kms)})
-    for r in conn.execute("SELECT archive_id, cut FROM upms_meta.archive_staging WHERE tenant_id = %s"
-                          " AND (cut IS NULL OR (cut >= %s AND (%s::bigint IS NULL OR cut < %s))) ORDER BY archive_id",
-                          (tenant_id, created, destroyed, destroyed)).fetchall():
-        out.append({"kind": "staging", "archive_id": r[0], "cut": r[1]})
-    for r in conn.execute(
-            "SELECT backup_id, archive_id, target, name, lower(covered_positions), state, closure"
-            " FROM canonical.backup_inventory WHERE tenant_id = %s AND kind = 'archive' AND may_exist"
-            " AND lower(covered_positions) >= %s AND (%s::bigint IS NULL OR lower(covered_positions) < %s)"
-            " ORDER BY backup_id", (tenant_id, created, destroyed, destroyed)).fetchall():
-        wrapper = next((e["identity"] for e in history if e.get("wrapper") == "kms" and _covers(e, created, r[4])),
+    out.extend({"kind": "cache", "identity": holder}
+               for holder in cache_holders(conn, tenant_id, key_id, key_version, kms))
+    unit = subject if key_kind == "unit_data" else None
+    for identity, cut in _staging_holding(conn, tenant_id, created, destroyed, unit):
+        out.append({"kind": "staging", "archive_id": identity, "cut": cut})
+    for r in _archive_rows(conn, tenant_id, created, destroyed, unit):
+        wrapper = next((e["identity"] for e in history if r[7] and r[4] is not None
+                        and e.get("wrapper") == "kms"
+                        and _covers(e, created, r[4])),
                        None)
         out.append({"kind": "archive", "backup_id": r[0], "archive_id": r[1], "target_id": r[2],
                     "name": r[3], "cut": r[4], "state": r[5], "wrapper": wrapper,
@@ -526,21 +540,56 @@ def _disabled_standby_hold(window, created, destroyed, copies):
 
 RETIRE_BATCH = 64
 
+_RETIRE_COLUMNS = ("key_id, key_version, key_kind, subject_ref, commit_position, unused_position,"
+                   " scope_key_ref, coalesce(wrapped_removed_position, destroyed_position)")
+# Current, unmarked and foreign cuts are three groups, regardless of restore count.
+_ARCHIVE_BRANCH = "CASE WHEN cut_history IS DISTINCT FROM h.history AND cut_history IS NOT NULL THEN '' ELSE cut_history END"
+_RETIRE_CUSTODY = """WITH context AS MATERIALIZED (SELECT * FROM upms_meta.archive_history(%s)),
+    writes AS MATERIALIZED (
+      SELECT max(commit_position) AS latest,
+             max(commit_position) FILTER (WHERE lower(covered_positions) IS NULL) AS unknown_cut,
+             max(commit_position) FILTER (WHERE cut_history IS DISTINCT FROM h.history) AS other_history
+      FROM canonical.backup_inventory, context h WHERE tenant_id = %s AND kind = 'archive' AND may_have_written) """
+_RETIRE_STATES = """(k.state IN ('retired','destroy_pending') OR
+    (k.state = 'destroyed' AND k.key_kind = 'unit_data' AND EXISTS (
+      SELECT FROM context h, writes w, LATERAL (
+        SELECT upms_meta.archive_unit_window(k.tenant_id, k.subject_ref) AS span,
+               coalesce(k.destruction_checked_position, -1) AS checked OFFSET 0
+      ) u WHERE CASE
+        WHEN (w.latest > u.checked) IS NOT TRUE OR isempty(u.span) THEN false
+        WHEN w.unknown_cut > u.checked OR (w.other_history > u.checked AND (lower(u.span) > h.restored) IS NOT TRUE)
+          THEN true
+        ELSE EXISTS (SELECT FROM canonical.backup_inventory b WHERE b.tenant_id = k.tenant_id
+          AND b.kind = 'archive' AND b.may_have_written AND b.commit_position > u.checked
+          AND lower(b.covered_positions) BETWEEN coalesce(lower(u.span), 0) AND coalesce(upper(u.span) - 1, 9223372036854775807)
+          AND (b.cut_history IS NULL OR b.cut_history = h.history)) END)))"""
+
 
 def _retirement_batch(conn, tenant, after):
     return conn.execute(
-        "SELECT key_id, key_version, key_kind, subject_ref, commit_position, unused_position,"
-        " scope_key_ref, coalesce(wrapped_removed_position, destroyed_position)"
-        " FROM canonical.key_inventory WHERE tenant_id = %s AND state IN ('retired','destroy_pending')"
+        _RETIRE_CUSTODY + f"SELECT {_RETIRE_COLUMNS} FROM canonical.key_inventory k WHERE tenant_id = %s AND {_RETIRE_STATES}"
         " AND (key_id,key_version) > (%s, %s) ORDER BY key_id, key_version LIMIT %s",
-        (tenant, *after, RETIRE_BATCH)).fetchall()
+        (tenant, tenant, tenant, *after, RETIRE_BATCH)).fetchall()
 
 
-def _retirement_ready(conn, tenant, row, window):
+def _retirement_context(conn, tenant):
+    from .replica import custody_window
+
+    before, physical = conn.execute("""
+        SELECT coalesce((SELECT max(commit_position) FROM canonical.unresolved_copy WHERE tenant_id = %(tenant)s
+            AND (state = 'open' OR residual_entries @> '[{"may_exist":true}]')), 0),
+               EXISTS (SELECT FROM canonical.backup_inventory WHERE tenant_id = %(tenant)s
+                       AND kind <> 'archive' AND exit_basis IS NULL)
+        """, {"tenant": tenant}).fetchone()
+    return custody_window(conn, tenant), before, [c["cut"] for c in reconcile.source_copies(conn, tenant) if c["may_exist"]], physical
+
+
+def _retirement_ready(conn, tenant, row, context, *, check_portable=True):
     from .deletion import unit_secondary_copies
 
     key, version, kind, subject, created, unused, _, destroyed = row
-    if reconcile.holds_keys(conn, tenant, created):
+    window, restore_before, source_cuts, physical = context
+    if created < restore_before or any(created <= cut and (destroyed is None or cut < destroyed) for cut in source_cuts):
         return False
     if kind == "unit_data":
         if unused is None:
@@ -554,31 +603,50 @@ def _retirement_ready(conn, tenant, row, window):
             " AND a.pid<>pg_backend_pid() AND age(a.backend_xmin)>=age(k.xmin) LIMIT 1",
             (tenant, key, version)).fetchone():
         return False  # A live read can still see the old catalog and wrapped version through MVCC.
-    if (_staging_holding(conn, tenant, created, destroyed)
-            or _archive_copies_holding(conn, tenant, created, destroyed)):
+    unit = subject if kind == "unit_data" else None
+    if check_portable and (_staging_holding(conn, tenant, created, destroyed, unit)
+                           or _archive_rows(conn, tenant, created, destroyed, unit)):
         return False
     if kind == "unit_data":
         copies = unit_secondary_copies(conn, tenant, subject, window=window)
         if any(copy["may_exist"] for copy in copies) or _disabled_standby_hold(window, created, destroyed, copies):
             return False
+    if not physical:
+        return True
     attested = _attested_unit_copies(conn, tenant, subject) if kind == "unit_data" else set()
-    return conn.execute(
-        "SELECT 1 FROM canonical.backup_inventory WHERE tenant_id = %s AND kind <> 'archive'"
-        " AND exit_basis IS NULL AND (upper_inf(covered_positions) OR upper(covered_positions) > %s)"
-        " AND (%s::bigint IS NULL OR coalesce(key_rewrite_position, lower(covered_positions)) IS NULL"
-        " OR coalesce(key_rewrite_position, lower(covered_positions)) < %s)"
-        " AND NOT (backup_id = ANY(%s)) LIMIT 1",
-        (tenant, created, destroyed, destroyed, sorted(attested))).fetchone() is None
+    return not _physical_copies_holding(conn, tenant, created, destroyed, attested)
+
+
+def unit_destruction_states(conn, tenant, subjects, *, work_pending, history):
+    rows = conn.execute(f"""
+        WITH h(history, restored) AS (VALUES (%s::text, %s::bigint)), copies AS MATERIALIZED (
+          SELECT {_ARCHIVE_BRANCH} AS branch, range_agg(int8range(cut, cut, '[]')) AS cuts FROM (
+            SELECT cut_history, lower(covered_positions) AS cut FROM canonical.backup_inventory
+            WHERE tenant_id = %s AND kind = 'archive' AND may_exist
+            UNION ALL SELECT cut_history, cut FROM upms_meta.archive_staging WHERE tenant_id = %s
+          ) a, h GROUP BY branch)
+        """ + f"SELECT {_RETIRE_COLUMNS}, state, state = 'destroyed' AND EXISTS ("
+        " SELECT FROM copies c, h WHERE upms_meta.archive_covers(c.cuts, c.branch,"
+        " int8multirange(upms_meta.archive_unit_window(k.tenant_id, k.subject_ref)), h.history, h.restored))"
+        " FROM canonical.key_inventory k WHERE tenant_id = %s AND key_kind = 'unit_data' AND subject_ref = ANY(%s)",
+        (*history, tenant, tenant, tenant, subjects)).fetchall()
+    if any(row[-2] == "destroyed" for row in rows) and not work_pending:
+        context = _retirement_context(conn, tenant)
+    states = {}
+    for *row, state, portable in rows:
+        if state == "destroyed" and (work_pending or portable or not _retirement_ready(
+                conn, tenant, row, context, check_portable=False)):
+            state = "destroy_pending"
+        states[state] = states.get(state, 0) + 1
+    return states
 
 
 def retirement_plan(conn, tenant, after):
     """Find one bounded page of actionable keys without holding the commit lock."""
-    from .replica import custody_window
-
     if archive.pinned(conn, tenant):
-        return [], after
+        return [], None
     rows = _retirement_batch(conn, tenant, after)
-    window = custody_window(conn, tenant) if rows else None
+    context = _retirement_context(conn, tenant) if rows else None
     ready = []
     for row in rows:
         key, version, kind, subject, _, unused, _, removed = row
@@ -590,16 +658,14 @@ def retirement_plan(conn, tenant, after):
             if unused_live:
                 ready.append((key, version))
                 continue
-        if _retirement_ready(conn, tenant, row, window):
+        if _retirement_ready(conn, tenant, row, context):
             ready.append((key, version))
-    return ready, rows[-1][:2] if len(rows) == RETIRE_BATCH else ("", 0)
+    return ready, rows[-1][:2] if len(rows) == RETIRE_BATCH else None
 
 
 @gateb_entry.guarded(data_dir=lambda txn, **kwargs: txn._committer.data_dir)
-def destroy_retired(txn, *, after=("", 0), planned=None):
+def destroy_retired(txn, *, after=("", 0), planned=None, work_clear=None):
     """Recheck and finalize retired versions after the last listed copy has left."""
-    from .replica import custody_window
-
     conn, tenant = txn.conn, txn.tenant_id
     if archive.pinned(conn, tenant):
         return
@@ -630,19 +696,18 @@ def destroy_retired(txn, *, after=("", 0), planned=None):
              AND (d.custody_summary->>'legacy_pending')::bigint > 0""",
         (txn.position, ids, versions, tenant, txn.position))
     candidates = conn.execute(
-        "SELECT k.key_id, k.key_version, k.key_kind, k.subject_ref, k.commit_position, k.unused_position,"
-        " k.scope_key_ref, coalesce(k.wrapped_removed_position, k.destroyed_position)"
+        _RETIRE_CUSTODY + f"SELECT {_RETIRE_COLUMNS}"
         " FROM canonical.key_inventory k JOIN unnest(%s::text[], %s::integer[]) AS b(key_id,key_version)"
-        " USING (key_id,key_version) WHERE k.tenant_id = %s AND k.state IN ('retired','destroy_pending')",
-        (ids, versions, tenant)).fetchall()
-    window = custody_window(conn, tenant) if candidates else None
+        f" USING (key_id,key_version) WHERE k.tenant_id = %s AND {_RETIRE_STATES}",
+        (tenant, tenant, ids, versions, tenant)).fetchall()
+    context = _retirement_context(conn, tenant) if candidates and work_clear is not False else None
     for row in candidates:
         key, version, kind, subject, _, _, _, removed = row
         if kind != "unit_data" and removed is None and not _derived_in_use(conn, tenant, kind, subject, version):
             conn.execute("UPDATE canonical.key_inventory SET wrapped_key=''::bytea, wrapped_removed_position=%s"
                          " WHERE key_id=%s AND key_version=%s", (txn.position, key, version))
             row = (*row[:-1], txn.position)
-        if not _retirement_ready(conn, tenant, row, window):
+        if work_clear is False or not _retirement_ready(conn, tenant, row, context):
             continue
         key, version, _, subject, _, _, wrapper, destroyed = row
         if destroyed is None:
@@ -650,5 +715,6 @@ def destroy_retired(txn, *, after=("", 0), planned=None):
         txn._committer.key_cache.drop_subject(subject)
         conn.execute(
             "UPDATE canonical.key_inventory SET wrapped_key = ''::bytea, state = 'destroyed',"
-            " destroyed_position = %s WHERE tenant_id = %s AND key_id = %s AND key_version = %s",
-            (txn.position, tenant, key, version))
+            " destroyed_position = coalesce(destroyed_position, %s), destruction_checked_position = %s"
+            " WHERE tenant_id = %s AND key_id = %s AND key_version = %s",
+            (txn.position, txn.position, tenant, key, version))

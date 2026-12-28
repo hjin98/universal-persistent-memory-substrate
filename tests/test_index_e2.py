@@ -5,13 +5,14 @@ import io
 import json
 import time
 import unittest
-from contextlib import nullcontext, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import psycopg
 
-from upms import analyzer, authz, cli, crypto, e2, eq, index, index_reference, lexical, mcp, reads, rendering
+from upms import analyzer, authz, cli, crypto, e2, eq, index, index_reference, lexical, mcp, reads, rendering, search
 from upms.db import migrate
 from upms.errors import UpmsError
 from upms.ids import new_id
@@ -87,7 +88,7 @@ class Offline(unittest.TestCase):
         for hit in hits:
             lo, hi = hit.byte_range
             self.assertEqual(raw[lo - 17:hi - 17].decode(), hit.value)
-            self.assertEqual((hit.version, hit.span), ("1", ("example", 2)))
+            self.assertEqual((hit.version, hit.span), ("3", ("example", 2)))
         with patch.object(eq, "extract", side_effect=AssertionError("shared extractor")):
             oracle = set(index_reference._identifiers(raw))
         self.assertEqual(oracle, {(h.kind, h.value, (h.byte_range[0] - 17, h.byte_range[1] - 17)) for h in hits})
@@ -139,8 +140,8 @@ class Offline(unittest.TestCase):
             lexical.Span("rendered", 0, 2, "rendered:digest:run", 0, len(raw["rendered"]), "en", "Latn",
                          original_revision="original", original_span=0),
         )
-        segment = index.Segment("s1", scope, 1, 2, 1, "1")
-        structural_segment = replace(segment, identity="s2", tier="E2")
+        segment = index.Segment("s1", scope, 1, 2, 1, analyzer.VERSION)
+        structural_segment = replace(segment, identity="s2", tier="E2", version=eq.VERSION)
         first, second = index.Builder(segment), e2.Builder(structural_segment)
         for span in spans:
             first.add(span, lexical.analyze_span(span, raw[span.revision]), key)
@@ -191,7 +192,7 @@ class Offline(unittest.TestCase):
                 return raw[span.revision]
 
             def render_input(self, conn, span):
-                return tuple(rendering.insertion_ranges(edit)), raw["original"].decode(), spans[0]
+                return tuple(rendering.insertion_ranges(edit)), raw["original"].decode(), spans[0], raw[span.revision].decode()
 
             def evaluate(self, snapshot, plan, stop=None):
                 return snapshot.evaluate(plan, index_key=self.index_key, read=self.read, clock=self.clock,
@@ -411,7 +412,7 @@ class RenderingSourceClasses(Integration):
                                   (env["result"]["revision_id"],)), [(["A", "M", "R"],)])
 
 class RenderingExpansion(Integration):
-    def test_T163_expand_refuses_readable_rendering_like_unreadable_revision(self):
+    def test_T163_expand_withholds_readable_rendering_and_keeps_the_unreadable_refusal(self):
         source = self.put("He fixed it yesterday.")
         revision = self.add_render(source)["result"]["revision_id"]
         unreadable = self.put("Private text.")
@@ -423,18 +424,19 @@ class RenderingExpansion(Integration):
             self.assertFalse(authz.readable(conn, caller, unreadable))
 
         envelopes = []
-        for ref in (revision, unreadable):
+        for ref, error in ((revision, "unsupported_in_slice"), (unreadable, "not_found_or_unauthorized"),
+                           (new_id(), "not_found_or_unauthorized")):
             response = self.ok(self.mcp, "expand", revision=ref, detail="full")
             self.assertIsNone(response["result"])
             self.assertIsNone(response["content"])
             self.assertIsNone(response["right_id"])
             envelope = self.envelope(response)
+            self.assertEqual(envelope["error"], {"error": error})
             # Accounting gives each refusal its own release identity and envelope size.
             envelope.pop("release_record_ref")
             envelope.pop("sizes")
             envelopes.append(envelope)
-        self.assertEqual(envelopes[0], envelopes[1])
-        self.assertEqual(envelopes[0]["error"], {"error": "not_found_or_unauthorized"})
+        self.assertEqual(envelopes[1], envelopes[2])
 
 class RenderingCoordinates(Integration):
     def test_T163_nonzero_source_span_and_route_coordinates(self):
@@ -465,6 +467,208 @@ class RenderingCoordinates(Integration):
         negative = self.structural(And((bob, Not(copied))), snap)
         self.assertEqual(negative.matches, {})
         self.assertTrue(negative.absence)
+
+    def test_p37_neither_key_nor_text_waits_for_the_next_file(self):
+        """D4 §9.6 (F-B19-02): E1, E2 and the word counts read one file after another. A hit keeps the text of its
+        span, which is the answer. The rest of its note, or of the rendering, is not kept, and no key is."""
+        from .test_large_capture_db import holders, known_keys
+
+        def note(word):
+            first, second = "The quokka protocol. ", f"He fixed PR #123 {word}."
+            return self.put(first + second, tags=((first, "en", "Latn"), (second, "en", "Latn")))
+
+        source = note("today")
+        other = note("yesterday")
+        rendered = self.add_render(source, of_span=1)["result"]["revision_id"]
+        self.build()
+        self.build(tier="E2")
+        late = [note("tomorrow") for _ in range(2)]             # not in the index
+        own = {(revision, no) for revision in (source, other, *late) for no in range(2)} | {(rendered, 0)}
+        snap, get, seen = self.snap(own), self.jobs.store.get, []
+        words = b"The quokka protocol"
+
+        def look(*args):
+            seen.append(holders(words, keys))
+            return get(*args)
+
+        def counted():
+            everything = {(s.revision, s.number) for s in snap.spans}
+            stats = snap.term_statistics({"quokka"}, analyzer.ORIGINAL, everything, index_key=self.jobs.index_key,
+                                         read=self.jobs.read, clock=self.jobs.clock)
+            return stats.df["quokka"]
+
+        with known_keys(self.inst.committer.kms) as keys, patch.object(self.jobs.store, "get", look):
+            for name, reads_, act, answer in (
+                    ("E1", 4, lambda: len(self.jobs.evaluate(snap, snap.compile(Term("fixed"), "und")).matches), 4),
+                    ("E2", 2, lambda: len(self.structural(Structural("issue", "#123"), snap).matches), 2),
+                    ("counts", len(late), counted, 4)):
+                with self.subTest(name):
+                    seen.clear()
+                    self.assertEqual(act(), answer)
+                    self.assertGreaterEqual(len(seen), reads_)
+                    self.assertEqual([found for found in seen if found], [])
+            words = b"[Bob"                                     # of the rendering, while its source is read
+            for name, predicate in (("E1 rendering", Term("Bob")), ("E2 rendering", Structural("issue", "#654"))):
+                with self.subTest(name):
+                    seen.clear()
+                    self.assertEqual(set(self.structural(predicate, snap).matches), {(rendered, 0)})
+                    self.assertGreaterEqual(len(seen), 3)
+                    self.assertEqual([found for found in seen if found], [])
+        self.assertTrue(keys)
+
+    def test_p55d_work_whose_time_ends_in_a_wait_reports_only_what_it_had(self):
+        """D4 §15 (Amendment 15, F-B64-03). At each wait in turn the work turns out to have taken a copy whose 60 s are
+        over, while the scope's own key would still serve. Nothing read before that wait is used after it."""
+        indexed = [self.put(f"The quokka fixed #{number} here.") for number in (4711, 4711)]
+        self.build()
+        self.build(tier="E2")
+        late = [self.put("The quokka fixed #4711 later.") for _ in range(2)]
+        own, wait, read = {(ref, 0) for ref in (*indexed, *late)}, lexical.statement_deadline, self.jobs.read
+        snap = self.snap(own)
+
+        def cut(at, act):
+            """``act`` whose ``at``-th wait outlasts it: the number of waits, what it had by then, and its answer."""
+            live, before, waits = {}, None, 0
+            with self.inst.committer.key_cache.attempt(crypto.Attempt(self.jobs.clock)) as attempt:
+                def over():
+                    nonlocal waits, before
+                    waits += 1
+                    if waits == at:
+                        before = set(live.get("found", ()))
+                        attempt.started = self.jobs.clock() - crypto.KEY_CACHE_SECONDS
+
+                @contextmanager
+                def slow(*args):
+                    with wait(*args):
+                        yield
+                    over()
+
+                def slow_read(*args):
+                    found = read(*args)
+                    over()
+                    return found
+
+                def stop(found):
+                    live.setdefault("found", found)
+
+                with patch.object(lexical, "statement_deadline", slow), \
+                        patch.object(self.jobs, "read", slow_read if act == "counts" else read):
+                    if act == "E1":
+                        out = snap.evaluate(snap.compile(Term("quokka"), "und"), index_key=self.jobs.index_key,
+                                            read=self.jobs.read, clock=self.jobs.clock, stop=stop)
+                        self.assertEqual(out.evaluated, set(out.matches))
+                        found = set(out.matches)
+                    elif act == "E2":
+                        out = e2.lookup(snap, Structural("issue", "#4711"), self.jobs, stop=stop)
+                        self.assertEqual((out.evaluated, out.routes.keys()), (out.satisfied, out.satisfied))
+                        found = set(out.satisfied)
+                    else:
+                        out = snap.term_statistics({"quokka"}, analyzer.ORIGINAL, own, index_key=self.jobs.index_key,
+                                                   read=self.jobs.read, clock=self.jobs.clock)
+                        self.assertEqual((out.documents + out.uncounted, sum(out.df.values())), (4, out.documents))
+                        found = set(out.tf)
+            return waits, before, found
+
+        for act, whole in (("E1", own), ("E2", {(ref, 0) for ref in indexed}), ("counts", own)):
+            waits, _, found = cut(0, act)
+            self.assertEqual(found, whole)
+            self.assertGreaterEqual(waits, 3)
+            for at in range(1, waits + 1):
+                with self.subTest(act, wait=at, of=waits):
+                    _, before, found = cut(at, act)
+                    if act == "counts":                     # the part of the index first, then a file at each wait
+                        self.assertEqual(len(found), (0, 2, 3)[at - 1])
+                    else:
+                        self.assertEqual(found, before)
+
+    def rendered_note(self):
+        """A note, a rendering of it that is longer than an excerpt, and the rendering's span."""
+        source = self.put("He fixed PR #123 today, and " + "the log survives every crash, " * 30 + "says the quokka.")
+        rendered = self.add_render(source)["result"]["revision_id"]
+        snap = self.snap({(source, 0), (rendered, 0)})
+        spans = {(span.revision, span.number): span for span in snap.spans}
+        return source, rendered, snap, spans
+
+    def test_p37r_a_rendering_is_opened_after_the_last_file_and_row(self):
+        """D4 §9.6 (F-B23-01): what is sealed comes first, and then no key or text waits for the disk or the database."""
+        source, rendered, snap, spans = self.rendered_note()
+        span, seen, kms = spans[rendered, 0], [], self.inst.committer.kms
+
+        def noting(name, act):
+            return lambda *args, **options: (seen.append(name), act(*args, **options))[1]
+
+        with patch.object(self.jobs.store, "get", noting("file", self.jobs.store.get)), \
+                patch.object(snap.conn, "execute", noting("row", snap.conn.execute)), \
+                patch.object(kms, "unwrap", noting("key", kms.unwrap)):
+            for name, keys, act, answer in (
+                    ("edits", 1, lambda: self.jobs.read_edits(snap.conn, span)[0]["text"], " [Bob Lee, #654]"),
+                    ("rendering", 3, lambda: self.jobs.render_input(snap.conn, span)[3][:18], "He [Bob Lee, #654]")):
+                with self.subTest(name):
+                    seen.clear()
+                    self.assertEqual(act(), answer)
+                    self.assertIn("row", seen)
+                    self.assertEqual(seen[-keys:], ["key"] * keys, "a key or a text waits for a file or a row")
+                    self.assertEqual(seen.count("key"), keys)
+
+    def test_p37r2_the_sealed_edits_are_read_under_the_limit_of_their_operation(self):
+        """D4 §9.6, §14.4 (F-B26-05): E1 and E2 give the row what their own lease leaves, and nobody waits without a limit."""
+        source, rendered, *_ = self.rendered_note()
+        self.build()
+        self.build(tier="E2")
+        snap = self.snap({(source, 0), (rendered, 0)})
+        span = next(s for s in snap.spans if s.revision == rendered)
+        execute, index_key, clock, limits = snap.conn.execute, self.jobs.index_key, self.jobs.clock, []
+
+        def noting(query, *args, **options):
+            if "SELECT sealed FROM canonical.rendering" in str(query):
+                limits.append(execute("SELECT setting::int FROM pg_settings WHERE name = 'statement_timeout'").fetchone()[0])
+            return execute(query, *args, **options)
+
+        def short(*args, **options):
+            return lexical.Lease(index_key(*args, **options).key, clock() + 7)
+
+        def around():
+            with lexical.statement_deadline(snap.conn, clock() + 3, clock):
+                self.jobs.read_edits(snap.conn, span)
+
+        with patch.object(snap.conn, "execute", noting), patch.object(self.jobs, "index_key", short):
+            for name, limit, act in (
+                    ("alone", crypto.KEY_CACHE_SECONDS, lambda: self.jobs.read_edits(snap.conn, span)), ("around", 3, around),
+                    ("E1", 7, lambda: self.assertIn((rendered, 0), self.structural(Term("Bob"), snap).matches)),
+                    ("E2", 7, lambda: self.assertIn((rendered, 0), self.structural(Structural("issue", "#654"), snap).matches))):
+                with self.subTest(name):
+                    limits.clear()
+                    act()
+                    self.assertTrue(limits)
+                    self.assertGreater(min(limits), 0, "the row is read without a limit")
+                    self.assertLessEqual(max(limits), 1000 * limit)
+
+    def test_p37r_a_page_keeps_only_the_excerpt_of_a_rendering(self):
+        """D4 §9.6 (F-B23-01): the rest of the rendering is gone before its source is looked up and read."""
+        from .test_large_capture_db import holders
+
+        source, rendered, snap, spans = self.rendered_note()
+        get, execute, seen = self.jobs.store.get, snap.conn.execute, []
+
+        def looking(name, act):
+            def look(*args, **options):
+                seen.append((name, holders(b"says the quokka")))
+                return act(*args, **options)
+            return look
+
+        hits = [SimpleNamespace(revision=ref, spans={(ref, 0): [{"member": 0}]}, members={}) for ref in (rendered, source)]
+        outcome = SimpleNamespace(coordination={}, spans=spans)
+        with patch.object(self.jobs.store, "get", looking("file", get)), \
+                patch.object(snap.conn, "execute", looking("row", execute)):
+            texts, shown = search._page_texts(snap.conn, self.jobs, outcome, hits, [], self.sizer)
+        self.assertEqual([name for name, _ in seen].count("file"), 3)
+        self.assertEqual([found for _, found in seen if found], [])
+        self.assertTrue(texts[rendered].startswith("He [Bob Lee, #654] fixed PR #123 today"))
+        original, whole = texts[rendered, "original"]
+        self.assertTrue(texts[source].startswith(original))
+        self.assertTrue(original.startswith("He fixed PR #123 today"))
+        self.assertEqual(whole, [0, spans[source, 0].end])
+        self.assertEqual(shown[rendered, "original"], (source, 0, len(original)))
 
 class StructuralStorage(Integration):
     @SATISFIABLE
@@ -529,7 +733,7 @@ class StructuralAvailability(Integration):
         self.assertIn((first, 0), out.matches)
         self.assertIn((pending, 0), out.unevaluated_spans)
         self.assertNotIn((pending, 0), out.matches)
-        with patch.object(self.jobs, "index_key", return_value=lexical.Lease(b"!" * 32, 10**12)):
+        with patch.object(self.jobs, "index_key", return_value=lexical.Lease(b"!" * 32, self.jobs.clock() + 60)):
             wrong = self.structural(Structural("issue", "#701"))
         self.sql("DELETE FROM canonical.key_inventory WHERE key_kind = 'scope_index' AND subject_ref = %s",
                  (self.scope,))
@@ -558,7 +762,7 @@ class ExtractionManifest(Integration):
                     " FROM canonical.processing p JOIN canonical.input_manifest m ON m.manifest_id = p.input_manifest_ref"
                     " JOIN canonical.record r ON r.revision_id = p.revision_id"
                     " WHERE p.revision_id = %s", (worker.client.connection.index_job.segment.identity,))
-                self.assertEqual((row[0], row[2]["extractor"]), ("uncertain", "1"))
+                self.assertEqual((row[0], row[2]["extractor"]), ("uncertain", "3"))
                 inputs = {i["revision_id"]: (i["source_classes"], i["restriction_tags"]) for i in row[1]}
                 self.assertEqual(inputs[source], (["A"], ["embargo"]))
                 self.assertEqual(inputs[other], (["M"], ["local-only"]))

@@ -8,8 +8,9 @@ PostgreSQL and, in ``LiveSocket``, the real daemon, client and MCP adapter over 
   never stopped, whatever the launch record says (M3);
 * the isolated server admits only the bootstrap superuser (M1), is the upgrade's child, ends when the
   upgrade is killed, and holds the runtime lock until its last process has gone (F11, F12);
-* the upgrade killed at each cut (M7), a stop that cannot be verified, and a private directory that
-  cannot be removed keep the record: ``upmsd`` refuses, and a rerun publishes;
+* the upgrade of a current instance killed at each cut, a stop that cannot be verified, and a private
+  directory that cannot be removed leave nothing that a rerun does not settle (Amendment 8: without a mark
+  the registry alone decides); an interrupted migration is in ``test_upgrade_one_transaction.py``;
 * sessions take no libpq default and are refused when their peer is another server (M1);
 * a synchronous standby in any configuration source or on the last start's command line is refused, and
   a file changed during the migration has no effect on it (M9);
@@ -59,7 +60,7 @@ SERVICE_ROLES = ("upms_core", "upms_worker", "upms_backup")
 @unittest.skipUnless(PG_BIN, "UPMS_PG_BIN is not set")
 class UpgradeCase(unittest.TestCase):
     def setUp(self):
-        self.root = tempfile.mkdtemp(prefix="uu", dir="/tmp")
+        self.root = tempfile.mkdtemp(prefix="uu")
         # The package under test, as imported (a mutant run puts its copy first on the path).
         self.src = os.path.dirname(os.path.dirname(os.path.abspath(upms.__file__)))
         self.path = upms_cli.init(
@@ -153,7 +154,8 @@ class UpgradeCase(unittest.TestCase):
         return undo
 
     def serve(self):
-        proc = subprocess.Popen([*self.entry("daemon"), "--config", self.path], env=dict(os.environ),
+        proc = subprocess.Popen([*self.entry("daemon"), "--config", self.path],
+                                env={**os.environ, "UPMS_TEST_SIZER": "stand-in"},
                                 stderr=subprocess.PIPE, text=True)
         for _ in range(400):
             if os.path.exists(self.cfg.socket) or proc.poll() is not None:
@@ -204,7 +206,8 @@ class UpgradeCase(unittest.TestCase):
 
     def assert_published(self, done, applied):
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(json.loads(done.stdout), {"applied": applied, "resumed": [], "version": migrate.CODE_VERSION})
+        self.assertEqual(json.loads(done.stdout), {"applied": applied, "resumed": [], "state": "current",
+                                                   "version": migrate.CODE_VERSION})
         self.assert_nothing_left()
 
     def assert_nothing_left(self):
@@ -231,7 +234,7 @@ class UpgradeCase(unittest.TestCase):
         before = self.state()
         running = self.cli("upgrade")
         self.assertEqual(running.returncode, 3, running.stderr)
-        self.assertIn('"reason": "cluster_running"', running.stderr)
+        self.assertIn('"reason": "instance_busy"', running.stderr)
         self.assertEqual(self.state(), before)
         self.assertEqual(daemon.pg_listening_socket(self.cfg), self.cfg.pg_socket_dir)
         self.assertEqual(self.leftovers(), [])
@@ -285,7 +288,7 @@ class UpgradeCase(unittest.TestCase):
             held.stderr.close()
             raise
         self.crash(held)                                     # ... and then the server ends by itself
-        self.refused_maintenance()
+        self.assertIsNone(daemon.read_launch_record(self.cfg))
         self.assert_published(self.cli("upgrade"), [])
         proc = self.serve()
         try:
@@ -299,12 +302,14 @@ class UpgradeCase(unittest.TestCase):
             err = self.stop(proc)
         self.assertIn("fenced", err)
 
-    def test_pending_predecessor_migration_refuses_without_a_qualified_recovery_profile(self):
+    def test_a_pending_migration_refuses_without_the_recovery_key(self):
         daemon.pg_start(self.cfg)
-        with self.superuser() as c:                          # schema 44, as migration 45 found it
+        with self.superuser() as c:                          # the record of schema 44: no step runs before the refusal
             c.execute("REVOKE SELECT ON upms_migration.record FROM upms_worker")
             c.execute("REVOKE USAGE ON SCHEMA upms_migration FROM upms_worker")
-            c.execute("DELETE FROM upms_migration.record WHERE version = 45")
+            c.execute("ALTER TABLE upms_meta.restore_state DROP COLUMN proved_secondary")
+            c.execute("DROP SEQUENCE upms_meta.archive_look_order")      # a step may not touch one that exists
+            c.execute("DELETE FROM upms_migration.record WHERE version > 44")
         once = self.worker_once()
         self.assertEqual(once.returncode, 3, once.stderr)
         self.assertIn("startup_refused code=schema_unsupported reason=registry_unreadable", once.stderr)
@@ -315,8 +320,7 @@ class UpgradeCase(unittest.TestCase):
         daemon.pg_stop(self.cfg)
         done = self.cli("upgrade")
         self.assertEqual(done.returncode, 3, done.stderr)
-        self.assertIn('"reason": "recovery_profile_unavailable"', done.stderr)
-        self.assertIn('"schema_version": 44', done.stderr)
+        self.assertIn('"reason": "recovery_key_required"', done.stderr)
         self.assertIn('"maintenance": "stopped"', done.stderr)
         self.assert_nothing_left()
         daemon.pg_start(self.cfg)
@@ -329,11 +333,23 @@ class UpgradeCase(unittest.TestCase):
         finally:
             daemon.pg_stop(self.cfg)
 
-    def test_started_intent_stays_in_custody_even_when_the_registry_is_current(self):
-        self.crash(self.held_upgrade("upgrade.after_stop"))
-        record = daemon.read_launch_record(self.cfg)
-        record["phase"] = "migration_started"
+    def earlier_record(self, phase):
+        """What an earlier build left: its launch record and private directory."""
+        directory = "upgrade-0badcafe"
+        os.mkdir(os.path.join(self.runtime, directory), 0o700)
+        fd = os.open(self.cfg.pg_data, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            server = upgrade.Server(self.cfg, fd)
+            server.pin_stopped_cluster()
+            record = {"version": 1, "cluster": server.cluster_identity(), "directory": directory, "phase": phase}
+            server.close()
+        finally:
+            os.close(fd)
         daemon.write_launch_record(self.cfg, record)
+        return record
+
+    def test_started_intent_stays_in_custody_even_when_the_registry_is_current(self):
+        record = self.earlier_record("migration_started")
         journal = os.path.join(self.cfg.data_dir, daemon.LAUNCH_RECORD)
         with open(journal, "rb") as f:
             original = f.read()
@@ -425,7 +441,9 @@ class UpgradeCase(unittest.TestCase):
                     c.execute("SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity"
                               " WHERE usename = 'upms_worker'")
             return True
-        with patch.object(worker, "_serve_lane", lanes), patch.object(worker, "disable_dumps", lambda: None):
+        # The watch would end this process; the check before the report stands without it.
+        with (patch.object(worker, "_serve_lane", lanes), patch.object(worker, "disable_dumps", lambda: None),
+              patch.object(worker.Guard, "watch")):
             self.assertEqual(worker.main(["--config", self.path, "--once"]), worker.FENCED_EXIT)
 
     # ------------------------------------------------------------------ admission (M2, M4)
@@ -453,7 +471,7 @@ class UpgradeCase(unittest.TestCase):
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         before, server = self.state_at(other), self.postmaster()
         self.refused_maintenance()                           # no record, another socket (M4)
-        self.refused(self.cli("upgrade"), "cluster_running")
+        self.refused(self.cli("upgrade"), "instance_busy")
         record = os.path.join(self.cfg.data_dir, daemon.LAUNCH_RECORD)
 
         def named():
@@ -471,7 +489,7 @@ class UpgradeCase(unittest.TestCase):
             with self.subTest(record=write.__name__):
                 write()
                 before_record = os.lstat(record)
-                self.refused(self.cli("upgrade"), "cluster_running")
+                self.refused(self.cli("upgrade"), "instance_busy")
                 self.refused_maintenance()
                 self.assertEqual(os.lstat(record).st_mtime_ns, before_record.st_mtime_ns)
                 self.assertEqual(self.postmaster(), server)
@@ -568,7 +586,7 @@ class UpgradeCase(unittest.TestCase):
     def test_a_private_socket_path_over_the_limit_is_refused_before_anything_is_written(self):
         with patch.object(upgrade, "UNIX_PATH_MAX", 20), self.assertRaises(UpmsError) as refused:
             upgrade.upgrade(self.cfg)
-        self.assertEqual(refused.exception.to_dict(), {"error": "unsupported_in_slice", "reason": "socket_path"})
+        self.assertEqual(refused.exception.to_dict(), {"error": "schema_unsupported", "reason": "socket_path"})
         self.assert_nothing_left()
 
     def test_the_platforms_own_socket_path_limit_is_the_one_checked(self):
@@ -602,17 +620,16 @@ class UpgradeCase(unittest.TestCase):
         os.mkdir(other, 0o700)
 
         def swap(name):
-            if name == "upgrade.after_launch_record":
+            if name == "upgrade.before_launch":
                 os.unlink(self.cfg.pg_data)
                 os.symlink(other, self.cfg.pg_data)
             elif name == "upgrade.after_maintenance_start":
                 self.assertTrue(os.path.exists(os.path.join(real, "postmaster.pid")))
         try:
-            fields = self.failed("migrate", "stopped", swap, code="unsupported_in_slice")
+            fields = self.failed("migrate", "stopped", swap)
             self.assertEqual(fields["reason"], "cluster_target_unverified")
             self.assertEqual(os.listdir(other), [])
             self.assertFalse(os.path.exists(os.path.join(real, "postmaster.pid")))
-            self.assertIsNotNone(daemon.read_launch_record(self.cfg))
         finally:
             os.unlink(self.cfg.pg_data)
             os.symlink(real, self.cfg.pg_data)
@@ -630,7 +647,7 @@ class UpgradeCase(unittest.TestCase):
         replacement_control = control_at(replacement)
 
         def swap(name):
-            if name == "upgrade.after_launch_record":
+            if name == "upgrade.before_launch":
                 os.rename(self.cfg.pg_data, original)
                 os.rename(replacement, self.cfg.pg_data)
             elif name == "upgrade.after_maintenance_start":
@@ -638,10 +655,9 @@ class UpgradeCase(unittest.TestCase):
                 self.assertFalse(os.path.exists(os.path.join(self.cfg.pg_data, "postmaster.pid")))
 
         try:
-            fields = self.failed("migrate", "stopped", swap, code="unsupported_in_slice")
+            fields = self.failed("migrate", "stopped", swap)
             self.assertEqual(fields["reason"], "cluster_target_unverified")
             self.assertEqual(control_at(self.cfg.pg_data), replacement_control)
-            self.assertIsNotNone(daemon.read_launch_record(self.cfg))
         finally:
             if os.path.isdir(original):
                 os.rename(self.cfg.pg_data, replacement)
@@ -687,7 +703,7 @@ class UpgradeCase(unittest.TestCase):
                     self.assertEqual(conn.execute("SELECT count(*) FROM pg_stat_subscription"
                                                   " WHERE pid IS NOT NULL").fetchone(), (0,))
 
-        fields = self.failed("migrate", "stopped", inspect, code="unsupported_in_slice")
+        fields = self.failed("migrate", "stopped", inspect)
         self.assertEqual(fields["reason"], "maintenance_profile")
         self.assert_nothing_left()
 
@@ -753,11 +769,15 @@ class UpgradeCase(unittest.TestCase):
         os.mkdir(sock, 0o700)
         run = dict(check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run([os.path.join(PG_BIN, "initdb"), "-D", other, "-A", "peer", "-U", getpass.getuser()], **run)
-        subprocess.run([os.path.join(PG_BIN, "pg_ctl"), "-D", other, "-w", "-o", f"-c listen_addresses='' -k {sock}",
+        subprocess.run([os.path.join(PG_BIN, "pg_ctl"), "-D", other, "-w", "-o", f"-c listen_addresses='' -c log_statement=all -k {sock}",
                         "-l", os.path.join(self.root, "o.log"), "start"], **run)
         try:
             with psycopg.connect(host=sock, dbname="postgres", user=getpass.getuser(), autocommit=True) as c:
                 c.execute(f'CREATE DATABASE "{self.cfg.database}"')
+
+            log = Path(self.root, "o.log")
+            self.assertIn("CREATE DATABASE", log.read_text())            # the other server notes each statement
+            earlier = len(log.read_text())
 
             def divert(name):
                 if name == "upgrade.after_maintenance_start":
@@ -765,6 +785,7 @@ class UpgradeCase(unittest.TestCase):
                     os.rename(private, private + ".kept")
                     os.symlink(os.path.join(sock, ".s.PGSQL.5432"), private)
             self.failed("migrate", "stopped", divert)
+            self.assertNotIn("SELECT", log.read_text()[earlier:])        # not one was sent there
             self.assert_nothing_left()
             with psycopg.connect(host=sock, dbname=self.cfg.database, user=getpass.getuser()) as c:
                 self.assertEqual(c.execute("SELECT to_regnamespace('upms_migration')").fetchone(), (None,))
@@ -773,21 +794,22 @@ class UpgradeCase(unittest.TestCase):
 
     # ------------------------------------------------------------------ crash cuts (M7)
     def test_an_upgrade_killed_at_each_cut_is_recovered_by_a_rerun(self):
-        """After the record (nothing else yet), with the child just created and not awaited, after the
-        registry check, and after the verified stop (nothing running, files left)."""
-        for failpoint in ("upgrade.after_launch_record", "upgrade.after_launch", "upgrade.after_validation",
-                          "upgrade.after_stop"):
+        """With the child just created and not awaited, after the registry check, and after the verified
+        stop (nothing running, files left). Nothing was pending, so nothing keeps the instance closed."""
+        for failpoint in ("upgrade.after_launch", "upgrade.after_validation", "upgrade.after_stop"):
             with self.subTest(failpoint=failpoint):
                 self.crash(self.held_upgrade(failpoint))
-                self.assertIsNotNone(daemon.read_launch_record(self.cfg))
-                self.refused_maintenance()
+                daemon.require_no_launch_record(self.cfg)
+                self.assertEqual(len(self.leftovers()), 1)
                 self.assert_published(self.cli("upgrade"), [])
 
+    def test_a_prepared_record_of_an_earlier_build_closes_the_instance_until_an_upgrade(self):
+        self.earlier_record("prepared")
+        self.refused_maintenance()
+        self.assert_published(self.cli("upgrade"), [])
+
     def test_abandon_prepared_retires_a_crashed_read_only_attempt(self):
-        self.crash(self.held_upgrade("upgrade.after_stop"))
-        record = daemon.read_launch_record(self.cfg)
-        self.assertEqual(record["phase"], "prepared")
-        self.assertEqual(self.leftovers(), [record["directory"]])
+        self.earlier_record("prepared")
         self.refused_maintenance()
         done = self.cli("upgrade", "--abandon-prepared")
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -822,7 +844,6 @@ class UpgradeCase(unittest.TestCase):
             conn.close()
             self.crash(held)
         self.assertTrue(os.path.exists(os.path.join(self.cfg.pg_data, "postmaster.pid")))     # stale
-        self.refused_maintenance()
         self.assert_published(self.cli("upgrade"), [])
 
     @staticmethod
@@ -843,26 +864,22 @@ class UpgradeCase(unittest.TestCase):
         try:
             with patch.object(upgrade, "STOP_SECONDS", 1):
                 self.failed("stop", "unverified", freeze)
-            record = daemon.read_launch_record(self.cfg)
-            self.assertIsNotNone(record)
-            self.assertEqual(self.leftovers(), [os.path.basename(record["directory"])])
+            self.assertEqual(len(self.leftovers()), 1)
             self.refused(self.cli("upgrade"), "instance_busy")
         finally:
             os.kill(server[0], signal.SIGCONT)
         self.await_lock()
-        self.refused_maintenance()
         self.assert_published(self.cli("upgrade"), [])
 
     def test_a_server_that_ends_abnormally_is_not_a_verified_stop(self):
         def kill(name):
             if name == "upgrade.after_validation":
                 os.kill(self.postmaster()[0], signal.SIGKILL)
-        self.failed("stop", "unverified", kill)
-        self.assertIsNotNone(daemon.read_launch_record(self.cfg))
+        self.assertEqual(self.failed("stop", "unverified", kill)["done"], "current")
         self.await_lock()
         self.assert_published(self.cli("upgrade"), [])       # a stale postmaster.pid does not block it (F4)
 
-    def test_a_private_directory_that_cannot_be_removed_keeps_the_record(self):
+    def test_a_private_directory_that_cannot_be_removed_is_reported(self):
         kept = []
 
         def protect(name):
@@ -871,8 +888,6 @@ class UpgradeCase(unittest.TestCase):
                 os.chmod(kept[0], 0o500)
         try:
             self.failed("cleanup", "stopped", protect)
-            self.assertIsNotNone(daemon.read_launch_record(self.cfg))
-            self.refused_maintenance()
             done = self.cli("upgrade")                       # admitted, and fails at its first step
             self.assertEqual(done.returncode, 3)
             self.assertIn('"stage": "recover"', done.stderr)
@@ -896,37 +911,32 @@ class UpgradeCase(unittest.TestCase):
         finally:
             shutil.rmtree(unrelated, ignore_errors=True)
 
-    def test_publication_sync_failure_is_distinct_after_the_record_is_unlinked(self):
-        armed = False
+    def test_a_sync_failure_after_an_earlier_record_is_unlinked_keeps_the_instance_closed(self):
         sync = daemon._sync_directory
         path = os.path.join(self.cfg.data_dir, daemon.LAUNCH_RECORD)
-
-        def after_stop(name):
-            nonlocal armed
-            if name == "upgrade.after_stop":
-                armed = True
+        self.earlier_record("prepared")
 
         def fail_sync(directory):
-            if armed and directory == self.cfg.data_dir and not os.path.exists(path):
+            if directory == self.cfg.data_dir and not os.path.exists(path):
                 raise OSError("fixture directory sync")
             return sync(directory)
 
         with patch.object(daemon, "_sync_directory", side_effect=fail_sync):
-            fields = self.failed("publish", "stopped", after_stop)
-            self.assertEqual(fields["reason"], "publication_uncertain")
+            self.assertEqual(self.failed("recover", "stopped", None)["reason"], "upgrade_interrupted")
             self.assertFalse(os.path.exists(path))
             with self.assertRaises(UpmsError) as error:
                 daemon._service_cluster_running(self.cfg)
             self.assertEqual(error.exception.fields["reason"], "maintenance")
         self.assert_published(self.cli("upgrade"), [])
 
-    def test_a_typed_refusal_during_the_attempt_keeps_its_code_and_stops_the_server(self):
+    def test_a_typed_refusal_during_the_attempt_keeps_its_reason_and_stops_the_server(self):
         daemon.pg_start(self.cfg)
         with self.superuser() as c:
             c.execute("INSERT INTO upms_migration.record (version, name, digest, state) VALUES (%s, 'f', 'f', 'applied')",
                       (migrate.CODE_VERSION + 1,))
         daemon.pg_stop(self.cfg)
         fields = self.failed("migrate", "stopped", None)
+        self.assertEqual(fields["reason"], "unknown_step")
         self.assertEqual(fields.get("schema_version"), migrate.CODE_VERSION + 1)
         self.assertNotIn("cause", fields)
         self.assert_nothing_left()
@@ -1111,12 +1121,14 @@ class LiveSocket(UpgradeCase):
                 thread.join(30)
         self.assertFalse(any(thread.is_alive() for thread in threads))
 
-    def test_a_loss_before_the_release_commits_withholds_the_content(self):
+    def test_loss_after_hold_before_release_begin_writes_no_content(self):
+        """The hold committed. The release transaction has yet to begin."""
         server = self.adapter()
         self.held("release.before_commit", lambda: self.expand(server), then=self.lose)
-        self.assert_withheld(server)
-        self.assertNotIn("committed", self.rights())
-        self.assertNotIn("sending", self.rights())
+        result = self.answer(server)
+        self.assertTrue(result["isError"])
+        self.assertNotIn(self.text, json.dumps(result))
+        self.assertEqual(self.rights()[-1:], ["held"])
 
     def test_a_loss_between_the_release_commit_and_begin_send_withholds_the_content(self):
         """F-S16CM7-03: the release record and the right commit; no transaction begun after the loss
@@ -1128,6 +1140,20 @@ class LiveSocket(UpgradeCase):
         with self.assertRaises(UpmsError) as greeting:       # the fenced greeting, on the wire
             self.connected("cli")
         self.assertEqual(greeting.exception.code, "fenced")
+
+    def test_a_loss_with_the_content_in_the_adapter_and_before_begin_send_withholds_it(self):
+        """The answer was handed over in time. What the adapter holds still needs the right to be ``sending`` (M5)."""
+        server = self.adapter()
+        call = server._call
+
+        def lost_first(op, /, **args):
+            if op == "begin_send":
+                self.lose()
+            return call(op, **args)
+        with patch.object(server, "_call", lost_first):
+            self.expand(server)
+        self.assert_withheld(server)
+        self.assertEqual(self.rights()[-1:], ["committed"])
 
     def test_a_loss_between_begin_sends_admission_and_its_transaction_withholds_the_content(self):
         """The request passed its own fence check; the transaction's begin check finds the loss (M5)."""

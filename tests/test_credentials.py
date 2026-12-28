@@ -183,10 +183,11 @@ class Replacement(RestoreCase):
                 self.assertEqual(self.q(admin, "SELECT count(*) FROM canonical.idempotency WHERE log_position = %s",
                                         (self.p_position,)), [(0,)])
             hook(p)
-        out = restore.begin(self.validated(self.path), admin_conninfo=admin, core_conninfo=core, data_dir=data,
-                            pg_bin=PG_BIN, confirm=lambda info: True, credentials=places,
-                            surviving_log=log_path, surviving_log_in_place=surviving is not None,
-                            hook=hooked, trace=trace)
+        with mock.patch("builtins.input", return_value="yes"):
+            out = restore.begin(self.validated(self.path), admin_conninfo=admin, core_conninfo=core, data_dir=data,
+                                pg_bin=PG_BIN, confirm=lambda info: True, credentials=places,
+                                surviving=log_path, owner=self.live_owner(),
+                                hook=hooked, trace=trace)
         out.update(admin=admin, core=core, data=data, places=places)
         if "restore_id" in out:
             self.data_of[out["restore_id"]] = data

@@ -16,7 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from threading import Event
+from threading import Event, Thread
 import unittest
 from unittest.mock import patch
 
@@ -31,6 +31,7 @@ from upms.db import migrate
 from upms.errors import UpmsError
 from upms.ids import new_id
 from upms.index_jobs import APPEND, MERGE, REBUILD
+from upms.recovery_log import CopyUnavailable
 
 from .base import cluster
 from .key_cache_build import observe_worker, snapshot
@@ -39,8 +40,16 @@ from .test_backup import BackupCase
 from .test_increment10b_db import EmbeddingCase
 from .test_increment16b_db import OwnerTransport
 from .test_increment16c_db import BatchFixture
+from .test_increment16c6c import type_at_the_prompt
 from .test_session_capture import CaptureCase, fields
 from .test_skeleton import FakeClient
+
+
+def set_grant(case, revision, **rights):
+    """The owner sets what the test's session may do: the default, with ``rights`` changed."""
+    out = case.ok(case.connection("cli"), "set_session_grant", request_id=new_id(), session_id=case.mcp.session_id,
+                  expected_revision=revision, grant={**bootstrap.DEFAULT_SESSION_GRANT, **rights})
+    case.assertEqual(out["outcome"], "committed", out)
 
 
 class CanonicalCases(CaptureCase):
@@ -91,8 +100,10 @@ class CanonicalCases(CaptureCase):
                   patch("sys.stderr", stderr), redirect_stdout(io.StringIO()) as stdout):
                 path = Path(root) / "config.toml"
                 path.write_bytes(config.render(**settings, **sessions))
-                self.assertEqual(os.write(master, input_bytes), len(input_bytes))
+                writer = Thread(target=type_at_the_prompt, args=(master, input_bytes), daemon=True)
+                writer.start()
                 self.assertEqual(cli.main(["--config", str(path), command, *arguments]), status)
+                writer.join(10)
                 return stdout.getvalue().strip()
         finally:
             os.close(slave)
@@ -104,11 +115,12 @@ class CanonicalCases(CaptureCase):
         typed = self.terminal_cli("add", report + plain + b"\n")
         pasted = self.terminal_cli("add", report + b"\x1b[200~" + plain + b"\x1b[201~\n")
         unknown = self.terminal_cli("add", plain + b"\n")
-        embedded_markers = self.terminal_cli(
-            "add", report + b"\x1b[200~clip\x1b[201~middle\x1b[200~more\x1b[201~\n")
+        stored = self.sql("SELECT count(*) FROM canonical.record")
+        self.terminal_cli("add", report + b"\x1b[200~clip\x1b[201~middle\x1b[200~more\x1b[201~\n", status=1)
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.record"), stored)     # ambiguous marks: refused
         trailing_text = self.terminal_cli("add", report + b"\x1b[200~clip\x1b[201~tail\n")
         for ref, expected in ((typed, ["A"]), (pasted, ["R"]), (unknown, ["R"]),
-                              (embedded_markers, ["R"]), (trailing_text, ["R"])):
+                              (trailing_text, ["R"])):
             self.assertEqual(self.sql("SELECT source_classes FROM canonical.record WHERE revision_id = %s",
                                       (ref,)), [(expected,)])
             self.assertEqual(self.sql("SELECT DISTINCT source_class FROM canonical.span WHERE revision_id = %s",
@@ -185,7 +197,7 @@ class CanonicalCases(CaptureCase):
                 "quota_bytes": 1 << 30, "default_session_grant": bootstrap.DEFAULT_SESSION_GRANT}
         head = self.inst.logged.log.head
         rejected = self.call(self.mcp, "set_scope_config", request_id=new_id(), **args)
-        self.assertIn(rejected["error"], ("forbidden", "unsupported_in_slice"))
+        self.assertEqual(json.loads(rejected["result"]["envelope"])["error"]["error"], "forbidden")
         self.assertEqual(self.inst.logged.log.head, head)
         before = self.direct("configuration first processing fixture")
         outcome = self.ok(owner, "set_scope_config", request_id=new_id(), **args)
@@ -256,7 +268,7 @@ class CanonicalCases(CaptureCase):
             self.assertEqual(json.loads(answer["content"][0]["text"])["error"]["error"], "plan_invalid")
         refused = self.call(self.mcp, "set_permissions", request_id=new_id(), scope_id=self.ids["scope"],
                             expected_revision=1, entries=[{"who": "owner", "rights": "rwcm"}])
-        self.assertIn(refused["error"], ("forbidden", "unsupported_in_slice"))
+        self.assertEqual(json.loads(refused["result"]["envelope"])["error"]["error"], "forbidden")
         self.assertEqual(self.sql("SELECT count(*) FROM canonical.permission_revision WHERE tenant_id = %s",
                                   (self.tenant,)), before)
 
@@ -430,8 +442,9 @@ class CanonicalCases(CaptureCase):
         def damaged(fd, path):
             data = read(fd, path)
             return data[:-1] if fd == parent else data
-        with patch.object(objectstore, "_read_regular", damaged), self.assertRaises(OSError):
-            self.direct("corrupted stage fixture")
+        with patch.object(objectstore, "_read_regular", damaged):
+            out = self.call(self.connection("cli"), "capture_direct", request_id=new_id(), text="corrupted stage fixture")
+        self.assertEqual((out["error"], out.get("reason")), ("payload_unavailable", "payload_io"), out)
         self.assertEqual(self.sql("SELECT count(*) FROM canonical.event WHERE tenant_id = %s", (self.tenant,)), previous)
 
     def test_W11_user_mutations_without_request_id_leave_no_canonical_result(self):
@@ -841,11 +854,13 @@ class WorkOwners(BatchFixture):
 
     def test_V54_barrier_survives_aborted_migration_and_resume(self):
         target = self.direct("migration barrier fixture")
-        self.direct("retained migration fixture")
-        self.drop([target])
+        retained = self.direct("retained migration fixture")
+        self.assertTrue(self.inst.store.exists(target))
+        self.finish_purge(self.drop([target])["deletion_id"])
         tombstones = self.sql("SELECT deleted_at, commit_position FROM canonical.tombstone"
                               " WHERE logical_or_revision_id = %s", (target,))
         self.assertTrue(tombstones)
+        erased_key = [("destroyed", 0)]
         epochs = self.sql("SELECT barrier_epoch FROM canonical.epoch WHERE scope_id = %s", (self.scope,))
         owner = self.connection("cli")
         original = self.direct("synthetic migration history")
@@ -896,6 +911,10 @@ class WorkOwners(BatchFixture):
                 self.assertEqual(self.sql("SELECT barrier_epoch FROM canonical.epoch WHERE scope_id = %s",
                                           (self.scope,)), epochs)
                 self.assertEqual(self.sql(history_sql, (history_ids,)), history)
+                # Neither the rollback nor the resume brings back an erased payload or its key.
+                self.assertEqual([self.inst.store.exists(ref) for ref in (target, retained)], [False, True])
+                self.assertEqual(self.sql("SELECT state, length(wrapped_key) FROM canonical.key_inventory"
+                                          " WHERE subject_ref = %s", (target,)), erased_key)
                 # A stopped server serves nothing; this code refuses to start on the unknown step.
                 reply = self.call(self.mcp, "expand", revision=corrected, detail="full")
                 self.assertEqual({k: v for k, v in reply.items() if k != "id"}, {"error": "fenced"})
@@ -1054,8 +1073,8 @@ class RoundTwoAuthority(BatchFixture):
         self.sql("UPDATE canonical.record SET restriction_tags=ARRAY['embargo'] WHERE revision_id=%s", (target,))
         self.direct("synthetic readable sibling fixture")
         for ref in (target, new_id()):
-            owner = self.connection("cli")
-            preview = self.ok(owner, "delete_preview", request_id=new_id(), targets=[ref])
+            # An agent: the owner may see identity and kind of a tagged record that they delete (D4 §12.6, D-247).
+            preview = self.ok(self.mcp, "delete_preview", request_id=new_id(), targets=[ref])
             self.assertEqual(self.envelope(preview)["error"], {"error": "not_found_or_unauthorized"})
             args, offer = self.offer()
             offered = self.write(args, offer, {"supersede": ref})
@@ -1112,9 +1131,20 @@ class RoundTwoAuthority(BatchFixture):
         self.assertEqual(refused["error"], "release_unavailable")
         self.assertEqual(account.fired, ["account.before_commit"])
         self.assertEqual(self.sql(query, (self.tenant, reference)), original)
+        # Amendment 13 (D-225): without the right to write, the stored answer is refused and stays as it is.
+        written = self.sql("SELECT count(*) FROM canonical.coordination")
+        set_grant(self, 0, write_own=False)
+        denied = self.write(args, offer, choice, request_id=identity)
+        self.assertEqual((denied["error"], denied["result"]), ({"error": "forbidden"}, None))
+        self.assertNotIn(first["revision_id"], json.dumps(denied))
+        self.assertEqual(self.sql(query, (self.tenant, reference)), original)
+        set_grant(self, 1)
         last = self.write(args, offer, choice, request_id=identity)
         self.assertTrue(last["result"]["replayed"])
         self.assertEqual(last["result"]["revision_id"], first["revision_id"])
+        self.assertEqual(last["sizes"]["content_ref"], 0)
+        self.assertEqual((self.sql("SELECT count(*) FROM canonical.coordination"), self.sql(query, (self.tenant, reference))),
+                         (written, original))
 
     def test_X10_schema_grant_and_target_rechecked_after_durable_append(self):
         from psycopg.types.json import Jsonb
@@ -1213,7 +1243,8 @@ class RoundTwoAuthority(BatchFixture):
                 try:
                     for op, args in reads_.items():
                         reply = self.call(self.mcp, op, **args)
-                        self.assertEqual({k: v for k, v in reply.items() if k != "id"}, refusal, op)
+                        envelope = json.loads(reply["result"]["envelope"])      # accounted, and without content
+                        self.assertEqual((envelope["error"], envelope.get("result")), (refusal, None), op)
                 finally:
                     self.sql(undo, undo_args)
                 for op, args in reads_.items():
@@ -1588,8 +1619,11 @@ class RoundTwoArchive(test_restore.RestoreCase):
         self.assertEqual(out["state"], "open")
         self.assertIn("payload", events)
         self.assertLess(events.index("installed"), events.index("payload"))
-        missing = self.q(out["core"], "SELECT missing_references FROM canonical.restore_record")[0][0]
-        self.assertTrue({correction, redaction} <= {r["ref"] for r in missing})
+        (missing, gaps), = self.q(out["core"], "SELECT missing_references, replacements_not_recovered"
+                                             " FROM canonical.restore_record")
+        self.assertIn(correction, {r["ref"] for r in missing})
+        self.assertNotIn(redaction, {r["ref"] for r in missing})
+        self.assertEqual([r["ref"] for r in gaps], [redaction])
         self.assertEqual(self.q(out["core"], "SELECT count(*) FROM canonical.tombstone"
                                 " WHERE logical_or_revision_id=ANY(%s)", ([redacted, deleted],)), [(2,)])
         self.assertFalse(self.q(out["core"], "SELECT 1 FROM canonical.record WHERE revision_id=%s", (after,)))
@@ -1673,8 +1707,9 @@ class RoundTwoPromotion(test_restore_assembly.ReplicaRecoveryCommands):
         revision = self.send("correct", request_id=new_id(), target_revision=changed,
                              replacement="Synthetic promoted correction.")
         replacement = json.loads(revision["envelope"])["result"]["revision_id"]
-        self.assertEqual(self.call("add_restriction_tag", request_id=new_id(), target=restricted,
-                                   tag="promotion-fixture")["result"]["outcome"], "committed")
+        asked = self.call("restriction_tag_question", target=restricted, tag="promotion-fixture")["result"]
+        self.assertEqual(self.call("add_restriction_tag", request_id=new_id(), target=restricted, tag="promotion-fixture",
+                                   confirmation_token=asked["confirmation_token"])["result"]["outcome"], "committed")
         deletion_id = self.delete(removed)
         for _ in range(24):
             self.inst.purge.tick()
@@ -1930,23 +1965,42 @@ sys.exit(importlib.import_module('upms.' + component).main(arguments))
         self.assertEqual(self.sql_target(count), before)
 
     def test_X26_restart_with_archive_holding_missing_object_does_not_repair_on_start(self):
+        from upms import archive
+
         with self.client() as client:
-            target = self.capture(client)
+            targets = [self.capture(client, f"Archive repair fixture {number}.") for number in range(3)]
+            self.assertEqual(len(set(targets)), 3)
             path = self.backup(client)
         self.stop()
         store = objectstore.ObjectStore(self.product_cfg.objects)
         try:
-            self.assertTrue(store.remove(target))
+            for target in targets:
+                self.assertTrue(store.remove(target))
         finally:
             store.close()
         self.assertTrue(path.exists())
         self.start()
         with self.client() as client:
             status = client.call("status")
-            self.assertIn({"revision_id": target, "state": "payload_unavailable"}, status["payload_repairs"])
-            response = client.call("expand", revision=target, detail="full")
-            self.assertEqual(json.loads(response["envelope"])["error"]["error"], "payload_unavailable")
-            self.assertIsNone(response.get("content"))
+            expected = [{"revision_id": target, "state": "payload_unavailable"} for target in sorted(targets)]
+            self.assertEqual(status["payload_repairs"], expected)
+            self.assertEqual(status["payload_repairs_label"], "Last checked")
+            for target in targets:
+                response = client.call("expand", revision=target, detail="full")
+                self.assertEqual(json.loads(response["envelope"])["error"]["error"], "payload_unavailable")
+                self.assertIsNone(response.get("content"))
+        status_text = self.front("status")
+        self.assertEqual(status_text.returncode, 0, status_text.stderr)
+        rendered = json.loads(status_text.stdout)
+        self.assertEqual(rendered["payload_repairs"], expected)
+        self.assertEqual(rendered["payload_repairs_label"], "Last checked")
+        recovery_key = self.root / "repair-key"
+        archive._write_file(str(recovery_key), archive.Kit.parse(self.kit_file.read_text()).recovery_identity.encode())
+        with self.client() as client:
+            args = {"archive": str(path), "kit": str(self.kit_file), "recovery_key": str(recovery_key)}
+            self.assertEqual(client.call("restore_repair_payloads", **args), {"repaired": 3})
+            self.assertEqual(client.call("status")["payload_repairs"], [])
+            self.assertEqual(client.call("restore_repair_payloads", **args), {"repaired": 0})
 
     def test_V68_real_daemon_store_and_socket_owned_by_service_user_with_private_modes(self):
         import stat
@@ -2012,7 +2066,7 @@ sys.exit(importlib.import_module('upms.' + component).main(arguments))
             revisions = [self.capture(client) for _ in range(2)]
             status = client.call("backup_status")
         self.assertEqual(status["mode"], "none")
-        self.assertEqual(status["would_lose"], {"row": "none", "text": "everything"})
+        self.assertEqual(status["would_lose"], {"row": "none", "text": "No off-machine recovery established"})
         self.assertEqual(status["warnings"], ["no_verified_off_machine_copy"])
         self.proc.kill()
         self.assertEqual(self.proc.wait(20), -9)
@@ -2096,7 +2150,7 @@ class RoundThreeReplicaFixtures(test_restore_assembly.ReplicaRecoveryCommands):
                                 os.path.join(tempfile.mkdtemp(dir=self.root), "unpacked"), pg_bin=test_restore.PG_BIN)
 
     def restore_copy(self, cut, raw, *, with_replica=True):
-        from upms import credentials, restore
+        from upms import credentials, daemon, restore
 
         work = Path(tempfile.mkdtemp(dir=self.root))
         source = work / "source"
@@ -2112,10 +2166,26 @@ class RoundThreeReplicaFixtures(test_restore_assembly.ReplicaRecoveryCommands):
             self.addCleanup(remote.stop)
         places = credentials.CredentialPlaces(str(work / "owner"), str(work / "services"))
 
-        result = restore.begin(cut, admin_conninfo=admin, core_conninfo=core, data_dir=str(work / "instance"),
-                               pg_bin=test_restore.PG_BIN, confirm=lambda _: True,
-                               credentials=places, surviving_log=str(source), surviving_log_in_place=True,
-                               replica_log_socket=remote.endpoint if remote else None)
+        cfg = self.product_cfg
+        stopped = False
+        live, keys = cfg.core_conninfo(), crypto.LocalKeyStore(cfg.key_store)
+        if not os.path.isdir(cfg.pg_data):      # an instance inside the test, on the replica fixture's primary
+            live, keys = self.core_dsn, self.kms
+        else:
+            try:                                # some of the tests have stopped the instance before
+                psycopg.connect(live).close()
+            except psycopg.OperationalError:
+                daemon.pg_start(cfg)
+                stopped = True
+        owner = test_restore.live_owner(live, keys, credentials.read_credential(self.places().path("owner")),
+                                        cfg.tenant)
+        with patch("builtins.input", return_value="yes"):
+            result = restore.begin(cut, admin_conninfo=admin, core_conninfo=core, data_dir=str(work / "instance"),
+                                   pg_bin=test_restore.PG_BIN, confirm=lambda _: True,
+                                   credentials=places, surviving=str(source), owner=owner,
+                                   replica_log_socket=remote.endpoint if remote else None)
+        if stopped:
+            daemon.pg_stop(cfg)
         if remote:
             remote.stop()
         self.assertEqual((result["state"], result["proof"]), ("open", "proven"))
@@ -2173,10 +2243,12 @@ class RoundThreeReplica(RoundThreeReplicaFixtures):
 
                         def uncertain(at, framed):
                             append(at, framed)
-                            raise OSError("fixture synchronization report")
+                            raise CopyUnavailable(copy="local", reason="io_error")
 
-                        with patch.object(log.local, "append", new=uncertain), self.assertRaises(OSError):
-                            self.call(operation, request_id=request, **args)
+                        with patch.object(log.local, "append", new=uncertain):
+                            pending = self.refusal(self.call(operation, request_id=request, **args))
+                        self.assertEqual({k: pending.get(k) for k in ("error", "pending", "request_id")},
+                                         {"error": "recovery_log_unavailable", "pending": True, "request_id": request})
                     elif case == "lost_ack":
                         probe = delivery.Failpoints({point: "fail"})
                         with patch.object(log, "hook", probe.hit):
@@ -2393,7 +2465,7 @@ def after_write(self, position, framed):
     append(self, position, framed)
     if b'"kind":"correction"' in framed:
         if mode == 'reported_failure':
-            raise OSError('fixture durability notification')
+            raise recovery_log.CopyUnavailable(copy='local', reason='io_error')
         if mode in ('after_append', 'torn_tail'):
             os.write(2, b'fixture: interrupted\\n')
             Event().wait()
@@ -2432,8 +2504,10 @@ sys.exit(daemon.main())
                     pending = executor.submit(invoke)
                     try:
                         if window == "reported_failure":
-                            with self.assertRaises(ConnectionError):
-                                pending.result(timeout=12)
+                            refused = json.loads(pending.result(timeout=12)["envelope"])["error"]
+                            self.assertEqual({k: refused.get(k) for k in ("error", "pending", "request_id")},
+                                             {"error": "recovery_log_unavailable", "pending": True,
+                                              "request_id": request["request_id"]})
                         else:
                             self.await_line(self.proc, (b"fixture: interrupted", b"failpoint name=commit.before_decision"))
                             self.assertFalse(pending.done())
@@ -2631,8 +2705,8 @@ class VoidAfterProcessDeath(test_restore_assembly.ProcessFixture, unittest.TestC
                                                      " WHERE revision_id=ANY(%s)", (allocated,)), [(0,)])
 
     def test_D4_5_4_a_start_that_finds_an_unknown_schema_version_is_refused_and_writes_nothing(self):
-        """D4 5.4 only: "An unknown version is rejected". This is no evidence for X10's schema cut: no text
-        says yet what becomes of the pending entry after a refused start, so the test does not judge it."""
+        """D4 5.4 only: "An unknown version is rejected". What the next admitted start makes of the entry
+        (14.2) is in ``test_upgrade_serving.X10``."""
         with self.client() as client:
             target = self.capture(client)
         position = self.die_after_append("cli", dict(request_id=new_id(), target_revision=target,
@@ -2783,6 +2857,19 @@ class RoundThreeDelivery(BatchFixture):
             self.assertEqual(self.envelope(spent)["bounds"]["task_remaining"], 0)
             self.assertIsNone(spent.get("content"))
             self.assertTrue(self.sql(stored_query, (page["result_id"],)) == stored)
+            # Amendment 13 (D-225): the same request without the right to delete, which is then given back.
+            # The row names no code, so only the refusal and its silence are checked.
+            results = "SELECT count(*) FROM canonical.result_record WHERE deletion_binding IS NOT NULL OR outcome='void'"
+            before = self.sql(results)
+            set_grant(self, 0, write_own=False, write_others=False)
+            refused = self.confirm(token, self.mcp, request=request, task_ref="synthetic fresh allowance", detail="full")
+            self.assertIsNotNone(self.envelope(refused)["error"])
+            self.assertFalse(refused.get("result") or refused.get("content"))
+            for hidden in (added, page["result_id"], page["confirmation_token"]):
+                self.assertNotIn(hidden, json.dumps(refused))
+            self.assertEqual(self.sql(results), before)
+            self.assertTrue(self.sql(stored_query, (page["result_id"],)) == stored)
+            set_grant(self, 1)
             final = self.confirm(token, self.mcp, request=request, task_ref="synthetic fresh allowance",
                                  detail="full")
             replay = json.loads(final["result"])
@@ -2794,6 +2881,7 @@ class RoundThreeDelivery(BatchFixture):
             self.assertEqual(self.inst.delivery.remaining(caller, fresh),
                              self.inst.delivery.initial_allowance - rendered["sizes"]["content_ref"])
             self.assertFalse(self.sql("SELECT 1 FROM canonical.deletion WHERE tenant_id=%s", (self.tenant,)))
+            self.assertEqual(self.sql(results), before)
 
     def test_V19_transport_and_continuation_do_not_change_coordination_identity(self):
         args, offer = self.offer()
@@ -2846,7 +2934,7 @@ class RoundThreeAuthority(CaptureCase):
                 self.assertTrue("error" in answer or answer["result"]["isError"])
                 self.assertTrue(self.sql(query, (scope,)) == before)
         refused = self.call(conn, "set_permissions", **{k: v for k, v in forbidden.items() if k != "operation"})
-        self.assertEqual(refused["error"], "forbidden")
+        self.assertEqual(json.loads(refused["result"]["envelope"])["error"]["error"], "forbidden")
         self.assertTrue(self.sql(query, (scope,)) == before)
 
     def test_X23_generated_identity_and_canonical_row_inventory(self):
@@ -3070,7 +3158,7 @@ class RoundThreeRestoredResults(test_restore_assembly.ProcessFixture, unittest.T
                              [(None,), (None,)])
             self.assertGreater(len(recovery_log.FileLogCopy(self.product_cfg.local_log).frames()), 0)
         rid = self.result(self.archive_command(source, "--reason", "fixture",
-                          input_text="yes\n" + self.authorization()["credential"] + "\n"))["restore_id"]
+                          input_text="yes\n" + self.authorization()["credential"] + "\nyes\n"))["restore_id"]
         self.stop()
         self.start()
         with self.client() as client:
@@ -3101,7 +3189,7 @@ class RoundThreeRestoredResults(test_restore_assembly.ProcessFixture, unittest.T
             before = self.backup(client)
             result = released(client, client.call("record_coordination", **wire))
         self.result(self.archive_command(before, "--reason", "fixture",
-                    input_text="yes\n" + self.authorization()["credential"] + "\n"))
+                    input_text="yes\n" + self.authorization()["credential"] + "\nyes\n"))
         self.stop()
         self.start()
         self.assertEqual(self.sql_target("SELECT count(*) FROM canonical.coordination"), [(0,)])
@@ -3228,7 +3316,8 @@ class RoundThreeCorruptionOrdering(RoundThreeOrderingFixture):
         self.trace_order()
         self.result(self.front("restore", "--fault-class", "corruption", "--from", str(repository.root),
                                "--physical-id", source.name, "--kms", self.second_kms._path,
-                               "--replica-log", self.service.endpoint))
+                               "--replica-log", self.service.endpoint,
+                               input_text=self.authorization()["credential"] + "\nyes\n"))
         self.assert_trace()
         self.start()
         with self.client() as client:

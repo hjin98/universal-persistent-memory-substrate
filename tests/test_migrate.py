@@ -29,7 +29,8 @@ SUPPORT_TABLES = {"principal", "session", "result_record",
                   "restore_continuity",     # step 2's attestation can precede the restore record
                   "retrieval_escalation",   # logged request, approval and consumption (§10.6)
                   "deletion_unit",         # bounded work and custody for a deletion barrier
-                  "index_rotation"}        # durable, resumable E1/E2 rebuild intent (§9.6)
+                  "index_rotation",        # durable, resumable E1/E2 rebuild intent (§9.6)
+                  "opening", "secondary_binding"}               # a long replacement that waits to open (§8.2, Amendment 18)
 A_SERVING_TABLES = {"a_body", "a_ready", "a_rebuild", "a_rewrite", "a_unprocessed", "a_label", "a_cleanup"}
 NEXT = migrate.CODE_VERSION + 1     # a version no real migration uses
 

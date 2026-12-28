@@ -43,25 +43,31 @@ it (``source integrity verified``).
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+import json
+from dataclasses import dataclass, replace
 
 import psycopg
+from .db.serving import connect
 from cryptography.exceptions import InvalidTag
 
-from . import authz, checkpoint, crypto, embedding, tokens
-from .capture import _publish_ref, parse_payload_ref
+from . import authz, checkpoint, crypto, embedding, lexical, release, tokens
+from .capture import _publish_ref, parse_payload_ref, payload_io
 from .committer import Committer
-from .delivery import CLASS_LIMITS, DATA_NOTICE, Content, Delivery, NothingFits, Outbound, render
+from .delivery import CLASS_LIMITS, DATA_NOTICE, UNASSESSED, Content, Delivery, NothingFits, Outbound, escape, render, support_text
 from .errors import UpmsError
 from .ids import is_id
 from .objectstore import ObjectStore, ObjectUnavailable
+from .protocol import MAX_FRAME
 
 LAYERS = ("index", "excerpt", "full")
 SERVED = ("excerpt", "full")
 MAX_NEIGHBORS = 16
 CAPTURE_GAP = "turns not saved through UPMS tools are not captured"
+PRECEDING_GAP = "captured session turns name a preceding turn that UPMS does not hold or you may not read"
 SCOPE_NOTE = "results cover only records you may read"
-ARGUMENTS = {"revision", "span", "chunk", "neighbors", "detail", "max_content", "task_ref", "continuation"}
+ARGUMENTS = {"revision", "span", "chunk", "neighbors", "detail", "max_content", "task_ref", "continuation",
+             "min_position"}
+NO_LIMIT = 1 << 30             # direct entry: §10.10 does not bind it
 DIRECT_PAGE_CHARS = 256 << 10  # leave room for UTF-8, JSON escaping and bounded send ownership
 # MemoryResult dimensions this increment does not evaluate for expand: stated, never guessed (I-82).
 NOT_EVALUATED = ["index", "embedding", "structure", "screening", "traversal", "impact", "projections"]
@@ -97,9 +103,11 @@ class Target:
     session_id: str | None = None
     suppressed: bool = False
     embedding_exclusion: str | None = None
+    opening: dict | None = None
 
 
-def target(conn: psycopg.Connection, caller: authz.Caller, tenant: str, revision: object) -> Target:
+def target(conn: psycopg.Connection, caller: authz.Caller, tenant: str, revision: object, *,
+           payload_only=False, expanding=False) -> Target:
     """The readable event revision, or §7.2's indistinguishable refusal, or ``scope_contained``
     for a reader of a contained scope (§14.6). ``conn`` should be a snapshot (``read_snapshot``)."""
     if not is_id(revision):
@@ -113,17 +121,22 @@ def target(conn: psycopg.Connection, caller: authz.Caller, tenant: str, revision
         "  AND k.subject_ref = r.revision_id AND k.tenant_id = r.tenant_id"
         " WHERE r.revision_id = %s AND r.tenant_id = %s AND r.kind = 'event'", (revision, tenant)).fetchone()
     if row is None:
+        if expanding:
+            raise UpmsError("unsupported_in_slice")
         raise UpmsError("not_found_or_unauthorized")
-    spans = conn.execute("SELECT span_no, byte_start, byte_end, source_class, language FROM canonical.span"
+    from . import opening
+    status = opening.state(conn, tenant, revision)
+    spans = [] if payload_only else conn.execute("SELECT span_no, byte_start, byte_end, source_class, language FROM canonical.open_span"
                          " WHERE revision_id = %s AND tenant_id = %s ORDER BY span_no",
                          (revision, tenant)).fetchall()
     position = conn.execute("SELECT last_position FROM upms_meta.tenant WHERE tenant_id = %s",
                             (tenant,)).fetchone()[0]
-    processing = [(k, v, o) for pid, k, v, o in conn.execute(
+    # Work recorded in one commit keeps the order in which it was written (``ctid``), whatever the plan.
+    processing = [] if payload_only else [(k, v, o) for pid, k, v, o in conn.execute(
         "SELECT p.revision_id, p.processing_kind, p.program_version, p.outcome FROM canonical.processing p"
         " JOIN canonical.input_manifest m ON m.manifest_id = p.input_manifest_ref"
         " WHERE p.tenant_id = %s AND m.input_revisions @> jsonb_build_array(jsonb_build_object('revision_id', %s::text))"
-        " ORDER BY p.commit_position", (tenant, revision)).fetchall() if authz.readable(conn, caller, pid)]
+        " ORDER BY p.commit_position, p.ctid", (tenant, revision)).fetchall() if authz.readable(conn, caller, pid)]
     key = None if row[4] is None else (row[4], row[5], bytes(row[6]), row[7])
     from .lifecycle import suppressed
 
@@ -131,12 +144,12 @@ def target(conn: psycopg.Connection, caller: authz.Caller, tenant: str, revision
                              " AND embedding_version = %s AND revision_id = %s",
                              (tenant, row[0], embedding.served(tenant).identity, revision)).fetchone()
     return Target(row[0], row[1], row[2], row[3], key, sorted(row[8]), row[9], spans, position, processing,
-                  row[10], suppressed(conn, tenant, revision), exclusion[0] if exclusion else None)
+                  row[10], suppressed(conn, tenant, revision), exclusion[0] if exclusion else None, status)
 
 
-def read_snapshot(conninfo: str) -> psycopg.Connection:
+def read_snapshot(conninfo: str, **options) -> psycopg.Connection:
     """A read-only REPEATABLE READ connection: every statement of one check sees one snapshot."""
-    conn = psycopg.connect(conninfo)
+    conn = connect(conninfo, **options)
     conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
     conn.read_only = True
     return conn
@@ -158,7 +171,37 @@ def readable_scopes(conn, tenant, caller):
     return scopes
 
 
-def fit_page(sizer, bound, start, total, page, *, check=None, accept=None):
+def limitations(cut=False, skipped=None) -> str:
+    """The line in which a text of class recall states its limitations (D4 §10.5, D1 F-49)."""
+    parts = "; ".join([*(["cut: continue with next_calls"] if cut else []),
+                       *([f"skipped: {skipped or 'none'}"] if skipped or not cut else [])])
+    return (f"[execution: {'lower_bound' if skipped else 'exact'}; {parts};"
+            f" capture gaps: {CAPTURE_GAP}; {SCOPE_NOTE}]")
+
+
+def frame_fits(parts) -> bool:
+    """Whether one reply frame carries both texts: the only bound of a page by direct entry (D4 §10.10)."""
+    room = MAX_FRAME - (64 << 10)       # the envelope and the frame's own fields
+    return parts is not None and (4 * (len(parts[0]) + len(parts[1])) <= room      # no character needs more bytes
+                                  or len(json.dumps(parts[:2], ensure_ascii=False).encode("utf-8")) <= room)
+
+
+def _fit_frame(start, total, page):
+    """The longest page that a frame carries, found without the cost of every shorter one."""
+    parts = page(total)
+    if frame_fits(parts):
+        return total, parts
+    best, low, high = None, start + 1, total - 1
+    while low <= high:
+        middle = (low + high) // 2
+        if frame_fits(parts := page(middle)):
+            best, low = (middle, parts), middle + 1
+        else:
+            high = middle - 1
+    return best
+
+
+def fit_page(sizer, bound, start, total, page, *, accept=None):
     """Fit a contiguous page and preserve the exact rendering measured for release.
 
     ``accept(parts)``, when given, decides whether a page fits instead of ``bound`` (a result
@@ -168,15 +211,12 @@ def fit_page(sizer, bound, start, total, page, *, check=None, accept=None):
     def fits(parts):
         if parts is None:
             return False
-        if check is not None:
-            check()
         if accept is not None:
             return accept(parts)
-        json_size = sizer.count(parts[0])
-        if check is not None:
-            check()
-        return json_size + sizer.count(parts[1]) <= bound
+        return page_size(sizer, parts) <= bound and frame_fits(parts)
 
+    if accept is None and bound >= NO_LIMIT:
+        return _fit_frame(start, total, page)
     if start == total:
         parts = page(total)
         return (total, parts) if fits(parts) else None
@@ -217,42 +257,65 @@ def _minimum_page_size(sizer, start, total, page):
 
 def _eligible(committer: Committer, caller: authz.Caller, revision: object) -> Target:
     with read_snapshot(committer.conninfo) as c:
-        return target(c, caller, committer.tenant_id, revision)
+        return target(c, caller, committer.tenant_id, revision, expanding=True)
 
 
-def _payload_key(committer: Committer, t: Target):
+def _payload_key(committer: Committer, t: Target) -> lexical.Lease:
     if t.key is None:
         raise UpmsError("payload_unavailable", reason="key")
     key_id, version, wrapped, scope_key_ref = t.key
     unit, _, _ = parse_payload_ref(t.payload_ref)
     try:
-        return committer.unwrap(key_id, version, unit, wrapped, scope_key_ref)
+        key, at = committer.unwrap_with_time(key_id, version, unit, wrapped, scope_key_ref)
     except (crypto.ScopeKeyAbsent, InvalidTag, ValueError):
         raise UpmsError("payload_unavailable", reason="key") from None
+    return lexical.Lease(key, crypto.KeyCache.expires_at(at))
 
 
-def _text(committer: Committer, store: ObjectStore, t: Target) -> bytes:
-    key = _payload_key(committer, t)
+def _text(committer: Committer, store: ObjectStore, t: Target, make=bytes, *, step=None, allow_waiting=False):
+    """The text, or what ``make`` makes of it while its decrypted copy may be used."""
+    from . import opening
+    if opening.waiting(t.opening) and not allow_waiting:
+        raise opening.unavailable(t.payload_ref.split(":", 1)[0])
     unit, digest, _ = parse_payload_ref(t.payload_ref)
-    try:
-        sealed = store.get(unit, digest)
-    except ObjectUnavailable:
-        _publish_ref(store, t.payload_ref)  # a committed replacement may still have its staged name
+    run = step if step is not None else _run
+    with payload_io():
         try:
-            sealed = store.get(unit, digest)
+            sealed = run(store.get, unit, digest)
         except ObjectUnavailable:
-            raise UpmsError("payload_unavailable", reason="object") from None
-    try:
-        return crypto.open_sealed(key, committer.tenant_id, unit, "payload", sealed)
-    except Exception:  # noqa: BLE001: an object that does not open is unavailable, never guessed
-        raise UpmsError("payload_unavailable", reason="integrity") from None
+            # A committed replacement may still have its staged name.
+            crypto.check_read(unit)
+            run(_publish_ref, committer, store, t.payload_ref)
+            try:
+                sealed = run(store.get, unit, digest)
+            except ObjectUnavailable:
+                raise UpmsError("payload_unavailable", reason="object") from None
+    # No key waits for a disk (D4 §9.6; F-B17-01).
+    return lexical.open_copy(lambda: _payload_key(committer, t), committer.key_cache.clock,
+                             committer.tenant_id, unit, "payload", sealed, make, step=step)
+
+
+def _run(action, *args):
+    return action(*args)
+
+
+def minimum_position(server_key, token, tenant, caller):
+    if token is not None:
+        return tokens.verify(server_key, token, kind="snapshot", tenant=tenant, principal=caller.principal).position
+    return None
+
+
+def snapshot_at(server_key, tenant, caller, scopes, position, minimum):
+    snapshot = tokens.issue(server_key, kind="snapshot", tenant=tenant, principal=caller.principal,
+                            scopes=scopes, position=position)
+    if minimum is not None and position < minimum:
+        raise UpmsError("position_unsatisfied", reached=snapshot)
+    return snapshot
 
 
 def check_args(args: dict) -> None:
     if set(args) - ARGUMENTS:
         raise UpmsError("plan_invalid", reason="argument")
-    if args.get("chunk") is not None and args.get("span") is not None:
-        raise UpmsError("plan_invalid", reason="span_and_chunk")
     detail = args.get("detail")
     if detail is not None and detail not in LAYERS:
         raise UpmsError("plan_invalid", reason="detail")
@@ -267,7 +330,7 @@ def check_args(args: dict) -> None:
         raise UpmsError("plan_invalid", reason="revision")
 
 
-def _n(value: int, unit: str, status: str = "exact") -> dict:
+def _n(value: int | None, unit: str | None, status: str = "exact") -> dict:
     """A count with its unit and status (R4: "every count names its unit and its status")."""
     return {"value": value, "unit": unit, "status": status}
 
@@ -287,6 +350,7 @@ def memory_result(*, t: Target, revision: str, snapshot: str, release_id: str, d
         "source_refs": [], "judgment_refs": [], "statement_refs": [], "flag_refs": [],
         "source_classes": t.record_classes, "span_classes": span_classes,
         "attribution": {"channel": t.channel, "witness": t.witness},
+        "support": UNASSESSED,
         "modality": None, "act_state": None,            # an event carries no modality (core §5.1)
         "conditions": None, "synthesis": None, "standing_ref": None,
         "applicable_objection_refs": [], "review_obligation_refs": [], "freshness": None,
@@ -321,9 +385,11 @@ def memory_result(*, t: Target, revision: str, snapshot: str, release_id: str, d
                                            "language_und_spans": und,
                                            **({"embedding_reason": t.embedding_exclusion} if t.embedding_exclusion else {})},
                            "not_evaluated": NOT_EVALUATED},
-            "availability": {"unavailable_bytes": _n(0, "byte"), "deletion_markers": _n(0, "record"),
-                             "private_source_endpoints": _n(0, "record")},
-            "interpretation": {"interpretation_only_matches": _n(0, "item"), "ambiguous_sources": _n(0, "item")},
+            "availability": {"unavailable_bytes": _n(0, "byte"),
+                             "deletion_markers": _n(None, None, "not_evaluated"),
+                             "private_source_endpoints": _n(None, None, "not_evaluated")},
+            "interpretation": {"interpretation_only_matches": _n(0, "item"),
+                               "ambiguous_sources": _n(None, None, "not_evaluated")},
             "answer_support": {"assessed": 0, "unassessed": 1},
             "archive_included": t.archive_state != "active",
             "impact_pending": {"status": "not_evaluated"},
@@ -392,6 +458,26 @@ def _target_units(pieces, spans, chunk, span_index):
     return span_index, span_index
 
 
+def _turn_gaps(conn, tenant, caller, revision):
+    row = conn.execute(
+        "SELECT e.declarations_state, f.preceding_turn_refs FROM canonical.event e"
+        " LEFT JOIN canonical.context_frame f USING (tenant_id, revision_id)"
+        " WHERE e.tenant_id = %s AND e.revision_id = %s AND e.channel = 'captured_turn'",
+        (tenant, revision)).fetchone()
+    if row is None:
+        return []
+    declarations, preceding = row
+    gaps = []
+    if declarations == "missing":
+        gaps.append("captured session records are missing declarations")
+    if preceding == "unknown":
+        gaps.append("captured session turns have unknown preceding-turn references")
+    if isinstance(preceding, list) and any(
+            not authz.readable(conn, replace(caller, route="inspection"), ref) for ref in preceding):
+        gaps.append(PRECEDING_GAP)
+    return gaps
+
+
 def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller: authz.Caller,
            connection_id: str, process_id: str, args: dict, home_scope: str) -> Outbound:
     from . import restore_coverage
@@ -399,13 +485,22 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
     committer = delivery.committer
     tenant = committer.tenant_id
     max_content, task_ref = args.get("max_content"), args.get("task_ref")
+    minimum = minimum_position(server_key, args.get("min_position"), tenant, caller)
     start = 0
     page = {}
     if args.get("continuation") is not None:
         # The session is bound as associated data, so another session's token does not open.
-        tok = tokens.verify(server_key, args["continuation"], kind="continuation", tenant=tenant,
-                            principal=caller.principal, bind=caller.session_id)
-        page = tok.extra or {}
+        try:
+            tok = tokens.verify(server_key, args["continuation"], kind="continuation", tenant=tenant,
+                                principal=caller.principal, bind=caller.session_id)
+            page = tok.extra or {}
+        except UpmsError:
+            rev = args.get("revision")
+            if caller.session_id is not None or not is_id(rev):
+                raise
+            tokens.verify(server_key, args["continuation"], kind="history_expansion", tenant=tenant,
+                          principal=caller.principal, plan=rev)
+            page = {"r": rev, "f": 0, "d": "full", "history": True}
         if type(page.get("f")) is not int or page.get("d") not in LAYERS:
             raise UpmsError("position_unsatisfied", reason="token")
         revision, span, chunk = page.get("r"), page.get("s"), page.get("c")
@@ -418,37 +513,61 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
         revision, span, chunk = args.get("revision"), args.get("span"), args.get("chunk")
         neighbors, detail = args.get("neighbors", 1), args.get("detail")
         fixed = None
+    historical = page.get("history") is True
+    if historical:
+        if caller.session_id is not None or args.get("revision", revision) != revision:
+            raise UpmsError("position_unsatisfied", reason="token")
+        caller = replace(caller, route="history")
     selected = _eligible(committer, caller, revision)
+    from . import opening
+    if opening.waiting(selected.opening):
+        raise opening.unavailable(revision)
     structured = selected.channel == "task_checkpoint"
+    if structured:
+        span = chunk = neighbors = None
+    elif args.get("chunk") is not None and args.get("span") is not None:
+        raise UpmsError("plan_invalid", reason="span_and_chunk")
     detail = served_layer(detail, LAYERS if structured else SERVED)
-    scope = selected.scope
+    scopes = [selected.scope]
+    if structured:                      # the release names the cited records too, and one can be in another scope
+        with read_snapshot(committer.conninfo) as conn:
+            scopes = sorted({*scopes, *readable_scopes(conn, tenant, caller)})
     task_args = {"task_ref": task_ref} if task_ref is not None else {}
     target_args = {k: v for k, v in (("span", span), ("chunk", chunk), ("neighbors", neighbors))
                    if v is not None and not structured}
     retry = {"revision": revision, **target_args, "detail": detail, **task_args}
+    if historical:
+        retry["continuation"] = args["continuation"]
     class_limit = CLASS_LIMITS["recall"] if caller.session_id else 1 << 30
 
     def build(bound: int, release_id: str) -> Content:
         # The eligibility check runs here, after the release right was taken (§13.2).
-        document, watermark, fingerprint, author = None, None, None, None
+        document, watermark, fingerprint, author, sources = None, None, None, None, [revision]
         with read_snapshot(committer.conninfo) as conn:
-            t = target(conn, caller, tenant, revision)
-            text = _text(committer, store, t)
-            restore_lines = restore_coverage.required(restore_coverage.gap_lines, conn, tenant)
+            t = target(conn, caller, tenant, revision, expanding=True)
+            snapshot = snapshot_at(server_key, tenant, caller, [t.scope], t.position, minimum)
+            text = None if structured else _text(committer, store, t)
+            restore_lines = restore_coverage.required(
+                lambda: restore_coverage.gap_lines(conn, tenant, record=revision))
             tiers = restore_coverage.required(restore_coverage.tiers, conn, tenant, [t.scope])
+            turn_gaps = _turn_gaps(conn, tenant, caller, revision) if t.channel == "captured_turn" else []
             if structured:
-                author, document = checkpoint.attributed(conn, caller, text, witness=t.witness, session=t.session_id)
-                position = document.pop("watermark_position")
+                position, document, sources = checkpoint.project(
+                    conn, committer, store, caller, revision, check=lambda: None, target=t)
+                author = document.pop("author")
                 watermark = tokens.issue(server_key, kind="watermark", tenant=tenant, principal=caller.principal,
                                          scopes=[t.scope], position=position)
-                rendering_fields = {**document, "confirmed_work": [
-                    {**work, "status": f"claimed by {work['claimed_by']}"} if "claimed_by" in work else work
-                    for work in document["confirmed_work"]]}
-                text = render(rendering_fields).encode("utf-8")
+                text = render(document).encode("utf-8")
                 fingerprint = hashlib.sha256(text).hexdigest()
-                if page and page.get("checkpoint") != fingerprint:
+                if page and (not historical or start) and page.get("checkpoint") != fingerprint:
                     raise UpmsError("position_unsatisfied", reason="checkpoint_projection_changed")
         spans = t.spans
+
+        def validate_turn(txn):
+            if _turn_gaps(txn.conn, tenant, caller, revision) != turn_gaps:
+                raise release.Reassemble()
+
+        validate = validate_turn if t.channel == "captured_turn" else None
         rule = None
         if structured:
             lo, hi, chosen = 0, len(text), []
@@ -489,14 +608,13 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
             chosen = [s_ for s_ in spans if s_[1] < hi and s_[2] > lo] or spans[:1]
         a = max(lo, min(start, hi))
         body = text[a:hi].decode("utf-8")
-        snapshot = tokens.issue(server_key, kind="snapshot", tenant=tenant, principal=caller.principal,
-                                scopes=[t.scope], position=t.position)
-
         def continuation(end: int) -> str:
             extra = {"r": revision, "s": span, "c": chunk, "n": neighbors, "d": detail, "f": end,
                      "range": [lo, hi], "rule": rule}
             if structured:
                 extra["checkpoint"] = fingerprint
+            if historical:
+                extra["history"] = True
             return tokens.issue(server_key, kind="continuation", tenant=tenant, principal=caller.principal,
                                 scopes=[], position=0, bind=caller.session_id,
                                 extra=extra)
@@ -509,17 +627,24 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
             head = (f"[record {revision} bytes {a}-{end} of {lo}-{hi}"
                     + (f" (spans {chosen[0][0]}-{chosen[-1][0]})" if chosen else "")
                     + f"; source classes {','.join(t.record_classes)}; span classes {','.join(observed)};"
-                    f" {t.channel} by {t.witness}; status {'suppressed' if t.suppressed else t.archive_state}; source integrity verified]")
+                    f" {t.channel} by {escape(t.witness)}; status {'suppressed' if t.suppressed else t.archive_state}; source integrity verified]")
             if structured:
-                head = (f"[checkpoint {revision} by {author}; projected UTF-8 bytes {a}-{end} of {hi};"
+                head = (f"[checkpoint {revision} by {escape(author)}; projected UTF-8 bytes {a}-{end} of {hi};"
                         f" source classes {','.join(t.record_classes)};"
                         f"{' status suppressed;' if t.suppressed else ''} source integrity verified]")
-            tail = (f"[execution: exact; {'cut: continue with next_calls' if cut else 'skipped: none'};"
-                    f" capture gaps: {CAPTURE_GAP}; {SCOPE_NOTE}]")
-            rendering = f"{DATA_NOTICE}\n{head}\n{part}\n{tail}"
+            head = head[:-1] + "; " + support_text() + "]"
+            if historical:
+                head += "\nHistorical revision."
+            tail = limitations(cut)
+            # A whole checkpoint is one JSON object already; a part of one could start inside a text.
+            quoted = part if structured and a == 0 and not cut else render(part)
+            rendering = f"{DATA_NOTICE}\n{head}\n{quoted}\n{tail}"
+            if turn_gaps:
+                rendering += "\n" + "\n".join(turn_gaps)
             if restore_lines:
                 rendering += "\n" + "\n".join(restore_lines)
-            result = memory_result(t=t, revision=revision, snapshot=snapshot, release_id=release_id,
+            result = memory_result(t=replace(t, processing=[], embedding_exclusion=None) if structured else t,
+                                          revision=revision, snapshot=snapshot, release_id=release_id,
                                           detail=detail, a=a, end=end, lo=lo, hi=hi, chosen=chosen,
                                           span_classes=observed, status="cut" if cut else "complete",
                                           continuation=cont, requested=max_content,
@@ -527,6 +652,9 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
                                           tokenizer=delivery.sizer.identity)
             if restore_lines:
                 result["coverage"]["restore"] = restore_lines
+            if historical:
+                result["items"][0]["historical"] = True
+            result["coverage"]["capture"]["known_gaps"].extend(turn_gaps)
             if rule is not None:
                 # Which rule chose the bytes, and of what: identities and offsets only (I-210).
                 result["items"][0]["expansion"] = {"rule": rule, "chunk": chunk, "span": span,
@@ -558,8 +686,8 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
         page_chars = len(body) if caller.session_id else min(len(body), DIRECT_PAGE_CHARS)
         whole = parts(page_chars, False) if page_chars == len(body) else None
         if whole is not None and size(whole) <= bound:
-            return Content(whole[1], [revision], "complete", detail, counts, result=whole[0],
-                           spans=[] if structured else [(revision, a, hi)])
+            return Content(whole[1], sources, "complete", detail, counts, result=whole[0],
+                           spans=[] if structured else [(revision, a, hi)], validate=validate)
         # The longest prefix that fits. The parts returned are the very ones whose size was
         # checked: a fresh token's characters, and so its count, differ from another's.
         lo_n, hi_n, best = 0, min(page_chars, len(body) - int(structured and a == 0)), None
@@ -589,13 +717,13 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
                               {**counts, "returned_bytes": 0}, minimum=need, later_minimum=later)
         result, rendering, cont = best
         end = a + len(body[:lo_n].encode("utf-8"))
-        rest = min(delivery.sizer.count(text[end:hi].decode("utf-8")), CLASS_LIMITS["recall"])
-        return Content(rendering, [revision], "cut", detail, {**counts, "returned_bytes": end - a},
+        rest = min(delivery.sizer.count(render(text[end:hi].decode("utf-8"))), CLASS_LIMITS["recall"])
+        return Content(rendering, sources, "cut", detail, {**counts, "returned_bytes": end - a},
                        [{"tool": "upms_expand", "args": {"continuation": cont, **task_args},
                          "estimated_content_ref": rest}],
-                       result=result, spans=[] if structured else [(revision, a, end)])
+                       result=result, spans=[] if structured else [(revision, a, end)], validate=validate)
 
     return delivery.read(caller=caller, connection_id=connection_id, process_id=process_id, operation="expand",
                          class_limit=class_limit,
                          max_content=max_content, task_ref=task_ref,
-                         scopes=[scope], home_scope=home_scope, build=build)
+                         scopes=scopes, home_scope=home_scope, build=build)

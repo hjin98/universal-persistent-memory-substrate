@@ -19,9 +19,10 @@ from pathlib import Path
 from time import perf_counter
 from unittest import mock
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from psycopg.types.json import Jsonb
 
-from upms import archive, archive_ops, backup, backup_worker, cli, daemon, deletion, lexical, overview, reconcile, restore
+from upms import archive, archive_ops, authz, backup, backup_worker, cli, daemon, deletion, lexical, overview, reconcile, restore
 from upms.errors import UpmsError
 from upms.ids import new_id
 
@@ -30,6 +31,12 @@ from .test_session_capture import NONE
 
 UTC = dt.timezone.utc
 PG_BIN = os.environ.get("UPMS_PG_BIN")
+
+
+def run_looks(ops):
+    ops.check_protection()
+    for thread in ops.look_threads.values():
+        thread.join()
 
 
 class ArchiveOpsLogic(unittest.TestCase):
@@ -116,7 +123,8 @@ class ArchiveOpsLogic(unittest.TestCase):
 
     def test_BK7_unrecorded_refusal_backs_off_until_clock_boundary(self):
         start = dt.datetime(2026, 11, 23, tzinfo=UTC)
-        for code, fields in (("archive_failed", {"reason": "disk_reserve"}), ("restore_unresolved", {})):
+        for code, fields in (("archive_failed", {"reason": "disk_reserve"}), ("restore_unresolved", {}),
+                             ("payload_unavailable", {"reason": "key"}), ("payload_unavailable", {"reason": "kms"})):
             with self.subTest(code=code):
                 ops = archive_ops.ArchiveOperations(mock.Mock(cfg=SimpleNamespace(data_dir="/fixture")),
                                                     new_id(), log=mock.Mock())
@@ -126,10 +134,11 @@ class ArchiveOpsLogic(unittest.TestCase):
                 deadline = start + archive_ops.ARCHIVE_RETRY_DELAY
                 with mock.patch.object(ops, "writer", return_value=writer), \
                         mock.patch.object(reconcile, "expire_due") as expire, \
-                        mock.patch.object(archive_ops, "due_targets", return_value=["target"]), \
+                        mock.patch.object(archive_ops, "trigger_status", return_value=[
+                            {"target_id": "target", "due": True, "retention_pending": False}]), \
                         mock.patch.object(backup, "_now", return_value=start) as now:
                     ops.tick()
-                    self.assertEqual(ops.retry_status(), {"reason": fields.get("reason", code),
+                    self.assertEqual(ops.retry_status(), {"reason": "disk_reserve" if code == "archive_failed" else code,
                                                           "retry_at": deadline.isoformat()})
                     now.return_value = deadline - dt.timedelta(seconds=1)
                     ops.tick()
@@ -166,7 +175,7 @@ class ArchiveOpsLogic(unittest.TestCase):
             pending = [remote("direct", str(slot / "copies")), remote("alias", ""), local,
                        remote("wrapped", "copies"), remote("good", root),
                        remote("away", "copies")]
-            writer = mock.Mock(locked=lambda: nullcontext(0))
+            writer = mock.Mock(locked=lambda *, work: nullcontext(0))
             with (mock.patch.object(ops, "_transfer", side_effect=lambda _: nullcontext(transfer)),
                   mock.patch.object(ops, "_put_marker", return_value=True) as put,
                   mock.patch.object(archive_ops.disable_marker, "encode", return_value=("marker", b"fixture"))):
@@ -253,7 +262,27 @@ class TransferProcess(unittest.TestCase):
                     self.assertEqual(target.head(name, len(data)), data)
                     target.delete(name)
                     self.assertEqual(target.names(), [])
+
+                    archive_id = archive.new_archive_id()
+                    signed_name = archive.archive_name("fixture", dt.datetime.now(UTC), archive_id)
+                    signer = Ed25519PrivateKey.generate()
+                    header = json.dumps({"format": archive.FORMAT, "archive_id": archive_id}).encode()
+                    sig = signer.sign(archive._sign_message(archive_id, hashlib.sha256(data).digest()))
+                    signed = archive.MAGIC + header + b"\n" + data + sig + archive.TRAILER
+                    sealed.write_bytes(signed)
+                    target.put(str(sealed), signed_name)
+                    signing_public = signer.public_key().public_bytes_raw().hex()
+                    with mock.patch.object(child, "call", wraps=child.call) as calls:
+                        self.assertEqual(target.signed_identity(signed_name, signing_public), archive_id)
+                        calls.assert_called_once_with("signed_fields", target=target.settings, name=signed_name)
+                    with self.assertRaises(UpmsError):
+                        target.signed_identity(signed_name, Ed25519PrivateKey.generate().public_key().public_bytes_raw().hex())
                 self.assertEqual(child.process.returncode, 0)
+                with backup_worker.start(str(config), "fixture", nullcontext(lock.fileno()),
+                                         data_dir=data_dir, restore_reader=True) as reader:
+                    verified = reader.target(target.settings)
+                    self.assertTrue(verified.verify(signed_name, len(signed), hashlib.sha256(signed).hexdigest()))
+                    self.assertFalse(verified.verify(signed_name, len(signed), "0" * 64))
             self.assertEqual(list(private.glob(".upms-run-*")), [])
 
 
@@ -287,7 +316,7 @@ class ArchiveDeletion(test_lifecycle.LifecycleCase, test_index.ServingCase):
     def test_BK8_reauthentication_and_kit_leave_no_secret_in_the_log(self):
         direct = self.connection("cli")
         target = self.local()
-        self.assertEqual(self.call(self.mcp, "backup_kit", reason="fixture")["error"], "forbidden")
+        self.assertEqual(self.agent_refusal("backup_kit", reason="fixture")["error"], "forbidden")
         refused = self.call(direct, "backup_config_set", reason="fixture", request_id=new_id(), targets=[target])
         self.assertEqual(refused["error"], "forbidden")
         auth = {"credential": self.secret["owner"].hex(), "reason": "new archive target"}
@@ -295,11 +324,17 @@ class ArchiveDeletion(test_lifecycle.LifecycleCase, test_index.ServingCase):
         code = offered.rsplit("confirmation: ", 1)[1].strip()
         wrong = self.call(direct, "backup_config_set", request_id=new_id(), targets=[target], confirmation="wrong",
                           **auth)
-        self.assertEqual(wrong["reason"], "kit_not_confirmed")
-        saved = self.ok(direct, "backup_config_set", request_id=new_id(), targets=[target], confirmation=code,
-                        **auth)
+        self.assertEqual(wrong.get("reason"), "kit_not_confirmed")
+        confirmed = {"request_id": new_id(), "targets": [target], "confirmation": code, **auth}
+        saved = self.ok(direct, "backup_config_set", **confirmed)
         self.addCleanup(self.clear_backup_targets)
         self.assertGreater(saved["revision_no"], 0)
+        self.assertEqual(self.ok(direct, "backup_config_set", **confirmed), saved)     # its code was used up
+        # §6.2: a repeat that names no expected revision, as the first call did, returns the first result.
+        switch = {"request_id": new_id(), "replica_enabled": False, **auth}
+        switched = self.ok(direct, "backup_config_set", **switch)
+        self.assertEqual(switched["revision_no"], saved["revision_no"] + 1)
+        self.assertEqual(self.ok(direct, "backup_config_set", **switch), switched)
         log = json.dumps([e.body for e in self.inst.logged.log.entries()])
         self.assertIn("backup_config", log)
         self.assertNotIn(auth["credential"], log)
@@ -308,12 +343,52 @@ class ArchiveDeletion(test_lifecycle.LifecycleCase, test_index.ServingCase):
         self.assertNotIn("AGE-SECRET-KEY", log)
         self.assertNotIn(b"AGE-SECRET-KEY", Path(self.cfg.key_store).read_bytes())
 
+    def test_p20_a_refused_switch_returns_its_first_refusal_on_an_exact_repeat(self):
+        """D4 §6.2 (F-B10-03): the call leaves out its targets, and they change before it is repeated."""
+        direct = self.connection("cli")
+        auth = {"credential": self.secret["owner"].hex(), "reason": "fixture"}
+        self.configure([self.local()])
+        first = self.ok(direct, "backup_config_set", request_id=new_id(), targets=[], **auth)["revision_no"]
+        self.ok(direct, "backup_config_set", request_id=new_id(), targets=[], **auth)
+        stale = {"request_id": new_id(), "replica_enabled": False, "expected_revision": first, **auth}
+        refused = self.call(direct, "backup_config_set", **stale)
+        self.assertEqual(refused["error"], "revision_conflict")
+        self.ok(direct, "backup_config_set", request_id=new_id(), targets=[self.local()], **auth)
+        self.assertEqual(self.call(direct, "backup_config_set", **stale), refused)
+        for changed in ({"targets": []}, {"expected_revision": first + 1}, {"replica_enabled": True}):
+            self.assertEqual(self.call(direct, "backup_config_set", **{**stale, **changed})["error"],
+                             "idempotency_conflict")
+
+    def test_p25_the_owner_sees_stopped_spans_and_one_request_starts_them_once(self):
+        """D4 §§6.2, 9.5, 21 (F-B14-05)."""
+        target, gone, direct = self.put("The log survives a crash."), self.put("The cache is warm."), self.connection("cli")
+        stop = ("UPDATE canonical.span SET language_deferred='fixture', language_retry_at='infinity' WHERE revision_id = ANY(%s)",
+                ([target, gone],))
+
+        def seen():
+            return tuple(self.ok(direct, "status")["coverage"]["deferred_language"].values())
+
+        self.assertEqual(self.ok(direct, "status")["coverage"]["deferred_language"],
+                         {"spans": 0, "stopped_spans": 0, "stopped_notes": 0})
+        self.sql(*stop)
+        self.assertEqual(seen(), (2, 2, 2))
+        self.drop([gone], conn=direct)
+        self.assertEqual(seen(), (1, 1, 1), "a deleted note is counted")
+        request = new_id()
+        self.ok(direct, "rebuild", tier="E1", request_id=request)
+        self.assertEqual(seen(), (1, 0, 0))
+        self.sql(*stop)
+        self.ok(direct, "rebuild", tier="E1", request_id=request)
+        self.assertEqual(seen(), (1, 1, 1), "a repeat of the request had a second effect")
+        self.ok(direct, "rebuild", tier="E1", request_id=new_id())
+        self.assertEqual(seen(), (1, 0, 0))
+
     def test_T84_BK5_purge_schedules_single_copy_with_retained_wrapped_form(self):
         single, dated = self.local(), self.local("dated")
         self.configure([single, dated])
         target, _ = self.put("private archive fixture"), self.put("surviving record")
         direct = self.connection("cli")
-        self.assertEqual(self.call(self.mcp, "backup_run")["error"], "forbidden")
+        self.assertEqual(self.agent_refusal("backup_run")["error"], "forbidden")
         self.assertEqual([item["state"] for item in self.ok(direct, "backup_run")["outcomes"]],
                          ["current", "current"])
         before = self.ok(direct, "backup_inventory")["copies"]
@@ -330,6 +405,16 @@ class ArchiveDeletion(test_lifecycle.LifecycleCase, test_index.ServingCase):
         with mock.patch.object(backup, "_now", return_value=next_run):
             # This fixture controls the local slot so the deletion is the only trigger.
             with mock.patch.object(archive_ops, "daily_slot", return_value=next_run - dt.timedelta(days=1)):
+                with mock.patch.object(backup.LocalTarget, "delete", side_effect=OSError("fixture outage")):
+                    self.inst.archives.tick()
+                self.inst.archives.next_observation = 0
+                run_looks(self.inst.archives)
+                protected = self.ok(direct, "backup_status")
+                single_status = next(t for t in protected["targets"] if t["target_id"] == single["target_id"])
+                self.assertEqual(single_status["retention_failure"], "target_unavailable")
+                predecessor = next(t for t in before if t["target_id"] == single["target_id"])
+                self.assertIn(predecessor["backup_id"],
+                              {copy["copy"] for copy in self.status(identity, direct)["backups"] if copy["may_exist"]})
                 self.inst.archives.tick()
         after = self.ok(direct, "backup_inventory")["copies"]
         previous_ids = {item["backup_id"] for item in before}
@@ -387,12 +472,15 @@ class ArchiveDeletion(test_lifecycle.LifecycleCase, test_index.ServingCase):
         self.assertEqual(state["outside_notice"], deletion.OUTSIDE)
         self.assertEqual(next(item["state"] for item in state["backups"] if item["copy"] == bid),
                          "attested_destroyed")
-        self.send(direct, "deletion_attest", deletion_id=identity, request_id=new_id(),
-                  kind="attest_no_outside_copies")
+        question = self.ok(direct, "deletion_outside_question", deletion_id=identity)
+        item, = self.ok(direct, "deletion_outside_answer", answer="yes",
+                        confirmation_token=question["confirmation_token"])["items"]
+        self.assertEqual(item["status"], "attested", item)
         self.finish_purge(identity, states=("complete",))
         self.assertIsNone(self.status(identity, direct)["outside_notice"])
 
     def test_X8_result_record_surface_retries_keep_identity_and_receipt(self):
+        self.create(key="survivor " + new_id())     # else the whole scope goes, and BULK-1 waits an hour
         label = "unique result subject " + new_id()
         record = self.create(key=label)
         ref = record["revision_id"]
@@ -442,7 +530,7 @@ class ArchiveDeletion(test_lifecycle.LifecycleCase, test_index.ServingCase):
         current = lambda: self.sql("SELECT state, version FROM canonical.scope_key_version"
                                    " WHERE scope_id = %s AND state = 'live'", (scope,))[0][1]
         version = current()
-        self.assertEqual(self.call(self.mcp, "scope_key_rotate")["error"], "forbidden")
+        self.assertEqual(self.agent_refusal("scope_key_rotate")["error"], "forbidden")
         direct = self.connection("cli")
         rotated = self.ok(direct, "scope_key_rotate")
         self.assertEqual(rotated["version"], version + 1)
@@ -458,6 +546,78 @@ class ArchiveDeletion(test_lifecycle.LifecycleCase, test_index.ServingCase):
         args, offer = self.offer(key=label)
         result = self.write(args, offer, {"new": {"label": label, "language": "en"}})
         self.assertEqual(result["error"], {"error": "revision_conflict", "reason": "duplicate_key"})
+
+    def test_O5_BK5_a_clock_change_leaves_365_days_and_ten_minutes(self):
+        """D4 §22 (scope keys every 365 days) and §14.5 (an archive within 10 min of a purge): the
+        session's time zone changes its clock in between."""
+        single = self.local()
+        self.configure([single])
+        target, _ = self.put("private archive fixture"), self.put("surviving record")
+        identity = self.drop([target], conn=self.connection("cli"))["deletion_id"]
+        self.finish_purge(identity)
+        database = self.sql("SELECT quote_ident(current_database())")[0][0]
+        self.sql(f"ALTER DATABASE {database} SET timezone TO 'America/New_York'")
+        self.addCleanup(self.sql, f"ALTER DATABASE {database} RESET timezone")
+        live = "FROM canonical.scope_key_version WHERE scope_id = %s AND state = 'live'"
+        # New York is on summer time at one end of each year only.
+        for at in (dt.datetime(2026, 3, 10, 12, tzinfo=UTC), dt.datetime(2026, 11, 5, 12, tzinfo=UTC)):
+            with self.subTest(at=at.isoformat()):
+                self.sql("UPDATE canonical.scope_key_version SET committed_at = %s WHERE scope_id = %s"
+                         " AND state = 'live'", (at, self.scope))
+                (version,), = self.sql("SELECT version " + live, (self.scope,))
+                due = at + dt.timedelta(hours=365 * 24)
+                shown = self.ok(self.connection("cli"), "status")["scope_key_rotation"][0]["next_due"]
+                self.assertEqual(dt.datetime.fromisoformat(shown), due, "next_due")
+                for now, expected in ((due - dt.timedelta(seconds=1), version), (due, version + 1)):
+                    with mock.patch.object(backup, "_now", return_value=now):
+                        self.inst.archives.rotate_due()
+                    self.assertEqual(self.sql("SELECT version " + live, (self.scope,)), [(expected,)])
+        # The second 01:30 of the night on which the clock goes back.
+        purged = dt.datetime(2026, 11, 1, 6, 30, tzinfo=UTC)
+        self.sql("UPDATE canonical.deletion SET surfaces = (SELECT jsonb_agg(CASE WHEN s->>'surface' = 'payload'"
+                 " THEN s || jsonb_build_object('committed_at', %s::text) ELSE s END) FROM jsonb_array_elements(surfaces) s)"
+                 " WHERE deletion_id = %s", (purged.isoformat(), identity))
+        for minutes, overdue in ((10, False), (11, True)):
+            with mock.patch.object(backup, "_now", return_value=purged + dt.timedelta(minutes=minutes)):
+                trigger, = self.ok(self.connection("cli"), "backup_status")["triggers"]
+            self.assertEqual(trigger["pending_deletion"], {
+                "due_by": (purged + dt.timedelta(minutes=10)).isoformat(), "overdue": overdue})
+
+    def test_BK5_the_first_deadline_without_a_later_copy_counts_for_each_target(self):
+        """D4 §14.5: an archive within 10 min of a purge, for every single-copy target. A second purge does not
+        move the first deadline; a copy ends only the deadlines of the purges before it."""
+        first, second = self.local(), self.local()
+        self.configure([first, second])
+        victims = [self.put(f"private archive fixture {n}") for n in range(3)]
+        self.put("surviving record")
+        direct = self.connection("cli")
+        noon = dt.datetime(2026, 7, 1, 12, tzinfo=UTC)
+
+        def purge(record, at):
+            identity = self.drop([record], conn=direct)["deletion_id"]
+            self.finish_purge(identity)
+            self.sql("UPDATE canonical.deletion SET surfaces = (SELECT jsonb_agg(CASE WHEN s->>'surface' = 'payload'"
+                     " THEN s || jsonb_build_object('committed_at', %s::text) ELSE s END)"
+                     " FROM jsonb_array_elements(surfaces) s) WHERE deletion_id = %s", (at.isoformat(), identity))
+
+        def pending(at):
+            with mock.patch.object(backup, "_now", return_value=at):
+                return {t["target_id"]: t["pending_deletion"] for t in self.ok(direct, "backup_status")["triggers"]}
+
+        def due(minute, overdue):
+            return {"due_by": (noon + dt.timedelta(minutes=minute)).isoformat(), "overdue": overdue}
+
+        purge(victims[0], noon)
+        purge(victims[1], noon + dt.timedelta(minutes=9))
+        late = noon + dt.timedelta(minutes=11)
+        self.assertEqual(pending(late), dict.fromkeys((first["target_id"], second["target_id"]), due(10, True)))
+        # One target gets its copy; the other keeps the deadline that it missed.
+        run = self.ok(direct, "backup_run", target=first["target_id"])
+        self.assertEqual([item["state"] for item in run["outcomes"]], ["current"])
+        self.assertEqual(pending(late), {first["target_id"]: None, second["target_id"]: due(10, True)})
+        purge(victims[2], noon + dt.timedelta(minutes=30))
+        self.assertEqual(pending(noon + dt.timedelta(minutes=31)),
+                         {first["target_id"]: due(40, False), second["target_id"]: due(10, True)})
 
     def test_P9_T168_development_real_segment_and_interrupted_rewrite(self):
         first, second = self.put("first deletion"), self.put("second deletion")
@@ -547,6 +707,10 @@ class ArchiveDeletion(test_lifecycle.LifecycleCase, test_index.ServingCase):
     def attestations(self):
         return [entry.body for entry in self.inst.logged.log.entries() if entry.body["kind"] == "attestation"]
 
+    def agent_refusal(self, operation, **args):
+        """An agent's refusal comes in its accounted envelope, whatever it asked for (D4 §13.1)."""
+        return self.envelope(self.send(self.mcp, operation, **args))["error"]
+
     def assert_attestation_requires_direct_entry(self, operation, args):
         direct = self.connection("cli")
         auth = self.owner_entry()
@@ -558,7 +722,8 @@ class ArchiveDeletion(test_lifecycle.LifecycleCase, test_index.ServingCase):
         )
         before = self.attestations()
         for peer, fields, code, reason in cases:
-            result = self.call(peer, operation, **args, **fields)
+            result = (self.agent_refusal(operation, **args, **fields) if peer is self.mcp
+                      else self.call(peer, operation, **args, **fields))
             self.assertEqual((result.get("error"), result.get("reason")), (code, reason))
         self.assertEqual(self.attestations(), before)
 
@@ -657,6 +822,7 @@ class ArchiveDeletion(test_lifecycle.LifecycleCase, test_index.ServingCase):
         target = self.local()
         self.configure([target])
         revision = self.put("archive target disconnected after a partial write")
+        self.put("surviving local record")
         direct = self.connection("cli")
         location = Path(target["locator"]["path"])
         disconnected = location.with_name(location.name + "-disconnected")
@@ -678,6 +844,7 @@ class ArchiveDeletion(test_lifecycle.LifecycleCase, test_index.ServingCase):
         target = self.local()
         self.configure([target])
         revision = self.put("archive with a damaged ownership header")
+        self.put("surviving local record")
         direct = self.connection("cli")
         put = backup.LocalTarget.put
 
@@ -725,8 +892,8 @@ class ArchiveDeletion(test_lifecycle.LifecycleCase, test_index.ServingCase):
 
         errors = []
 
-        def observe(conn, tenant, now):
-            status = original(conn, tenant, now)
+        def observe(conn, tenant, now, writer=None):
+            status = original(conn, tenant, now, writer)
             observed.append({target["target_id"] for target in status})
             if len(observed) == 1:
                 scanned.set()
@@ -813,17 +980,212 @@ def assert_paged_backup_warning(case):
         ledger = case.release_row(case.envelope(reply)["release_record_ref"])
         case.assertEqual(ledger[1], case.c_ref(reply))
         case.assertLessEqual(ledger[1], min(args["max_content"], overview.LEVEL_LIMITS["L0"]))
-        if any(item.get("kind") == "backup_warning" for item in page["lines"]):
-            case.assertIn(state["l0_line"], reply["content"])
+        # A fixed part of each page, in both forms, and no line of the hub (D4 §14.5).
+        case.assertEqual(page.get("backup_warning"), state["l0_line"])
+        case.assertEqual((reply["result"].count(state["l0_line"]), reply["content"].count(state["l0_line"])), (1, 1))
         lines.extend(page["lines"])
         args["continuation_token"] = page["continuation_token"]
         if args["continuation_token"] is None:
             break
     case.assertIsNone(args["continuation_token"])
-    (warning,) = [item for item in lines if item.get("kind") == "backup_warning"]
-    case.assertEqual(warning["status"], state["l0_line"])
-    case.assertEqual(warning["sources"], [])
+    case.assertEqual(len(lines), page["total"])
     return n + 1
+
+
+@unittest.skipUnless(PG_BIN, "requires PostgreSQL")
+class ArchiveObservation(test_lifecycle.LifecycleCase, test_index.ServingCase):
+    local = ArchiveDeletion.local
+    configure = ArchiveDeletion.configure
+    clear_backup_targets = ArchiveDeletion.clear_backup_targets
+
+    def remote(self):
+        local = self.local()
+        target = Path(local["locator"]["path"])
+        remote = {**local, "class": "remote", "locator": {
+            "remote": "p51r", "path": str(target), "backend": "local"}}
+        private = Path(self.inst.cfg.owner_dir) / "backup"
+        private.mkdir(mode=0o700, exist_ok=True)
+        fixture = private / "rclone.conf"
+        fixture.touch(mode=0o600)
+        fixture.write_text("[p51r]\ntype = local\n")
+        self.addCleanup(fixture.unlink)
+        return remote, target
+
+    def test_p51r_agent_and_ordinary_status_do_no_target_checks(self):
+        from .test_backup import off_machine_stand_in
+
+        target, _ = self.remote()
+        self.configure([target])
+        direct = self.connection("cli")
+        self.put("A synthetic decision about dated backup protection.")
+        with off_machine_stand_in():
+            [published] = self.ok(direct, "backup_run")["outcomes"]
+        self.assertEqual(published["state"], "current")
+        forbidden = AssertionError("consumer tried to check a target")
+        with mock.patch.object(self.inst.archives, "check_protection", side_effect=forbidden), \
+                mock.patch.object(backup_worker, "start", side_effect=forbidden):
+            for op, args in (("get_overview", {"level": "L0"}), ("get_context", {})):
+                reply = self.send(self.mcp, op, **args)
+                self.assertIn("protection could not be checked", json.loads(reply["result"])["backup_warning"])
+            ordinary = self.ok(direct, "status")["protection"]
+            owner = self.ok(direct, "backup_status")
+            self.assertEqual(ordinary["targets"][0]["check_state"], "could_not_check")
+            self.assertEqual(ordinary["l0_line"], owner["l0_line"])
+            self.assertEqual(owner["archive_observation"]["name"], published["name"])
+
+    def test_p51t_publication_and_listing_never_substitute_for_each_other(self):
+        from .test_backup import off_machine_stand_in
+
+        target, directory = self.remote()
+        self.configure([target])
+        direct = self.connection("cli")
+        ops = self.inst.archives
+        native = backup_worker.Remote.verification
+        transfer = backup_worker.Remote.look
+
+        for stage, kind in (("archive.after_verify", "stream"), ("archive.after_move", "digest")):
+            def hook(point):
+                if point == stage:
+                    ops._observe(target, "list")
+
+            def verify(remote, name, size, sha256, **options):
+                if kind == "digest":
+                    return native(remote, name, size, sha256, **options)
+                with (directory / name).open("rb") as file:
+                    good = os.fstat(file.fileno()).st_size == size and hashlib.file_digest(file, "sha256").hexdigest() == sha256
+                return "stream" if good else "mismatch"
+
+            with off_machine_stand_in(), mock.patch.object(ops, "hook", hook), \
+                    mock.patch.object(backup_worker.Remote, "verification", verify):
+                [published] = self.ok(direct, "backup_run")["outcomes"]
+            self.assertEqual(published["state"], "current")
+            status = self.ok(direct, "backup_status")
+            if stage == "archive.after_verify":
+                self.assertIsNone(status["archive_observation"]["listed_at"])
+                self.assertEqual(status["warnings"], ["could_not_check"])
+                ops._observe(target, "list")
+            with mock.patch.object(backup_worker.Remote, "look", autospec=True, side_effect=transfer) as looks:
+                ops._observe(target, "read")
+                looks.assert_not_called()
+            status = self.ok(direct, "backup_status")
+            both = self.ok(direct, "status")["protection"]
+            self.assertEqual(status["archive_observation"], both["archive_observation"])
+            chosen = status["archive_observation"]
+            self.assertEqual((chosen["name"], chosen["read_kind"]), (published["name"], kind))
+            self.assertIsNotNone(chosen["listed_at"])
+            page = self.send(self.mcp, "get_overview", level="L0")
+            self.assertIsNone(json.loads(page["result"]).get("backup_warning"))
+
+    def test_p51r_maintenance_checker_has_its_own_reader_and_reports_uncertainty(self):
+        from .test_backup import off_machine_stand_in
+
+        remote, target = self.remote()
+        self.configure([remote])
+        direct = self.connection("cli")
+        with off_machine_stand_in():
+            out, = self.ok(direct, "backup_run")["outcomes"]
+        ops = self.inst.archives
+
+        def observed():
+            return self.ok(direct, "backup_status")
+
+        waiting = observed()
+        self.assertEqual(waiting["targets"][0]["check_state"], "could_not_check")
+        self.assertIsNone(waiting["archive_observation"]["listed_at"])
+        from upms.restore_command import _test_work
+
+        with _test_work(self.inst.cfg):
+            run_looks(ops)
+        healthy = observed()
+        self.assertEqual(healthy["targets"][0]["check_state"], "verified")
+        self.assertTrue(healthy["targets"][0]["effective"])
+        self.assertIsNotNone(healthy["archive_checked_at"])
+        (target / out["name"]).write_bytes(b"unverifiable fixture bytes")
+        ops.next_observation = 0
+        with _test_work(self.inst.cfg), mock.patch.object(backup_worker.Remote, "look",
+                                                         side_effect=OSError("fixture unavailable")):
+            run_looks(ops)
+        failed = observed()
+        entry, = failed["targets"]
+        self.assertTrue(entry["effective"])
+        self.assertEqual(entry["archive_checks"][0]["last_failed_look"][1], "target_unavailable")
+        self.assertEqual(entry["last_verified_success"]["name"], out["name"])
+        self.assertIsNone(failed["l0_line"])
+        ops.next_observation = 0
+        with _test_work(self.inst.cfg):
+            run_looks(ops)
+        bad = observed()
+        self.assertEqual(bad["targets"][0]["check_state"], "found_bad")
+        self.assertEqual(bad["warnings"], ["no_verified_off_machine_copy"])
+        self.assertEqual(bad["would_lose"]["row"], "none")
+
+
+@unittest.skipUnless(PG_BIN, "requires PostgreSQL")
+class ArchivePublicationObservation(test_lifecycle.LifecycleCase, test_index.ServingCase):
+    local = ArchiveDeletion.local
+    configure = ArchiveDeletion.configure
+    clear_backup_targets = ArchiveDeletion.clear_backup_targets
+
+    def test_p51s_status_uses_fresh_history_and_rejects_a_recorded_exit(self):
+        self.configure([self.local()])
+        self.put("Backup history fixture.")
+        direct = self.connection("cli")
+        ops = self.inst.archives
+        first, = self.ok(direct, "backup_run")["outcomes"]
+        self.assertEqual(first["state"], "current", first)
+        empty_check, = self.ok(direct, "backup_status")["targets"]
+        self.assertEqual(empty_check["last_verified_success"]["name"], first["name"])
+        run_looks(ops)
+        self.assertGreater(ops.next_observation, 0)
+        second, = self.ok(direct, "backup_run")["outcomes"]
+        status = self.ok(direct, "backup_status")
+        entry, = status["targets"]
+        self.assertEqual(entry["current"], [])
+        self.assertEqual(entry["last_verified_success"]["name"], second["name"])
+        self.assertEqual(ops.next_observation, 0)
+        self.assertTrue(ops.observe_wake.is_set())
+        self.assertEqual(status["would_lose"]["text"], "No off-machine recovery established")
+        with mock.patch.object(backup.LocalTarget, "put", side_effect=OSError("fixture outage")):
+            self.ok(direct, "backup_run")
+        self.assertEqual(self.ok(direct, "backup_status")["targets"][0]["last_attempt"]["outcome"], "failed")
+
+    def test_p51s_checker_keeps_other_targets_after_a_timed_out_read(self):
+        target, healthy = self.local(), self.local()
+        self.configure([target, healthy])
+        self.put("Independent archive targets fixture.")
+        direct = self.connection("cli")
+        outcomes = self.ok(direct, "backup_run")["outcomes"]
+        self.assertEqual([out["state"] for out in outcomes], ["current", "current"], outcomes)
+        observed = backup_worker.Remote.look
+
+        def stall(session, *args, **kwargs):
+            if session.target_id == target["target_id"]:
+                # Kill this worker as its window would. The next target has a fresh worker.
+                session.transfer.abort()
+            return observed(session, *args, **kwargs)
+
+        with mock.patch.object(backup_worker.Remote, "look", stall):
+            run_looks(self.inst.archives)
+        status = self.ok(direct, "backup_status")
+        by_id = {t["target_id"]: t for t in status["targets"]}
+        self.assertEqual(by_id[target["target_id"]]["check_state"], "could_not_check")
+        self.assertTrue(by_id[healthy["target_id"]]["effective"])
+
+    def test_p51s_bad_old_archive_is_named_but_other_copies_protect(self):
+        target = {**self.local("dated"), "keep_latest": 2}
+        self.configure([target])
+        self.put("Independent archive copies fixture.")
+        direct = self.connection("cli")
+        old, = self.ok(direct, "backup_run")["outcomes"]
+        middle, = self.ok(direct, "backup_run")["outcomes"]
+        (Path(target["locator"]["path"]) / old["name"]).write_bytes(b"fixture changed file")
+        newest, = self.ok(direct, "backup_run")["outcomes"]
+        self.assertEqual([out["state"] for out in (old, middle, newest)], ["current"] * 3, (old, middle, newest))
+        run_looks(self.inst.archives)
+        entry, = self.ok(direct, "backup_status")["targets"]
+        self.assertEqual({c["name"] for c in entry["current"]}, {middle["name"], newest["name"]})
+        self.assertEqual(entry["unverified"], [old["name"]])
+        self.assertEqual(entry["retention_failure"], "ownership_unproven")
 
 
 @unittest.skipUnless(PG_BIN, "requires PostgreSQL")
@@ -961,6 +1323,49 @@ class ReconcileAfterRestore(test_restore.RestoreCase):
         kinds = [e.body["replayable_state"]["kind"] for e in writer.ops.log.entries()
                  if e.body["kind"] == "attestation"]
         self.assertEqual(kinds, ["reconcile", "reconcile", "residual", "reconcile", "residual_exit"])
+
+    @unittest.skipUnless(shutil.which("rclone"), "requires rclone's local backend")
+    def test_p81_the_deletion_status_says_which_earlier_versions_the_provider_may_hold(self):
+        """D4 §14.5 (F-CC-05): the provider-held residual entry says it in words, as long as it holds."""
+        remote = self.local_target("dated")
+        remote.update({"class": "remote", "retention": {"seconds": 86400},
+                       "locator": {"remote": "fixture", "path": remote["locator"]["path"], "backend": "local"}})
+        cfg = os.path.join(self.dir("rclone-private"), "rclone.conf")
+        Path(cfg).write_text("[fixture]\ntype = local\n")
+        os.chmod(cfg, 0o600)
+        restored, c, writer = self.restored_writer(rclone_config=cfg)
+        self.configure(writer, [self.target, remote])
+        now = backup._now()
+        listed = archive.archive_name(self.instance, now, archive.new_archive_id())
+        shutil.copyfile(self.path, Path(remote["locator"]["path"]) / listed)
+        (note,), = self.q(restored["core"], "SELECT min(revision_id) FROM canonical.event WHERE tenant_id = %s",
+                          (self.tenant,))
+        writer.ops.handlers["redaction"].store = writer.store
+        done = writer.ops.run(principal=self.owner, request_id=new_id(), operation="redaction",
+                              args={"event_revision": note, "remove_spans": [{"byte_start": 0, "byte_end": 1}]})
+        self.assertEqual(done.outcome, "committed", done.result)
+
+        def residuals():
+            conn = c._connection()
+            row = deletion._row(conn, self.tenant, done.result["control_id"])
+            _, categories = deletion._status(conn, self.tenant, authz.Caller(self.owner), row)
+            return {copy.get("name"): copy for copy in categories["backups"] if copy["kind"] == "archive_residual"}
+
+        with mock.patch.object(backup, "_now", return_value=now):
+            result = reconcile.scan(writer, self.owner, restored["restore_id"], [remote["target_id"]])
+        self.assertEqual(result["state"], "reconciled")
+        (made_at,), = self.q(restored["core"], "SELECT archive_time FROM canonical.unresolved_copy WHERE restore_id = %s",
+                             (restored["restore_id"],))
+        copies = residuals()
+        self.assertEqual(set(copies), {None, listed})
+        self.assertEqual(copies[None].get("notice"), f"earlier versions on {remote['target_id']} after"
+                         f" {made_at.astimezone(dt.timezone.utc).isoformat()} may be held by the provider")
+        self.assertNotIn("notice", copies[listed])          # a file that the listing shows is no hidden version
+        with mock.patch.object(backup, "_now", return_value=now + dt.timedelta(days=1)):
+            reconcile.expire_due(writer)
+        gone = residuals()[None]
+        self.assertNotIn("notice", gone)
+        self.assertEqual(gone["exit_notice"], "expired by the provider's stated policy, not verified")
 
     @unittest.skipUnless(shutil.which("rclone"), "requires rclone's local backend")
     def test_BK5_single_copy_retention_is_recorded_and_expires_at_bound(self):

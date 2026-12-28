@@ -419,9 +419,11 @@ def _classify(paths, targets, lock, stack, *, pg_data=None):
 def _targets(cfg, extra):
     if cfg is None:
         return tuple(extra)
-    return tuple(path for path in (cfg.data_dir, getattr(cfg, "pg_data", None),
+    return tuple(path for path in (cfg.data_dir, getattr(cfg, "configured_data_dir", None),
+                                    getattr(cfg, "pg_data", None),
                                     getattr(cfg, "owner_dir", None), getattr(cfg, "service_dir", None),
                                     getattr(cfg, "socket", None), getattr(cfg, "pg_socket_dir", None),
+                                    *getattr(cfg, "configured_credentials", ()),
                                     *extra) if path is not None)
 
 

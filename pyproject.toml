@@ -10,10 +10,12 @@ license = "MIT"
 requires-python = ">=3.12,<3.13"
 # Exact versions and hashes are pinned in probes/gate0/conda-explicit.txt and
 # probes/gate0/pip-freeze.txt (D4 0.36 §22); these ranges only name the imports.
-dependencies = ["psycopg>=3.3,<3.4", "cryptography>=50,<51", "pyrage>=1.4,<1.5", "zstandard>=0.25,<0.26"]
+dependencies = ["psycopg>=3.3,<3.4", "cryptography>=50,<51", "pyrage>=1.4,<1.5", "zstandard>=0.25,<0.26",
+                "tiktoken==0.14.0", "regex>=2026.9", "PyStemmer>=3.1,<3.2", "jieba>=0.42,<0.43",
+                "lingua-language-detector>=2.2,<2.3", "numpy>=2.5,<2.6", "onnxruntime>=1.31,<1.32", "tokenizers>=0.23,<0.24"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-"upms.db" = ["migrations/*.sql"]
+"upms.db" = ["migrations/*.sql", "recorded_schema.json"]

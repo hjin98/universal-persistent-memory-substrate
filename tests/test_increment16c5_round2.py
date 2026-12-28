@@ -21,7 +21,7 @@ from . import base, test_deletion, test_increment16c5_db, test_increment16c5_rou
 from .dbclock import InjectedClock, install
 from .pgcluster import Cluster
 from .test_backup import Crash, PG_BIN
-from .test_recovery_log import Unavailable
+from .test_recovery_log import Unavailable, cut_back
 
 
 @skipUnless(PG_BIN, "requires PostgreSQL")
@@ -40,8 +40,7 @@ class ScheduledDeletion(InjectedClock, test_restore.RestoreCase):
                 controller._execute(identity)
         position = self.log.head
         surviving = self.log.local.raw()
-        self.log.local.replace_from(position, [])
-        self.log._reload()
+        cut_back(self.log, position - 1)
 
         loaded = self.restore(source, surviving=surviving, in_place=True)
         install(loaded["admin"], self.sql("SELECT clock_timestamp()")[0][0])      # the source's time goes on
@@ -184,8 +183,7 @@ class RestoreDispositions(test_restore.RestoreCase):
 
     def _restore_pending(self, source, position):
         surviving = self.log.local.raw()
-        self.log.local.replace_from(position, [])
-        self.log._reload()
+        cut_back(self.log, position - 1)
         return self.restore(source, surviving=surviving, in_place=True)
 
     def test_duplicate_confirmation_refuses_before_disposition(self):
@@ -195,7 +193,7 @@ class RestoreDispositions(test_restore.RestoreCase):
         draft = deletion.preview(self.committer, caller, scope, new_id(), {"targets": {"scope": scope}})
         page = deletion.preview_page(delivery.Delivery(self.committer, refsize.StandInTokens()), b"K" * 32,
                                      caller, scope, new_id(), "fixture", {}, "delete_preview",
-                                     draft.result_id, draft.result["preview"])
+                                     draft.result_id)
         release.begin_send(self.committer, page.right_id)
         release.end_send(self.committer, page.right_id)
         args = {"preview_id": draft.result_id, "scope_id": scope, "actor_session": None}

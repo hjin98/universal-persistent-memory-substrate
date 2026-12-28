@@ -3,6 +3,7 @@
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from hashlib import sha256
+import inspect
 from io import BytesIO
 import os
 from pathlib import Path
@@ -21,7 +22,7 @@ from upms.committer import Committer, derive_request_key
 from upms.db import migrate
 from upms.errors import UpmsError
 from upms.ids import new_id
-from upms.objectstore import ObjectStore
+from upms.objectstore import ObjectStore, ObjectUnavailable
 
 from . import base
 from .pgcluster import Cluster
@@ -156,6 +157,51 @@ class ImageWire(unittest.TestCase):
         self.assertEqual(error.exception.fields["check"], "image_encryption")
 
 
+class ImageOutage(unittest.TestCase):
+    def test_p42_the_capture_and_the_verification_of_an_image_name_what_stopped_them(self):
+        """D4 §15 (F-B33-08, F-B33-09): the fault is the last call before the server answers, and before the image is
+        read. Everything around it is a stand-in. An object that does not match has no cause."""
+        attempt, objects = new_id(), tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, objects)
+        cfg = SimpleNamespace(tenant="t", objects=objects, local_log="log")
+        cluster = {"system_identifier": "1"}
+        record = {"attempt": attempt, "image": f"upgrade-{attempt}.upmsimg", "phase": "prepared", "cluster": cluster,
+                  "tenant": "t", "enrollment": "e", "profile": "p"}
+        kit, selected = SimpleNamespace(instance="i"), mock.Mock(archive_id="a")
+        binding = {"oracle": upgrade_capture.ORACLE, "attempt": attempt, "enrollment": "e", "profile": "p",
+                   "source_cluster": cluster, "tenant": "t", "instance": "i", "cut": {"archive_id": "a"},
+                   "ordinary_archive_name": "n", "ordinary_archive_digest": selected.file_binding.digest,
+                   "ordinary_archive_target": "target"}
+        anchor = mock.Mock()
+        anchor.execute.return_value.fetchone.return_value = (5,)
+
+        def capture(fault):
+            server = mock.Mock(cfg=cfg)
+            server.capture_cluster_identity.return_value = cluster
+            server.await_ready.side_effect = fault
+            inspect.unwrap(upgrade_capture.capture_prepared)(
+                server, record, anchor=anchor, selected=selected, archive_name="n", store=SimpleNamespace(root=objects),
+                reader=SimpleNamespace(tenant_id="t", kms=None), kit=kit, attested_source_build="2" * 64,
+                maximum_bytes=1, hit=None)
+
+        def verify(fault):
+            inspect.unwrap(upgrade_capture.verify_prepared)(
+                cfg, record, SimpleNamespace(binding=binding), kit=kit, scratch=None, stage=SimpleNamespace(autocommit=True),
+                anchor=anchor, selected=selected, archive_name="n", stage_keys="", maximum_bytes=1,
+                stage_store=mock.Mock(recovery_inventory=mock.Mock(side_effect=fault)))
+
+        with mock.patch.object(upgrade, "_require_image_prepared"), mock.patch.object(upgrade_capture, "_log", return_value=(b"", [])), \
+                mock.patch.object(upgrade_capture, "_selected_archive_target", return_value="target"):
+            for check, act in (("image_capture", capture), ("image_verify_load", verify)):
+                for fault, cause in ((crypto.KmsUnavailable(), "kms"), (OSError(5, "private path"), "io_error"),
+                                     (crypto.ScopeKeyAbsent("private reference"), "key"),
+                                     (ObjectUnavailable("unit", "digest_mismatch"), None)):
+                    with self.subTest(check, cause=cause), self.assertRaises(UpmsError) as refused:
+                        act(fault)
+                    self.assertEqual(refused.exception.fields, {"reason": "recovery_profile_unavailable", "check": check,
+                                                                **({"cause": cause} if cause else {})})
+
+
 class _ImageCaptureFixture(_StartingCutFixture):
     @contextmanager
     def _prepared_source(self):
@@ -166,16 +212,17 @@ class _ImageCaptureFixture(_StartingCutFixture):
         self.addCleanup(staged.stop)
         staged.create_database("anchor")
         anchor_dsn = staged.conninfo("anchor")
-        self.assertTrue(archive.test_restore(self.selected, scratch_conninfo=anchor_dsn, pg_bin=PG_BIN)["ok"])
+        self.load_anchor(anchor_dsn)
         original._run("pg_ctl", "-D", original.data, "-w", "-m", "fast", "stop")
         root = Path(tempfile.mkdtemp(prefix="i", dir=self.tmp))
         data = root / "pg"
         os.rename(original.data, data)
         self.addCleanup(original.resume)
         self.addCleanup(os.rename, data, original.data)
+        socket_path = Path(tempfile.gettempdir()) / Path(self.tmp).name / root.name / "runtime" / "sock"
         cfg = SimpleNamespace(data_dir=str(root), pg_data=str(data), tenant=self.tenant, database=self.dbname,
                               pg_bin=PG_BIN, objects=self.store.root, local_log=self.local_log.path,
-                              socket=str(root / "runtime" / "sock"))
+                              socket=str(socket_path))
         with ExitStack() as stack:
             stack.enter_context(upgrade.child_reaping())
             lease = upgrade.take_upgrade_lease(cfg, stack)
@@ -252,7 +299,7 @@ class _ImageCaptureFixture(_StartingCutFixture):
         clone.resume()
         clone.create_database("cloned_anchor")
         dsn = clone.conninfo("cloned_anchor")
-        self.assertTrue(archive.test_restore(self.selected, scratch_conninfo=dsn, pg_bin=PG_BIN)["ok"])
+        self.load_anchor(dsn)
         [(system_id,)] = self.sql("SELECT system_identifier FROM pg_catalog.pg_control_system()", dsn=dsn)
         self.assertEqual(str(system_id % (1 << 64)), record["cluster"]["system_identifier"])
         return dsn

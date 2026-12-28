@@ -37,24 +37,23 @@ def store_event(txn, scope, revision, fields):
         (txn.tenant_id, scope, revision, version, sealed))
 
 
-def read_event(conn, committer, scope, revision, version, sealed, leases):
-    """Open one projected line, with canonical reconstruction when the projection cannot be read."""
-    if sealed is None:
+def key_row(conn, tenant, scope, version):
+    """The wrapped key of one version of a scope's hub lines, or ``None``."""
+    return _key_row(conn, tenant, "scope_hub", scope, version)
+
+
+def read_event(committer, scope, revision, row, sealed, *, step=None):
+    """Open one projected line, with canonical reconstruction when the projection cannot be read.
+
+    The key is asked of the shared cache for this line alone, which bounds its age and drops it at a
+    barrier (D4 §15). The caller has read ``row`` before, so no query waits with an opened key."""
+    if row is None:
         return None
     try:
-        clock = committer.key_cache.clock
-        binding = scope, version
-        lease = leases.get(binding)
-        if lease is None or clock() >= lease.deadline:
-            row = _key_row(conn, committer.tenant_id, "scope_hub", scope, version)
-            if row is None:
-                return None
-            lease = leases[binding] = _lease(committer, row, scope)
-        raw = crypto.open_sealed(lease.use(clock), committer.tenant_id, scope,
-                                 _purpose(scope, revision, version), sealed)
-        lease.use(clock)
-        return json.loads(raw)
-    except (UpmsError, InvalidTag, ValueError):
+        return lexical.open_copy(lambda: _lease(committer, row, scope), committer.key_cache.clock,
+                                 committer.tenant_id, scope, _purpose(scope, revision, row[1]), sealed, json.loads,
+                                 step=step)
+    except (UpmsError, ValueError):
         return None
 
 

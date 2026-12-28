@@ -143,8 +143,8 @@ add("include_unknown_in_conditional_rate", "qualification", "a_u=None if unknown
 add("heldout_reuse", "qualification",
     'if seen_episodes.intersection(identities["episodes"]) or seen_origins.intersection(\n                map(tuple, identities["origins"])):',
     "if False:", "qualification.QualificationCases.test_10_6_enrollment_requires_fresh_independent_fixed_roster")
-add("resize_attempt", "qualification", 'if not roster.keys() <= {row["request"] for row in rows}:',
-    "if False:", "qualification.QualificationCases.test_10_6_incomplete_attempt_retained_and_cannot_be_extended")
+add("resize_attempt", "qualification", 'if not roster.keys() <= observed.keys():',
+    "if False:", "qualification.QualificationCases.test_10_6_incomplete_packet_does_not_claim_the_attempt")
 add("wrong_target_check_omitted", "qualification", 'required.add("no_wrong_target")', "pass",
     "qualification.QualificationCases.test_10_6_single_wrong_target_blocks_joint_attempt")
 add("unknown_context_passes", "qualification", 'if claim["rate"] == "p_x" and exclusions:', "if False:",
@@ -256,8 +256,9 @@ add("r1_missing_nested_build_hash", "qualification",
 add("r1_witness_journal_omits_start", "kstar",
     'sink(number, "started", started)', "pass",
     "kstar.KStarCases.test_6_4_witness_adapter_errors_preserve_started_and_finished_attempts")
-add("r1_retry_after_interruption", "qualification", 'f"{number:08}.input.json").open("xb")',
-    'f"{number:08}.input.json").open("wb")',
+add("r1_retry_after_interruption", "qualification", '            if input_path.exists():\n'
+    '                raise ValueError("attempt already received an input")',
+    '            input_path.unlink(missing_ok=True)',
     "qualification.QualificationCases.test_10_6_interrupted_attempt_cannot_accept_replacement_input")
 add("r1_input_digest_recorded_after_evaluation", "qualification",
     'write(self.root / f"{number:08}.receipt.json", receipt)', "pass",
@@ -299,8 +300,8 @@ add("r2_roster_can_be_curated", "qualification",
 add("r2_reused_question_identity", "qualification", 'or question_ids.intersection(ids.values())',
     "or False", "analysis.ComparativeCases.test_6_6_comparison_registration_and_result_slot")
 add("r2_replace_preregistered_results", "qualification",
-    'write(Path(root) / "results.json", {"registration_digest": registration_digest, "episodes": episodes})',
-    '(Path(root) / "results.json").write_bytes(canonical({"registration_digest": registration_digest, "episodes": episodes}))',
+    'write(Path(root) / "results.json", packet)\n    return {"registration_digest": registration_digest, "rows_digest"',
+    '(Path(root) / "results.json").write_bytes(canonical(packet))\n    return {"registration_digest": registration_digest, "rows_digest"',
     "analysis.ComparativeCases.test_6_6_comparison_registration_and_result_slot")
 add("r2_correction_recall_mislabeled", "plant", '"update_and_correction": ("correction", "recall")',
     '"update_and_correction": ("correction", "mutating_command")',
@@ -367,12 +368,12 @@ add("r4_short_subject_context", "plant", "math.ceil(2 * context_budget / divisor
     "plant.PlantCases.test_6_6_study_independent_draws_shared_phrase_bank_and_budget")
 add("r4_shortcut_inclusive_ceiling", "diagnostics", "100 * correct > SHORTCUT_CEILING * n",
     "100 * correct >= SHORTCUT_CEILING * n",
-    "plant.PlantCases.test_6_6_shortcut_rules_cell_size_exemption_and_strict_ceiling")
+    "plant.PlantCases.test_6_6_shortcut_rules_cell_size_exemptions_and_strict_ceiling")
 add("r4_shortcut_small_cells_decide", "diagnostics", "n >= SHORTCUT_CELL_MINIMUM and not exempt",
-    "n > 0 and not exempt", "plant.PlantCases.test_6_6_shortcut_rules_cell_size_exemption_and_strict_ceiling")
+    "n > 0 and not exempt", "plant.PlantCases.test_6_6_shortcut_rules_cell_size_exemptions_and_strict_ceiling")
 add("r4_shortcut_absence_exemption_spreads", "diagnostics",
-    'name == "always_absent" and category == ABSENCE', 'category == ABSENCE',
-    "plant.PlantCases.test_6_6_shortcut_rules_cell_size_exemption_and_strict_ceiling")
+    "exempt = category == ABSENCE", 'exempt = category == ABSENCE or name == "always_absent"',
+    "plant.PlantCases.test_6_6_shortcut_rules_cell_size_exemptions_and_strict_ceiling")
 add("r4_shortcut_budget_resets_per_part", "diagnostics",
     'if event["id"] in released or event["tokens"] <= remaining',
     'if event["id"] in released or event["tokens"] <= budget',
@@ -393,9 +394,9 @@ add("r5_skip_prerequisite_file_digests", "qualification",
     'if hashlib.sha256(raw).hexdigest() != entry["sha256"].lower():', "if False:",
     "analysis.ComparativeCases.test_6_5_prerequisite_files_bind_digest_and_pass_identity")
 add("r5_failed_prerequisite_accepted", "qualification",
-    'or result.get("passes") is not True', "",
+    '            if (result.get("passes") is not True', '            if (False',
     "analysis.ComparativeCases.test_6_5_prerequisite_files_bind_digest_and_pass_identity")
-add("r5_prerequisite_method_unbound", "qualification", 'or result.get("method") != METHOD', "",
+add("r5_prerequisite_method_unbound", "qualification", '                    or result.get("method") != METHOD\n', "",
     "analysis.ComparativeCases.test_6_5_prerequisite_files_bind_digest_and_pass_identity")
 add("r5_prerequisite_generator_unbound", "qualification",
     'or result.get("generator") != record["generator_versions"]["f-plant"]', "",
@@ -409,6 +410,292 @@ add("r5_foreign_held_out_roster_accepted", "qualification",
 add("r5_retained_assessment_trusted", "analysis", "    has_retained = assessment.exists()",
     "    has_retained = assessment.exists()\n    if has_retained:\n        return read(assessment)",
     "analysis.ComparativeCases.test_6_5_recompute_existing_assessment_and_reject_forgery")
+
+
+# Evidence 1.90 §6.6 and §7 (S90).
+def s90(name, module, before, after, test):
+    add("s90_" + name, module, before, after, test)
+
+
+_FIELDS = "plant.PlantCases.test_6_6_every_category_draws_its_fields_from_one_list_whatever_the_answer"
+_ABSENT = "plant.PlantCases.test_6_6_absence_is_always_absent_and_the_rest_with_probability_30_percent"
+_PHRASES = "plant.PlantCases.test_6_6_every_phrase_of_a_question_is_captured_and_in_the_transcript"
+_STUDY = "plant.PlantCases.test_6_6_study_independent_draws_shared_phrase_bank_and_budget"
+_CELLS = "plant.PlantCases.test_6_6_shortcut_rules_cell_size_exemptions_and_strict_ceiling"
+_SCORES = "plant.PlantCases.test_6_6_shortcut_counts_right_values_and_scores_answering_programs_on_present_questions"
+_DRAWS = "plant.PlantCases.test_6_6_shortcut_check_draws_its_own_episodes_until_the_counts_suffice"
+_PREREQUISITES = "analysis.ComparativeCases.test_6_5_prerequisite_files_bind_digest_and_pass_identity"
+s90("absent_fields_differ", "plant", "field = COLUMNS[fact[\"column\"]][loc]",
+    "field = COLUMNS[1 if missing else fact[\"column\"]][loc]", _FIELDS)
+s90("category_has_its_own_field", "plant", "field = COLUMNS[fact[\"column\"]][loc]",
+    "field = COLUMNS[0 if category == \"team_coordination\" else fact[\"column\"]][loc]", _FIELDS)
+s90("absent_column_is_filled", "plant", "column = columns[i] ^ int(i in missing)", "column = columns[i]", _FIELDS)
+s90("absence_has_its_own_facts", "plant", "if study and ABSENCE in categories:", "if False:", _FIELDS)
+s90("absence_question_may_be_present", "plant",
+    "if category == ABSENCE or draw.randrange(100) < ABSENT_PERCENT}", "if draw.randrange(100) < ABSENT_PERCENT}", _ABSENT)
+s90("absent_share_half", "plant", "ABSENT_PERCENT = 30", "ABSENT_PERCENT = 50", _ABSENT)
+s90("absent_share_ten_percent", "plant", "ABSENT_PERCENT = 30", "ABSENT_PERCENT = 10", _ABSENT)
+s90("absence_drawn_per_episode", "plant",
+    "absent = {category for category in group\n                          if category == ABSENCE or draw.randrange(100) < ABSENT_PERCENT}",
+    "low = draw.randrange(100) < ABSENT_PERCENT\n                absent = {category for category in group if category == ABSENCE or low}",
+    _ABSENT)
+s90("entries_not_captured", "plant", "a {FIRST_ENTRY[0]}, a trial record and a {VALID_ENTRY[0]}.", "several entries.",
+    _PHRASES)
+s90("question_word_points_at_the_answer", "phrasebank", "the accepted update", "the valid update", _PHRASES)
+s90("follow_up_names_no_subject", "plant", "names, locator_loc, j)", "None, locator_loc, j)", _STUDY)
+s90("answering_program_exempt_nowhere", "diagnostics", "exempt = category == ABSENCE",
+    "exempt = category == ABSENCE and name == \"always_absent\"", _CELLS)
+s90("answering_programs_scored_on_absent", "diagnostics",
+    "if key[\"verdict\"] == \"absent\" and name != \"always_absent\":", "if False:", _SCORES)
+s90("always_absent_only_on_absent", "diagnostics",
+    "if key[\"verdict\"] == \"absent\" and name != \"always_absent\":",
+    "if (key[\"verdict\"] == \"absent\") != (name == \"always_absent\"):", _SCORES)
+s90("citation_decides", "diagnostics",
+    "parts = [observed[\"value\"] == (None if expected[\"value\"] is None else str(expected[\"value\"]).casefold())",
+    "parts = [observed[\"value\"] == (None if expected[\"value\"] is None else str(expected[\"value\"]).casefold())"
+    " and (not expected[\"bundles\"] or observed[\"citation\"] == expected[\"bundles\"][0][0][\"event\"])", _SCORES)
+s90("one_step_only", "diagnostics", "if all(cell[\"decides\"] or cell[\"exempt\"] for cell in cells):", "if True:", _DRAWS)
+s90("score_ends_the_drawing", "diagnostics", "if all(cell[\"decides\"] or cell[\"exempt\"] for cell in cells):",
+    "if all(cell[\"decides\"] or cell[\"exempt\"] for cell in cells) or any(cell[\"over_ceiling\"] for cell in cells):",
+    _DRAWS)
+s90("steps_share_a_seed", "diagnostics", "seeds.append(seed + step)", "seeds.append(seed)", _DRAWS)
+s90("half_steps", "diagnostics", "SHORTCUT_STEP = 100", "SHORTCUT_STEP = 50", _DRAWS)
+s90("draw_not_kept", "diagnostics", "        draw_sink(step + 1, pairs)\n", "", _DRAWS)
+s90("study_seed_reused", "qualification", "set(result[\"seeds\"]) & set(record[\"generator_seeds\"].values())", "False",
+    _PREREQUISITES)
+s90("old_texts_bound", "qualification", "(\"0.86\", \"1.90\", \"0.61\")", "(\"0.77\", \"1.79\", \"0.61\")",
+    "analysis.ComparativeCases.test_6_5_the_texts_in_force_are_bound")
+s90("supplementary_generator_eligible", "qualification", "(\"f-plant/3\", \"f-plant/4\", \"f-plant/5\")",
+    "(\"f-plant/4\", \"f-plant/5\")", "analysis.ComparativeCases.test_6_5_current_generator_refused_for_qualification")
+s90("absence_floor_returns", "analysis", "elif complete and all(",
+    "elif complete and (not qualifying or all(10 * panel[\"absent_questions\"] >= panel[\"population\"]\n"
+    "                                            for panel in category_reports.values())) and all(",
+    "analysis.ComparativeCases.test_6_6_absent_shares_are_reported_and_do_not_decide")
+s90("unchecked_protection_refused", "records", "\"declared_only\", \"none\", \"unknown\"}", "\"declared_only\", \"none\"}",
+    "qualification.EvidenceCases.test_7_protection_that_could_not_be_checked_is_recorded_unclaimed")
+
+p102_validation = "analysis.ComparativeCases.test_6_5_prerequisite_files_bind_digest_and_pass_identity"
+p102_boundary = "analysis.ComparativeCases.test_6_6_boundary_gate_checks_draw_counts_and_exact_upper_bound"
+p102_seeds = "analysis.ComparativeCases.test_6_6_planning_and_scoring_refuse_wrong_repetition_inventory"
+p102_bench = "analysis.BenchCases.test_6_10_bench_refuses_unfrozen_kind_and_incomplete_observations"
+add("p102_repeat_write", "reports", '    unique_index(writes, lambda row: row.get("write"), "declaration write")\n', "",
+    "reports.DeclarationCases.test_6_7_duplicate_declarations_refused_before_draw")
+add("p102_repeat_mention", "reports", '        unique_index(mentions, lambda row: row.get("id"), "mention within declaration write")',
+    "        pass",
+    "reports.DeclarationCases.test_6_7_duplicate_declarations_refused_before_draw")
+add("p102_repeat_sample", "reports", '    _check_declaration_identities(sample["items"])\n', "",
+    "reports.DeclarationCases.test_6_7_duplicate_sampled_declarations_refused_in_report")
+add("p102_unpaired_context", "reports", ' if coverage[key[0]]["eligible"]]', "]",
+    "reports.ContextCases.test_10_7_only_complete_frozen_rosters_enter_comparison")
+add("p102_single_atom", "analysis", "        if not valid:\n", "        if False:\n",
+    "analysis.ComparativeCases.test_6_6_boundary_shapes_are_checked_before_sampling")
+add("p102_reused_boundary_population", "analysis", "        if identity in seen:\n", "        if False:\n",
+    "analysis.ComparativeCases.test_6_6_boundary_shapes_are_checked_before_sampling")
+add("p102_missing_condition", "qualification", "if conditions.keys() != plan.keys() or plan.keys() != observed.keys():",
+    "if conditions.keys() != plan.keys():", p102_validation)
+add("p102_wrong_validation_size", "qualification", 'or sorted(row["unit_count"] for row in reports) != sorted(sizes)',
+    "or False", p102_validation)
+add("p102_short_validation", "qualification", "len(items) < 20000", "len(items) < 19999", p102_boundary)
+add("p102_omit_validation_label", "qualification", 'or result.get("condition") != condition', "or False", p102_boundary)
+add("p102_empty_disposition", "qualification", '    if (result.get("kind") != name',
+    '    if not result:\n        return\n    if (result.get("kind") != name', p102_validation)
+add("p102_old_profile", "qualification", '("0.86", "1.90", "0.61")', '("0.86", "1.90", "0.60")',
+    "analysis.ComparativeCases.test_6_5_the_texts_in_force_are_bound")
+add("p102_profile_without_authority", "qualification", 'or record.get("profile_authority") != PROFILE_AUTHORITY',
+    "or False", "analysis.ComparativeCases.test_6_5_the_texts_in_force_are_bound")
+add("p102_unfrozen_bench_kind", "qualification", 'or query.get("kind") not in BENCH_QUERY_KINDS', "or False", p102_bench)
+add("p102_drop_bench_kind_check", "analysis", 'if query.get("kind") != frozen["kind"]:', "if False:", p102_bench)
+add("p102_drop_absence_type_check", "analysis", 'type(observation.get("exact_group_empty")) is not bool',
+    '"exact_group_empty" not in observation', p102_bench)
+add("p102_ignore_false_exact_matches", "analysis", 'exact = sum(not query[config]["exact_group_empty"] for query in absent)',
+    "exact = 0", "analysis.BenchCases.test_6_10_bench_reports_absence_kind_and_component_denominators")
+add("p102_skips_are_measurements", "analysis", "values = [value for value in samples if value is not None]",
+    "values = [0 if value is None else value for value in samples]",
+    "analysis.BenchCases.test_6_10_bench_reports_absence_kind_and_component_denominators")
+add("p102_incumbent_latency_ignored", "analysis", 'all(panel["passes"] for panel in latency_status.values())',
+    'latency_status["challenger"]["passes"]',
+    "analysis.BenchCases.test_6_10_bench_enforces_latency_for_both_configurations")
+add("p102_scorer_accepts_wrong_seeds", "analysis", "    check_answer_seeds(answer_seeds)\n", "", p102_seeds)
+add("p102_planner_accepts_wrong_seeds", "analysis", '    check_answer_seeds(settings["answer_seeds"])\n', "", p102_seeds)
+add("p102_changed_plan_roster", "analysis", ' or [digest(draw["roster"]) for draw in draws] != cohort_inventory[str(_fraction(scenario["advantage"]))]',
+    "", "analysis.ComparativeCases.test_6_6_planning_refuses_changed_cohort_before_scoring")
+
+r2_judge = "reports.JudgeCases.test_6_6_judge_identity_reconciles_sample_and_references"
+r2_coordination = "reports.CoordinationCases.test_6_9_episode_and_within_episode_identities"
+r2_kstar = "kstar.KStarCases.test_6_4_review_identities_and_first_judgments_are_bound"
+r2_key = "plant.PlantCases.test_6_6_answer_and_part_identity_control_key_order"
+r2_push = "reports.ContextCases.test_10_7_unknown_first_stream_reserves_push_for_first_task"
+r2_shortcut = "plant.PlantCases.test_6_6_shortcut_replays_retained_draws_and_reconciles_cells"
+r2_retrieval = "reports.RetrievalCases.test_6_8_statement_counts_require_the_released_inventory"
+r2_audit = "plant.PlantCases.test_6_3_audit_rejects_a_repeated_episode_and_an_omitted_item"
+r2_packet = "analysis.CalibrationCases.test_packets_refuse_duplicate_json_fields_and_paired_units"
+add("p102r2_duplicate_judge_draw", "reports", '    unique_index(questions, lambda row: row.get("item"), "judge item")\n',
+    "", r2_judge)
+add("p102r2_duplicate_judge_report", "reports",
+    '    unique_index(sampled, lambda row: row.get("item"), "sampled judge item")\n', "", r2_judge)
+add("p102r2_unused_judge_reference", "reports",
+    'if refs.keys() != {(row["item"], part) for row in sampled for part in row["model_scores"]}:', "if False:", r2_judge)
+add("p102r2_repeated_coordination_episode", "reports",
+    'for episode in unique_index(episodes, lambda row: row.get("episode"), "coordination episode").values():',
+    "for episode in episodes:", r2_coordination)
+add("p102r2_repeated_coordination_act", "reports",
+    'unique_index(episode["reference"], lambda row: row.get("id"), "reference act")',
+    '{row["id"]: row for row in episode["reference"]}', r2_coordination)
+add("p102r2_repeated_kstar_case", "kstar", '    unique_index(rows, lambda row: row.get("request"), "kstar request")\n',
+    "", r2_kstar)
+add("p102r2_repeated_kstar_review", "kstar",
+    'reviews = unique_index(rows, lambda row: row.get("request"), "kstar review")',
+    'reviews = {row["request"]: row for row in rows}', r2_kstar)
+add("p102r2_changed_kstar_first_review", "kstar",
+    'if any(row["first"]["value"] != expected[row["request"]]["kstar"] for row in assessed):', "if False:", r2_kstar)
+add("p102r2_repeated_cost_pair", "analysis",
+    'for row in unique_index(rows, lambda row: row.get("pair"), "development cost pair").values():',
+    "for row in rows:", "analysis.CalibrationCases.test_7_2_duplicate_cost_pair_does_not_enable_fit")
+add("p102r2_repeated_development_request", "qualification",
+    'for row in unique_index(rows, lambda row: row.get("request"), "development request").values():',
+    "for row in rows:", "qualification.QualificationCases.test_6_2_development_request_cannot_be_counted_twice")
+add("p102r2_positional_question_key", "plant", "    for identity, question in public.items():\n        key = private[identity]",
+    "    for question, key in zip(public.values(), answers, strict=True):", r2_key)
+add("p102r2_positional_part_key", "plant", "[answer_parts[part] for part in parts]", "list(answer_parts.values())", r2_key)
+add("p102r2_charge_push_to_later_task", "reports",
+    'if session["push"] is not None and any(item["release"] == session["push"]["release"] for item in release):',
+    "if False:", r2_push)
+add("p102r2_unknown_first_task_looks_measured", "reports", 'total, model_total = "unknown", "unknown"',
+    "total, model_total = 0, 0", r2_push)
+add("p102r2_skip_shortcut_packet_replay", "qualification",
+    '            verify_shortcut_report(result, Path(entry["path"]).parent / "draws",\n'
+    '                                   tokenizer_path=record["reference_tokenizer_path"])\n', "",
+    p102_validation)
+add("p102r2_trust_shortcut_cells", "diagnostics", '"population_digest": digest(episode_digests), "cells": cells, "items": items,\n'
+    '               "passes":', '"population_digest": digest(episode_digests), "cells": result["cells"], "items": items,\n'
+    '               "passes":', r2_shortcut)
+add("p102r2_unbound_shortcut_order", "diagnostics",
+    'or oracle["seed"] != plant.study_episode_seed(seed, "shortcut_check", "development", index)', "or False", r2_shortcut)
+add("p102r2_shadow_json_field", "records", "if len(fields) != len(pairs):", "if False:", r2_packet)
+add("p102r2_repeated_paired_unit", "analysis",
+    'for identity, left, right in unique_index(pairs, lambda row: row[0], "paired unit").values():',
+    "for identity, left, right in pairs:", r2_packet)
+add("p102r2_repeat_retrieval_statement", "reports",
+    'statements_by_id = unique_index(answer["statements"], lambda row: row.get("id"), "retrieval statement")',
+    'statements_by_id = {row["id"]: row for row in answer["statements"]}', r2_retrieval)
+add("p102r2_missing_retrieval_statement", "reports",
+    '                raise ValueError("support judgments differ from the released statements")',
+    "                statement_ids = {identity: None for identity in statement_ids if identity in statements_by_id}",
+    r2_retrieval)
+add("p102r2_duplicate_retrieval_episode", "reports",
+    '    unique_index(episodes, lambda row: row.get("episode"), "retrieval episode")\n', "",
+    "reports.RetrievalCases.test_6_8_retrieval_frame_rejects_duplicate_episodes_and_questions")
+add("p102r2_missing_audit_item", "plant", "reviewed.keys() != expected.keys()", "False", r2_audit)
+add("p102r2_unbound_human_audit", "qualification", 'or canonical(audit) != canonical(audit_result(result["sheet"]))',
+    "or False", p102_validation)
+add("p102r2_dilute_resource_percentile", "qualification", 'groups.setdefault((row["request"] in counted,',
+    "groups.setdefault((True,", "qualification.QualificationCases.test_10_6_extra_requests_cannot_dilute_roster_resource_percentile")
+add("p102r2_duplicate_boundary_draw", "qualification",
+    'if any(row["indices"] != draw for row, draw in zip(items, draws, strict=True)):', "if False:", p102_boundary)
+add("p102r2_ratio_denominator_all_pairs", "analysis", 'results[measure + "_ratio_n"] = len(ratios)',
+    'results[measure + "_ratio_n"] = len(samples)', "analysis.CalibrationCases.test_7_2_interval_uses_and_reports_ratio_denominators")
+add("p102r2_repeated_witness_bundle", "kstar", 'len(set(map(frozenset, bundles))) != len(bundles)',
+    "False", "kstar.KStarCases.test_6_4_repeated_bundle_and_construction_cannot_add_a_retry")
+add("p102r2_retry_same_construction", "kstar", "if identity in seen:", "if False:",
+    "kstar.KStarCases.test_6_4_repeated_bundle_and_construction_cannot_add_a_retry")
+add("p102r2_unchecked_capture_order", "diagnostics", "        _capture_pairs(public)\n", "",
+    "plant.PlantCases.test_6_6_shortcut_rejects_reordered_capture_stream")
+add("p102r2_shadow_leak_check_question", "isolation",
+    '    questions = unique_index([*public.get("questions", []), *public.get("commands", [])],\n'
+    '                             lambda row: row.get("id"), "public leak-check question")',
+    '    questions = {row["id"]: row for row in [*public.get("questions", []), *public.get("commands", [])]}',
+    "plant.IsolationCases.test_6_3_leak_check_cannot_shadow_a_question")
+
+r3_bench = "analysis.BenchCases.test_6_10_bench_keeps_refusals_and_admits_only_complete_results"
+r3_comparison = "analysis.ComparativeCases.test_6_6_comparison_submission_keeps_incomplete_packet_and_slot_free"
+r3_coordination = "reports.CoordinationCases.test_6_9_coordination_census_names_gaps_and_withholds_partial_rates"
+r3_context = "reports.ContextCases.test_10_7_extra_only_condition_and_median_denominator"
+add("rp102_bench_unchecked_slot", "qualification",
+    "            _bench_packet(record[\"settings\"], packet, require_complete=True)", "            pass", r3_bench)
+add("rp102_comparison_unchecked_slot", "qualification",
+    '            _comparison_rows(episodes, record["settings"], qualifying=use == "qualification", require_complete=True)',
+    "            pass", r3_comparison)
+add("rp102_rate_claims_before_validation", "qualification",
+    "                assessment = self._evaluate(plan, rows)\n                canonical(assessment)",
+    "                write_bytes(input_path, raw)\n                assessment = self._evaluate(plan, rows)\n"
+    "                canonical(assessment)",
+    "qualification.QualificationCases.test_10_6_incomplete_packet_does_not_claim_the_attempt")
+add("rp102_allocate_before_encoding", "records",
+    '    write_bytes(path, canonical(value) + b"\\n")',
+    '    with Path(path).open("xb") as stream:\n        stream.write(canonical(value) + b"\\n")',
+    "qualification.QualificationCases.test_6_5_invalid_slot_records_leave_names_free")
+add("rp102_freeze_claims_malformed_bench", "qualification",
+    '    identity = digest(registration)\n    root.mkdir(mode=0o700)\n    write(root / "registration.json", registration)',
+    '    root.mkdir(mode=0o700)\n    identity = digest(registration)\n    write(root / "registration.json", registration)',
+    "qualification.QualificationCases.test_6_5_invalid_slot_records_leave_names_free")
+add("rp102_corpus_claims_before_validation", "plant",
+    "    separate(public_dir, questions_dir)\n    available,",
+    "    separate(public_dir, questions_dir)\n    public_dir.mkdir(mode=0o700)\n    available,",
+    "plant.PlantCases.test_6_3_bad_corpus_packet_leaves_all_store_names_free")
+add("rp102_partial_coordination_rate", "reports", '"capture_rate": captured / n if n and complete else None',
+    '"capture_rate": captured / n if n else None', r3_coordination)
+add("rp102_unplanned_coordination_omitted", "reports", '"unplanned_episodes": extra',
+    '"unplanned_episodes": []', r3_coordination)
+add("rp102_blame_challenger_for_incumbent_latency", "analysis", 'f"{config}_latency_limit" for config, panel',
+    '"challenger_latency_limit" for config, panel', "analysis.BenchCases.test_6_10_bench_enforces_latency_for_both_configurations")
+add("rp102_median_planned_count_is_known", "reports", '"planned": planned,',
+    '"planned": len(known),', r3_context)
+add("rp102_overall_size_changed", "qualification", "(margin != Fraction(1, 5) and sizes != [200])",
+    "False", p102_validation)
+add("rp102_rejection_flag_unbound", "qualification", 'or row["rejected"] != (row["max_log_k"] >= threshold)',
+    "", p102_boundary)
+add("rp102_upper_bound_ignored", "qualification", "or upper > float(alpha) or",
+    "or", p102_boundary)
+add("rp102_incomplete_planning_counts", "analysis", 'if not all(sample["complete"] for sample in samples):',
+    "if False:", "analysis.ComparativeCases.test_6_6_planning_does_not_count_a_cohort_with_a_missing_run")
+add("rp102_extra_only_context_included", "reports", '"eligible": condition in conditions and not (missing or extra)',
+    '"eligible": condition in conditions and not missing', r3_context)
+add("rp102_p90_reported_as_p95", "analysis", '"p95": float(np.quantile(values, 0.95)) if values else None,',
+    '"p95": float(np.quantile(values, 0.90)) if values else None,', "analysis.BenchCases.test_6_10_components_report_p95_of_varied_measurements")
+add("rp102_shortcut_stops_too_early", "diagnostics", "!= (number == len(paths))",
+    "and (number != len(paths))", "plant.PlantCases.test_6_6_shortcut_replays_retained_draws_and_reconciles_cells")
+add("rp102_audit_allows_missing_language", "plant", 'raise ValueError("audit is missing required language or class coverage")',
+    "pass", "plant.PlantCases.test_6_3_audit_result_needs_all_languages_even_with_complete_remaining_items")
+add("rp102_two_atom_mixed_support", "analysis", "len(values) >= 3 and -1 < min(values)",
+    "len(values) >= 2 and -1 < min(values)", "analysis.ComparativeCases.test_6_6_boundary_shapes_are_checked_before_sampling")
+
+r4_comparison = "analysis.ComparativeCases.test_6_6_final_incomplete_comparison_is_retained_without_a_partial_test"
+r4_bench = "analysis.BenchCases.test_6_10_final_incomplete_bench_spends_the_attempt_and_roster"
+r4_rate = "qualification.QualificationCases.test_10_6_final_incomplete_rate_assessment_allows_fresh_attempt_only"
+add("rp102r4_complete_can_be_declared_incomplete", "analysis", "    if not missing:\n"
+    '        raise ValueError("a complete submission cannot be finalized as incomplete")',
+    "    if False:\n        pass", r4_comparison)
+add("rp102r4_blank_closeout_reason", "analysis", "if not isinstance(reason, str) or not reason.strip():",
+    "if not isinstance(reason, str):", r4_comparison)
+add("rp102r4_ignore_invalid_retained_repetition", "analysis", '        for run in runs:\n'
+    '            if set(run["outcomes"]) != set(questions):',
+    '        for run in runs if set(used) == set(answer_seeds) else []:\n'
+    '            if set(run["outcomes"]) != set(questions):', r4_comparison)
+add("rp102r4_one_seed_per_system", "analysis", 'for seed in gap.get("seeds_missing", [])])',
+    'for seed in gap.get("seeds_missing", [])[:1]])', r4_comparison)
+add("rp102r4_nonapplicable_baseline_counts_as_missing", "analysis",
+    'for seed in gap.get("seeds_missing", [])])', 'for seed in gap.get("seeds_missing", [None])])', r4_comparison)
+add("rp102r4_compare_final_closeout_as_partial", "analysis",
+    'if "final_incomplete_reason" in results or "missing_results" in results:', "if False:", r4_comparison)
+add("rp102r4_bench_final_closeout_as_partial", "analysis",
+    'if "final_incomplete_reason" in result_slot or "missing_results" in result_slot:', "if False:", r4_bench)
+add("rp102r4_trust_claimed_missing_inventory", "analysis", 'if digest(packet.get("missing_results")) != digest(missing):',
+    "if False:", r4_bench)
+add("rp102r4_reuse_missing_bench_origin", "qualification",
+    '        origins.update(map(tuple, previous["identities"]["origins"]))\n        history.append',
+    '        if not assessment.get("final_incomplete_reason"):\n'
+    '            origins.update(map(tuple, previous["identities"]["origins"]))\n        history.append', r4_bench)
+add("rp102r4_rate_closeout_claims_failure", "qualification", 'return {**incomplete, "status": "inconclusive"',
+    'return {**incomplete, "status": "fail"', r4_rate)
+add("rp102r4_rate_loses_missing_input_inventory", "qualification",
+    'raw = canonical({**packet, "missing_results": assessment["missing_results"]})',
+    'raw = canonical({**packet, "missing_results": []})', r4_rate)
+add("rp102r4_reuse_missing_rate_episode", "qualification",
+    '            seen_episodes.update(previous["identities"]["episodes"])\n'
+    '            seen_origins.update(map(tuple, previous["identities"]["origins"]))',
+    '            if previous["attempt"] < 1:\n'
+    '                seen_episodes.update(previous["identities"]["episodes"])\n'
+    '                seen_origins.update(map(tuple, previous["identities"]["origins"]))', r4_rate)
 
 
 class ChangedLoader(importlib.machinery.SourceFileLoader):
@@ -472,7 +759,7 @@ def main(argv=None):
         return _child(args.child, args.control)
     names = args.names or list(MUTANTS)
     lines = ["# Study machinery mutation controls", "",
-             "GPT-6.2 Sol (OpenAI) · SSDP 7.2.1 · synthetic implementation evidence.",
+             "SSDP 7.2.1 · synthetic implementation evidence.",
              "Each mutant runs in a fresh process. Only an assertion failure kills a mutant.",
              "No product witness, model, judge, human adjudication, or study ran.", "",
              "| Mutant | Behavioral case | Control | Mutant |",

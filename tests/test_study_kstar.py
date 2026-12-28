@@ -52,6 +52,25 @@ class KStarCases(unittest.TestCase):
         self.assertEqual(results["bundles"], {"joint": [["a", "b"], ["a", "b", "c"]],
                                               "absent": [], "planted": [["c"]]})
 
+    def test_6_4_repeated_bundle_and_construction_cannot_add_a_retry(self):
+        with self.assertRaisesRegex(ValueError, "duplicate evidence bundle"):
+            run([part("a", "xy", "yx")], {"x": Cost(), "y": Cost()}, lambda *_: (0, Cost(), True))
+        with self.assertRaisesRegex(ValueError, "duplicate evidence bundle"):
+            inventory(["a"], {"x": "x", "y": "y"}, planted_bundles={"a": [["x", "y"], ["y", "x"]]}, judge=None)
+
+        class Repeated(FixtureProduct):
+            def alternatives(self, parts, bundles):
+                yield {"identifiers": sorted(set().union(*bundles)), "kind": "exact_identifiers"}
+                yield {"kind": "broad"}
+
+        runner = Repeated(lambda construction, *_: (0, Cost(), construction["kind"] == "broad"))
+        result = adjudicate([part("a", "x")], {"x": Cost()}, Budget(Cost(), 1), runner,
+                            bundle_inventory_complete=True, floor_provenance={"fixture": True},
+                            tokenizer_identity="fixture")
+        self.assertEqual(runner.calls, ["exact_identifiers", "broad"])
+        self.assertEqual(result["attempts"][1]["product"]["outcome"], "duplicate_construction")
+        self.assertEqual(result["kstar"], 1)
+
     def test_6_4_seven_parts_share_100_token_fragment(self):
         parts = [part(i, "x") for i in range(7)]
         for cap in (100, 107):
@@ -258,16 +277,33 @@ class KStarCases(unittest.TestCase):
                          ["KeyError", "RuntimeError"])
 
     def test_6_4_stratified_second_adjudicator_and_visible_resolution(self):
-        rows = [{"language": "en", "class": "recall", "index": i} for i in range(10)]
-        rows += [{"language": "zh", "class": "recall", "index": 10}]
+        rows = [{"language": "en", "class": "recall", "request": i, "kstar": 3} for i in range(10)]
+        rows += [{"language": "zh", "class": "recall", "request": 10, "kstar": 3}]
         sample = second_sample(rows, seed=2)
         self.assertEqual(len(sample["items"]), 3)
         self.assertEqual(sample["indices"][-1], 10)
-        disagree = {"first": {"adjudicator": "one", "value": 3},
+        single = {"items": [rows[0]]}
+        disagree = {"request": 0, "first": {"adjudicator": "one", "value": 3},
                     "second": {"adjudicator": "two", "value": "unknown"}}
         with self.assertRaises(ValueError):
-            disagreement([disagree])
+            disagreement([disagree], sample=single)
         disagree["resolution"] = {"adjudicator": "one", "reason": "proof missing", "value": "unknown"}
-        report = disagreement([disagree])
+        report = disagreement([disagree], sample=single)
         self.assertEqual(report["rate"], 1)
         self.assertEqual(report["items"][0]["resolved"], "unknown")
+
+    def test_6_4_review_identities_and_first_judgments_are_bound(self):
+        case = {"request": "r1", "language": "en", "class": "recall", "kstar": 1}
+        ref = {"request": "r1", "first": {"adjudicator": "one", "value": 1},
+               "second": {"adjudicator": "two", "value": 1}}
+        with self.assertRaisesRegex(ValueError, "duplicate kstar request"):
+            second_sample([case, case], seed=1)
+        sample = {"items": [case, {**case, "request": "r2"}]}
+        with self.assertRaisesRegex(ValueError, "duplicate kstar review"):
+            disagreement([ref, {**ref, "request": "r2"}, ref], sample=sample)
+        with self.assertRaisesRegex(ValueError, "differ from the sampled requests"):
+            disagreement([ref], sample=sample)
+        with self.assertRaisesRegex(ValueError, "sampled first judgment"):
+            disagreement([ref], sample={"items": [{**case, "kstar": 2}]})
+        result = disagreement([{**ref, "request": "r2"}, ref], sample=sample)
+        self.assertEqual([row["request"] for row in result["items"]], ["r1", "r2"])

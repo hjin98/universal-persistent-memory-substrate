@@ -6,10 +6,11 @@ step 2 could not prove. Both end in ``_complete``, which runs steps 3 and 4 and 
 the instance. The steps:
 
 1. **Load.** The caller passes an archive already validated in §14.4 step 1's order
-   (``archive.validate`` or ``backup.discover``) and confirms its cut and creation time.
-   The database is migrated to this code's schema, a restore-state row is written so
+   (``archive.validate`` or ``backup.discover``) and confirms the verified offer with its warning.
+   The database is migrated to the archive's schema, a restore-state row is written so
    that the committer refuses to serve the instance until the restore completes
-   (reading I-40), and then the database part, the keys and the payloads are loaded.
+   (reading I-40), and the database part is loaded. The later migrations then run on
+   the loaded rows (reading I-41), and the keys and the payloads are loaded.
    The recovery private key stays in the caller's memory. During the load every credential
    is replaced (§14.7; ``credentials.replace_on_load``): a new server key, new secrets for
    the owner and the seven services, their hashes overwritten, the secrets written under
@@ -39,8 +40,11 @@ the instance. The steps:
    - a known committed outcome (a ``commit`` decision, or a committed row) that this
      slice cannot re-establish (no handler, or an application that fails) refuses the
      restore, which stays closed: a known outcome is never treated as unknown (I-51).
-   Needed references found nowhere are listed as ``missing_references``. Then
-   tombstones purge restored payloads.
+   The replay records ordinary absent references and protected replacement gaps separately.
+   Tombstones purge restored payloads, and the last older sends are closed.
+   A required check that is blocked for now (the KMS, the log's copy, the database, a
+   file) pauses all this with ``restore_incomplete{restore_id, cause?}``. It gives no
+   entry an outcome, a hold or a missing reference, and the same restore goes on later.
 4. **The restore record** is a log-first operation of kind ``restore`` by the tenant's
    owner. Its canonical transaction writes the restore record, an archive restore's
    ``open`` unresolved-copy row, and, after an acknowledged unproven restore, every scope's
@@ -57,32 +61,38 @@ operations too: ``restore_resolution`` (§14.4 step 3) and ``restore_review`` (�
 from __future__ import annotations
 
 import datetime as _dt
+import errno
 import hashlib
 import json
 import os
 import subprocess
-from dataclasses import dataclass
-from typing import Callable
+import time
+from contextlib import closing, contextmanager, nullcontext, suppress
+from dataclasses import dataclass, field
+from functools import partial
+from typing import Callable, ContextManager
 
 import psycopg
+from .db.serving import connect, is_outage
 from cryptography.exceptions import InvalidTag
 from psycopg.types.json import Jsonb
 from psycopg.types.range import Range
 
 from . import embedding, similarity
-from . import archive, authz, backup, credentials as creds, crypto, keys as scope_keys, recovery_log as rl
+from . import archive, authz, backup, barrier_times, credentials as creds, crypto, recovery_log as rl
 from . import deletion, reads, release
-from .capture import parse_payload_ref
+from .capture import parse_payload_ref, payload_io
 from .committer import CommitResult, Committer, Txn, derive_request_key, request_ref
 from .config import Config, local_log_path
 from .db import migrate
 from .errors import UpmsError
 from .ids import is_id, new_id
-from .logged import LoggedOperations, PermissionRevision, Prepared, SessionGrant, VOID_REASON, entry_scope
-from .objectstore import ObjectStore
+from .logged import (CONFIRMED, LoggedOperations, PermissionRevision, Prepared, SessionGrant, VOID_REASON, entry_scope,
+                     in_force)
+from .objectstore import ObjectConflict, ObjectStore, ObjectUnavailable
 from .bootstrap import DEFAULT_SESSION_GRANT
 from .capture import LANGUAGE_PROCESSOR
-from . import lang
+from . import lang, terminal
 
 # The processor bindings this slice builds; a review may bind only these (F-R6A-04).
 KNOWN_PROCESSORS = frozenset({LANGUAGE_PROCESSOR, embedding.PROCESSOR})
@@ -95,10 +105,18 @@ LOG_KEY_SECRET = "upms/log_key"
 WARNING = ("This restore cannot prove that it has the latest recovery-log position. Records committed "
            "after {archive_time} may be missing: deleted content may return, and restrictions and "
            "objections may be lost (core 6.29 §12.7). The instance will open under containment.")
+ARCHIVE_WARNING = ("This backup may leave out cleaned notes. This check cannot tell whether any are kept "
+                   "elsewhere or whether all removals are known. No other backup was searched for cleaned notes "
+                   "or removals. You can "
+                   "cancel and start a separate restore with a file you choose. That restore checks its "
+                   "own history and may ask you to accept a gap. If a safety backup of the present instance "
+                   "is made, it reflects what that instance held and may contain the fault you are trying to escape.")
 _SOURCE_STAGE_VERSION = 44
-_SOURCE_STAGE_BUILD_VERSION = 45
+_SOURCE_STAGE_BUILD_VERSION = 51
 SOURCE_STAGE_MARKER = ".restore-source-stage"
-
+# How long a restore keeps retrying a later step that a passing snapshot (autovacuum's) refuses. Only
+# those retries: a step that has started, or waits for a lock, has no limit here.
+SNAPSHOT_WAIT_S = 600
 
 def _now() -> _dt.datetime:
     return _dt.datetime.now(_dt.timezone.utc)
@@ -135,21 +153,49 @@ def _fresh(admin_conninfo: str, places: Places, *, empty_cluster=False) -> None:
             raise UpmsError("unsupported_in_slice", reason="restore_over_live_instance")
 
 
-def _schema_admissible(manifest: dict) -> None:
-    """The archive's schema versions are this code's, and every later migration is DDL that accepts
-    their rows, so the data loads into this code's schema (reading I-41)."""
+def _archive_registry(manifest: dict) -> tuple[migrate.Migration, ...]:
+    """The steps the archive records, which D4 §5.4's table must admit, and those up to the restore state
+    that guards the load (I-40); step 3 changes no row that an archive of schema 2 can hold. The
+    archive's rows load into this schema and every other step then runs on them (reading I-41)."""
     known = {m.version: m for m in migrate.MIGRATIONS}
-    for version, digest in manifest["schema"]:
+    steps = migrate.step_list(manifest["schema"])       # ``archive.check_manifest`` has refused any other list
+    for version, digest in steps.items():
         if version not in known or known[version].digest() != digest:
             raise UpmsError("schema_unsupported", schema_version=version)
-    top = max(v for v, _ in manifest["schema"])
-    if any(m.kind != "ddl" for m in migrate.MIGRATIONS if m.version > top):
+    top = max(steps)
+    recorded = {v: (digest, "applied") for v, digest in steps.items()}
+    if migrate.admission(recorded, "restore") == migrate.REJECT \
+            or any(m.kind != "ddl" for m in migrate.MIGRATIONS if m.version > top):
         raise UpmsError("schema_unsupported", schema_version=top)
+    return tuple(m for m in migrate.MIGRATIONS if m.version in recorded or m.version <= migrate.RESTORE_STATE_SCHEMA)
+
+
+def _migrate_loaded(admin_conninfo: str, archive_version: int) -> None:
+    """Run every step the archive lacks on the loaded rows, as on an instance in place. A refused row
+    ends it, and the error names the step."""
+    deadline = time.monotonic() + SNAPSHOT_WAIT_S
+    while True:
+        try:
+            migrate.migrate(admin_conninfo)
+            return
+        except psycopg.IntegrityError:          # a later step refuses a row of the archive
+            with psycopg.connect(admin_conninfo, autocommit=True) as c:
+                applied = {version for version, in c.execute(
+                    "SELECT version FROM upms_migration.record WHERE state = 'applied'")}
+            raise UpmsError("schema_unsupported", schema_version=archive_version, migration_version=next(
+                m.version for m in migrate.MIGRATIONS if m.version not in applied)) from None
+        except UpmsError as error:
+            # Autovacuum visits a table that was just loaded; its snapshot passes.
+            if error.fields.get("reason") != "migration_snapshot_active" or time.monotonic() >= deadline:
+                raise
+            time.sleep(max(0.0, min(0.2, deadline - time.monotonic())))
+            if time.monotonic() >= deadline:
+                raise
 
 
 def _source_stage_registry() -> tuple[migrate.Migration, ...]:
-    # 45 changes only the worker's registry grants. New builds need their own
-    # compatibility evidence for the source reducers and production finalizer.
+    # Schema-44 replay applies checkpoint language controls by stored span number.
+    # It does not read or write checkpoint parts. The target view presents the old marks.
     if migrate.CODE_VERSION != _SOURCE_STAGE_BUILD_VERSION:
         raise UpmsError("schema_unsupported", reason="recovery_profile_unavailable")
     return tuple(m for m in migrate.MIGRATIONS if m.version <= _SOURCE_STAGE_VERSION)
@@ -166,6 +212,14 @@ def require_no_source_stage(data_dir: str) -> None:
     raise UpmsError("schema_unsupported", reason="maintenance")
 
 
+def _source(v: archive.Validated, part: str, digest: str) -> bytes:
+    """A part of the validated archive with the digest that the database or the manifest names."""
+    data = v.read_part(part)
+    if v.manifest["parts"][part] != digest:
+        raise UpmsError("archive_failed", reason="verification_failed", part=part, cause="digest_mismatch")
+    return data
+
+
 def _load(v: archive.Validated, admin_conninfo: str, places: Places, pg_bin: str, restore_id: str,
           credential_places: creds.CredentialPlaces, hook: Callable[[str], None], *,
           source_stage=False) -> dict:
@@ -179,35 +233,17 @@ def _load(v: archive.Validated, admin_conninfo: str, places: Places, pg_bin: str
         with psycopg.connect(admin_conninfo, autocommit=True) as c:
             migrate.require_current(c, registry)
     else:
-        _schema_admissible(m)
-        migrate.migrate(admin_conninfo)
-    archive_version = max(ver for ver, _ in m["schema"])
+        migrate.migrate(admin_conninfo, _archive_registry(m))
     with psycopg.connect(admin_conninfo, autocommit=True) as c:
         # Written before any archived row: an interrupted restore is never served (I-40).
         c.execute("INSERT INTO upms_meta.restore_state (restore_id, tenant_id, archive_id, cut, cut_at,"
                   " state) VALUES (%s, %s, %s, %s, %s, 'loading')",
                   (restore_id, m["tenant_id"], v.archive_id, m["cut"], m["cut_at"]))
     for part in ("db/tenant.dump", "db/canonical.dump"):
-        p = subprocess.run([os.path.join(pg_bin, "pg_restore"), "-d", admin_conninfo, "--data-only",
-                            "--disable-triggers", "--single-transaction", v.part(part)],
-                           capture_output=True, text=True)
-        if p.returncode != 0:
+        if not archive.load_dump(v, part, pg_bin, admin_conninfo):
             raise UpmsError("archive_failed", reason="verification_failed", part=part)
-    with psycopg.connect(admin_conninfo, autocommit=True) as c:
-        c.execute("SELECT upms_meta.index_deletion_units(tenant_id, deletion_id) FROM canonical.deletion"
-                  " WHERE barrier_position IS NOT NULL AND custody_summary IS NULL")
-        if archive_version < migrate.ANALYSIS_GENERATION_SCHEMA:
-            c.execute("SELECT upms_meta.backfill_deferred_language(%s)", (m["tenant_id"],))
-        if archive_version < migrate.HUB_CUSTODY_SCHEMA:
-            # The import follows migration, so an older dump can reintroduce
-            # exclusion proofs that did not cover the full sealed relation set.
-            c.execute("UPDATE canonical.backup_inventory SET key_rewrite_position = NULL"
-                      " WHERE tenant_id = %s AND key_rewrite_position IS NOT NULL", (m["tenant_id"],))
-    if archive_version < scope_keys.FIRST_SCHEMA:
-        # An archive of an earlier schema has no scope-key versions: each scope's key is its
-        # version 1, as migration 5 records it (readings I-41, I-61).
-        with psycopg.connect(admin_conninfo, autocommit=True) as c:
-            scope_keys.backfill_versions(c)
+    if not source_stage:
+        _migrate_loaded(admin_conninfo, max(ver for ver, _ in m["schema"]))
     keys = v.keys()
     os.makedirs(os.path.dirname(places.keys), mode=0o700)
     kms = crypto.LocalKeyStore(places.keys)
@@ -221,24 +257,22 @@ def _load(v: archive.Validated, admin_conninfo: str, places: Places, pg_bin: str
         c.execute("UPDATE upms_meta.restore_state SET credentials_replaced = %s WHERE restore_id = %s",
                   (Jsonb(replaced), restore_id))
     hook("restore.mid_load")
-    store = ObjectStore(places.objects)
-    try:
-        with psycopg.connect(admin_conninfo, autocommit=True) as c:
-            refs = [r[0] for r in c.execute(
-                "SELECT e.payload_ref FROM canonical.event e WHERE e.tenant_id = %s AND NOT EXISTS"
-                " (SELECT 1 FROM canonical.tombstone t WHERE t.tenant_id = e.tenant_id"
-                "  AND t.logical_or_revision_id = e.revision_id)", (m["tenant_id"],))]
-        for ref in refs:
-            unit, digest, run = parse_payload_ref(ref)
-            with open(v.part(f"payloads/{unit}"), "rb") as f:
-                data = f.read()
-            if hashlib.sha256(data).hexdigest() != digest:
-                raise UpmsError("archive_failed", reason="verification_failed", part=f"payloads/{unit}")
-            store.publish(store.stage(run, unit, data))
-            store.make_durable(unit, digest)
-    finally:
-        store.close()
-    return {"log_key": log_key, "payloads": len(refs), "credentials_replaced": replaced}
+
+    def read_payload(unit, digest):
+        return _source(v, f"payloads/{unit}", digest)
+
+    with (closing(ObjectStore(places.objects)) as store,
+          psycopg.connect(admin_conninfo) as c, c.cursor(name="restore_payloads") as refs):
+        refs.itersize = 128
+        refs.execute(
+            "SELECT e.payload_ref FROM canonical.event e WHERE e.tenant_id = %s AND NOT EXISTS"
+            " (SELECT 1 FROM canonical.tombstone t WHERE t.tenant_id = e.tenant_id"
+            '  AND t.logical_or_revision_id = e.revision_id) ORDER BY e.payload_ref COLLATE "C"', (m["tenant_id"],))
+        try:
+            payloads = store.restore_payloads((parse_payload_ref(ref) for ref, in refs), read_payload)
+        except (ObjectConflict, ObjectUnavailable, FileNotFoundError) as error:     # the archive was good: the new disk is not
+            raise OSError(errno.EIO, "a restored payload does not read back") from error
+    return {"log_key": log_key, "payloads": payloads, "credentials_replaced": replaced}
 
 
 # ==================================================================== step 2: the proof
@@ -247,6 +281,46 @@ def _cannot_apply(position: int, kind: str) -> UpmsError:
     """A decided entry this slice cannot re-establish: the restore stops, closed (F-R6A-08). A known
     outcome is never dispositioned as though it were unknown."""
     return UpmsError("unsupported_in_slice", reason="replay_cannot_apply", position=position, kind=kind)
+
+
+def _raise_passing(error: Exception) -> None:
+    """Raise an outage as what it is: the KMS, the log's copy or a file does not answer now (§§14.2, 15), a key's
+    lease ran out, or another process has the committer. It says nothing about the entry or its text, and the same
+    command can be tried again (F-P37R2-02, F-B33-05, F-B29-01)."""
+    if _blocked_by(error) is not None or isinstance(error, UpmsError) and error.code == "fenced":
+        raise error
+
+
+def _blocked_by(error: Exception) -> dict | None:
+    """The ``cause`` of §18 that a check which is blocked for now shows, and an empty answer where it shows none.
+    None: the check did work, and ``error`` is its own answer."""
+    if isinstance(error, rl.CopyUnavailable):
+        return {"cause": "log"}
+    if is_outage(error):
+        return {"cause": "database"}
+    if not isinstance(error, UpmsError):
+        return {} if isinstance(error, OSError) else None
+    reason = error.fields.get("reason")
+    if error.code == "payload_unavailable" and reason == "database":
+        return {"cause": "database"}
+    if error.code == "recovery_log_unavailable" and reason in (None, "unreachable", "io_error"):
+        return {"cause": "log"}
+    if error.code == "payload_unavailable" and reason in ("kms", "payload_io"):
+        return {"cause": "key_store" if reason == "kms" else "storage"}
+    return {"reason": reason} if error.code == "payload_unavailable" and reason == "key_deadline" else None
+
+
+@contextmanager
+def _paused_by_a_block(restore_id: str, *, database_only=False):
+    """§14.4 step 3: a required check that is blocked pauses the restore, closed, and decides nothing. What was
+    established stays, and the same restore goes on from there (F-B29-01)."""
+    try:
+        yield
+    except Exception as error:
+        blocked = _blocked_by(error)
+        if blocked is None or database_only and blocked.get("cause") != "database":
+            raise
+        raise UpmsError("restore_incomplete", restore_id=restore_id, **blocked) from None
 
 
 @dataclass
@@ -262,27 +336,144 @@ class DamagedLog(rl.LogError):
     manifest: restore refuses it rather than read a shorter chain as the whole (F-R6A-06)."""
 
 
-def _torn(tail: bytes) -> bool:
-    """Whether bytes after the last complete frame can be an append that never completed: an
-    incomplete length header, or an admissible length with the frame incomplete (F-R6R-01)."""
-    if len(tail) < 4:
-        return True
-    n = int.from_bytes(tail[:4], "big")
-    return n <= rl.MAX_ENTRY_BYTES and len(tail) < 4 + n + rl.MAC_BYTES
-
-
 def _chain(log_key: bytes, raw: bytes, *, torn_tail_allowed: bool, copy="local") -> list[rl.Entry]:
     frames, end = rl.read_frames(raw)
     chain = rl.authenticated_prefix(log_key, frames)
     if len(chain) != len(frames):
-        raise DamagedLog(f"complete frame {len(chain) + 1} does not authenticate", copy=copy)
-    if end != len(raw) and not (torn_tail_allowed and _torn(raw[end:])):
-        raise DamagedLog("bytes after the last complete frame are not an incomplete append", copy=copy)
+        raise DamagedLog(f"frame {len(chain) + 1} does not authenticate", copy=copy)
+    if end != len(raw) and not torn_tail_allowed:
+        raise DamagedLog("an incomplete append after the last frame", copy=copy)
     return chain
 
 
-def prove(log_key: bytes, archive_log: bytes, surviving: bytes | None, in_place: bool,
-          archive_last: int | None = None) -> Proof:
+def log_head(chain: list[rl.Entry]) -> dict:
+    """What identifies an authenticated log and its head: to the owner, in the restore's record, and
+    where the owner's answer is compared with the log it is used for."""
+    first, last = (chain[0], chain[-1]) if chain else (None, None)
+    return {"position": len(chain), "time": last and last.body["time"],
+            "head_digest": last and hashlib.sha256(last.framed).hexdigest(),
+            "first_digest": first and hashlib.sha256(first.framed).hexdigest()}
+
+
+@dataclass(frozen=True, slots=True)
+class LiveOwner:
+    """The credential typed for this restore and the instance that verifies it (Amendment 4)."""
+    credential: bytes = field(repr=False)
+    tenant_id: str
+    instance: Callable[[], ContextManager[tuple[psycopg.Connection, bytes]]]
+
+
+@dataclass(frozen=True)
+class _Answer:
+    """The answer about a surviving log, made only by ``_ask``. ``owner`` is the principal verified there, or
+    None where nobody re-authenticated; ``head`` is the ``log_head`` that was shown, ``file`` the identity of
+    the file it was read from."""
+    owner: str | None
+    head: dict
+    answer: str
+    file: str | None = None
+
+    def vouches(self, chain: list[rl.Entry]) -> bool:
+        return self.owner is not None and self.answer == "yes" and self.head == log_head(chain)
+
+    def record(self) -> dict:
+        head = dict(self.head)
+        return {"log": {"file": self.file, "first_digest": head.pop("first_digest")}, **head, "answer": self.answer}
+
+
+@dataclass
+class _Decision:
+    """What the sources of one restore prove. Made only here, and used only for that restore."""
+    restore_id: str
+    tenant: str
+    proof: Proof | None
+    basis: dict | None
+
+
+def surviving_log(path) -> tuple[bytes, str] | None:
+    """A local log's bytes and the identity of the file they were read from."""
+    try:
+        with open(path, "rb") as log:
+            at = os.fstat(log.fileno())
+            return log.read(), f"{at.st_dev}:{at.st_ino}"
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise UpmsError("recovery_log_unavailable", copy="local", reason="io_error") from None
+
+
+def _question(shown):
+    """Amendment 4 of D4 §14.4 step 2: the head of the surviving log, and what the owner types to it."""
+    print(json.dumps({"surviving_local_log": shown}, sort_keys=True), flush=True)
+    try:
+        line = terminal.answer_line("Is this the uninterrupted log of the live writer, never put back from a copied log or"
+                     " volume? A mistaken yes opens an incomplete log as proven, without containment."
+                     " Type yes, no or unknown: ")
+        return line if len(line) <= terminal.ANSWER_CHARACTERS else "cut"
+    except EOFError:
+        return None
+    except UnicodeError:
+        print(terminal.ANSWER_ENCODING, file=os.sys.stderr)
+        return "undecodable"
+    except UpmsError as error:
+        if error.code != "capture_rejected":
+            raise
+        return "cut"
+
+
+def _ask(log_key, raw, file, owner: LiveOwner | None) -> _Answer:
+    """Amendment 4 of D4 §14.4 step 2: verify the owner, show the surviving log's head, and ask whether the
+    log is a witness. Only an explicit yes makes it one. Without an owner nobody is asked."""
+    head = log_head(_chain(log_key, raw, torn_tail_allowed=True))
+    if owner is None:
+        return _Answer(None, head, "none", file)
+    try:
+        with owner.instance() as (conn, server_key):
+            principal = _verified_owner(conn, server_key, owner.credential, owner.tenant_id)
+    except UpmsError as error:
+        raise UpmsError("forbidden", reason="reauthentication_required", **crypto.outage(error)) from None
+    shown = _Answer(principal, head, "none", file).record()
+    del shown["answer"]
+    typed = (_question(shown) or "").strip()
+    answer = typed if typed in ("yes", "no", "unknown") else "invalid" if typed else "none"
+    return _Answer(principal, head, answer, file)
+
+
+def _decide(restore_id: str, log_key: bytes, *, tenant: str, surviving: str | None = None, owner: LiveOwner | None = None,
+           archive_log=b"", archive_last=None, replica_log=None, instance=None, signing_public=None,
+           targets=()) -> _Decision:
+    """§14.4 step 2 for the restore ``restore_id``: what its sources prove. ``surviving`` is the path of a local
+    log. Its answer covers the bytes and the file that were shown: a log that changed since is refused."""
+    if owner is not None and (type(owner) is not LiveOwner or owner.tenant_id != tenant):
+        raise UpmsError("forbidden", reason="reauthentication_required")
+    read = surviving_log(surviving) if surviving is not None else None
+    if surviving is not None and read is None:
+        raise UpmsError("recovery_log_unavailable", copy="local", reason="source_missing")
+    said = _ask(log_key, *read, owner) if read is not None else None
+    proof, basis = _select_head(log_key, archive_log=archive_log, archive_last=archive_last,
+                                surviving=read and read[0], witness=said, replica_log=replica_log,
+                                instance=instance, signing_public=signing_public, targets=targets)
+    if said is not None:
+        if surviving_log(surviving) != read:
+            raise UpmsError("restore_incomplete", step="replay", reason="surviving_log_changed")
+        basis = {**(basis or {}), "local_log": said.record()}
+    return _Decision(restore_id, tenant, proof, basis)
+
+
+@dataclass(frozen=True)
+class _SourceHead:
+    """The evidence of an upgrade's private stage: the head that the source instance's custodian
+    established and bound to its journal. No owner is asked, and the stage cannot be published."""
+    position: int
+    digest: str
+
+    def vouches(self, chain: list[rl.Entry]) -> bool:
+        head = log_head(chain)
+        return self.position > 0 and (head["position"], head["head_digest"]) == (self.position, self.digest)
+
+
+def _prove(log_key: bytes, archive_log: bytes, surviving: bytes | None,
+           witness: _Answer | _SourceHead | None = None, archive_last: int | None = None) -> Proof:
     """§14.4 step 2 for an archive restore without the online replica.
 
     Every complete frame of either log must authenticate as one chain; the archive's log must
@@ -290,7 +481,9 @@ def prove(log_key: bytes, archive_log: bytes, surviving: bytes | None, in_place:
     (a write that never completed, §14.2 (b)), which is dropped. Anything else is refused, not
     read as a shorter proof (F-R6A-06). The chains must agree at every position both hold.
     Only the live writer's surviving log in place, whose head is at least every other head
-    found, proves the latest position; the archive's log never does."""
+    found, proves the latest position; the archive's log never does. That it is this log, no caller
+    can state: ``witness`` must vouch for the very chain verified here. Without one, or with one for
+    another head, the log still supplies entries and proves nothing (Amendment 4)."""
     a = _chain(log_key, archive_log, torn_tail_allowed=False, copy="archive")
     if archive_last is not None and len(a) != archive_last:
         raise DamagedLog("the archive's log does not end at its manifest's last position",
@@ -299,6 +492,7 @@ def prove(log_key: bytes, archive_log: bytes, surviving: bytes | None, in_place:
     for x, y in zip(a, s):
         if x.framed != y.framed:
             raise rl.PositionConflict(x.position, copy="available_sources")
+    in_place = surviving is not None and witness is not None and witness.vouches(s)
     heads = {"archive": len(a)} | ({"surviving": len(s)} if surviving is not None else {})
     if surviving is not None and len(s) >= len(a):
         return Proof(in_place, "surviving_in_place" if in_place else "surviving_copy",
@@ -348,10 +542,10 @@ def observed_markers(instance, signing_public, targets):
     return sorted(markers, key=lambda marker: (marker["position"], marker["time"], marker["target"])), sorted(unreachable)
 
 
-def select_head(log_key, *, archive_log=b"", archive_last=None, surviving=None,
-                in_place=False, replica_log=None, instance=None, signing_public=None, targets=()):
+def _select_head(log_key, *, archive_log=b"", archive_last=None, surviving=None,
+                 witness=None, replica_log=None, instance=None, signing_public=None, targets=()):
     """Select the replay prefix and bind the continuity offer to the authenticated replica head."""
-    local = prove(log_key, archive_log, surviving, in_place, archive_last=archive_last)
+    local = _prove(log_key, archive_log, surviving, witness, archive_last=archive_last)
     if replica_log is None:
         markers, _ = observed_markers(instance, signing_public, targets)
         if any(m["position"] > len(local.frames) for m in markers):
@@ -376,7 +570,7 @@ def select_head(log_key, *, archive_log=b"", archive_last=None, surviving=None,
 
 def begin(v: archive.Validated, *, admin_conninfo: str, core_conninfo: str, data_dir: str, pg_bin: str,
           confirm: Callable[[dict], bool], credentials: creds.CredentialPlaces,
-          surviving_log: str | None = None, surviving_log_in_place: bool = False,
+          surviving: str | None = None, owner: LiveOwner | None = None,
           hook: Callable[[str], None] = lambda p: None, trace: creds.Trace | None = None,
           cfg: Config | None = None, fault_class: str = FAULT_CLASS, replica_log=None,
           targets=(), gap_end=None, replica_log_socket=None, scratch=False,
@@ -386,37 +580,41 @@ def begin(v: archive.Validated, *, admin_conninfo: str, core_conninfo: str, data
     ``confirm`` is shown the archive's identity, cut and creation time and must return True
     before anything is written. ``credentials`` are the places ``upms init`` puts the owner's
     and the services' secrets on this machine; the new secrets replace the files there
-    (§14.7). ``surviving_log_in_place`` is the caller's statement that ``surviving_log`` is
-    this instance's live writer's log on this machine, not a copy: the command line passes
-    it only for the configured log path (reading I-45)."""
+    (§14.7). ``surviving`` is the path of a local log. Whether it is the live writer's and no
+    copy, no caller can state: the restore verifies and asks the ``owner`` (reading I-45,
+    Amendment 4 of D4), and without one the log proves nothing."""
     m = v.manifest
-    if not confirm({"archive_id": v.archive_id, "cut": m["cut"], "cut_at": m["cut_at"],
-                    "created_at": m["created_at"]}):
+    if not scratch and not confirm({"archive_id": v.archive_id, "cut": m["cut"], "cut_at": m["cut_at"],
+                                    "created_at": m["created_at"], "warning": ARCHIVE_WARNING}):
         return {"state": "not_confirmed"}
-    if gap_end is None and not scratch:
-        gap_end = _now()
     places = Places(data_dir, cfg.key_store if cfg else None)
     _fresh(admin_conninfo, places, empty_cluster=empty_cluster)
     # The proof is classified before anything is written, so a damaged log changes nothing.
     log_key = bytes.fromhex(v.keys()["log_key"])
-    with open(v.part("log/log.bin"), "rb") as f:
-        archive_log = f.read()
-    surviving = None
-    if surviving_log is not None:
-        with open(surviving_log, "rb") as f:
-            surviving = f.read()
-    proof, basis = select_head(log_key, archive_log=archive_log, archive_last=m["log"]["last"],
-                               surviving=surviving, in_place=surviving_log_in_place,
-                               replica_log=replica_log, instance=m["instance"],
-                               signing_public=v.kit_signing_public_key, targets=targets)
-    os.makedirs(data_dir, mode=0o700, exist_ok=empty_cluster)
+    archive_log = _source(v, "log/log.bin", m["parts"]["log/log.bin"])
     restore_id = new_id()
+    decision = _decide(restore_id, log_key, tenant=m["tenant_id"], surviving=surviving, owner=owner,
+                       archive_log=archive_log,
+                      archive_last=m["log"]["last"], replica_log=replica_log, instance=m["instance"],
+                      signing_public=v.kit_signing_public_key, targets=targets)
+    os.makedirs(data_dir, mode=0o700, exist_ok=empty_cluster)
     _load(v, admin_conninfo, places, pg_bin, restore_id, credentials, hook)
     hook("restore.after_load")
-    return stage_loaded(core_conninfo, places, restore_id, m["cut_at"], proof, basis,
-                        fault_class=fault_class, gap_end=gap_end, credentials=credentials,
-                        replica_log_socket=replica_log_socket,
-                        hook=hook, trace=trace, stage_only=stage_only)
+    gap = _canonical_gap(_dt.datetime.fromisoformat(m["cut_at"]), gap_end) if gap_end is not None else None
+    return _stage_loaded(core_conninfo, places, restore_id, m["cut_at"], decision,
+                        fault_class=fault_class, gap=gap, credentials=credentials,
+                        replica_log_socket=replica_log_socket, hook=hook, trace=trace, stage_only=stage_only)
+
+
+def _offer(basis):
+    """The replica's continuity offer, without the owner's answer about the local log beside it."""
+    return {k: v for k, v in (basis or {}).items() if k != "local_log"} or None
+
+
+def _answered(basis):
+    """The recorded answer about the surviving local log, as it is stored beside an offer."""
+    return {k: v for k, v in (basis or {}).items() if k == "local_log"}
+
 
 
 def _stage_archive_at_source(v: archive.Validated, *, admin_conninfo: str, core_conninfo: str,
@@ -432,9 +630,8 @@ def _stage_archive_at_source(v: archive.Validated, *, admin_conninfo: str, core_
     m = v.manifest
     places = Places(data_dir)
     _fresh(admin_conninfo, places, empty_cluster=True)
-    with open(v.part("log/log.bin"), "rb") as f:
-        proof = prove(bytes.fromhex(v.keys()["log_key"]), f.read(), surviving,
-                      in_place=True, archive_last=m["log"]["last"])
+    proof = _prove(bytes.fromhex(v.keys()["log_key"]), _source(v, "log/log.bin", m["parts"]["log/log.bin"]), surviving,
+                   _SourceHead(expected_head, expected_head_digest), archive_last=m["log"]["last"])
     if (not proof.proven or not proof.frames or len(proof.frames) != expected_head
             or hashlib.sha256(proof.frames[-1]).hexdigest() != expected_head_digest):
         raise UpmsError("restore_incomplete", step="prepare", reason="source_head_mismatch")
@@ -446,7 +643,7 @@ def _stage_archive_at_source(v: archive.Validated, *, admin_conninfo: str, core_
     creds._fsync_dir(data_dir)
     _load(v, admin_conninfo, places, pg_bin, restore_id, credentials, hook, source_stage=True)
     hook("restore.after_load")
-    stage_loaded(core_conninfo, places, restore_id, m["cut_at"], proof, None,
+    _stage_loaded(core_conninfo, places, restore_id, m["cut_at"], _Decision(restore_id, m["tenant_id"], proof, None),
                  fault_class="corruption", hook=hook, stage_only=True)
     return _complete(core_conninfo=core_conninfo, places=places, restore_id=restore_id, hook=hook,
                      source_stage=True)
@@ -458,17 +655,24 @@ def _canonical_gap(cut_time, end):
     return Range(cut_time, end if end > cut_time else None, "[)")
 
 
-def stage_loaded(core_conninfo, places, restore_id, cut_at, proof, basis, *, fault_class,
-                 gap_end=None, credentials=None, replica_log_socket=None, hook=lambda _: None, trace=None,
+def _stage_loaded(core_conninfo, places, restore_id, cut_at, decision, *, fault_class,
+                 gap=None, credentials=None, replica_log_socket=None, hook=lambda _: None, trace=None,
                  stage_only=False):
     """Publish the authenticated log and leave a resumable serve gate after the load."""
-    local = rl.FileLogCopy.open_local(places.log)
-    local.replace_from(1, proof.frames)
+    if type(decision) is not _Decision or decision.restore_id != restore_id:
+        raise UpmsError("restore_incomplete", step="prepare", reason="source_head_mismatch")
     now = _now()
     cut_time = _dt.datetime.fromisoformat(cut_at)
-    interval = None if proof.proven else Range(cut_time, max(now, cut_time + _dt.timedelta(microseconds=1)), "[)")
-    gap = _canonical_gap(cut_time, gap_end) if gap_end is not None else None
-    with psycopg.connect(core_conninfo, autocommit=True) as c:
+    with connect(core_conninfo, autocommit=True) as c, c.transaction():
+        loaded = c.execute("SELECT 1 FROM upms_meta.restore_state WHERE restore_id = %s AND tenant_id = %s"
+                           " AND state = 'loading' FOR UPDATE", (restore_id, decision.tenant)).fetchone()
+        proof, basis = decision.proof, decision.basis
+        if loaded is None or proof is None:
+            raise UpmsError("restore_incomplete", step="prepare", reason="source_head_mismatch")
+        decision.proof = None
+        local = rl.FileLogCopy.open_local(places.log)
+        local.replace_from(1, proof.frames)
+        interval = None if proof.proven else Range(cut_time, max(now, cut_time + _dt.timedelta(microseconds=1)), "[)")
         c.execute("UPDATE upms_meta.restore_state SET state = %s, proof = %s, unproven_interval = %s,"
                   " log_head = %s, log_source = %s, fault_class = %s, gap_interval = %s,"
                   " continuity_candidate = %s, replica_log_socket = coalesce(%s, replica_log_socket)"
@@ -499,7 +703,7 @@ def acknowledge_unproven(restore_id: str, *, core_conninfo: str, data_dir: str,
     core 6.29 §12.7's warning, the owner opens the instance under containment (§14.4 step 2,
     §14.6). Nothing changes unless the credential is the owner's and the warning is confirmed."""
     places = Places(data_dir, cfg.key_store if cfg else None)
-    with psycopg.connect(core_conninfo, autocommit=True) as c:
+    with connect(core_conninfo, autocommit=True) as c:
         row = c.execute("SELECT state, cut_at, tenant_id, archive_id, proof FROM upms_meta.restore_state WHERE restore_id = %s",
                         (restore_id,)).fetchone()
         if row is None or row[0] not in ("closed_unproven", "replaying") or row[3] is None:
@@ -524,35 +728,37 @@ def attest_continuity(restore_id, *, cfg, core_conninfo, auth, owner_credential,
     places = Places(cfg.data_dir, cfg.key_store)
     owner = owner_entry(auth, owner_credential, conninfo=core_conninfo,
                         kms=crypto.LocalKeyStore(places.keys, create=False), tenant_id=cfg.tenant)
-    with psycopg.connect(core_conninfo, autocommit=True) as conn:
+    with connect(core_conninfo, autocommit=True) as conn:
         row = conn.execute("SELECT continuity_candidate, state, log_head, proof FROM upms_meta.restore_state"
                            " WHERE tenant_id = %s AND restore_id = %s", (cfg.tenant, restore_id)).fetchone()
-        if row is None or row[0] is None or continuity_digest(row[0]) != candidate_digest:
+        offer = _offer(row[0]) if row is not None else None
+        if offer is None or continuity_digest(offer) != candidate_digest:
             raise UpmsError("revision_conflict", reason="continuity_candidate")
         if row[1] == "replaying" and row[3] == "proven" and answer == "yes":
             return _complete(core_conninfo=core_conninfo, places=places, restore_id=restore_id, hook=hook,
                              remote=remote)
         if row[1] != "closed_unproven":
             raise UpmsError("revision_conflict", reason="continuity_candidate")
-        fresh = refresh_continuity(cfg, conn, row[0])
+        fresh = refresh_continuity(cfg, conn, offer)
         if continuity_digest(fresh) != candidate_digest:
             conn.execute("UPDATE upms_meta.restore_state SET continuity_candidate = %s WHERE restore_id = %s"
-                         " AND tenant_id = %s AND state = 'closed_unproven'", (Jsonb(fresh), restore_id, cfg.tenant))
+                         " AND tenant_id = %s AND state = 'closed_unproven'", (Jsonb({**fresh, **_answered(row[0])}), restore_id, cfg.tenant))
             raise UpmsError("revision_conflict", reason="continuity_candidate")
-        basis = {**row[0], "attestation": answer}
+        basis = {**offer, "attestation": answer}
     if remote is None:
         remote = restore_remote(core_conninfo, cfg.tenant, restore_id)
     c, _, log, ops = instance(core_conninfo, cfg.data_dir, cfg.tenant, restoring=True, cfg=cfg)
     try:
         # Before replay, the selected prefix can require an extra copy. Only replay
         # can discharge a requirement that the cut already records.
+        entries = log.entries()
         enabled = (_replica_mode(c._connection(), cfg.tenant)
-                   or _replica_mode(c._connection(), cfg.tenant, log.entries()[:row[2]]))
+                   or _replica_mode(c._connection(), cfg.tenant, entries[:row[2]]))
         _bind_restore_copy(log, remote, enabled)
         # The attestation authorizes replay. Its own commit must not run startup resolution
         # on the source prefix before restore has classified the historical outcomes.
         decisions = ops.log.resolved()
-        ops.unresolved.update(e.position for e in ops.log.entries()
+        ops.unresolved.update(e.position for e in entries
                               if e.body["kind"] in rl.OPERATION_KINDS and e.position not in decisions
                               and e.body["replayable_state"].get("kind") != "attest_continuity")
         result = ops.run(principal=owner, request_id=f"continuity:{restore_id}:{candidate_digest}", operation="attestation",
@@ -579,7 +785,7 @@ def continuity_digest(basis):
 def restore_remote(conninfo, tenant, restore_id):
     from .replica_log import LogClient
 
-    with psycopg.connect(conninfo, autocommit=True) as conn:
+    with connect(conninfo, autocommit=True) as conn:
         row = conn.execute("SELECT replica_log_socket FROM upms_meta.restore_state WHERE restore_id = %s"
                            " AND tenant_id = %s", (restore_id, tenant)).fetchone()
     return LogClient(row[0]) if row and row[0] else None
@@ -602,13 +808,10 @@ def _bind_restore_copy(log, remote, enabled):
         log.configure_offsite(None)
         return
     if remote is None:
-        raise UpmsError("recovery_log_unavailable", pending=True, copy="offsite", reason="not_configured")
+        raise UpmsError("recovery_log_unavailable", copy="offsite", reason="not_configured")
     if log.offsite is not remote:
-        try:
-            remote.sync()
-            frames = remote.frames()
-        except rl.CopyUnavailable:
-            raise UpmsError("recovery_log_unavailable", pending=True, copy="offsite", reason="unreachable") from None
+        remote.sync()
+        frames = remote.frames()
         if frames != log.local.frames()[:len(frames)]:
             raise rl.PositionConflict(len(frames))
         log.configure_offsite(remote, verified_head=len(frames))
@@ -636,7 +839,7 @@ class Continuity:
         row = conn.execute("SELECT continuity_candidate FROM upms_meta.restore_state WHERE restore_id = %s"
                            " AND tenant_id = %s AND state = 'closed_unproven'",
                            (state["restore_id"], tenant)).fetchone()
-        if row is None or row[0] != {k: v for k, v in state["basis"].items() if k != "attestation"}:
+        if row is None or _offer(row[0]) != {k: v for k, v in state["basis"].items() if k != "attestation"}:
             raise UpmsError("revision_conflict", reason="continuity_candidate")
         return Prepared(state, [], [], {}, backup._personal_scope(conn, tenant))
 
@@ -655,6 +858,8 @@ class Continuity:
 # ==================================================================== steps 3 and 4
 
 class _SourceStageCommitter(Committer):
+    opening_schema = False
+
     def __init__(self, conninfo, tenant, kms, request_key, restore_id):
         super().__init__(conninfo, tenant, kms, request_key, restoring=True)
         self.restore_id = restore_id
@@ -688,17 +893,14 @@ def instance(core_conninfo: str, data_dir: str, tenant_id: str, *, restoring: bo
         committer = _SourceStageCommitter(core_conninfo, tenant_id, kms, request_key, _source_restore_id)
     committer.acquire()
     try:
-        try:
-            local = rl.FileLogCopy.open_local(cfg.local_log if cfg else places.log)
-            local_frames = local.frames()
-        except OSError:
-            raise UpmsError("recovery_log_unavailable", copy="local", reason="io_error") from None
+        local = rl.FileLogCopy.open_local(cfg.local_log if cfg else places.log)
+        local_frames = local.frames()
         if remote is not None:
             remote.sync()
             frames = remote.frames()
             if frames != local_frames[:len(frames)]:
                 raise rl.PositionConflict(len(frames))
-        log = rl.RecoveryLog(log_key, local, remote)
+        log = rl.RecoveryLog(log_key, local, remote, known=rl.floor(committer._connection(), tenant_id))
         ops = LoggedOperations(committer, log, handlers(tenant_id, committer=committer, hook=hook))
     except BaseException:
         committer.close()
@@ -718,26 +920,35 @@ def handlers(tenant_id: str, *, committer=None, store=None, hook=None) -> dict:
             **{kind: Barrier(kind, tenant_id, committer, store, hook) for kind in ("correction", "redaction")},
             "session_grant": SessionGrant(), "attestation": Attestation(tenant_id),
             "restore": RestoreRecord(), "restore_resolution": RestoreResolution(),
-            "restore_review": RestoreReview()}
+            "restore_review": RestoreReview(committer)}
 
 
 def _complete(*, core_conninfo: str, places: Places, restore_id: str, hook, remote=None, scratch=False,
               source_stage=False) -> dict:
     if source_stage and (scratch or remote is not None):
         raise ValueError("source-version replay requires stage-local production finalization")
-    with psycopg.connect(core_conninfo, autocommit=True) as c:
+    # A test restore has its own report and no instance that waits.
+    with nullcontext() if scratch else _paused_by_a_block(restore_id, database_only=True):
+        return _complete_replay(core_conninfo, places, restore_id, hook, remote, scratch, source_stage)
+
+
+def _complete_replay(core_conninfo, places, restore_id, hook, remote, scratch, source_stage):
+    with connect(core_conninfo, autocommit=True) as c:
         st = c.execute("SELECT tenant_id, archive_id, cut, cut_at, proof, unproven_interval, log_head,"
-                       " acknowledged_at, state, credentials_replaced, fault_class, gap_interval, started_at"
+                       " acknowledged_at, state, credentials_replaced, fault_class, gap_interval, started_at,"
+                       " continuity_candidate"
                        " FROM upms_meta.restore_state"
                        " WHERE restore_id = %s", (restore_id,)).fetchone()
-    tenant, archive_id, cut, cut_at, proof, interval, head, acknowledged_at, state, replaced, fault, gap, started = st
+    tenant, archive_id, cut, cut_at, proof, interval, head, acknowledged_at, state, replaced, fault, gap, started, offered = st
     if state != "replaying":
         raise UpmsError("plan_invalid", reason="restore_not_replaying")
-    if remote is None and not scratch and not source_stage:
-        remote = restore_remote(core_conninfo, tenant, restore_id)
-    committer, _kms, log, ops = instance(core_conninfo, places.data_dir, tenant, restoring=True,
-                                        places=places, hook=hook,
-                                        _source_restore_id=restore_id if source_stage else None)
+    step_3 = nullcontext if scratch else partial(_paused_by_a_block, restore_id)
+    with step_3():
+        if remote is None and not scratch and not source_stage:
+            remote = restore_remote(core_conninfo, tenant, restore_id)
+        committer, _kms, log, ops = instance(core_conninfo, places.data_dir, tenant, restoring=True,
+                                            places=places, hook=hook,
+                                            _source_restore_id=restore_id if source_stage else None)
     try:
         conn = committer._connection()
 
@@ -760,14 +971,25 @@ def _complete(*, core_conninfo: str, places: Places, restore_id: str, hook, remo
                                 for e in log.entries()):
                 raise UpmsError("restore_incomplete", step="replay", reason="stage_requires_offsite")
         hook("restore.before_log_apply")
-        report = replay(ops, restore_id, head, before_decision=bind_copy)
-        if source_stage and (ops.contained or report["missing_references"]):
+        with step_3():
+            report = replay(ops, restore_id, head, before_decision=bind_copy)
+        gaps = report.pop("replacements_not_recovered")
+        if source_stage and (ops.contained or report["missing_references"] or gaps):
             raise UpmsError("restore_incomplete", step="replay", reason="source_state_unproved")
         hook("restore.after_replay")
+        with step_3():
+            purged = _purge_tombstoned(committer, places)
         if scratch:
-            return {**report, "purged_payloads": _purge_tombstoned(committer, places)}
+            return {**report, "purged_payloads": purged}
+        hook("restore.after_purge")
+        with step_3():
+            # Replay wrote the barriers with their entries. They hold once no older send is left open.
+            older = release.settle_exited(committer, [s for s, in conn.execute(
+                "SELECT scope_id FROM canonical.scope WHERE tenant_id = %s", (tenant,))])
+            if older.left != 0:                 # one may still go out, or nobody could look
+                raise UpmsError("restore_incomplete", restore_id=restore_id)
         if gap is None and archive_id is not None:
-            gap = _canonical_gap(cut_at, started)
+            gap = Range(cut_at, None, "[)")
         owner = backup._owner(conn, tenant)
         found = conn.execute("SELECT basis FROM canonical.restore_continuity WHERE restore_id = %s AND tenant_id = %s"
                              " ORDER BY commit_position DESC LIMIT 1",
@@ -780,9 +1002,13 @@ def _complete(*, core_conninfo: str, places: Places, restore_id: str, hook, remo
                 "unresolved_entries": report["unresolved_entries"],
                 "missing_references": report["missing_references"],
                 "credentials_replaced": replaced, "fault_class": fault, "gap_interval": interval_json(gap),
-                "custody_at": utc(started), "continuity": found[0] if found else None}
+                "custody_at": utc(started),
+                "continuity": {**(found[0] if found else {}), **_answered(offered)} or None}
+        if gaps:
+            args["replacements_not_recovered"] = gaps
         # A crash after the operation append (or its canonical commit) retries the same binding.
-        for entry in log.entries()[head:]:
+        entries = log.entries()[head:]
+        for entry in entries:
             if entry.body["kind"] == "restore" and entry.body["replayable_state"]["restore_id"] == restore_id:
                 args = entry.body["replayable_state"]
                 break
@@ -791,9 +1017,7 @@ def _complete(*, core_conninfo: str, places: Places, restore_id: str, hook, remo
         if r.outcome != "committed":
             raise UpmsError("plan_invalid", reason="restore_record_refused", detail=r.result.get("error"))
         hook("restore.after_record")
-        purged = _purge_tombstoned(committer, places)
-        hook("restore.after_purge")
-        with psycopg.connect(core_conninfo, autocommit=True) as c:
+        with connect(core_conninfo, autocommit=True) as c:
             c.execute("UPDATE upms_meta.restore_state SET state = 'open' WHERE restore_id = %s", (restore_id,))
         return {"state": "open", "restore_id": restore_id, "proof": args["proof"],
                 "unresolved_entries": report["unresolved_entries"],
@@ -867,13 +1091,38 @@ def replay(ops: LoggedOperations, restore_id: str, head: int, *, before_decision
     entries = log.entries()[:head]
     decisions = {e.body["decides"]: e.body for e in entries if e.body["kind"] in rl.DECISION_KINDS}
     unresolved: list[int] = []
+    conditions: dict[int, str] = {}         # why no outcome can be established: what the entry's row shows
     missing: list[dict] = []
+    replacements: list[dict] = []
+    restriction_tags: dict[str, set[str]] = {}
     applied = decided = 0
 
-    def leave(body: dict) -> None:
+    def leave(body: dict, condition: str) -> None:
         unresolved.append(body["position"])
+        conditions[body["position"]] = condition
         ops.unresolved.add(body["position"])
         ops.contained.setdefault(entry_scope(body), body["position"])
+
+    def references(body):
+        conn = committer._connection()
+        state = body["replayable_state"]
+        replacement = state.get("replacement") if body["kind"] == "redaction" else None
+        if replacement:
+            replacements.append({"position": body["position"], "ref": replacement,
+                                 "control": body["allocated_ids"][0]})
+        if body["kind"] == "restriction_tag":
+            restriction_tags.setdefault(state["target"], set()).add(state["tag"])
+        for ref in body.get("needed_refs", []):
+            if isinstance(ref, str) and ref != replacement and not _exists(conn, ref):
+                missing.append({"position": body["position"], "ref": ref})
+
+    from . import secondary_custody
+
+    def record_custody(txn, history):
+        current = secondary_custody.latest(txn.conn, txn.tenant_id)
+        for binding in history:
+            if current is None or binding["epoch"] > current[0]:
+                secondary_custody.record(txn, binding)
 
     for e in entries:
         b = e.body
@@ -881,6 +1130,14 @@ def replay(ops: LoggedOperations, restore_id: str, head: int, *, before_decision
             continue
         handler = ops.handlers.get(b["kind"])
         d = decisions.get(b["position"])
+        state = b.get("replayable_state")
+        if not isinstance(state, dict):
+            raise rl.LogError(reason="invalid_chain")
+        if history := state.get("secondary_history"):
+            if not isinstance(history, list) or not all(secondary_custody.valid(item) for item in history):
+                raise _cannot_apply(e.position, b["kind"])
+            committer.internal(lambda txn: record_custody(txn, history))
+            b = secondary_custody.without_history(b)
         if d is None:
             # A prior interrupted attempt may have recovered this entry's decision outside the source prefix.
             recovered = log.resolved().get(b["position"])
@@ -890,7 +1147,7 @@ def replay(ops: LoggedOperations, restore_id: str, head: int, *, before_decision
                 d = recovered.body
         row = _row_for(committer._connection(), committer.tenant_id, b["request_binding"])
         if d is not None and row is not None and outcome_conflicts(row, d):
-            leave(b)
+            leave(b, "conflict")
             continue
         if d is None:
             conn = committer._connection()
@@ -898,19 +1155,20 @@ def replay(ops: LoggedOperations, restore_id: str, head: int, *, before_decision
                                " WHERE tenant_id = %s AND log_position = %s",
                                (committer.tenant_id, b["position"])).fetchone()
             if row is None:
-                leave(b)                        # its outcome cannot be established (SC-D442-01)
+                leave(b, "absent")              # its outcome cannot be established (SC-D442-01)
                 continue
             if row[0] == "committed" and handler is None:
                 raise _cannot_apply(b["position"], b["kind"])    # a known outcome (F-R6R-04)
             try:
                 stored = committer.open_result(conn, row[1])
-            except (UpmsError, ValueError, InvalidTag, crypto.ScopeKeyAbsent):
-                leave(b)
+            except (UpmsError, ValueError, InvalidTag, crypto.ScopeKeyAbsent) as error:
+                _raise_passing(error)
+                leave(b, "damaged")
                 continue
             code = stored.get("error")
             if row[0] == "void" and code not in VOID_REASON or \
                     row[0] == "dispositioned" and not isinstance(stored.get("dispositioned_by"), int):
-                leave(b)                        # a row that cannot be read contains the scope
+                leave(b, "damaged")             # a damaged row contains the scope
                 continue
             before_decision()
             ops._decide(b, CommitResult(row[2], row[0], stored, True, row[1]), None)
@@ -918,12 +1176,11 @@ def replay(ops: LoggedOperations, restore_id: str, head: int, *, before_decision
             if row[0] == "committed":
                 try:
                     committer.internal(lambda txn: handler.apply_decided(txn, b))
-                except (UpmsError, rl.LogError):
+                except (UpmsError, psycopg.Error) as error:
+                    _raise_passing(error)
                     raise _cannot_apply(b["position"], b["kind"]) from None
                 ops._after_commit(b, CommitResult(row[2], "committed", stored, True, row[1]), None)
-                for ref in b.get("needed_refs", []):
-                    if isinstance(ref, str) and not _exists(committer._connection(), ref):
-                        missing.append({"position": b["position"], "ref": ref})
+                references(b)
             continue
         if d["kind"] == "commit" and handler is None:
             raise _cannot_apply(b["position"], b["kind"])
@@ -935,32 +1192,36 @@ def replay(ops: LoggedOperations, restore_id: str, head: int, *, before_decision
                 # A committed resolution without the disposition it implies gets it (SC-D445-01).
                 ops._after_commit(b, CommitResult(d.get("canonical_position"), "committed", {}, True,
                                                   d.get("result_ref")), None)
-                for ref in b.get("needed_refs", []):
-                    if isinstance(ref, str) and not _exists(committer._connection(), ref):
-                        missing.append({"position": b["position"], "ref": ref})
+                references(b)
             else:
                 committer.internal(lambda txn: _recreate_row(txn, b, d, restore_id))
-        except (UpmsError, rl.LogError):
+        except (UpmsError, psycopg.Error) as error:
+            _raise_passing(error)
             raise _cannot_apply(b["position"], b["kind"]) from None
     # An entry a later resolution in this log dispositioned is no longer unresolved.
     unresolved = [p for p in unresolved if p in ops.unresolved]
-    return {"unresolved_entries": unresolved, "missing_references": missing, "applied": applied,
-            "decided": decided}
+    from .restore_coverage import replacement_needed
+
+    conn, tenant = committer._connection(), committer.tenant_id
+    gaps = []
+    for gap in replacements:
+        if replacement_needed(conn, tenant, gap["control"], gap["ref"]):
+            tags = restriction_tags.get(gap["ref"])
+            gaps.append(dict(gap, restriction_tags=sorted(tags)) if tags else gap)
+    return {"unresolved_entries": unresolved, "conditions": conditions, "missing_references": missing,
+            "applied": applied, "decided": decided, "replacements_not_recovered": gaps}
 
 
 def _purge_tombstoned(committer: Committer, places: Places) -> int:
     """Tombstones purge restored payloads before serving (§14.4 step 3)."""
-    with psycopg.connect(committer.conninfo, autocommit=True) as c:
+    with connect(committer.conninfo, autocommit=True) as c:
         refs = [r[0] for r in c.execute(
             "SELECT DISTINCT e.payload_ref FROM canonical.event e JOIN canonical.record r USING (tenant_id, revision_id)"
             " JOIN canonical.tombstone t ON t.tenant_id = e.tenant_id"
             " AND t.logical_or_revision_id IN (e.revision_id, r.logical_id)"
             " WHERE e.tenant_id = %s", (committer.tenant_id,))]
-    store = ObjectStore(places.objects)
-    try:
+    with payload_io(), closing(ObjectStore(places.objects)) as store:
         return sum(1 for ref in refs if store.remove(parse_payload_ref(ref)[0]))
-    finally:
-        store.close()
 
 
 # ==================================================================== kind ``restore`` (step 4)
@@ -994,12 +1255,18 @@ def owner_entry(auth: creds.Authenticator, credential: bytes, *, conninfo: str, 
     if not auth.holds(key):
         raise UpmsError("unauthenticated")
     principal = auth.authenticate(credential)
-    with psycopg.connect(conninfo, autocommit=True) as c:
-        if authz.authenticate(c, key, credential) != principal:
+    with connect(conninfo, autocommit=True) as c:
+        if _verified_owner(c, key, credential, tenant_id) != principal:
             raise UpmsError("unauthenticated")
-        _require_owner(c, principal)
-        if backup_tenant(c, principal) != tenant_id:
-            raise UpmsError("forbidden")
+    return principal
+
+
+def _verified_owner(conn, server_key: bytes, credential: bytes, tenant_id: str) -> str:
+    """The tenant's human owner, whose stored hash in this instance ``credential`` matches."""
+    principal = authz.authenticate(conn, server_key, credential)
+    _require_owner(conn, principal)
+    if backup_tenant(conn, principal) != tenant_id:
+        raise UpmsError("forbidden")
     return principal
 
 
@@ -1032,7 +1299,8 @@ class RestoreRecord:
     _ASSEMBLY_FIELDS = {"fault_class", "gap_interval", "custody_at", "continuity"}
 
     def validate(self, args: dict) -> dict:
-        if set(args) not in (self._FIELDS, self._FIELDS | self._ASSEMBLY_FIELDS) or not is_id(args["restore_id"]) \
+        fields = args.keys() - {"replacements_not_recovered"}
+        if fields not in (self._FIELDS, self._FIELDS | self._ASSEMBLY_FIELDS) or not is_id(args["restore_id"]) \
                 or args["proof"] not in ("proven", "unproven_acknowledged") \
                 or (args["proof"] == "unproven_acknowledged") != (args["unproven_interval"] is not None) \
                 or not all(isinstance(p, int) for p in args["unresolved_entries"]) \
@@ -1073,6 +1341,8 @@ class RestoreRecord:
             "unproven_interval": _interval(s["unproven_interval"]),
             "acknowledged_at": s["acknowledged_at"], "missing_references": s["missing_references"],
             "unresolved_entries": s["unresolved_entries"],
+            **({"replacements_not_recovered": Jsonb(s["replacements_not_recovered"])}
+               if s.get("replacements_not_recovered") else {}),
             # Absent from a restore entry written before schema version 4.
             "credentials_replaced": None if s.get("credentials_replaced") is None
             else Jsonb(s["credentials_replaced"]),
@@ -1110,7 +1380,7 @@ REISSUABLE = frozenset({"permission_revision", "scope_config", "restriction_tag"
 
 
 def _needs_deletion_confirmation(old):
-    return old["kind"] in ("deletion_schedule", "deletion_barrier")
+    return old["kind"] in CONFIRMED
 
 
 def _replacement_lost():
@@ -1125,6 +1395,7 @@ def _correction_replacement(ops, conn, state):
     except (crypto.ScopeKeyAbsent, InvalidTag, ValueError, KeyError):
         raise _replacement_lost() from None
     except UpmsError as error:
+        _raise_passing(error)
         if error.code != "payload_unavailable":
             raise
         raise _replacement_lost() from None
@@ -1176,9 +1447,12 @@ class RestoreResolution:
                 committer = self.ops.committer
                 caller = authz.Caller(old["request_binding"]["principal"], original["actor_session"])
                 try:
-                    target = reads.target(conn, caller, committer.tenant_id, original["target"])
-                    reads._text(committer, self.ops.handlers[kind].store, target)
+                    target = reads.target(conn, caller, committer.tenant_id, original["target"], payload_only=True)
+                    reads._text(committer, self.ops.handlers[kind].store, target, allow_waiting=True)
+                except OSError:
+                    raise UpmsError("payload_unavailable", reason="payload_io") from None
                 except UpmsError as error:
+                    _raise_passing(error)
                     if error.code == "payload_unavailable" or (error.code == "not_found_or_unauthorized"
                             and conn.execute(
                                 "SELECT 1 FROM canonical.event e WHERE e.tenant_id = %s AND e.revision_id = %s"
@@ -1233,13 +1507,16 @@ class RestoreResolution:
     def after_commit(self, ops: LoggedOperations, entry: dict, result: CommitResult) -> None:
         """The old entry's ``disposition`` naming R, once ``commit(R)`` is durable (idempotent)."""
         s = entry["replayable_state"]
-        if s["old_position"] not in ops.log.resolved():
+        decision = ops.log.resolved().get(s["old_position"])
+        if decision is None:
             old_row = _row_for(ops.committer._connection(), ops.committer.tenant_id, s["old_binding"])
             ops.log.append({"kind": "disposition", "decides": s["old_position"],
                             "time": _now().isoformat(), "resolution": entry["position"],
                             "choice": s["choice"],
                             "receipt": {"error": "unresolved_historical", "dispositioned_by": entry["position"],
                                         "result_ref": old_row[1] if old_row else None}})
+        elif decision.body["kind"] == "disposition" and decision.body["resolution"] == entry["position"]:
+            ops.log.flush_pending(through=decision.position)
         ops.unresolved.discard(s["old_position"])
         ops.recontain()
 
@@ -1255,42 +1532,176 @@ def resolve(ops: LoggedOperations, *, auth: creds.Authenticator, owner_credentia
     request through the ordinary path. A repeated resolution of a dispositioned entry returns the
     first disposition, and logs nothing.
 
-    **Whole calls are serialized** (F-R6U-01): the operations' resolution lock is held from the
-    first lookup through the reissued request's delivery, so no call classifies the reissued
-    request while another is submitting it. The lock is the instance's own; one ``upmsd`` holds
-    the tenant's committer, so every resolution of the instance runs through it (reading I-50)."""
-    owner = owner_entry(auth, owner_credential, conninfo=ops.committer.conninfo, kms=ops.committer.kms,
-                        tenant_id=ops.committer.tenant_id)
-    with ops.resolution_lock:
-        return _resolve_serialized(ops, owner=owner, position=position, choice=choice,
-                                   request_id=request_id)
-
-
-def _resolve_serialized(ops: LoggedOperations, *, owner: str, position: int, choice: str,
-                        request_id: str | None) -> dict:
-    rid = request_id or f"resolve:{position}:{choice}"
+    Mutations and delivery are serialized (F-R6U-01). A retry can first observe a pending
+    resolution or its child's fence without acquiring either lock. The instance's resolution
+    lock then serializes each replay through the reissued request's delivery (reading I-50)."""
+    rid, binding = request_id or f"resolve:{position}:{choice}", None
     args = {"position": position, "choice": choice}
-    binding = ops.committer.binding(owner, rid, "restore_resolution", args)
+    try:
+        owner = owner_entry(auth, owner_credential, conninfo=ops.committer.conninfo, kms=ops.committer.kms,
+                            tenant_id=ops.committer.tenant_id)
+        binding = ops.committer.binding(owner, rid, "restore_resolution", args)
+        return _resolve(ops, owner, args, binding, rid)
+    except (UpmsError, psycopg.Error) as error:
+        if binding is not None and is_outage(error):
+            # An early failure may have interrupted a retry of either binding. Recover the child
+            # identity from the committed resolution before selecting its reply.
+            with connect(ops.committer.conninfo, autocommit=True) as conn:
+                _require_owner(conn, owner)
+                known = _known_reissue(ops, conn, binding) if choice == "reissue" else None
+                if known is not None:
+                    old, principal, nid, ref, entry = known
+                    unlogged = None
+                    if entry is None:
+                        with suppress(UpmsError):       # A conflicting child cannot prove this reply.
+                            unlogged = _unlogged_reissue(ops.committer, conn, old["kind"], principal, ref)
+            if known is not None:
+                if entry is None:
+                    if unlogged is not None:
+                        child, _ = unlogged
+                        with ops._reply_errors(child, nid):
+                            raise
+                    _reissued_fence(ops, position, binding)
+                    raise
+                with ops._reply_errors(entry["request_binding"], nid, entry["replayable_state"].get("transmitter")):
+                    raise
+            with ops._reply_errors(binding, rid):
+                raise
+        if binding is not None and choice == "reissue" and isinstance(error, UpmsError) and (
+                error.code == "recovery_log_unavailable"):
+            _reissued_fence(ops, position, binding)
+        raise
+
+
+def _known_reissue(ops, conn, binding):
+    parent, _ = ops._reply_entry(conn, binding, committed_only=True)
+    if parent is not None and (decision := ops._decision(parent)) is not None and decision.body["kind"] == "commit":
+        return _reissue_entry(ops, parent["position"])
+    return None
+
+
+def _resolve(ops: LoggedOperations, owner, args, binding, rid) -> dict:
+    ops._retry_pending(binding, rid)
+    if args["choice"] == "reissue":
+        with connect(ops.committer.conninfo, autocommit=True) as conn:
+            known = _known_reissue(ops, conn, binding)
+        if known is None:
+            _reissued_fence(ops, args["position"], binding)
+        elif known[-1] is not None:
+            _, _, nid, _, entry = known
+            child, transmitter = entry["request_binding"], entry["replayable_state"].get("transmitter")
+            with ops._reply_errors(child, nid, transmitter):
+                ops._retry_pending(child, nid, transmitter, watch_fence=True)
+    with barrier_times.turn(ops.resolution_lock):
+        return _resolve_serialized(ops, owner, args, binding, rid)
+
+
+def _resolve_serialized(ops: LoggedOperations, owner, args, binding, rid) -> dict:
+    position, choice = args["position"], args["choice"]
     conn = ops.committer._connection()
+    _require_owner(conn, owner)
     known = ops.committer.stored(conn, binding) is not None or ops._pending_for(binding) is not None
     if not known:
         # A new request: authorized first; then a repeated target returns its first disposition.
         # A known request identity is a retry of R, replayed or refused as a conflict (F-R6A-03).
-        _require_owner(conn, owner)
         decision = ops.log.resolved().get(position)
         if decision is not None and decision.body["kind"] == "disposition":
+            ops.log.flush_pending(through=decision.position)
             return {"disposition": decision.body, "repeated": True}
         old = ops.log.entry(position)
         if choice == "reissue" and old is not None and _needs_deletion_confirmation(old.body) \
                 and "targets" not in old.body["replayable_state"]:
             # A repeated confirmation names no targets: the first one scheduled the deletion.
             raise UpmsError("unsupported_in_slice", reason="reissue_duplicate_confirmation")
-    r = ops.run(principal=owner, request_id=rid, operation="restore_resolution", args=args)
-    out = {"resolution": r}
-    if r.outcome == "committed" and choice == "reissue":
-        delivery = _deliver_reissue(ops, binding)
-        out["reissue" if isinstance(delivery, CommitResult) else "reissue_confirmation"] = delivery
-    return out
+    with ops.committer.key_cache.attempt() as reply:        # it holds both results, and a replacement opened between them
+        r = ops.run(principal=owner, request_id=rid, operation="restore_resolution", args=args)
+        out, began, mine = {"resolution": r}, reply.started, reply.prove
+        if r.outcome == "committed" and choice == "reissue":
+            delivery = _deliver_reissue(ops, binding)
+            out["reissue" if isinstance(delivery, CommitResult) else "reissue_confirmation"] = delivery
+        crypto.admit()                                  # each of the two steps has its own proof (§14.4 step 3)
+        theirs = crypto.answering(rid, mine)
+        crypto.admit(began)
+        crypto.answering(*theirs)
+        return out
+
+
+def _check_reissue_kind(original, found):
+    # A fresh preview can change an immediate deletion into a scheduled one or vice versa.
+    if not (found in CONFIRMED if original in CONFIRMED else found == original):
+        raise UpmsError("idempotency_conflict")
+
+
+def _reissue_row(conn, tenant, principal, ref, kind):
+    row = conn.execute("SELECT request_digest, outcome, result_ref, commit_position, log_position, operation"
+                       " FROM canonical.idempotency WHERE tenant_id = %s AND principal = %s AND request_ref = %s",
+                       (tenant, principal, bytes.fromhex(ref))).fetchone()
+    if row is not None:
+        _check_reissue_kind(kind, row[-1])
+        return row[:-1]
+
+
+def _unlogged_reissue(committer, conn, kind, principal, ref):
+    """The exact binding and terminal row of a reissue that was refused before logging."""
+    row = _reissue_row(conn, committer.tenant_id, principal, ref, kind)
+    if row is not None and row[4] is None:
+        return {"principal": principal, "request_ref": ref, "request_digest": bytes(row[0]).hex()}, row
+
+
+def _reissued_fence(ops: LoggedOperations, position: int, binding: dict) -> None:
+    """The reissued request can stand committed though the log cannot be read: its fence holds for that refusal too
+    (§14.2). The committed resolution names it, in its entry or in its sealed result, and the row of the old request
+    that the resolution closed names its asker. If one of them is missing, nothing is guessed and nothing is said."""
+    c = ops.committer
+    with connect(c.conninfo, autocommit=True) as conn:
+        parent, row = ops._reply_entry(conn, binding, committed_only=True)
+        if row is None or row[1] != "committed":
+            return
+        named = parent["replayable_state"] if parent is not None else {}
+        if parent is None:
+            with suppress(UpmsError, ValueError, InvalidTag, crypto.ScopeKeyAbsent):
+                named = c.open_result(conn, row[2])
+        old = conn.execute("SELECT principal, operation FROM canonical.idempotency WHERE tenant_id = %s"
+                           " AND log_position = %s AND outcome = 'dispositioned'", (c.tenant_id, position)).fetchone()
+        nid = named.get("reissue_request")
+        if nid is not None and old is not None:
+            confirmed = old[1] in CONFIRMED
+            principal = binding["principal"] if confirmed else old[0]
+            ref = request_ref(c.request_key, c.tenant_id, principal, nid).hex()
+            try:
+                child = _reissue_row(conn, c.tenant_id, principal, ref, old[1])
+            except UpmsError:               # Keep the original dependency refusal.
+                return
+            if child is not None:
+                def authorize(conn, row, cutoff):
+                    _require_owner(conn, binding["principal"])
+                    original = ops.log.entry(position)
+                    if original is None:
+                        raise UpmsError("recovery_log_unavailable")
+                    state = original.body["replayable_state"]
+                    ops.authorize_canonical_fence(conn, row, cutoff, principal, nid, old[1], state,
+                                                  state.get("transmitter"))
+
+                ops._reply_fence(conn, None, child, nid, None, authorize)
+
+
+def _reissue_entry(ops: LoggedOperations, position: int):
+    entries = {e.position: e.body for e in ops.log.entries()}
+    parent = entries[position]
+    old = entries[parent["replayable_state"]["old_position"]]
+    s, c = parent["replayable_state"], ops.committer
+    principal = parent["request_binding"]["principal"] if _needs_deletion_confirmation(old) else s["old_binding"]["principal"]
+    nid = s["reissue_request"]
+    ref = request_ref(c.request_key, c.tenant_id, principal, nid).hex()
+    entry = next((b for b in entries.values() if b["kind"] in rl.OPERATION_KINDS
+                  and b["request_binding"]["principal"] == principal
+                  and b["request_binding"]["request_ref"] == ref), None)
+    if entry is not None:
+        _check_reissue_kind(old["kind"], entry["kind"])
+        selection = entry["replayable_state"].get("selection") or {}
+        if _needs_deletion_confirmation(old) and selection.get("reissue_request") != nid:
+            raise UpmsError("idempotency_conflict")
+    return old, principal, nid, ref, entry
 
 
 def _deliver_reissue(ops: LoggedOperations, binding: dict) -> CommitResult | dict:
@@ -1307,22 +1718,19 @@ def _deliver_reissue(ops: LoggedOperations, binding: dict) -> CommitResult | dic
     rebuilt (F-R6T-01)."""
     c = ops.committer
     row = c.stored(c._connection(), binding)
-    r_entry = ops.log.entry(row[4]).body
-    s = r_entry["replayable_state"]
-    old = ops.log.entry(s["old_position"]).body
-    principal = binding["principal"] if _needs_deletion_confirmation(old) else s["old_binding"]["principal"]
-    nid = s["reissue_request"]
-    ref = request_ref(c.request_key, c.tenant_id, principal, nid).hex()
-    entry = next((e.body for e in ops.log.entries() if e.body["kind"] in rl.OPERATION_KINDS
-                  and e.body["request_binding"]["principal"] == principal
-                  and e.body["request_binding"]["request_ref"] == ref), None)
+    old, principal, nid, ref, entry = _reissue_entry(ops, row[4])
+
+    def prove(child, transmitter, error):
+        with ops._reply_errors(child, nid, transmitter):
+            raise error
+
+    crypto.answering(nid)                       # what is proved of R says nothing about N
     if entry is None:
-        done = c._connection().execute(
-            "SELECT outcome, result_ref, commit_position FROM canonical.idempotency WHERE tenant_id = %s"
-            " AND principal = %s AND request_ref = %s AND log_position IS NULL",
-            (c.tenant_id, principal, bytes.fromhex(ref))).fetchone()
-        if done is not None:            # submitted, and refused before it was logged (F-R6T-01)
-            return CommitResult(done[2], done[0], c.open_result(c._connection(), done[1]), True, done[1])
+        if (unlogged := _unlogged_reissue(c, c._connection(), old["kind"], principal, ref)) is not None:
+            child, done = unlogged
+            crypto.answering(nid, partial(prove, child, None))
+            with ops._reply_errors(child, nid):
+                return CommitResult(done[3], done[1], c.open_result(c._connection(), done[2]), True, done[2])
         if _needs_deletion_confirmation(old):
             original = old["replayable_state"]
             scope = original["scope_id"]
@@ -1331,28 +1739,46 @@ def _deliver_reissue(ops: LoggedOperations, binding: dict) -> CommitResult | dic
                                        {"targets": original["targets"]}, reissue_request=nid, reissue_bulk=bulk)
             if preview.outcome != "committed":
                 return preview
-            return {"request_id": nid, "preview_ref": preview.result_id, **preview.result["preview"]}
+            return {"request_id": nid, "preview_ref": preview.result_id, "scope": scope}
         return _reissue(ops, old, nid)
-    with ops._lock:
-        try:
+    kind, state, child = entry["kind"], entry["replayable_state"], entry["request_binding"]
+    transmitter = state.get("transmitter")
+    crypto.answering(nid, partial(prove, child, transmitter))
+
+    def complete():
+        with ops._operation_lock(), ops._working_on(child):
+            ops._authorize_reply(c._connection(), entry, nid, transmitter)
             ops.log.flush_pending()
-        except rl.CopyUnavailable:
-            raise UpmsError("recovery_log_unavailable", pending=True, request_id=nid,
-                            copy="offsite", reason="unreachable") from None
-        ops._resolve_before(entry["position"])
-        result = ops._resolve(entry, request_id=None)
-    return _finish_reissue(ops, entry["kind"], result)
+            ops._resolve_before(entry["position"], barrier=entry if kind == "deletion_barrier" else None)
+            if kind == "deletion_barrier" and (row := c.stored(c._connection(), child)) is not None:
+                return ops._stored(child, kind, ops.handlers[kind], state, row, nid)
+            return ops._resolve(entry, request_id=None)
+
+    with ops._reply_errors(child, nid, transmitter):
+        result = ops._watch_fence(child, nid, transmitter, complete)
+        _finish_reissue(ops, kind, result, state, request_id=nid)
+        with connect(c.conninfo, autocommit=True) as conn:
+            _require_owner(conn, binding["principal"])
+            ops._authorize_reply(conn, entry, nid, transmitter)
+        return result
 
 
-def _finish_reissue(ops, kind, result):
+def _finish_reissue(ops, kind, result, state=None, *, request_id=None):
     if kind == "deletion_barrier" and result.outcome == "committed":
-        deletion.finish(ops, result.result["deletion_id"])
-        deletion.seal_pending_receipt(ops.committer, result.result_id)
-    elif result.outcome == "committed" and result.result.get("barrier_cutoff") is not None:
-        if kind in ("correction", "redaction"):
-            ops.handlers[kind].finish(result)
-        elif kind == "session_grant":
-            release.wait_for_senders(ops.committer, result.result["barrier_cutoff"])
+        # The stored result can be missing since a restore; the entry still names the deletion (F-GP39R-02).
+        deletion.finish(ops, state["deletion_id"])
+        if "result_missing_since_restore" not in result.result:
+            caller = authz.Caller(state["principal"], state.get("actor_session"))
+            deletion.seal_pending_receipt(ops, result.result_id, caller=caller, request_id=request_id)
+        return result
+    with in_force(outcome=result.outcome):
+        if result.outcome == "committed" and result.result.get("barrier_cutoff") is not None:
+            if kind in ("correction", "redaction"):
+                ops.handlers[kind].finish(result)
+            elif kind in ("session_grant", "scope_config", "restriction_tag"):
+                release.wait_for_senders(ops.committer, result.result["barrier_cutoff"])
+    if kind == "redaction" and result.outcome == "committed" and "error" not in result.result:
+        result.result["search_words_notice"] = deletion.SEARCH_WORDS
     return result
 
 
@@ -1377,7 +1803,9 @@ def _reissue(ops: LoggedOperations, old: dict, request_id: str) -> CommitResult:
             (ops.committer.tenant_id,)).fetchone()[0]
         args["transmitter"] = transmitter
     elif kind == "restriction_tag":
-        args = {key: s[key] for key in ("target", "tag")}
+        if "consent" not in s:
+            raise UpmsError("plan_invalid", reason="question_confirmation_required")
+        args = {key: s[key] for key in ("target", "tag", "consent")}
     elif kind == "redaction":
         args = {"event_revision": s["target"],
                 "remove_spans": [{"byte_start": start, "byte_end": end} for start, end in s["remove_spans"]],
@@ -1387,7 +1815,8 @@ def _reissue(ops: LoggedOperations, old: dict, request_id: str) -> CommitResult:
         if s["mode"] == "retraction":
             args["retraction"] = True
         elif s["mode"] == "language_tag":
-            args["language_tag"] = {key: s["language_tag"][key] for key in ("span", "tag")}
+            tag = s["language_tag"]
+            args["language_tag"] = {"span": s.get("named_span", tag["span"]), "tag": tag["tag"]}
         else:
             args["replacement"] = _correction_replacement(ops, conn, s)
     elif kind == "deletion_cancel":
@@ -1396,17 +1825,22 @@ def _reissue(ops: LoggedOperations, old: dict, request_id: str) -> CommitResult:
         args = {key: s[key] for key in ("replica_enabled", "targets", "recovery_public_key", "signing_public_key")}
         args["expected_revision"] = handler._current(conn)
     elif kind == "restore_review":
-        args = {"scope_id": s["review_scope"], "restore_id": s["restore_id"],
-                "eligible_processors": s["config"]["eligible_processors"],
-                "default_session_grant": s["config"]["default_session_grant"],
-                "entries": s["permission"]["entries"],
-                **({"language_binding": s["config"]["language_binding"]}
-                   if s["config"].get("language_binding") is not None else {})}
+        if "review_ref" in s:
+            args = {"scope_id": s["review_scope"], "review_ref": s["review_ref"],
+                    "expected_revision": old["preconditions"]["config_revision"],
+                    "language_binding": s["config"]["language_binding"]}
+        else:
+            args = {"scope_id": s["review_scope"], "restore_id": s["restore_id"],
+                    "eligible_processors": s["config"]["eligible_processors"],
+                    "default_session_grant": s["config"]["default_session_grant"],
+                    "entries": s["permission"]["entries"],
+                    **({"language_binding": s["config"]["language_binding"]}
+                       if s["config"].get("language_binding") is not None else {})}
     else:
         raise UpmsError("unsupported_in_slice", reason="reissue_kind")
-    result = ops.run(principal=old["request_binding"]["principal"], request_id=request_id,
-                     operation=kind, args=args, transmitter=transmitter)
-    return _finish_reissue(ops, kind, result)
+    return ops.run(principal=old["request_binding"]["principal"], request_id=request_id,
+                   operation=kind, args=args, transmitter=transmitter, watch_fence=True,
+                   finish=lambda result: _finish_reissue(ops, kind, result))
 
 
 # ==================================================================== kind ``restore_review`` (§14.6)
@@ -1420,10 +1854,20 @@ class RestoreReview:
     resolve a ``restore_unresolved`` scope, which stays contained by §14.4's rule."""
 
     kind = "restore_review"
+    RENEWAL_FIELDS = {"review_ref", "expected_revision", "language_binding"}
+
+    def __init__(self, committer=None):
+        self.committer = committer
 
     def validate(self, args: dict) -> dict:
         """Closed and content-free before anything is logged (F-R6A-04): the grant has exactly the
         default grant's fields, each a Boolean; processors are bindings this slice knows."""
+        if args.keys() == self.RENEWAL_FIELDS | {"scope_id"}:
+            if (not is_id(args["scope_id"]) or not is_id(args["review_ref"])
+                    or type(args["expected_revision"]) is not int or args["expected_revision"] < 1
+                    or args["language_binding"] is None or args["language_binding"] != lang.binding()):
+                raise UpmsError("plan_invalid", reason="review_language_binding")
+            return {"review_scope": args["scope_id"], **{k: args[k] for k in self.RENEWAL_FIELDS}}
         if set(args) - {"language_binding"} != {"scope_id", "restore_id", "eligible_processors", "entries", "default_session_grant"} \
                 or not is_id(args["scope_id"]) or not is_id(args["restore_id"]) \
                 or not isinstance(args["eligible_processors"], list) \
@@ -1443,16 +1887,26 @@ class RestoreReview:
                 "default_session_grant": {k: g[k] for k in sorted(DEFAULT_SESSION_GRANT)}}
 
     def authorize(self, conn, principal: str, state: dict) -> None:
-        row = conn.execute("SELECT owner FROM canonical.scope WHERE scope_id = %s",
-                           (state["review_scope"],)).fetchone()
+        row = conn.execute("SELECT 1 FROM canonical.scope s JOIN canonical.principal p USING (tenant_id)"
+                           " WHERE s.scope_id = %s AND p.principal_id = %s",
+                           (state["review_scope"], principal)).fetchone()
         if row is None:
             raise UpmsError("not_found_or_unauthorized")
-        if row[0] != principal:
-            raise UpmsError("forbidden")
         _require_owner(conn, principal)
 
     def prepare(self, conn, principal: str, state: dict) -> Prepared:
         scope = state["review_scope"]
+        if "review_ref" in state:
+            if self.committer is not None:
+                self.committer.check_open(scope)
+            review_ref, rid, cfg = _renewal_state(conn, scope)
+            if review_ref != state["review_ref"] or cfg["revision_no"] != state["expected_revision"]:
+                raise UpmsError("revision_conflict", current_revision=str(cfg["revision_no"]))
+            config = {**cfg, "revision_no": cfg["revision_no"] + 1, "language_binding": state["language_binding"]}
+            return Prepared(replayable_state={"review_scope": scope, "review_ref": review_ref,
+                                              "restore_id": rid, "config": config},
+                            allocated_ids=[new_id()], needed_refs=[scope, review_ref],
+                            preconditions={"config_revision": cfg["revision_no"]}, result_scope=scope)
         row = conn.execute("SELECT containment FROM canonical.scope WHERE scope_id = %s", (scope,)).fetchone()
         if row[0] != state["restore_id"]:
             raise UpmsError("plan_invalid", reason="scope_not_contained_by_restore")
@@ -1476,11 +1930,17 @@ class RestoreReview:
     def _write(self, txn: Txn, entry: dict) -> None:
         s = entry["replayable_state"]
         scope, rid = s["review_scope"], s["restore_id"]
-        c, p = s["config"], s["permission"]
-        review_id, config_id, perm_id = entry["allocated_ids"]
+        c = s["config"]
+        renew = "review_ref" in s
+        if renew:
+            config_id, = entry["allocated_ids"]
+            controls = [(config_id, "scope_config", [scope, s["review_ref"]])]
+        else:
+            review_id, config_id, perm_id = entry["allocated_ids"]
+            controls = [(review_id, "restore_review", [scope, rid]), (config_id, "scope_config", [scope]),
+                        (perm_id, "permission_revision", [scope])]
         owner = entry["request_binding"]["principal"]
-        for cid, kind, refs in ((review_id, "restore_review", [scope, rid]), (config_id, "scope_config", [scope]),
-                                (perm_id, "permission_revision", [scope])):
+        for cid, kind, refs in controls:
             txn.insert("record", {"revision_id": cid, "logical_id": cid, "kind": "control", "home_scope": scope,
                                   "owner": owner, "schema_version": 1, "source_classes": ["A"]})
             txn.insert("control", {"revision_id": cid, "control_kind": kind, "target_refs": refs,
@@ -1491,6 +1951,11 @@ class RestoreReview:
                                     "default_session_grant": c["default_session_grant"],
                                     "applied_by": owner, "restore_ref": rid,
                                     "reviewed_language_binding": c.get("language_binding")})
+        if renew:
+            txn.conn.execute("UPDATE canonical.scope SET config_revision = %s WHERE scope_id = %s",
+                             (c["revision_no"], scope))
+            return
+        p = s["permission"]
         txn.conn.execute(
             "INSERT INTO canonical.permission_revision (scope_id, revision_no, tenant_id, commit_position,"
             " committed_at, entries, restore_ref) VALUES (%s, %s, %s, %s, %s, %s, %s)",
@@ -1502,6 +1967,17 @@ class RestoreReview:
 
     def apply_live(self, txn: Txn, entry: dict) -> dict:
         s = entry["replayable_state"]
+        binding = s["config"].get("language_binding")
+        if binding is not None and binding != lang.binding():
+            raise UpmsError("plan_invalid", reason="review_language_binding")
+        if "review_ref" in s:
+            txn._committer.check_open(s["review_scope"])
+            review_ref, rid, cfg = _renewal_state(txn.conn, s["review_scope"])
+            if ((review_ref, rid, cfg["revision_no"]) !=
+                    (s["review_ref"], s["restore_id"], entry["preconditions"]["config_revision"])):
+                raise UpmsError("revision_conflict", current_revision=str(cfg["revision_no"]))
+            self._write(txn, entry)
+            return {"scope_id": s["review_scope"], "review_ref": review_ref, "config_revision": s["config"]["revision_no"]}
         cur = txn.conn.execute("SELECT max(revision_no) FROM canonical.scope_config WHERE scope_id = %s",
                                (s["review_scope"],)).fetchone()[0]
         perm = txn.conn.execute("SELECT max(revision_no) FROM canonical.permission_revision WHERE scope_id = %s",
@@ -1522,17 +1998,47 @@ class RestoreReview:
             self._write(txn, entry)
 
 
+def _renewal_state(conn, scope):
+    row = conn.execute(
+        "SELECT s.containment, c.revision_no, c.eligible_processors, c.narrative_language, c.quota_bytes,"
+        " c.default_session_grant, review.revision_id, review.restore_id"
+        " FROM canonical.scope s JOIN canonical.scope_config c"
+        " ON (c.tenant_id, c.scope_id, c.revision_no) = (s.tenant_id, s.scope_id, s.config_revision)"
+        " LEFT JOIN LATERAL (SELECT ctl.revision_id, ctl.target_refs->>1 AS restore_id"
+        " FROM canonical.record r JOIN canonical.control ctl USING (tenant_id, revision_id)"
+        " WHERE r.tenant_id = s.tenant_id AND r.home_scope = s.scope_id"
+        " AND ctl.control_kind = 'restore_review' AND ctl.state = 'applied'"
+        " ORDER BY r.commit_position DESC LIMIT 1) review ON true WHERE s.scope_id = %s",
+        (scope,)).fetchone()
+    if row is None:
+        raise UpmsError("not_found_or_unauthorized")
+    contained, revision, processors, language, quota, grant, review_ref, rid = row
+    if contained is not None or review_ref is None or LANGUAGE_PROCESSOR not in processors:
+        raise UpmsError("plan_invalid", reason="scope_not_released_for_binding")
+    return review_ref, rid, {"revision_no": revision, "eligible_processors": processors,
+                            "narrative_language": language, "quota_bytes": quota, "default_session_grant": grant}
+
+
+def renewal_items(conn, scope):
+    review_ref, _, config = _renewal_state(conn, scope)
+    binding = lang.binding()
+    if binding is None:
+        raise UpmsError("plan_invalid", reason="review_language_binding")
+    return {"scope": scope, "review_ref": review_ref, "expected_revision": config["revision_no"],
+            "language_binding": binding}
+
+
 def review(ops: LoggedOperations, *, auth: creds.Authenticator, owner_credential: bytes, scope_id: str,
-           restore_id: str, eligible_processors: list, entries: list, default_session_grant: dict,
-           request_id: str | None = None, language_binding: dict | None = None) -> CommitResult:
-    """``upms restore review ⟨scope⟩``, by the owner's re-authenticated direct entry (§14.6)."""
+           request_id: str | None = None, **fields) -> CommitResult:
+    """Review or renew by the owner's re-authenticated direct entry (§14.6)."""
     owner = owner_entry(auth, owner_credential, conninfo=ops.committer.conninfo, kms=ops.committer.kms,
                         tenant_id=ops.committer.tenant_id)
-    return ops.run(principal=owner, request_id=request_id or f"review:{restore_id}:{scope_id}",
-                   operation="restore_review",
-                   args={"scope_id": scope_id, "restore_id": restore_id, "eligible_processors": eligible_processors,
-                         "entries": entries, "default_session_grant": default_session_grant,
-                         **({"language_binding": language_binding} if language_binding is not None else {})})
+    original = fields.get("restore_id", fields.get("review_ref"))
+    # The older in-process caller could pass a null language binding explicitly.
+    if fields.get("language_binding") is None and "review_ref" not in fields:
+        fields.pop("language_binding", None)
+    return ops.run(principal=owner, request_id=request_id or f"review:{original}:{scope_id}",
+                   operation="restore_review", args={"scope_id": scope_id, **fields})
 
 
 def review_items(conn, scope_id: str) -> dict:
@@ -1571,43 +2077,41 @@ def status(conn, tenant_id: str, ops: LoggedOperations | None = None) -> dict:
     out["a"] = {scope: "published" if scope in available else "unavailable" for scope in out["e1"]}
     if available:
         out["serving_plane"] = "partial"
-    st = conn.execute("SELECT restore_id, state, unproven_interval, continuity_candidate, cut_at, archive_id"
-                      " FROM upms_meta.restore_state"
-                      " WHERE tenant_id = %s ORDER BY started_at DESC LIMIT 1", (tenant_id,)).fetchone()
+    st = conn.execute("SELECT restore_id, state, s.unproven_interval, continuity_candidate, cut_at, s.archive_id"
+                      " FROM upms_meta.restore_state s LEFT JOIN canonical.restore_record r USING (restore_id, tenant_id)"
+                      " WHERE tenant_id = %s ORDER BY r.commit_position DESC LIMIT 1", (tenant_id,)).fetchone()
+    offer = _offer(st[3]) if st is not None else None
     if st is not None and st[1] == "closed_unproven":
         out["restore_unproven"] = {"restore_id": st[0],
                                    "interval": interval_json(st[2])}
         if st[5] is not None:
             out["acknowledgment_warning"] = WARNING.format(archive_time=utc(st[4]))
-        if st[3] is not None:
-            out["continuity_candidate"] = {**st[3], "candidate_digest": continuity_digest(st[3])}
+        if offer is not None:
+            out["continuity_candidate"] = {**offer, "candidate_digest": continuity_digest(offer)}
     elif st is not None and st[1] != "open":
         out["restore_incomplete"] = {"restore_id": st[0], "state": st[1]}
         if st[1] == "replaying":
-            if st[3] is not None:
-                out["continuity_candidate"] = {**st[3], "candidate_digest": continuity_digest(st[3])}
+            if offer is not None:
+                out["continuity_candidate"] = {**offer, "candidate_digest": continuity_digest(offer)}
             if st[5] is not None and st[2] is not None:
                 out["acknowledgment_warning"] = WARNING.format(archive_time=utc(st[4]))
+    from .restore_coverage import gap_lines, unproven_line
+
     lines = []
     for rid, lower, replaced in conn.execute(
             "SELECT restore_id, lower(unproven_interval), credentials_replaced FROM canonical.restore_record"
             " WHERE tenant_id = %s AND (proof = 'unproven_acknowledged' OR credentials_replaced IS NOT NULL)"
             " ORDER BY commit_position", (tenant_id,)):
-        parts = []
-        if lower is not None:
-            parts.append(f"records committed after {lower.isoformat()} may be missing, including deletions,"
-                         f" restrictive controls and objections")
+        parts = [] if lower is None else [unproven_line(rid, lower)]
         if replaced is not None:
             parts.append(f"credentials replaced at {replaced['at']}; earlier owner and service credentials"
-                         f" no longer authenticate")
-        lines.append("; ".join(parts) + f" (restore {rid})")
+                         f" no longer authenticate" + ("" if parts else f" (restore {rid})"))
+        lines.append("; ".join(parts))
     out["restore_lines"] = lines
-    from .restore_coverage import gap_lines
-
-    out["restore_coverage"] = gap_lines(conn, tenant_id)
+    out["restore_coverage"] = gap_lines(conn, tenant_id, individual=True)
     if st is not None:
         out["restore_tiers"] = {"fidelity": "available" if st[1] == "open" else "unavailable",
-                                "E0": "available" if st[1] == "open" else "unavailable", "A": "unavailable"}
+                                "E0": "available" if st[1] == "open" else "unavailable"}
     out["contained_scopes"] = [{"scope_id": s, "restore_id": r} for s, r in conn.execute(
         "SELECT scope_id, containment FROM canonical.scope WHERE tenant_id = %s AND containment IS NOT NULL"
         " ORDER BY scope_id", (tenant_id,))]

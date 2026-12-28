@@ -7,15 +7,16 @@ from pathlib import Path
 from unittest import mock
 
 import psycopg
+from cryptography.exceptions import InvalidTag
 
-from upms import archive, restore, upgrade_source
+from upms import archive, backup, crypto, restore, upgrade, upgrade_source
 from upms.capture import capture_direct
 from upms.committer import Committer
 from upms.db import migrate
 from upms.errors import UpmsError
 from upms.ids import new_id
 
-from . import base
+from . import base, upgrade_child
 from .test_backup import LOG_KEY, PG_BIN, Crash
 from .test_restore import RestoreCase, perm_args
 
@@ -36,19 +37,29 @@ class _StartingCutFixture(RestoreCase):
         with mock.patch.object(base, "Committer", _PredecessorCommitter):
             super().setUpClass()
         cls.before_archive()
-        cls.archive_path = cls.archive_cls()
+        native = backup.ArchiveCopy.validate        # release 44 logged no witness of the finished file
+        with (upgrade_child.predecessor_looks(),
+              mock.patch.object(backup.ArchiveCopy, "validate", lambda op, args: native(
+                  op, {k: v for k, v in args.items() if k != "publication"}))):
+            cls.archive_path = cls.archive_cls()
         cls.selected = archive.validate(cls.archive_path, cls.kit, cls.tmp + "/image-input",
                                         pg_bin=PG_BIN, bind_file=True)
         db = "upgrade_archive_" + new_id()[:10]
         base.cluster().create_database(db)
         cls.anchor_dsn = base.cluster().conninfo(db)
-        loaded = archive.test_restore(cls.selected, scratch_conninfo=cls.anchor_dsn, pg_bin=PG_BIN)
-        if not loaded["ok"]:
-            raise AssertionError("ordinary archive failed its own scratch verification")
+        cls.load_anchor(cls.anchor_dsn)
 
     @classmethod
     def before_archive(cls):
         pass
+
+    @classmethod
+    def load_anchor(cls, dsn):
+        """The cut as archived, like the image's own anchor: the owner's check would go on to newer steps."""
+        with mock.patch.object(restore, "_migrate_loaded"):
+            loaded = archive.test_restore(cls.selected, scratch_conninfo=dsn, pg_bin=PG_BIN)
+        if not loaded["ok"]:
+            raise AssertionError("ordinary archive failed its own scratch verification")
 
     def read(self, raw=None, *, archive_name=None, source_dsn=None, archive_target=None, selected=None):
         if archive_target is None:
@@ -79,6 +90,117 @@ class StartingCutCase(_StartingCutFixture):
         self.assertEqual(result.archive_id, self.selected.archive_id)
         self.assertEqual([p.unit for p in result.payloads], sorted(self.selected.manifest["payload_units"]))
 
+    def test_p37r3_an_outage_of_the_kms_is_named_beside_the_check(self):
+        """D4 §15 (F-B29-09): what passes by itself is told from an archive that does not match."""
+        for check, method, error, cause in (
+                ("archive_result", "open_result", crypto.KmsUnavailable(), "kms"),
+                ("payload_unverified", "unwrap_with_time", crypto.KmsUnavailable(), "kms"),
+                ("archive_result", "open_result", crypto.ScopeKeyAbsent(), "key"),              # F-B33-08
+                ("payload_unverified", "unwrap_with_time", crypto.ScopeKeyAbsent(), "key"),
+                ("payload_unverified", "unwrap_with_time", OSError(5, "input/output error"), "io_error")):
+            native = getattr(self.committer, method)
+
+            def away(*args, method=method, native=native, error=error, **options):
+                # The results of the publication are opened with the same call as the payloads.
+                if method == "unwrap_with_time" and args[2] not in self.selected.manifest["payload_units"]:
+                    return native(*args, **options)
+                raise error
+
+            with self.subTest(check, cause=cause), mock.patch.object(self.committer, method, away), \
+                    self.assertRaises(UpmsError) as caught:
+                self.read()
+            self.assertEqual(caught.exception.fields,
+                             {"reason": "recovery_profile_unavailable", "check": check, "cause": cause})
+        self.read()
+
+    def test_p55b_the_check_of_each_text_has_a_time_of_its_own(self):
+        """D4 §15 (Amendment 15), U5: a text is refused whose key took the whole time. The checks together may take more."""
+        unwrap, now = self.committer.unwrap_with_time, [0.0]
+        cache = crypto.KeyCache(clock=lambda: now[0])
+        for seconds, refused in ((40, False), (60, True)):
+            def slow(*args, seconds=seconds, **options):
+                now[0] += seconds * (args[2] in self.selected.manifest["payload_units"])
+                return unwrap(*args, **options)
+
+            with (self.subTest(seconds=seconds), mock.patch.object(self.committer, "unwrap_with_time", slow),
+                  mock.patch.object(self.committer, "key_cache", cache)):
+                if refused:
+                    with self.assertRaises(UpmsError) as caught:
+                        self.read()
+                    self.assertEqual(caught.exception.to_dict(), {"error": "payload_unavailable", "reason": "key_deadline"})
+                else:
+                    self.assertGreater(len(self.read().payloads), 1)
+
+    def test_p55c_U11_the_check_of_an_upgrade_keeps_a_verdict_and_nothing_opened(self):
+        """D4 §15 (Amendment 26, part A). The check takes 40 s for each text, so all of it takes longer than 60 s. What it
+        carries on are names, the digest of the sealed bytes and, by its end, that each one opened."""
+        opened, units = crypto.open_sealed, set(self.selected.manifest["payload_units"])
+        late, refusal = {"error": "payload_unavailable", "reason": "key_deadline"}, "recovery_profile_unavailable"
+        for case, expected in (("control", None), ("deleted", None), ("expired", late), ("expired and damaged", late),
+                               ("damaged", {"error": "schema_unsupported", "reason": refusal, "check": "payload_unverified"}),
+                               ("changed", {"error": "schema_unsupported", "reason": refusal, "check": "payload_unverified"}),
+                               ("withdrawn", psycopg.OperationalError)):
+            now, alive, seen, done, moved = [0.0], [0], [], [], []
+
+            class Text(bytes):
+                def __init__(self, _, alive=alive):
+                    alive[0] += 1
+
+                def __del__(self, alive=alive):
+                    alive[0] -= 1
+
+            def slow(key, tenant, unit, purpose, sealed, case=case, now=now, seen=seen, done=done, alive=alive, Text=Text,
+                     moved=moved):
+                if unit not in units:
+                    return opened(key, tenant, unit, purpose, sealed)
+                seen.append(alive[0])
+                now[0] += 60 if case.startswith("expired") and done else 40
+                if case.endswith("damaged") and done:
+                    raise InvalidTag()
+                done.append(unit)
+                if len(done) == 1 and case in ("deleted", "changed"):
+                    # "changed": the checked bytes are other ones when the same check runs again.
+                    path = Path(self.store._committed_path(unit))
+                    kept = path.read_bytes()
+                    moved.append((path, kept))
+                    path.unlink()
+                    if case == "changed":
+                        path.write_bytes(kept[:-1] + bytes([kept[-1] ^ 1]))
+                if case == "withdrawn":
+                    self.sql("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE state = 'idle in transaction'"
+                             " AND datname = current_database() AND pid <> pg_backend_pid()")
+                return Text(opened(key, tenant, unit, purpose, sealed))
+
+            cache = crypto.KeyCache(clock=lambda now=now: now[0])
+            with (self.subTest(case), mock.patch.object(crypto, "open_sealed", slow),
+                  mock.patch.object(self.committer, "key_cache", cache)):
+                result = None
+                for _ in range(1 + (case == "changed")):
+                    try:
+                        result, found = self.read(), None
+                    except UpmsError as error:
+                        found = error.to_dict()
+                    except psycopg.OperationalError:
+                        found = psycopg.OperationalError
+                for path, kept in moved:
+                    path.unlink(missing_ok=True)
+                    path.write_bytes(kept)
+                    path.chmod(0o600)
+                self.assertEqual(found, expected)
+                self.assertEqual((set(seen), alive), ({0}, [0]), "an opened text waited for the next one")
+                if expected is None:
+                    self.assertGreater(now[0], 60)
+                    self.assertEqual({(p.unit, p.digest) for p in result.payloads},
+                                     {(unit, self.selected.manifest["parts"][f"payloads/{unit}"]) for unit in units})
+                    self.assertEqual(set(vars(result.payloads[0])), {"unit", "digest", "revision_id", "key_id", "key_version"})
+
+    def test_p55c_U8_an_upgrade_that_time_stops_says_so(self):
+        """D4 §15: "In `upms upgrade` use `schema_unsupported{reason:key_deadline}` for a pre-commit time refusal"."""
+        late = upgrade._as_refusal(crypto.LeaseEnded("key_deadline"))
+        self.assertEqual(late.to_dict(), {"error": "schema_unsupported", "reason": "key_deadline"})
+        other = upgrade._as_refusal(UpmsError("payload_unavailable", reason="kms"))
+        self.assertEqual(other.to_dict(), {"error": "schema_unsupported", "reason": "payload_unavailable", "detail": "kms"})
+
     def test_authentic_older_prefix_and_wrong_copy_name_refuse(self):
         prefix = Path(self.selected.part("log/log.bin")).read_bytes()
         self.refused("log_rows", prefix)
@@ -97,7 +219,7 @@ class StartingCutCase(_StartingCutFixture):
               mock.patch.object(upgrade_source, "_chain", wraps=upgrade_source._chain) as chain):
             with self.assertRaises(UpmsError) as caught:
                 self.read(selected=selected)
-        self.assertEqual(caught.exception.fields, {"reason": "verification_failed", "part": part})
+        self.assertEqual(caught.exception.fields, {"reason": "verification_failed", "part": part, "cause": "digest_mismatch"})
         chain.assert_not_called()
 
     def test_selected_payload_reread_refuses_before_opening_changed_bytes(self):
@@ -110,17 +232,16 @@ class StartingCutCase(_StartingCutFixture):
             nonlocal reads
             if name == part:
                 reads += 1
-                if reads == 2:
-                    return BytesIO(b"changed after the first read")
+                return BytesIO(b"changed after validation")
             return self.selected.open_part(name)
 
         with (mock.patch.object(selected, "open_part", side_effect=open_part),
-              mock.patch.object(archive.crypto, "open_sealed", wraps=archive.crypto.open_sealed) as open_sealed):
-            report = archive.check_test_restore(selected, self.anchor_dsn)
-        self.assertEqual(reads, 2)
-        self.assertEqual(report["payloads"]["mismatched"], 0)
-        self.assertEqual(report["payloads"]["undecryptable"], 1)
-        self.assertFalse(report["ok"])
+              mock.patch.object(archive.crypto, "open_sealed", wraps=archive.crypto.open_sealed) as open_sealed,
+              self.assertRaises(UpmsError) as caught):
+            archive.check_test_restore(selected, self.anchor_dsn)
+        self.assertEqual((caught.exception.code, caught.exception.fields),
+                         ("archive_failed", {"reason": "verification_failed", "part": part, "cause": "digest_mismatch"}))
+        self.assertEqual(reads, 1)
         self.assertFalse(any(args[2:4] == (unit, "payload") for args, _ in open_sealed.call_args_list))
 
     def test_configured_target_must_match_authenticated_publication(self):

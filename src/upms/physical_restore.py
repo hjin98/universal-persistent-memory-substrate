@@ -1,15 +1,19 @@
 """Recover the promoted standby or a 15b base, WAL, payload and key cut."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import contextlib
+from datetime import datetime
+import getpass
 import json
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
+import sys
 import tarfile
 import tempfile
+from types import SimpleNamespace
 
 import psycopg
 from psycopg.types.range import Range
@@ -17,7 +21,8 @@ import pyrage
 from pyrage import x25519
 from cryptography.exceptions import InvalidTag
 
-from . import archive, credentials, crypto, gateb_entry, mirror, replica_backup, restore, restore_command as command
+from . import (archive, archive_ops, credentials, crypto, gateb_entry, mirror, recovery_log, replica_backup, restore,
+               restore_command as command)
 from .capture import parse_payload_ref
 from .db import migrate
 from .errors import UpmsError
@@ -87,7 +92,7 @@ def _physical_cut(stage, repository, identity, kms, work):
         raise UpmsError("plan_invalid", reason="physical_cut")
     secret = kms.get_secret(replica_backup.SECRET)
     if secret is None:
-        raise UpmsError("payload_unavailable", reason="kms")
+        raise UpmsError("payload_unavailable", reason="key")
     key = x25519.Identity.from_str(secret.decode("ascii"))
     root = Path(repository)
     source = root / identity
@@ -195,12 +200,12 @@ def _populate(conn, stage, tenant, source_keys, payload_root, snapshot):
         value = source_keys.get_secret(name)
         if value is not None:
             kms.put_secret(name, value)
-    store = ObjectStore(stage.objects)
+    store, cache = ObjectStore(stage.objects), crypto.KeyCache()        # each unit is an attempt of its own (D4 §15)
     try:
         for _, ref in mirror.live_references(conn, tenant):
             unit, digest, run = parse_payload_ref(ref)
             if isinstance(payload_root, ObjectStore):
-                mirror.copy(payload_root, store, unit, digest, run)
+                mirror.copy(payload_root, store, unit, digest)
             else:
                 data = (payload_root / unit).read_bytes()
                 store.publish(store.stage(run, unit, data))
@@ -212,8 +217,10 @@ def _populate(conn, stage, tenant, source_keys, payload_root, snapshot):
             if key_row is None:
                 raise bad("key_inventory")
             key_id, version, wrapping, scope = key_row
-            data_key = kms.unwrap(scope, bytes(wrapping), crypto.wrap_context(tenant, key_id, version, unit))
-            crypto.open_sealed(data_key, tenant, unit, "payload", store.get(unit, digest))
+            sealed = store.get(unit, digest)
+            cache.timed(lambda: crypto.open_sealed(
+                kms.unwrap(scope, bytes(wrapping), crypto.wrap_context(tenant, key_id, version, unit)),
+                tenant, unit, "payload", sealed))
     except (ObjectUnavailable, OSError, ValueError, InvalidTag, crypto.KmsUnavailable, crypto.ScopeKeyAbsent):
         raise bad("payload_snapshot") from None
     finally:
@@ -239,7 +246,10 @@ def _invalidate_serving(conn, tenant):
     # are kept for the barrier owner to apply their normal process-bound rules.
 
 
-def _inventory(cfg, cut):
+def _inventory(cfg, cut, repository):
+    from .secondary_custody import path_identity
+
+    target = path_identity("repository", repository)
     committer, _, _, _ = restore.instance(cfg.core_conninfo(), cfg.data_dir, cfg.tenant, cfg=cfg, restoring=True)
 
     def record(txn):
@@ -251,23 +261,51 @@ def _inventory(cfg, cut):
             found = txn.conn.execute(
                 "UPDATE canonical.backup_inventory SET state = 'current', covered_positions = %s,"
                 " current_at = coalesce(current_at, %s), state_at = %s, cut_at = %s"
-                " WHERE tenant_id = %s AND location = %s AND target = 'secondary' AND state = 'staged'",
-                (coverage, txn.committed_at, txn.committed_at, at, txn.tenant_id, location))
+                " WHERE tenant_id = %s AND location = %s AND target = 'secondary' AND state = 'staged'"
+                " AND secondary_target = %s",
+                (coverage, txn.committed_at, txn.committed_at, at, txn.tenant_id, location, target))
             if not found.rowcount and not txn.conn.execute(
                     "SELECT 1 FROM canonical.backup_inventory WHERE tenant_id = %s AND location = %s"
-                    " AND target = 'secondary' AND state = 'current'", (txn.tenant_id, location)).fetchone():
-                replica_backup.Repository._inventory(txn, kind, location, coverage, at, due)
+                    " AND target = 'secondary' AND state = 'current' AND secondary_target = %s",
+                    (txn.tenant_id, location, target)).fetchone():
+                replica_backup.Repository._inventory(txn, kind, location, coverage, at, due, secondary_target=target)
         for name in cut["wal"]:
             location = name + ".age"
             if txn.conn.execute("SELECT 1 FROM canonical.backup_inventory WHERE tenant_id = %s AND location = %s"
-                                " AND target = 'secondary' AND state = 'current' AND exit_basis IS NULL",
-                                (txn.tenant_id, location)).fetchone() is None:
-                replica_backup.Repository._inventory(txn, "wal_segment", location, Range(0, cut["cut"] + 1), at, due)
+                                " AND target = 'secondary' AND state = 'current' AND exit_basis IS NULL AND secondary_target = %s",
+                                (txn.tenant_id, location, target)).fetchone() is None:
+                replica_backup.Repository._inventory(txn, "wal_segment", location, Range(0, cut["cut"] + 1), at, due,
+                                                     secondary_target=target)
 
     try:
         committer.internal(record)
     finally:
         committer.close()
+
+
+def _present_protection(cfg):
+    """The protection statement of the stopped instance that a cut replaces. Only its database runs, and only for the
+    reading: a start of the instance would settle its log, about which the restore asks the owner. The database sends
+    no WAL to the archive meanwhile, and keeps what waits there. Nothing that is damaged here stops the restore."""
+    from .daemon import Instance, pg_start, pg_stop
+
+    try:
+        with contextlib.ExitStack() as stack:
+            os.stat(cfg.local_log)                      # opening a missing log would make an empty one
+            stack.callback(pg_stop, cfg)                # also after a start that did not end in time
+            pg_start(cfg, extra_options="-c archive_command=''")
+            instance = Instance(cfg)
+            stack.callback(instance.store.close)
+            stack.callback(instance.close)
+            instance.hold_serving(instance._own)
+            # Without its log no archive counts as proved, and the statement would say that there is none.
+            log = recovery_log.RecoveryLog(instance._log_key, recovery_log.FileLogCopy(cfg.local_log), None,
+                                           known=recovery_log.floor(instance.committer._connection(), cfg.tenant))
+            instance.logged = SimpleNamespace(committer=instance.committer, log=log)
+            instance.archives = archive_ops.ArchiveOperations(instance, None, log=None)
+            return command._stopped_protection(instance)
+    except Exception:
+        raise UpmsError("restore_incomplete", step="prepare", reason="live_instance_unreadable") from None
 
 
 @gateb_entry.guarded(lambda cfg, *args, **kwargs: cfg, gateb_entry.Transaction.LAUNCH,
@@ -290,6 +328,10 @@ def run(cfg, args, work, hook):
         replacing = Path(cfg.data_dir).exists()
         if replacing and (fault != "corruption" or pg_running(cfg)):
             raise UpmsError("restore_incomplete", step="prepare", reason="physical_destination")
+        if replacing:
+            command._show_protection(lambda: _present_protection(cfg))
+            if pg_running(cfg):                         # it did not stop: its files cannot be replaced
+                raise UpmsError("restore_incomplete", step="prepare", reason="physical_destination")
         source_keys = crypto.LocalKeyStore(args.kms, create=False)
         stage = command._scratch(str(staging), socket, cfg)
         try:
@@ -374,44 +416,47 @@ def _finish(stage, cfg, args, source_keys, payload_root, snapshot, cut, work, op
                     (rid, cfg.tenant, position, at, args.fault_class, args.replica_log))
             with command.checked("load", "payloads_and_keys"):
                 kms = _populate(conn, stage, cfg.tenant, source_keys, payload_root, snapshot)
+            corrupted = args.fault_class == "corruption"
+            with command.checked("replay", "source_discovery"):
+                key = kms.get_secret(restore.LOG_KEY_SECRET)
+                if key is None:
+                    raise bad("log_key")
+                local = restore.surviving_log(cfg.local_log) if corrupted else None
+                replica = command._replica_log(args.replica_log)
+                if local is None and replica is None:
+                    if not corrupted:
+                        copy, reason = "offsite", "unreachable"
+                    elif args.replica_log is None:
+                        copy, reason = "local", "source_missing"
+                    else:
+                        copy, reason = "local_and_offsite", "source_missing"
+                    raise UpmsError("recovery_log_unavailable", copy=copy, reason=reason)
+                revisions = [{"targets": value} for value, in conn.execute(
+                    "SELECT targets FROM canonical.backup_config WHERE tenant_id = %s ORDER BY revision_no",
+                    (cfg.tenant,))]
+                settings = command._settings(key, revisions, local and local[0], replica)
+                sign = kms.get_secret(archive.SIGNING_SECRET)
+                public = archive.signing_public_hex(sign) if sign is not None else None
+                # Before the kit's new credentials replace the ones that the cut holds.
+                owner = _live_owner(conn, cfg, kms) if local is not None else None
+                with command._transfer(cfg, work, any(t["class"] == "remote" for t in settings)
+                                       and replica is not None) as transfer:
+                    decision = restore._decide(
+                        rid, key, tenant=cfg.tenant, surviving=cfg.local_log if local is not None else None, owner=owner,
+                        replica_log=replica, instance=cfg.tenant, signing_public=public,
+                        targets=[command._MarkerTarget(target, transfer) for target in settings])
             with command.checked("load", "credentials"):
                 replaced = _recovery_credentials(conn, stage, cfg, args, kms, rid)
         with command.checked("load", "load_interrupted"):
             hook("restore.mid_load")
-        with command.checked("replay", "source_discovery"):
-            key = kms.get_secret(restore.LOG_KEY_SECRET)
-            if key is None:
-                raise bad("log_key")
-            local = command._local_log(cfg.local_log) if args.fault_class == "corruption" else None
-            replica = command._replica_log(args.replica_log)
-            if local is None and replica is None:
-                if args.fault_class != "corruption":
-                    copy, reason = "offsite", "unreachable"
-                elif args.replica_log is None:
-                    copy, reason = "local", "source_missing"
-                else:
-                    copy, reason = "local_and_offsite", "source_missing"
-                raise UpmsError("recovery_log_unavailable", copy=copy, reason=reason)
-            with psycopg.connect(stage.core_conninfo(), autocommit=True) as conn:
-                revisions = [{"targets": value} for value, in conn.execute(
-                    "SELECT targets FROM canonical.backup_config WHERE tenant_id = %s ORDER BY revision_no",
-                    (cfg.tenant,))]
-            settings = command._settings(key, revisions, local, replica)
-            sign = kms.get_secret(archive.SIGNING_SECRET)
-            public = archive.signing_public_hex(sign) if sign is not None else None
-            with command._transfer(cfg, work, any(t["class"] == "remote" for t in settings) and replica is not None) as tr:
-                targets = [command._MarkerTarget(target, tr) for target in settings]
-                proof, basis = restore.select_head(
-                    key, surviving=local, in_place=local is not None, replica_log=replica,
-                    instance=cfg.tenant, signing_public=public, targets=targets)
-        gap_end = datetime.now(timezone.utc) if args.fault_class != "node_loss" else None
+        gap = Range(at, None, "[)") if args.fault_class != "node_loss" else None
         with command.checked("replay", "stage_log"):
-            result = restore.stage_loaded(stage.core_conninfo(), restore.Places(stage.data_dir, stage.key_store),
-                                          rid, restore.utc(at), proof, basis, fault_class=args.fault_class,
-                                          gap_end=gap_end, hook=hook, stage_only=True)
+            result = restore._stage_loaded(stage.core_conninfo(), restore.Places(stage.data_dir, stage.key_store),
+                                          rid, restore.utc(at), decision, fault_class=args.fault_class,
+                                          gap=gap, hook=hook, stage_only=True)
         if cut is not None:
             with command.checked("replay", "backup_inventory"):
-                _inventory(stage, cut)
+                _inventory(stage, cut, args.source)
         result["credentials_replaced"] = replaced
         if cut is not None:
             result["physical_cut"] = cut["id"]
@@ -421,6 +466,34 @@ def _finish(stage, cfg, args, source_keys, payload_root, snapshot, cut, work, op
         (pg_data / "postgresql.auto.conf").write_text("archive_mode = 'off'\nsynchronous_standby_names = ''\n")
         (pg_data / "recovery.signal").unlink(missing_ok=True)
     return result
+
+
+def _live_owner(conn, cfg, kms):
+    """The owner of the replaced instance, for the restore to verify against the credentials that the cut
+    holds and the server key of the restored or the replaced key store. Without that key or a credential it
+    is nobody: no question is asked, and the surviving log is no witness."""
+    server = kms.get_secret(credentials.SERVER_KEY_SECRET)
+    if server is None:
+        try:
+            server = crypto.LocalKeyStore(cfg.key_store, create=False).get_secret(credentials.SERVER_KEY_SECRET)
+        except UpmsError as error:
+            print(f"upms: live_owner_not_asked{''.join(f' {k}={v}' for k, v in crypto.outage(error).items())}",
+                  file=sys.stderr, flush=True)
+            return None
+    if server is None:
+        print("upms: live_owner_not_asked cause=key", file=sys.stderr, flush=True)
+        return None
+    try:
+        proof = getpass.getpass("Live owner credential: ").strip()
+    except EOFError:
+        return None
+    if not proof:
+        return None
+    try:
+        credential = bytes.fromhex(proof)
+    except ValueError:
+        raise UpmsError("forbidden", reason="reauthentication_required") from None
+    return restore.LiveOwner(credential, cfg.tenant, lambda: contextlib.nullcontext((conn, server)))
 
 
 def _recovery_credentials(conn, stage, cfg, args, kms, rid):

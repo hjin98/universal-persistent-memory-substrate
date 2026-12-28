@@ -9,6 +9,7 @@ import subprocess
 import sys
 import typing
 import unittest
+from unittest import mock
 
 # The child replaces ``config.load``, the first read of the instance's configuration, keys and
 # content in every entry point, with a probe that reads the live kernel state and exits.
@@ -181,11 +182,22 @@ def with_freed_memory_overwritten(test):
 
 def live_copies(keys):
     """How many copies of each byte sequence the process holds (under ``ALLOCATOR``). A scan that the
-    heap shrank under is not a result; it is repeated."""
+    heap shrank under is not a result; it is repeated. The interpreter maps a block for its call stack
+    when the listing's own frame needs one, and unmaps it on return: every repetition lists such a block
+    and cannot read it. What no mapping holds any more is no live copy, so only that is let pass."""
     for _ in range(10):
         scan = native_hits(keys, strict=False)
-        if scan.complete:
-            return [sum(count) for count in scan.counts]
+        mapped = []
+        with open("/proc/self/maps") as maps:
+            for line in maps:
+                mapped.append(tuple(int(x, 16) for x in line.split()[0].split("-")))
+        for address, size, _, error in scan.failures:
+            at = int(address, 16)
+            if error == "short read" or any(low < at + size and at < high for low, high in mapped):
+                break
+        else:
+            if scan.expected - scan.scanned == sum(size for _, size, _, _ in scan.failures):
+                return [sum(count) for count in scan.counts]
     raise AssertionError("incomplete native scan: " + scan.coverage())
 
 
@@ -240,6 +252,18 @@ class SimulatedReads:
 
 
 class NativeScanControls(unittest.TestCase):
+    def test_Q4_6_only_a_region_that_is_gone_may_stay_unread(self):
+        at = next(low for low, high in writable_regions() if high > low)
+        for name, failure, passes in (("gone", (hex(1 << 20), 16384, 0, "OSError"), True),
+                                      ("still mapped", (hex(at), 4096, 0, "OSError"), False),
+                                      ("short", (hex(1 << 20), 16384, 8, "short read"), False)):
+            scan = NativeScan([(1, 0)], 100000, 100000 - failure[1], [failure])
+            with self.subTest(name), mock.patch(f"{__name__}.native_hits", return_value=scan):
+                if passes:
+                    self.assertEqual(live_copies([[1]]), [1])
+                else:
+                    self.assertRaisesRegex(AssertionError, "incomplete native scan", live_copies, [[1]])
+
     """F-A16C8T-02: the scan classifies a copy at a block boundary by its true preceding byte and
     never reports a negative over memory it did not read."""
 

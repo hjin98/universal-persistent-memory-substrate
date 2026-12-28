@@ -2,7 +2,9 @@
 BK-6, BK-8, BK-9 and BK-10 (b), (d), in the parts this increment builds)."""
 from __future__ import annotations
 
+import gc
 import base64
+import contextlib
 import datetime as dt
 import hashlib
 import io
@@ -15,14 +17,19 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import contextmanager
+from dataclasses import replace
+from pathlib import Path
 from unittest import mock
 
+import psycopg
 import pyrage
 import zstandard
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from pyrage import x25519
 
-from upms import archive, archive_ops, backup, recovery_log as rl
+from upms import archive, archive_ops, backup, crypto, recovery_log as rl
 from upms.capture import capture_direct, parse_payload_ref
 from upms.errors import UpmsError
 from upms.ids import new_id
@@ -30,6 +37,7 @@ from upms.logged import LoggedOperations, PermissionRevision
 from upms.objectstore import ObjectStore
 
 from .base import TenantCase, cluster
+from .test_recovery_log import failing_open, local_fault
 
 PG_BIN = os.environ.get("UPMS_PG_BIN", "")
 LOG_KEY = b"K" * 32
@@ -54,6 +62,43 @@ def off_machine_stand_in():
     return mock.patch.object(backup, "off_machine", lambda t, dump: t["class"] == "remote")
 
 
+class FixtureWriter(backup.Writer):
+    def protection(self, conn, *, now=None):
+        from contextlib import suppress
+        from types import SimpleNamespace
+
+        from upms import archive_looks, archive_ops
+
+        at = now or backup._now()
+        tenant, dsn = self.tenant_id, self.ops.committer.conninfo
+        cfg = backup.current_config(conn, tenant) or {}
+        work = archive_ops.ArchiveOperations(SimpleNamespace(cfg=SimpleNamespace(tenant=tenant)),
+                                             self.principal, log=mock.Mock())
+        dump = backup.rclone_config_dump(self.rclone_config, self.rclone)
+        for settings in cfg.get("targets", []):
+            rows = backup.archive_copies(conn, tenant, settings["target_id"])
+            proved = list(self.proved(conn, rows).values())
+            for kind in ("list", "read"):
+                with archive_looks.transaction(dsn, tenant) as txn, mock.patch.object(backup, "_now", return_value=at):
+                    look = work._enter_look(txn, settings, kind, proved)
+                if look is None:
+                    continue
+                key, name, witness, expected_place = look
+                outcome = {"error": "target_unavailable"}
+                with suppress(OSError, UpmsError):
+                    target = backup.open_target(settings, rclone_config=self.rclone_config, rclone=self.rclone)
+                    place = list(backup.physical_place(settings, dump))
+                    if target.remote:
+                        outcome = ({"place": place, "listing": target.look_listing()} if name is None else
+                                   {"place": place, "status": target.look_read(name, **witness)})
+                    else:
+                        observed = target.look(name, witness, expected_place)
+                        outcome = {**observed, "place": list(observed["place"])} if observed.get("place") else observed
+                with archive_looks.transaction(dsn, tenant) as txn:
+                    archive_looks.close(txn, tenant, key, outcome, at)
+        return backup.protection(conn, tenant, now=at, writer=self)
+
+
 class BackupCase(TenantCase):
     """One tenant in mode ``archive``: a local-only recovery log (no off-site copy)."""
 
@@ -62,7 +107,7 @@ class BackupCase(TenantCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        cls.tmp = tempfile.mkdtemp(prefix="upmsbk")
+        cls.tmp = os.path.realpath(tempfile.mkdtemp(prefix="upmsbk"))
         cls.store = ObjectStore(os.path.join(cls.tmp, "objects"))
         cls.local_log = rl.FileLogCopy(os.path.join(cls.tmp, "local.log"))
         cls.log = rl.RecoveryLog(LOG_KEY, cls.local_log, None)
@@ -119,7 +164,14 @@ class BackupCase(TenantCase):
                     # without it, its remotes are unresolved and refuse every target (F-I5T-03).
                     rclone_config=getattr(self, "rclone_conf", None))
         args.update(kw)
-        return backup.Writer(**args)
+        return FixtureWriter(**args)
+
+    def flip_log(self):
+        """Damage the first entry of the real log. A second call repairs it."""
+        path = Path(self.local_log.path)
+        raw = bytearray(path.read_bytes())
+        raw[len(self.local_log.frames()[0]) - 1] ^= 1
+        path.write_bytes(raw)
 
     def state_of(self, target_id: str) -> list[tuple[str, str]]:
         return [(c["name"], c["state"]) for c in self.writer().copies(target_id)]
@@ -128,6 +180,49 @@ class BackupCase(TenantCase):
         name = "scratch_" + new_id()[:10]
         cluster().create_database(name)
         return cluster().conninfo(name)
+
+
+@unittest.skipUnless(PG_BIN, "UPMS_PG_BIN names the PostgreSQL binaries")
+class ContainedSwitch(BackupCase):
+    def test_RL1_disable_only_while_the_receipt_scope_is_contained(self):
+        # §14.5. Exercise the real log, authorization, configuration and decision
+        # in process. Stand in only for the unavailable replica's mode control.
+        replica = mock.Mock(active=True, log_conflicted=False, configuration_pending=False, startup_pending=False)
+        replica.disable.side_effect = lambda kms: setattr(replica, "active", False)
+        self.ops.replica = replica
+        self.ops.contained[self.ids["scope"]] = self.log.head
+        args = dict(owner=self.owner, targets=[], recovery_public_key=None, signing_public_key=None)
+        # The switch alone is permitted: not the other mode, and no other setting with it (F-RP9-02).
+        offer = backup.offer_kit(self.kms, self.instance)
+        keys = dict(recovery_public_key=offer.kit.recovery_recipient, signing_public_key=offer.kit.signing_public_key)
+        for change in (dict(replica_enabled=True), dict(replica_enabled=False, **keys),
+                       dict(replica_enabled=False, targets=[self.local_target()], **keys)):
+            with self.subTest(change=sorted(change)), self.assertRaises(UpmsError) as denied:
+                backup.set_config(self.ops, **{**args, **change})
+            self.assertEqual(denied.exception.code, "restore_unresolved")
+        request = dict(principal=self.owner, request_id=new_id(), operation="backup_config", args={
+            "expected_revision": 0, "replica_enabled": False, "targets": [], "recovery_public_key": None,
+            "signing_public_key": None})
+        result = self.ops.run(**request)
+        self.assertEqual(result.outcome, "committed")
+        self.assertFalse(replica.active)
+        # §6.2: the exact repeat returns the first result, although the scope is still contained (F-RP9-01).
+        try:
+            again = self.ops.run(**request)
+            again = again.outcome, again.replayed, again.result
+        except UpmsError as error:
+            again = error.code
+        self.assertEqual(again, ("committed", True, result.result))
+        # Restore left this very entry unresolved: no rule decides it, so its repeat stays refused.
+        binding = self.ops.committer.binding(self.owner, request["request_id"], "backup_config", request["args"])
+        entry = self.ops.committer.stored(self.ops.committer._connection(), binding)[4]
+        with mock.patch.object(self.ops, "unresolved", {entry}), self.assertRaises(UpmsError) as denied:
+            self.ops.run(**request)
+        self.assertEqual(denied.exception.code, "restore_unresolved")
+        self.assertIn(self.ids["scope"], self.ops.contained)
+        with self.assertRaises(UpmsError) as denied:
+            backup.set_config(self.ops, replica_enabled=False, **args)
+        self.assertEqual(denied.exception.code, "restore_unresolved")
 
 
 @unittest.skipUnless(PG_BIN, "UPMS_PG_BIN names the PostgreSQL binaries")
@@ -285,6 +380,33 @@ class KitAndBuild(BackupCase):
                         " ORDER BY state_at DESC LIMIT 1", (self.target["target_id"],))[0]
         self.assertEqual(last, ("failed", "incomplete"))
 
+    def test_loss_after_pin_closes_the_session_before_snapshot(self):
+        from contextlib import contextmanager
+        from upms.db.serving import ServingDSN
+
+        stopped = False
+        seen = []
+
+        @contextmanager
+        def admit():
+            if stopped:
+                raise UpmsError("fenced")
+            yield
+
+        def hook(point):
+            nonlocal stopped
+            seen.append(point)
+            if point == "archive.after_pin":
+                stopped = True
+
+        with mock.patch.object(self.committer, "conninfo", ServingDSN(self.committer.conninfo, admit)), \
+                self.assertRaises(UpmsError) as refusal:
+            self.writer(hook=hook).run()
+        self.assertEqual(refusal.exception.code, "fenced")
+        self.assertIn("archive.after_pin", seen)
+        self.assertNotIn("archive.after_export", seen)
+        self.assertFalse(archive.pinned(self.committer._connection(), self.tenant))
+
     def test_pin_is_held_during_the_build_only(self):
         seen = []
 
@@ -391,7 +513,7 @@ class Publication(BackupCase):
                 with self.assertRaises(Crash):
                     self.writer(hook=crash_at(point)).run()
                 self.assertEqual(self.current(), [])
-                p = backup.protection(self.committer._connection(), self.tenant)
+                p = self.writer().protection(self.committer._connection())
                 entry = next(x for x in p["targets"] if x["target_id"] == self.t["target_id"])
                 self.assertIsNone(entry["last_verified_success"])
         out = self.writer().run()                    # a retry publishes one
@@ -399,6 +521,721 @@ class Publication(BackupCase):
         self.assertEqual(self.files(), [out[0].name])
         self.assertEqual(self.current(), [out[0].name])
         self.assertNotIn("staged", [s for _, s in self.state_of(self.t["target_id"])])
+
+    def test_p37r3_a_damaged_or_missing_key_store_costs_no_copy_and_leaves_a_failed_attempt(self):
+        """BK-2, BK-6 and A14: a failed attempt can be recorded only with a usable result key."""
+        path, scope, signer = self.kms._path, self.ids["scope_key_ref"], archive.SIGNING_SECRET
+        with open(path) as f:
+            good = json.load(f)
+        kms = {"reason": "incomplete", "detail": "KmsUnavailable"}
+        signing = {"reason": "incomplete", "part": "signing_key"}
+        missing = {"reason": "incomplete", "part": "keys", "kind": "scope_key", "key_id": scope}
+
+        def copies():
+            return {c["backup_id"]: c for c in self.writer().copies(self.t["target_id"])}
+
+        def refused(name, content, cause, sealed_receipts=False):
+            with self.subTest(name):
+                head, known = self.log.head, copies()
+                kept, = self.current()
+                os.unlink(path)
+                if content is not None:
+                    with open(path, "w") as f:
+                        f.write(content if isinstance(content, str) else json.dumps(content))
+                try:
+                    with self.assertRaises(UpmsError) as caught:
+                        self.writer(prefix_deadline_s=0.3, poll_s=0.05).run()
+                    if name in ("lost scope key", "another scope key"):
+                        self.assertEqual(self.ops.resolve_unresolved(), [],
+                                         "startup resolution still needs the damaged archive key")
+                finally:
+                    with open(path, "w") as f:
+                        json.dump(good, f)
+                self.assertEqual((self.files(), self.current()), ([kept], [kept]))
+                added = self.log.entries()[head:]
+                if not sealed_receipts:
+                    self.assertEqual(caught.exception.code, "payload_unavailable")
+                    self.assertEqual(copies(), known)
+                    self.assertEqual(added, [], "an unusable result key was discovered after log admission")
+                    self.assertEqual(self.ops.resolve_unresolved(), [])
+                    return
+                self.assertEqual(caught.exception.code, "archive_failed")
+                for field, value in cause.items():
+                    self.assertEqual(caught.exception.fields[field], value)
+                attempt, = [c for ref, c in copies().items() if ref not in known]
+                self.assertEqual((attempt["state"], attempt["attempt"], attempt["failure"], attempt["may_exist"]),
+                                 ("failed", "failed", "incomplete", False))
+                self.assertIn("last_attempt_failed", self.writer().protection(self.committer._connection())["warnings"])
+                self.assertEqual([e.body["kind"] for e in added], ["archive_copy", "commit"] * 2)
+                refs = [e.body["result_ref"] for e in added[1::2]]
+                rows = self.sql("SELECT sealed, deletion_receipt FROM canonical.result_record WHERE result_id = ANY(%s)"
+                                " ORDER BY commit_position", (refs,))
+                for ref, (sealed, clear), state in zip(refs, rows, ("staged", "failed"), strict=True):
+                    self.assertIsNotNone(sealed)
+                    self.assertIsNone(clear)
+                    expected = {"backup_id": attempt["backup_id"], "state": state}
+                    self.assertEqual(self.committer.open_result(self.committer._connection(), ref), expected)
+
+        self.assertEqual(self.writer().run()[0].state, "current")
+        for case in (("missing", None, kms), ("cut", json.dumps(good)[:40], kms), ("empty", "{}", signing),
+                     ("short scope key", {**good, scope: "00"}, kms),
+                     ("lost scope key", {k: v for k, v in good.items() if k != scope}, missing),
+                     ("short signing key", {**good, signer: "00"}, signing, True),
+                     ("another signing key", {**good, signer: "ab" * 32}, signing, True),
+                     ("another scope key", {**good, scope: "ab" * 32}, {"reason": "incomplete", "part": "keys"})):
+            refused(*case)
+        second, = self.writer().run()
+        self.assertEqual((second.state, self.files()), ("current", [second.name]))
+        checked = archive.validate(os.path.join(self.tdir, second.name), self.kit, os.path.join(self.dir("work"), "v"),
+                                   pg_bin=PG_BIN)
+        self.assertTrue(archive.test_restore(checked, scratch_conninfo=self.scratch_db(), pg_bin=PG_BIN)["ok"])
+
+    def assert_build_failed(self, caught, reason):
+        """D4 §18 with Amendment 19 (D-230): a fault of a run answers with the run's refusal."""
+        refusal = caught.exception.to_dict()
+        self.assertEqual((refusal["error"], refusal.get("reason")), ("archive_failed", reason))
+
+    def assert_failed_record(self, error, fields):
+        reply = error.fields.copy()
+        outcome, = reply.pop("outcomes")
+        self.assertEqual(reply, fields)
+        copy = next(c for c in self.writer().copies() if c["backup_id"] == outcome["backup_id"])
+        self.assertEqual((outcome["target_id"], outcome["name"], outcome["state"], outcome["failure"]),
+                         (copy["target_id"], copy["name"], "failed", copy["failure"]))
+        self.assertEqual(copy["attempt"], "failed")
+
+    def assert_restorable(self, name, kit=None):
+        v = archive.validate(os.path.join(self.tdir, name), kit or self.kit, os.path.join(self.dir("work"), "v"),
+                             pg_bin=PG_BIN)
+        report = archive.test_restore(v, scratch_conninfo=self.scratch_db(), pg_bin=PG_BIN)
+        self.assertTrue(report["ok"], report)
+        self.assertTrue(report["cut_matches"])
+        self.assertEqual(report["signature"], "valid")
+        self.assertEqual(report["log"]["authenticated"], v.manifest["log"]["last"])
+
+    def test_p41r_a_damaged_wrap_refuses_the_build_and_names_the_key(self):
+        """BK-1/2: intact sibling wraps cannot qualify the copy containing a damaged required wrap."""
+        good, = self.writer().run()
+        (row, version, kind, wrapped), = self.sql(
+            "SELECT key_id, key_version, key_kind, wrapped_key FROM canonical.key_inventory WHERE scope_key_ref = %s"
+            " ORDER BY commit_position, key_id LIMIT 1", (self.ids["scope_key_ref"],))
+        change = "UPDATE canonical.key_inventory SET wrapped_key = %s WHERE key_id = %s"
+        for damaged in (b"", b"?" + bytes(wrapped)[1:], bytes(wrapped)[:-1] + bytes([wrapped[-1] ^ 1])):
+            with self.subTest(format=damaged[:1]):
+                self.sql(change, (damaged, row))
+                try:
+                    with self.assertRaises(UpmsError) as caught:
+                        self.writer().run()
+                    self.assert_failed_record(caught.exception, {"reason": "incomplete", "part": "keys",
+                                                                 "kind": kind, "key_id": row, "key_version": version})
+                    self.assertEqual((self.files(), self.current()), ([good.name], [good.name]))
+                finally:
+                    self.sql(change, (wrapped, row))
+        self.assert_restorable(good.name)
+        retry, = self.writer().run()
+        self.assertEqual((self.files(), self.current()), ([retry.name], [retry.name]))
+        self.assert_restorable(retry.name)
+
+    def test_p41_open_every_payload_and_sealed_result_before_retention(self):
+        good, = self.writer().run()
+        real = archive.crypto.open_sealed
+        events = self.sql("SELECT payload_ref FROM canonical.event ORDER BY revision_id")
+        last_unit = archive.parse_payload_ref(events[-1][0])[0]
+        (last_result,), = self.sql("SELECT result_id FROM canonical.result_record WHERE sealed IS NOT NULL"
+                                   " ORDER BY result_id DESC LIMIT 1")
+        for want_kind, want_subject, part in (("payload", last_unit, "payloads"),
+                                               ("result", last_result, "sealed_records")):
+            def refuse_one(key, tenant, subject, kind, sealed):
+                if (kind, subject) == (want_kind, want_subject):
+                    raise ValueError("wrong data key")
+                return real(key, tenant, subject, kind, sealed)
+
+            with self.subTest(part=part), mock.patch.object(archive.crypto, "open_sealed", refuse_one):
+                with self.assertRaises(UpmsError) as caught:
+                    self.writer().run()
+                fields = {"reason": "incomplete", "part": part}
+                if want_kind == "result":
+                    fields.update(kind="result", result_id=last_result)
+                self.assert_failed_record(caught.exception, fields)
+                self.assertEqual((self.files(), self.current()), ([good.name], [good.name]))
+        retry, = self.writer().run()
+        self.assertEqual((self.files(), self.current()), ([retry.name], [retry.name]))
+        self.assert_restorable(retry.name)
+
+    def test_p41r_cut_reads_sealed_results_in_bounded_server_batches(self):
+        self.writer().run()
+        portal, observed = [], []
+        cursor = archive.psycopg.Connection.cursor
+        open_sealed = archive.crypto.open_sealed
+
+        def watch_cursor(conn, *args, **kwargs):
+            opened = cursor(conn, *args, **kwargs)
+            if kwargs.get("name") == "archive_cut_results":
+                portal.append(opened)
+            return opened
+
+        def check_batch(key, tenant, subject, purpose, sealed):
+            if purpose == "result" and portal and not portal[0].closed:
+                cut, = portal
+                active, = cut.connection.execute(
+                    "SELECT count(*) FROM pg_cursors WHERE name = %s", (cut.name,)).fetchone()
+                observed.append((cut.itersize, active))
+            return open_sealed(key, tenant, subject, purpose, sealed)
+
+        with mock.patch.object(archive.psycopg.Connection, "cursor", watch_cursor), \
+                mock.patch.object(archive.crypto, "open_sealed", check_batch):
+            self.assertEqual(self.writer().run()[0].state, "current")
+        self.assertEqual(len(portal), 1, "the cut must use a server cursor")
+        cut = portal[0]
+        self.assertTrue(observed)
+        self.assertTrue(all(0 < batch <= 64 and active == 1 for batch, active in observed))
+        self.assertTrue(cut.closed)
+
+    def test_p41r_failed_attempt_seals_both_receipts_with_working_key(self):
+        head = self.log.head
+        with mock.patch.object(backup.Writer, "transfer_session", side_effect=OSError("transfer setup")):
+            with self.assertRaises(UpmsError) as caught:
+                self.writer().run()
+            self.assert_build_failed(caught, "target_unavailable")
+        refs = [e.body["result_ref"] for e in self.log.entries()[head:] if e.body["kind"] == "commit"]
+        rows = self.sql("SELECT result_id, sealed, deletion_receipt FROM canonical.result_record"
+                        " WHERE result_id = ANY(%s) ORDER BY commit_position", (refs,))
+        copy, = self.writer().copies(self.t["target_id"])
+        self.assertEqual(copy["attempt"], "failed")
+        self.assertEqual(len(rows), 2)
+        for (ref, sealed, clear), state in zip(rows, ("staged", "failed"), strict=True):
+            self.assertIsNotNone(sealed)
+            self.assertIsNone(clear)
+            expected = {"backup_id": copy["backup_id"], "state": state}
+            self.assertEqual(self.committer.open_result(self.committer._connection(), ref), expected)
+
+    def test_p41_retired_derived_wrap_needs_a_recorded_removal(self):
+        key_id = new_id()
+        self.sql("INSERT INTO canonical.key_inventory"
+                 " (key_id, key_version, tenant_id, commit_position, committed_at, key_kind, subject_ref,"
+                 "  wrapped_key, scope_key_ref, state, wrapped_removed_position)"
+                 " SELECT %s, 1, tenant_id, commit_position, committed_at, 'segment', %s, ''::bytea,"
+                 " scope_key_ref, 'retired', commit_position FROM canonical.scope WHERE scope_id = %s",
+                 (key_id, new_id(), self.ids["scope"]))
+        try:
+            good, = self.writer().run()
+            self.assertEqual(good.state, "current")
+            self.assert_restorable(good.name)
+            self.sql("UPDATE canonical.key_inventory SET wrapped_removed_position = NULL WHERE key_id = %s", (key_id,))
+            with self.assertRaises(UpmsError) as caught:
+                self.writer().run()
+            self.assert_failed_record(caught.exception, {"reason": "incomplete", "part": "keys",
+                                                         "kind": "segment", "key_id": key_id, "key_version": 1})
+            self.assertEqual((self.files(), self.current()), ([good.name], [good.name]))
+        finally:
+            self.sql("DELETE FROM canonical.key_inventory WHERE key_id = %s", (key_id,))
+
+    def test_p41_legacy_sealed_receipt_is_neither_rewritten_nor_ignored(self):
+        good, = self.writer().run()
+        receipt = {"backup_id": new_id(), "state": "failed"}
+        key_file = self.kms._path
+        with open(key_file) as f:
+            keys = json.load(f)
+        try:
+            with open(key_file, "w") as f:
+                json.dump({**keys, self.ids["scope_key_ref"]: "5a" * 32}, f)
+            # Seed the historical sealed artifact directly. Today's archive
+            # writer refuses the replaced key before writing inventory.
+            old = self.committer.commit(principal=self.recovery, request_id=new_id(), operation="archive_copy",
+                                        logical_args={}, result_scope=self.ids["scope"],
+                                        authorize=lambda txn: None, apply=lambda txn: receipt)
+        finally:
+            with open(key_file, "w") as f:
+                json.dump(keys, f)
+        rid = old.result_id
+
+        def remove_fixture_damage():
+            self.sql("DELETE FROM canonical.idempotency WHERE result_ref = %s", (rid,))
+            self.sql("DELETE FROM canonical.key_inventory WHERE subject_ref = %s", (rid,))
+            self.sql("DELETE FROM canonical.result_record WHERE result_id = %s", (rid,))
+
+        self.addCleanup(remove_fixture_damage)
+        before = self.sql("SELECT sealed, deletion_receipt FROM canonical.result_record WHERE result_id = %s", (rid,))
+        (key_id,), = self.sql("SELECT key_id FROM canonical.key_inventory WHERE subject_ref = %s", (rid,))
+        with self.assertRaises(UpmsError) as caught:
+            self.writer().run()
+        self.assert_failed_record(caught.exception, {"reason": "incomplete", "part": "keys",
+                                                     "kind": "unit_data", "key_id": key_id, "key_version": 1})
+        self.assertEqual(self.sql("SELECT sealed, deletion_receipt FROM canonical.result_record WHERE result_id = %s",
+                                  (rid,)), before)
+        self.assertEqual((self.files(), self.current()), ([good.name], [good.name]))
+        self.assert_restorable(good.name)
+
+    def test_RP47_result_key_is_rechecked_after_archive_admission(self):
+        aid, now = archive.new_archive_id(), backup._now()
+        ref = self.ids["scope_key_ref"]
+        unwrap = self.kms.unwrap
+        admitted = False
+
+        def hook(point):
+            nonlocal admitted
+            if point == "log.after_local_append":
+                admitted = True
+
+        def unavailable(key, wrapped, context):
+            if admitted and key == ref:
+                raise crypto.ScopeKeyAbsent()
+            return unwrap(key, wrapped, context)
+
+        arguments = dict(archive_id=aid, target_id=self.t["target_id"],
+                         name=archive.archive_name(self.instance, now, aid), cut=0,
+                         cut_at=now.isoformat(), closure={"closure": "unknown"}, state="staged",
+                         prior_state=None, may_exist=False, claimed=[], off_machine=False)
+        head = self.log.head
+        admitted = True
+        with mock.patch.object(self.kms, "unwrap", side_effect=unavailable), self.assertRaises(UpmsError) as early:
+            self.writer().record(**arguments)
+        self.assertEqual(early.exception.to_dict(), {"error": "payload_unavailable", "reason": "key"})
+        self.assertEqual(self.log.head, head)
+        admitted = False
+        with (mock.patch.object(self.log, "hook", side_effect=hook),
+              mock.patch.object(self.kms, "unwrap", side_effect=unavailable),
+              self.assertRaises(UpmsError) as blocked):
+            self.writer().record(**arguments)
+        self.assertIs(blocked.exception.fields.get("pending"), True)
+        self.assertNotIn(aid, {row["archive_id"] for row in self.writer().copies()})
+        position = self.log.head
+        self.assertNotIn(position, self.log.resolved())
+        self.ops.resolve_unresolved()
+        self.assertEqual(self.log.resolved()[position].body["kind"], "commit")
+
+    def test_p41_packaged_log_is_authenticated_before_retention(self):
+        good, = self.writer().run()
+        real = archive._write_file
+
+        def damaged(path, data):
+            if path.endswith(os.path.join("log", "log.bin")):
+                data = data[:-1] + bytes([data[-1] ^ 1])
+            return real(path, data)
+
+        with mock.patch.object(archive, "_write_file", damaged):
+            with self.assertRaises(UpmsError) as caught:
+                self.writer().run()
+        self.assertEqual(caught.exception.fields["part"], "log/log.bin")
+        with self.assertRaises(UpmsError) as caught:
+            self.writer(log_key=b"L" * 32).run()
+        self.assert_failed_record(caught.exception, {"reason": "incomplete", "part": "log"})
+        self.assertEqual((self.files(), self.current()), ([good.name], [good.name]))
+        retry, = self.writer().run()
+        self.assert_restorable(retry.name)
+
+    def test_p41_configuration_must_match_at_cut_and_promotion(self):
+        good, = self.writer().run()
+        for point in ("archive.after_pin", "archive.after_move"):
+            with self.subTest(point=point):
+                kit = None
+
+                def react(stimulus):
+                    nonlocal kit
+                    if stimulus == point:
+                        kit = self.enable([self.t])
+
+                writer = self.writer(hook=react)
+                if point == "archive.after_pin":
+                    with self.assertRaises(UpmsError) as caught:
+                        writer.run()
+                    self.assertEqual(caught.exception.fields["reason"], "configuration_changed")
+                else:
+                    refused, = writer.run()
+                    self.assertEqual((refused.state, refused.failure), ("failed", "configuration_changed"))
+                self.assertEqual((self.files(), self.current()), ([good.name], [good.name]))
+                self.assertIsNotNone(kit)
+        self.assert_restorable(good.name)
+        retry, = self.writer().run()
+        self.assertEqual((self.files(), self.current()), ([retry.name], [retry.name]))
+        self.assert_restorable(retry.name, kit)
+
+    def test_p41_final_name_must_still_hold_the_verified_bytes(self):
+        good, = self.writer().run()
+        for corrupt in (False, True):
+            def lose_final(point):
+                if point == "archive.after_move":
+                    new, = set(self.files()) - {good.name}
+                    path = os.path.join(self.tdir, new)
+                    if corrupt:
+                        with open(path, "r+b") as f:
+                            f.seek(-1, os.SEEK_END)
+                            f.write(b"?")
+                    else:
+                        os.unlink(path)
+
+            with self.subTest(corrupt=corrupt):
+                refused, = self.writer(hook=lose_final).run()
+                self.assertEqual((refused.state, refused.failure), ("failed", "verification_failed"))
+                self.assertEqual((self.files(), self.current()), ([good.name], [good.name]))
+        retry, = self.writer().run()
+        self.assertEqual((self.files(), self.current()), ([retry.name], [retry.name]))
+        self.assert_restorable(retry.name)
+
+    def test_p41_recovery_and_return_require_the_committed_bytes(self):
+        good, = self.writer().run()
+        with self.assertRaises(Crash):
+            self.writer(hook=crash_at("archive.after_record")).run()
+        writer = self.writer()
+        target = backup.LocalTarget(self.t["target_id"], self.tdir)
+        later, = set(self.current()) - {good.name}
+        path = os.path.join(self.tdir, later)
+        with open(path, "rb") as f:
+            sound = f.read()
+        with open(path, "wb") as f:
+            f.write(sound[:-1] + b"?")
+        with self.assertRaises(UpmsError) as refused:
+            writer.recover(self.t, target)
+        self.assertEqual(refused.exception.fields["reason"], "retention_verification_failed")
+        self.assertIn(good.name, self.files())
+        writer.mark_unreachable(self.t["target_id"], {good.name})
+        writer.verify_returns(self.t["target_id"], target, {good.name, later})
+        self.assertEqual(self.current(), [good.name])
+        with open(path, "wb") as f:
+            f.write(sound)
+        writer.verify_returns(self.t["target_id"], target, {good.name, later})
+        self.assertIn(later, self.current())
+        self.assertEqual(writer.recover(self.t, target), [good.name])
+        self.assert_restorable(later)
+
+    def test_p41r_a_witnessless_local_copy_returns_and_dated_prunes(self):
+        target_cfg = self.local_target(policy="dated", keep=2)
+        self.enable([target_cfg])
+        writer = self.writer()
+        older, newer = [writer.run()[0] for _ in range(2)]
+        path = target_cfg["locator"]["path"]
+        target = backup.LocalTarget(target_cfg["target_id"], path)
+        witnesses = os.path.join(self.tmp, ".archive-publications")
+        shutil.rmtree(witnesses, ignore_errors=True)  # legacy or restored inventory
+        newer_path = os.path.join(path, newer.name)
+        with open(newer_path, "rb") as f:
+            genuine = f.read()
+        writer.mark_unreachable(target.target_id, {older.name})
+        shutil.copyfile(os.path.join(path, older.name), newer_path)  # valid signature, wrong identity
+        writer.verify_returns(target.target_id, target, target.names())
+        self.assertIn((newer.name, "unreachable"), self.state_of(target.target_id))
+        with open(newer_path, "wb") as f:
+            f.write(genuine)
+        writer.verify_returns(target.target_id, target, target.names())
+        self.assertIn((newer.name, "current"), self.state_of(target.target_id))
+        retry, = writer.run()
+        self.assertCountEqual(target.names(), [newer.name, retry.name])
+        self.assertFalse(os.path.exists(witnesses))
+
+    def test_p41r_crashed_staging_is_cleared_before_estimate_admission(self):
+        good, = self.writer().run()
+        writer = self.writer(hook=crash_at("archive.after_partial"))
+        with mock.patch.object(backup.backup_work, "remove_tree"), self.assertRaises(Crash):
+            writer.run()
+        interrupted, _, name, _ = writer.active_run
+        left = os.path.join(self.staging, interrupted)
+        prior = next(c for c in writer.copies(self.t["target_id"]) if c["archive_id"] == interrupted)
+        self.assertTrue(os.path.isdir(left))
+        self.assertTrue(os.path.isfile(left + ".attempt"))
+
+        with mock.patch.object(archive.Admission, "headroom",
+                               lambda _: 0 if os.path.isdir(left) else 1 << 30):
+            retry, = self.writer().run()
+        self.assertEqual((retry.state, self.files()), ("current", [retry.name]))
+        self.assertNotEqual(retry.name, good.name)
+        ended, = [c for c in self.writer().copies(self.t["target_id"]) if c["archive_id"] == interrupted]
+        self.assertEqual((ended["backup_id"], ended["name"], ended["attempt"], ended["failure"]),
+                         (prior["backup_id"], name, "failed", "interrupted"))
+        self.assertFalse(os.path.lexists(left))
+        self.assertFalse(os.path.lexists(left + ".attempt"))
+
+    def test_p41r_transfer_setup_refusal_still_reclaims_crashed_staging(self):
+        self.writer().run()
+        writer = self.writer(hook=crash_at("archive.after_partial"))
+        with mock.patch.object(backup.backup_work, "remove_tree"), self.assertRaises(Crash):
+            writer.run()
+        archive_id = writer.active_run[0]
+        left = os.path.join(self.staging, archive_id)
+        self.assertTrue(os.path.isdir(left))
+        with mock.patch.object(backup.Writer, "transfer_session", side_effect=OSError("setup")):
+            with self.assertRaises(UpmsError) as caught:
+                self.writer().run()
+            self.assert_build_failed(caught, "target_unavailable")
+        self.assertFalse(os.path.lexists(left))
+        self.assertFalse(os.path.lexists(left + ".attempt"))
+        ended, = [c for c in self.writer().copies(self.t["target_id"]) if c["archive_id"] == archive_id]
+        self.assertEqual((ended["attempt"], ended["failure"]), ("failed", "interrupted"))
+
+    def test_p41_admitted_failures_record_one_end(self):
+        good, = self.writer().run()
+
+        def check(known):
+            new, = [c for c in self.writer().copies() if c["backup_id"] not in known]
+            self.assertEqual((new["state"], new["attempt"]), ("failed", "failed"))
+            self.assertEqual((self.files(), self.current()), ([good.name], [good.name]))
+
+        def identities():
+            return {c["backup_id"] for c in self.writer().copies()}
+
+        names = backup.LocalTarget.names
+        calls = 0
+
+        def listing(target):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError("publication listing failed")
+            return names(target)
+
+        staging = backup.Writer._staging
+
+        def update_cut(writer, statement, params):
+            if statement.startswith("UPDATE"):
+                raise OSError("staging metadata failed")
+            return staging(writer, statement, params)
+
+        before = identities()
+        with mock.patch.object(backup.LocalTarget, "names", listing):
+            failed, = self.writer().run()
+        self.assertEqual((failed.state, failed.failure), ("failed", "target_unavailable"))
+        check(before)
+        before = identities()
+        with mock.patch.object(backup.Writer, "_staging", update_cut), self.assertRaises(UpmsError) as caught:
+            self.writer().run()
+        self.assert_build_failed(caught, "incomplete")
+        check(before)
+        for cls, method, reason in ((backup.Writer, "_clear_staging", "incomplete"), (backup.Writer, "_staging", "incomplete"),
+                                    (backup.Writer, "transfer_session", "target_unavailable")):
+            with self.subTest(fault=method):
+                before = identities()
+                with mock.patch.object(cls, method, side_effect=OSError(method)), \
+                        self.assertRaises(UpmsError) as caught:
+                    self.writer().run()
+                self.assert_build_failed(caught, reason)
+                check(before)
+        for method in ("put", "move"):
+            with self.subTest(method=method):
+                before = identities()
+                with mock.patch.object(backup.LocalTarget, method, side_effect=OSError(method)):
+                    refused, = self.writer().run()
+                self.assertEqual(refused.state, "failed")
+                check(before)
+
+    def test_p41_reconcile_empty_attempt_without_a_successful_build(self):
+        self.writer().run()
+        writer = self.writer()
+        start = {c["backup_id"] for c in writer.copies()}
+        record = writer.record
+
+        def interrupted(**fields):
+            if fields["state"] == "failed":
+                raise Crash("between attempt records")
+            return record(**fields)
+
+        with mock.patch.object(writer, "record", interrupted), \
+                mock.patch.object(backup.Writer, "transfer_session", side_effect=OSError("transfer setup")):
+            with self.assertRaises(Crash):
+                writer.run()
+        prior, = [c for c in writer.copies() if c["backup_id"] not in start]
+        self.assertEqual((prior["state"], prior["attempt"], prior["may_exist"]), ("staged", None, False))
+        with mock.patch.object(backup.Writer, "transfer_session", side_effect=OSError("transfer setup")):
+            with self.assertRaises(UpmsError) as caught:
+                writer.run()
+            self.assert_build_failed(caught, "target_unavailable")
+        ended, = [c for c in writer.copies() if c["backup_id"] == prior["backup_id"]]
+        self.assertEqual((ended["state"], ended["attempt"], ended["may_exist"]), ("failed", "failed", False))
+        newest = max(writer.copies(self.t["target_id"]), key=lambda c: c["state_at"])
+        self.assertEqual(newest["failure"], "target_unavailable")
+
+    def test_p41_pending_staged_write_reconciles_before_booking_failure(self):
+        good, = self.writer().run()
+        writer = self.writer()
+        real = self.log.flush_pending
+        injected = False
+
+        def lose_reply():
+            nonlocal injected
+            entry = self.log.entries()[-1].body
+            state = entry.get("replayable_state", {})
+            if not injected and entry["kind"] == "archive_copy" and state["state"] == "staged":
+                injected = True
+                raise rl.CopyUnavailable(copy="local", reason="io_error")
+            return real()
+
+        with (mock.patch.object(self.log, "flush_pending", lose_reply),
+              self.assertRaises(UpmsError) as caught):
+            writer.run()
+        self.assertEqual(caught.exception.code, "recovery_log_unavailable")
+        self.assertTrue(injected)
+        aid = writer.active_run[0]
+        copy, = [c for c in writer.copies() if c["archive_id"] == aid]
+        self.assertEqual((copy["state"], copy["attempt"]), ("failed", "failed"))
+        decided = self.log.resolved()
+        entries = [e for e in self.log.entries() if e.body.get("replayable_state", {}).get("archive_id") == aid]
+        self.assertEqual([e.body["replayable_state"]["state"] for e in entries], ["staged", "failed"])
+        self.assertTrue(all(decided[e.position].body["kind"] == "commit" for e in entries))
+        self.assertEqual((self.files(), self.current()), ([good.name], [good.name]))
+
+    def test_p41_pending_current_write_keeps_the_published_bytes(self):
+        self.check_pending_current(in_log=True)
+
+    def test_p54l_a_fault_beside_the_log_keeps_the_published_bytes_and_its_name(self):
+        """F-B48-06: the fault met the inventory write after its commit. No log failed, and no target did."""
+        self.check_pending_current(in_log=False)
+
+    def check_pending_current(self, *, in_log):
+        good, = self.writer().run()
+        writer = self.writer()
+        injected = False
+        append = self.log.append
+
+        def is_current():
+            return self.log.entries()[-1].body.get("replayable_state", {}).get("state") == "current"
+
+        def lose_decision(body, **options):
+            nonlocal injected
+            if body["kind"] == "commit" and not injected and is_current():
+                injected = True
+                raise rl.CopyUnavailable(copy="local", reason="io_error")
+            return append(body, **options)
+
+        def fault(point):
+            nonlocal injected
+            if point == "commit.before_decision" and not injected and is_current():
+                injected = True
+                raise OSError("fixture payload disk")
+
+        with (mock.patch.object(*((self.log, "append", lose_decision) if in_log else (self.ops, "hook", fault))),
+              self.assertRaises(UpmsError) as caught):
+            writer.run()
+        if in_log:
+            self.assertEqual(caught.exception.code, "recovery_log_unavailable")
+        else:
+            self.assert_build_failed(caught, "incomplete")
+        self.assertTrue(injected)
+        later = writer.active_run[2]
+        self.assertCountEqual(self.files(), [good.name, later])
+        self.assertCountEqual(self.current(), [good.name, later])
+        self.assertEqual(self.log.unresolved_positions(), [])
+        self.assert_restorable(later)
+        target = backup.LocalTarget(self.t["target_id"], self.tdir)
+        self.assertEqual(writer.recover(self.t, target), [good.name])
+        self.assertEqual(self.files(), [later])
+
+    def test_p54l_a_build_that_cannot_read_the_live_log_names_it_and_books_the_attempt(self):
+        """F-B48-06, D4 §14.2: the disk fails at one read of the log prefix after the other, inside the build."""
+        good, = self.writer().run()
+        build, number = archive.build, 0
+
+        def one_read_fails(**kw):
+            with failing_open(number) as seen:
+                try:
+                    return build(**kw)
+                finally:
+                    reads.append(len(seen))
+
+        with mock.patch.object(archive, "build", one_read_fails):
+            while True:
+                number, reads, writer = number + 1, [], self.writer()
+                try:
+                    built, = writer.run()
+                    break
+                except UpmsError as error:
+                    self.assertEqual(error.code, "recovery_log_unavailable")
+                    self.assert_failed_record(error, {})
+                self.assertEqual(reads, [number])
+                attempt, = [c for c in writer.copies() if c["archive_id"] == writer.active_run[0]]
+                self.assertEqual((attempt["state"], attempt["attempt"], attempt["failure"]), ("failed", "failed", "incomplete"))
+                self.assertEqual((self.files(), self.current()), ([good.name], [good.name]))
+        self.assertGreater(number, 2)
+        self.assertEqual(self.files(), [built.name])
+
+    def test_p54m_a_clean_up_that_fails_as_well_does_not_take_the_name_of_the_first_failure(self):
+        """F-B55-06, D4 §14.2: the first required step that is blocked. Without one, the clean-up is the failure (§18)."""
+        for fault, expected, state in (
+                (local_fault(), {"error": "recovery_log_unavailable"}, "failed"),
+                (None, {"error": "archive_failed", "reason": "incomplete", "detail": "staging_not_cleared"}, "current")):
+            writer, build = self.writer(), archive.build
+            with self.subTest(state), mock.patch.object(archive, "build", side_effect=fault or build), \
+                    mock.patch.object(writer, "_finish_staging", side_effect=OSError(5, "raw diagnostic")), \
+                    self.assertRaises(UpmsError) as caught:
+                writer.run()
+            answer = caught.exception.to_dict()                  # what is recorded stands beside it (§14.5 step 4)
+            self.assertEqual([out["state"] for out in answer.pop("outcomes")], [state])
+            self.assertEqual(answer, expected)
+            attempt, = [c for c in writer.copies() if c["archive_id"] == writer.active_run[0]]
+            self.assertEqual(attempt["state"], state)
+            self.assertEqual([aid for aid, _ in writer._staged_paths()], [writer.active_run[0]])     # for the next run
+            self.assertEqual([out.state for out in self.writer().run()], ["current"])
+            self.assertEqual(list(writer._staged_paths()), [])
+
+    def test_p54l_a_size_estimate_that_fails_answers_as_the_build_it_belongs_to(self):
+        """F-B48-07, D4 §18 with Amendment 19 (D-230)."""
+        good, = self.writer().run()
+        writer = self.writer()
+        with mock.patch.object(archive, "staging_estimate", side_effect=OSError(5, "raw diagnostic", "/raw/path")), \
+                self.assertRaises(UpmsError) as caught:
+            writer.run()
+        self.assert_build_failed(caught, "incomplete")
+        self.assertNotIn("raw", str(caught.exception.to_dict()))
+        attempt, = [c for c in writer.copies() if c["archive_id"] == writer.active_run[0]]
+        self.assertEqual((attempt["attempt"], attempt["failure"]), ("failed", "incomplete"))
+        self.assertEqual((self.files(), self.current()), ([good.name], [good.name]))
+
+    def test_p54l_a_rotation_without_its_proof_keeps_the_older_copy_and_names_the_log(self):
+        """F-B48-06, D4 §14.5: "If the check fails, keep the older copy and report why." The new copy stays in force
+        (§18). A status only says that it has no proof."""
+        good, = self.writer().run()
+        writer, proved = self.writer(), backup.Writer.proved
+
+        def unreadable(*args, **kw):
+            with failing_open():
+                return proved(*args, **kw)
+
+        with mock.patch.object(backup.Writer, "proved", unreadable):
+            out, = writer.run()
+            with writer._conn() as conn:
+                self.assertEqual(writer.proved(conn, writer.copies()), {})
+        # §14.5 step 4: the failure of the retention stands beside the recorded publication (F-B59-07).
+        self.assertEqual((out.state, out.retention_failure), ("current", {"error": "recovery_log_unavailable"}))
+        both = [good.name, out.name]
+        self.assertCountEqual(self.files(), both)
+        self.assertCountEqual(self.current(), both)
+        self.assertFalse(self.writer().retry_retention([self.t["target_id"]]))
+        self.assertEqual((self.files(), self.current()), (both[1:], both[1:]))
+
+    def test_p54m_a_rotation_whose_log_is_damaged_keeps_the_older_copy_and_names_the_log(self):
+        """F-B55-06, D4 §14.5 and Amendment 14: a proved damage keeps its own refusal; it is no lack of publications."""
+        good, = self.writer().run()
+        writer = self.writer(hook=lambda point: point == "archive.after_record" and self.flip_log())
+        out, = writer.run()
+        damaged = {"error": "recovery_log_unavailable", "reason": "invalid_chain"}
+        self.assertEqual((out.state, out.retention_failure), ("current", damaged))
+        both = [good.name, out.name]
+        self.assertCountEqual(self.files(), both)
+        self.assertCountEqual(self.current(), both)
+        with writer._conn() as conn:
+            self.assertEqual(writer.proved(conn, writer.copies()), {})       # a status only has no proof
+        for run in (writer.run, lambda: writer.retry_retention([self.t["target_id"]])):
+            with self.assertRaises(UpmsError) as caught:                     # a run needs the log at its start (F-B59-03)
+                run()
+            self.assertEqual(caught.exception.to_dict(), damaged)
+        self.assertCountEqual(self.files(), both)
+        self.flip_log()
+        self.assertFalse(self.writer().retry_retention([self.t["target_id"]]))
+        self.assertEqual((self.files(), self.current()), (both[1:], both[1:]))
+
+    def test_p41_interruption_at_transfer_start_keeps_attempt_identity(self):
+        good, = self.writer().run()
+        writer = self.writer()
+        with mock.patch.object(writer, "transfer_session", side_effect=Crash("transfer setup")):
+            with self.assertRaises(Crash):
+                writer.run()
+        aid, _, name, _ = writer.active_run
+        self.assertFalse(any(c["archive_id"] == aid for c in writer.copies()))
+        with mock.patch.object(backup.Writer, "transfer_session", side_effect=OSError("transfer setup")):
+            with self.assertRaises(UpmsError) as caught:
+                self.writer().run()
+            self.assert_build_failed(caught, "target_unavailable")
+        recovered, = [c for c in writer.copies() if c["archive_id"] == aid]
+        self.assertEqual((recovered["name"], recovered["state"], recovered["attempt"], recovered["failure"]),
+                         (name, "failed", "failed", "interrupted"))
+        self.assertEqual((self.files(), self.current()), ([good.name], [good.name]))
 
     def test_seeded_single_target_survives_every_crash_point(self):
         first = self.writer().run()[0].name
@@ -442,8 +1279,17 @@ class Publication(BackupCase):
     def test_verification_failure_is_never_current(self):
         self.writer().run()
         before = self.current()
-        with mock.patch.object(backup.LocalTarget, "verify", return_value=False):
+        verify = backup.LocalTarget.verify
+
+        def partial_fails(target, name, *proof):
+            return not name.endswith(".partial") and verify(target, name, *proof)
+
+        # Amendment 19, §14.5 step 2: a failed check of the written partial
+        # stops publication before any move, even if the final bytes would pass.
+        with mock.patch.object(backup.LocalTarget, "verify", autospec=True, side_effect=partial_fails), \
+                mock.patch.object(backup.LocalTarget, "move", autospec=True, side_effect=backup.LocalTarget.move) as move:
             out = self.writer().run()[0]
+        move.assert_not_called()
         self.assertEqual((out.state, out.failure), ("failed", "verification_failed"))
         self.assertEqual(self.current(), before)
         self.assertNotIn(out.name, self.files())
@@ -495,6 +1341,81 @@ class Publication(BackupCase):
                          [(newer, "archive_failed")])
 
 
+    def test_p81_restore_from_a_folder_offers_the_newest_valid_archive_before_the_confirmation(self):
+        """D4 §14.5, Discovery: every candidate is validated; the newest valid one is offered with its cut and time."""
+        from upms import restore_command
+        from .test_daemon import make_config
+
+        self.enterContext(mock.patch.object(type(self), "instance", self.tenant))     # as ``upms init`` names it
+        self.t = self.local_target("dated", keep=9)
+        self.kit = self.enable([self.t])
+        self.tdir = self.t["locator"]["path"]
+        oldest, older, newest = (self.writer().run()[0].name for _ in range(3))
+        later = [archive.archive_name(self.instance, dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=hours),
+                                      archive.new_archive_id()) for hours in (1, 2)]
+        repack(os.path.join(self.tdir, newest), self.kit, self.kms, os.path.join(self.tdir, "tmp-n"),
+               tamper_part="config/backup_config.json")
+        os.rename(os.path.join(self.tdir, "tmp-n"), os.path.join(self.tdir, later[0]))
+        Path(self.tdir, later[1]).write_bytes(b"no archive")
+        Path(self.tdir, "notes.txt").write_bytes(b"no archive's name")
+        kit = Path(self.dir("kit")) / "kit.txt"
+        kit.write_text(self.kit.dumps())
+        destination = self.enterContext(tempfile.TemporaryDirectory(prefix="lost-"))
+        cfg = replace(make_config(destination, self.instance), pg_bin=PG_BIN)
+        opened, validate = [], archive.validate
+
+        def watched(path, kit, work, **options):
+            # An archive that is not offered leaves none of its opened files to the next.
+            opened.append(sum(1 for name in os.listdir(os.path.dirname(work)) if name.startswith("candidate-")
+                              and os.path.isdir(os.path.join(os.path.dirname(work), name))))
+            return validate(path, kit, work, **options)
+
+        def ask(folder):
+            shown = io.StringIO()
+            prompts = []
+            with (mock.patch("builtins.input", lambda prompt: prompts.append(shown.getvalue()) or "no"),
+                  mock.patch.object(archive, "validate", watched), contextlib.redirect_stdout(shown)):
+                code = restore_command.main(cfg, ["--archive", folder, "--kit", str(kit)])
+            return code, [json.loads(line) for line in shown.getvalue().splitlines()], prompts
+
+        first, manifest = (archive.validate(os.path.join(self.tdir, name), self.kit, os.path.join(self.dir("v"), "v"),
+                                            pg_bin=PG_BIN).manifest for name in (older, newest))
+        code, lines, prompts = ask(self.tdir + "/")
+        self.assertEqual(code, 0)
+        self.assertEqual(lines[0]["archive"], os.path.join(self.tdir, newest))
+        self.assertEqual(set(lines[0]["rejected"]), set(later))
+        self.assertEqual((lines[1]["archive_id"], lines[1]["cut"]), (manifest["archive_id"], manifest["cut"]))
+        self.assertEqual(dt.datetime.fromisoformat(lines[1]["created_at"]),
+                         dt.datetime.fromisoformat(manifest["created_at"]))
+        self.assertEqual(lines[2:], [{"state": "not_confirmed"}])
+        self.assertEqual([len(prompt.splitlines()) for prompt in prompts], [2])     # one question, after the offer
+        self.assertEqual(opened, [0, 0, 0, 1, 1, 0])    # two bad ones, three good ones, the offer once more
+        self.assertFalse(os.path.exists(cfg.data_dir))
+
+        places = [self.tdir]
+        if shutil.which("rclone"):
+            conf = Path(cfg.owner_dir, "backup")
+            conf.mkdir(parents=True, mode=0o700)
+            archive._write_file(str(conf / "rclone.conf"), b"[fixture]\ntype = local\n")
+            places.append("fixture:" + self.tdir)
+            code, lines, prompts = ask(places[1])
+            self.assertEqual((code, len(prompts)), (0, 1))
+            self.assertEqual((lines[0]["archive"], set(lines[0]["rejected"])), (f"{places[1]}/{newest}", set(later)))
+            self.assertEqual(lines[1]["archive_id"], manifest["archive_id"])
+        for place in places:                        # an archive that the owner names is the one that is offered
+            code, lines, prompts = ask(f"{place}/{older}")
+            self.assertEqual((code, len(prompts), len(lines)), (0, 1, 2))
+            self.assertEqual(lines[0]["archive_id"], first["archive_id"])
+
+        for name in (oldest, older, newest):
+            os.unlink(os.path.join(self.tdir, name))
+        for place in places:
+            code, lines, prompts = ask(place)
+            self.assertEqual((code, prompts), (1, []))
+            self.assertEqual([(line.get("state"), line["archive"], set(line["rejected"])) for line in lines],
+                             [("no_valid_archive", None, set(later))])
+
+
 @unittest.skipUnless(PG_BIN and shutil.which("rclone"), "needs the PostgreSQL binaries and rclone")
 class Remote(BackupCase):
     """BK-2 on a remote target (F-REMOTE stand-in: rclone's local backend), BK-5 (part)."""
@@ -526,9 +1447,20 @@ class Remote(BackupCase):
         self.assertEqual(states, {a.name: "provider_held", b.name: "current"})
         best, _ = backup.discover(backup.open_target(t, rclone_config=self.rclone_conf), kit, self.dir("d"), pg_bin=PG_BIN)
         self.assertEqual(best.name, b.name)
-        p = backup.protection(self.committer._connection(), self.tenant)
+        p = self.writer().protection(self.committer._connection())
         self.assertEqual(p["warnings"], [])
         self.assertEqual(p["newest_verified_off_machine"]["name"], b.name)
+
+    @off_machine_stand_in()
+    def test_old_off_machine_copy_warns(self):
+        t = self.remote_target()
+        self.enable([t])
+        w = self.writer()
+        self.assertEqual(w.run()[0].state, "current")
+        conn = self.committer._connection()
+        self.assertEqual(w.protection(conn)["warnings"], [])
+        later = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=3)
+        self.assertEqual(w.protection(conn, now=later)["warnings"], ["newest_off_machine_copy_too_old"])
 
     def test_target_that_cannot_move_receives_the_final_name(self):
         t = self.remote_target(can_move=False)
@@ -558,9 +1490,134 @@ class Remote(BackupCase):
         self.enable([t])
         out = self.writer(rclone_config=self.rclone_conf + ".missing").run()[0]
         self.assertEqual(out.state, "failed")
-        p = backup.protection(self.committer._connection(), self.tenant)
+        p = self.writer().protection(self.committer._connection())
         self.assertIn("last_attempt_failed", p["warnings"])
         self.assertIn("no_verified_off_machine_copy", p["warnings"])
+
+    def test_p37r2_a_build_that_the_kms_stops_is_a_failed_attempt(self):
+        """Core BK-6, I-24 (F-B26-01): the error's own code does not keep the attempt out of the protection status."""
+        self.enable([self.remote_target()])
+        with mock.patch.object(self.committer.kms, "export_scope_keys", side_effect=crypto.KmsUnavailable), \
+                self.assertRaises(UpmsError) as caught:
+            self.writer(rclone_config=self.rclone_conf).run()
+        self.assertEqual((caught.exception.code, caught.exception.fields["reason"]), ("archive_failed", "incomplete"))
+        self.assertIn("last_attempt_failed", self.writer().protection(self.committer._connection())["warnings"])
+
+
+@unittest.skipUnless(PG_BIN, "UPMS_PG_BIN names the PostgreSQL binaries")
+class HashlessProvider(BackupCase):
+    """A provider namespace with no filesystem-backed target."""
+
+    def test_p41r_hashless_provider_streams_final_once_and_prunes_without_a_local_path(self):
+        config = os.path.join(self.dir("provider"), "fixture.conf")
+        archive._write_file(config, b"# In-memory provider fixture.\n")
+        settings = {"target_id": new_id(), "class": "remote", "policy": "dated", "keep_latest": 2,
+                    "retention": "unknown", "locator": {"remote": "provider", "path": "archives",
+                                                        "backend": "drive", "can_move": True}}
+        self.enable([settings])
+        objects, streams = {}, []
+        has_digest = False
+
+        def listing(_):
+            return [{"Name": name, "Size": len(data),
+                     "Hashes": {"sha256": hashlib.sha256(data).hexdigest()} if has_digest else {}}
+                    for name, data in objects.items()]
+
+        def put(_, src, name):
+            with open(src, "rb") as f:
+                objects[name] = f.read()
+
+        def move(_, source, dest):
+            objects[dest] = objects.pop(source)
+
+        @contextmanager
+        def cat(_, name):
+            streams.append(name)
+            yield type("Cat", (), {"stdout": io.BytesIO(objects[name]), "wait": lambda self: 0})()
+
+        def stream(_, name, size):
+            streams.append(name)
+            data = objects[name]
+            return ("stream", hashlib.sha256(data).hexdigest()) if len(data) == size else ("mismatch", None)
+
+        # The whole provider namespace is in memory. Verification and publication
+        # run through the real target, with no filesystem backing or fetch path.
+        provider = backup.RcloneTarget
+        with mock.patch.object(backup, "rclone_config_dump", return_value={"provider": {"type": "drive"}}), \
+                mock.patch.multiple(provider, _listing=listing, put=put, move=move, _read_digest=stream,
+                                    delete=lambda _, name: objects.pop(name), head=lambda _, name, n: objects[name][:n]), \
+                mock.patch.object(provider, "_cat", cat, create=True), \
+                mock.patch.object(provider, "fetch", side_effect=AssertionError("archive was materialized")):
+            writer = self.writer(rclone_config=config)
+            first, = writer.run()
+            self.assertEqual((first.state, streams), ("current", [first.name + ".partial", first.name]), first.failure)
+            for run in range(3):
+                streams.clear()
+                last, = writer.run()
+                self.assertEqual(last.state, "current")
+                self.assertEqual(streams.count(last.name), 1 if run == 0 else 2)
+                self.assertLessEqual(len(objects), 2)
+            self.assertEqual(len(objects), 2)
+            self.assertFalse(os.path.exists(os.path.join(self.tmp, ".archive-publications")))
+
+            # A witnessless remote copy also returns. A valid copy under the wrong
+            # name cannot establish the returning identity.
+            target = backup.open_target(settings, rclone_config=config)
+            older, = set(objects) - {last.name}
+            self.assertIsNone(backup._local_path(settings, {"provider": {"type": "drive"}}))
+            writer.mark_unreachable(target.target_id, {older})
+            genuine = objects[last.name]
+            objects[last.name] = objects[older]
+            writer.verify_returns(target.target_id, target, target.names())
+            self.assertIn((last.name, "unreachable"), self.state_of(target.target_id))
+            objects[last.name] = genuine
+            writer.verify_returns(target.target_id, target, target.names())
+            self.assertIn((last.name, "current"), self.state_of(target.target_id))
+
+            settings["locator"]["can_move"] = False
+            self.enable([settings])
+            streams.clear()
+            direct, = writer.run()
+            self.assertEqual(direct.state, "current")
+            self.assertEqual(streams.count(direct.name), 2)
+            self.assertEqual(len(objects), 2)
+
+            # F-RP41R-05: only the stream shows a final file of the right size with other bytes. The earlier ones stay.
+            def alter(point):
+                if point == "archive.after_move":
+                    new, = set(objects) - kept
+                    objects[new] = objects[new][:-1] + b"?"
+
+            for settings["locator"]["can_move"] in (True, False):
+                self.enable([settings])
+                kept = set(objects)
+                with self.subTest(can_move=settings["locator"]["can_move"]):
+                    altered, = self.writer(rclone_config=config, hook=alter).run()
+                    self.assertEqual((altered.state, altered.failure), ("failed", "verification_failed"))
+                    self.assertEqual(set(objects), kept)
+
+            has_digest = True
+            streams.clear()
+            digested, = writer.run()
+            self.assertEqual(digested.state, "current")
+            # An accepted provider SHA-256 proves the final name without another stream.
+            self.assertEqual(streams.count(digested.name), 0)
+            with writer._conn() as conn:
+                proved = writer.proved(conn, writer.copies(target.target_id))
+            self.assertTrue(proved[digested.backup_id].witness["sha256"])
+            newer, = writer.run()
+            self.assertEqual(newer.state, "current")
+            self.assertEqual(streams.count(digested.name), 0)
+            self.assertCountEqual(objects, [digested.name, newer.name])
+
+            with self.assertRaises(Crash):
+                self.writer(rclone_config=config, hook=crash_at("archive.after_record")).run()
+            last, = [c for c in writer.copies(target.target_id) if c["name"] in set(objects) - {digested.name, newer.name}]
+            objects[last["name"]] = objects[last["name"]][:-1] + b"?"
+            with self.assertRaises(UpmsError) as refused:
+                writer.recover(settings, target)
+            self.assertEqual(refused.exception.fields["reason"], "retention_verification_failed")
+            self.assertIn(digested.name, objects)
 
 
 @unittest.skipUnless(PG_BIN, "UPMS_PG_BIN names the PostgreSQL binaries")
@@ -568,7 +1625,7 @@ class Protection(BackupCase):
     """BK-6: the protection statement and its warnings (T178)."""
 
     def statement(self, now=None):
-        return backup.protection(self.committer._connection(), self.tenant, now)
+        return self.writer().protection(self.committer._connection(), now=now)
 
     def test_local_and_declared_targets_are_not_verified_off_machine(self):
         local, declared = self.local_target(), self.local_target(klass="declared_off_machine")
@@ -589,23 +1646,6 @@ class Protection(BackupCase):
         self.assertTrue(entry["configured"])
         self.assertFalse(entry["effective"])
 
-    def test_old_off_machine_copy_warns(self):
-        t = {"target_id": new_id(), "class": "remote", "policy": "single",
-             "locator": {"remote": "x", "path": "p", "backend": "drive"}}
-        self.enable([t])
-        # Record a verified success off the machine directly through the inventory operation, as a
-        # stand-in for a provider.
-        w = self.writer()
-        name = archive.archive_name(self.instance, dt.datetime.now(dt.timezone.utc), archive.new_archive_id())
-        common = dict(archive_id=name.split("-")[-1][:8] * 4, target_id=t["target_id"], name=name, cut=1,
-                      cut_at=dt.datetime.now(dt.timezone.utc).isoformat(), closure={"closure": "closed"},
-                      may_exist=True, claimed=[], off_machine=True)
-        bid = w.record(**common, state="staged", prior_state=None)
-        w.record(**common, state="verified", prior_state="staged", backup_id=bid)
-        w.record(**common, state="current", prior_state="verified", backup_id=bid)
-        self.assertEqual(self.statement()["warnings"], [])
-        later = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=3)
-        self.assertEqual(self.statement(later)["warnings"], ["newest_off_machine_copy_too_old"])
 
 
 @unittest.skipUnless(PG_BIN, "UPMS_PG_BIN names the PostgreSQL binaries")
@@ -613,11 +1653,11 @@ class ProtectionNone(BackupCase):
     """BK-6: mode ``none`` before any configuration."""
 
     def test_none_before_any_configuration(self):
-        p = backup.protection(self.committer._connection(), self.tenant)
+        p = self.writer().protection(self.committer._connection())
         self.assertEqual(p["mode"], "none")
         self.assertEqual(p["warnings"], ["no_verified_off_machine_copy"])
         self.assertTrue(p["l0_line"].startswith("Backup: "))
-        self.assertEqual(p["would_lose"], {"row": "none", "text": "everything"})
+        self.assertEqual(p["would_lose"], {"row": "none", "text": "No off-machine recovery established"})
 
 
 @unittest.skipUnless(PG_BIN, "UPMS_PG_BIN names the PostgreSQL binaries")
@@ -692,7 +1732,7 @@ class Prefix(BackupCase):
         self.assertEqual(self.log.resolved()[o].body["kind"], "void")
         row = self.sql("SELECT closure FROM canonical.backup_inventory WHERE name = %s", (out.name,))[0][0]
         self.assertEqual(row, {"closure": "undecided", "positions": [o]})
-        entry = next(x for x in backup.protection(self.committer._connection(), self.tenant)["targets"]
+        entry = next(x for x in self.writer().protection(self.committer._connection())["targets"]
                      if x["target_id"] == t["target_id"])
         self.assertEqual(entry["current"][0]["closure"], {"closure": "undecided", "positions": [o]})
         # The archive_copy entries carry the closure too (§14.1).
@@ -852,7 +1892,7 @@ class Repairs(BackupCase):
         t = self.remote_target(can_move=False)
         self.enable([t])
         unavailable = UpmsError("archive_failed", reason="target_unavailable")
-        with mock.patch.object(backup.RcloneTarget, "verify", side_effect=unavailable), \
+        with mock.patch.object(backup.RcloneTarget, "verification", side_effect=unavailable), \
                 mock.patch.object(backup.RcloneTarget, "delete", side_effect=unavailable):
             out = self.writer(rclone_config=self.rclone_conf).run()[0]
         self.assertEqual(out.state, "failed")
@@ -884,7 +1924,7 @@ class Repairs(BackupCase):
         conn = self.committer._connection()
         with conn.transaction():
             conn.execute("SET LOCAL TIME ZONE 'America/Chicago'")
-            p = backup.protection(conn, self.tenant)
+            p = self.writer().protection(conn)
         off = p["newest_verified_off_machine"]
         cut_at, current_at = self.sql("SELECT cut_at, current_at FROM canonical.backup_inventory WHERE name = %s",
                                       (out.name,))[0]
@@ -895,10 +1935,9 @@ class Repairs(BackupCase):
         self.assertIn(cut_at.astimezone(dt.timezone.utc).isoformat(), p["would_lose"]["text"])
         self.assertEqual(off["closure"], {"closure": "closed"})
         self.assertIn("closure", p["targets"][0]["last_verified_success"])
-        # A copy that stops being current stops counting, though its success stays in history.
-        c = next(c for c in self.writer().copies(t["target_id"]) if c["name"] == out.name)
-        self.writer()._transition(c, "unreachable", may_exist=True)
-        p = backup.protection(self.committer._connection(), self.tenant)
+        # A completed listing records the loss, with the publication still in history.
+        os.unlink(os.path.join(t["locator"]["path"], out.name))
+        p = self.writer().protection(self.committer._connection())
         self.assertIsNone(p["newest_verified_off_machine"])
         self.assertIn("no_verified_off_machine_copy", p["warnings"])
         self.assertIsNotNone(p["targets"][0]["last_verified_success"])
@@ -906,7 +1945,7 @@ class Repairs(BackupCase):
     def test_06_declared_only_is_unknown_to_upms(self):
         self.enable([self.local_target(klass="declared_off_machine")])
         self.writer().run()
-        self.assertEqual(backup.protection(self.committer._connection(), self.tenant)["would_lose"]["row"],
+        self.assertEqual(self.writer().protection(self.committer._connection())["would_lose"]["row"],
                          "declared_only")
 
     # F-I5B-07
@@ -1099,7 +2138,7 @@ class SecondRepairs(BackupCase):
         a = self.local_target()
         self.enable([a])
         first = self.writer().run()[0]
-        b = dict(a, target_id=new_id())
+        b = dict(a, target_id=new_id(), retention="unknown")          # as a stored configuration states it
         w = self.writer()
         c = next(c for c in w.copies(a["target_id"]) if c["name"] == first.name)
         # T2 holds a stale `verified` row claiming A's names, as an older defect could leave.
@@ -1142,17 +2181,16 @@ class SecondRepairs(BackupCase):
         t = self.remote_target()
         self.enable([t])
         ok = self.writer(rclone_config=self.rclone_conf).run()[0]
-        with mock.patch.object(backup.RcloneTarget, "verify", return_value=False):
+        with mock.patch.object(backup.RcloneTarget, "verification", return_value="mismatch"):
             bad = self.writer(rclone_config=self.rclone_conf).run()[0]
         self.assertEqual(self.row(bad.name)[0], "provider_held")
-        p = backup.protection(self.committer._connection(), self.tenant)
+        p = self.writer().protection(self.committer._connection())
         entry = p["targets"][0]
         self.assertEqual(entry["last_attempt"]["outcome"], "failed")
         self.assertIn("last_attempt_failed", p["warnings"])
         self.assertTrue(entry["effective"])
-        c = next(c for c in self.writer().copies(t["target_id"]) if c["name"] == ok.name)
-        self.writer()._transition(c, "unreachable", may_exist=True)
-        self.assertFalse(backup.protection(self.committer._connection(), self.tenant)["targets"][0]["effective"])
+        os.unlink(os.path.join(t["locator"]["path"], ok.name))
+        self.assertFalse(self.writer().protection(self.committer._connection())["targets"][0]["effective"])
 
     # F-I5R-05: the loss boundary is read before the snapshot.
     def test_r05_a_commit_after_the_export_is_after_the_boundary(self):
@@ -1267,12 +2305,203 @@ class SecondRepairs(BackupCase):
                                       scratch_conninfo=self.scratch_db(), pg_bin=PG_BIN)
         self.assertEqual(report["sealed_records"]["undecryptable"], report["sealed_records"]["checked"])
 
+    def test_p55_the_check_of_an_archive_holds_one_key_at_a_time(self):
+        """D4 §15 (Amendment 15): every key of stored content is covered, in the check of an archive too. None waits
+        for another file or record."""
+        self.enable([self.local_target()])
+        alive, most, reading = [0], [0], []
+        unwrap, check = crypto.open_wrapped_key, archive._check_cut
+
+        class Key(bytes):
+            def __init__(self, _):
+                alive[0] += 1
+                most[0] = max(most[0], alive[0])
+
+            def __del__(self):
+                alive[0] -= 1
+
+        def watched(conn, tenant, scope_keys, refs, payload, **options):
+            def read(*args):
+                reading.append(alive[0])
+                return payload(*args)
+            found = check(conn, tenant, scope_keys, refs, read, **options)
+            for act in ("open_wrapped_key", "open_sealed"):     # the first key of all, then the text behind good keys
+                with mock.patch.object(crypto, act, late(getattr(crypto, act))), self.assertRaises(UpmsError) as error:
+                    check(conn, tenant, scope_keys, refs, payload)
+                refused.append(error.exception.to_dict())
+                del error                       # a kept refusal keeps the frames, and with them the key
+                gc.collect()
+            return found
+
+        def late(act):                      # the time of a file ends between its key and its text
+            def waits(*args):
+                skew[0] += crypto.KEY_CACHE_SECONDS
+                return act(*args)
+            return waits
+
+        skew, refused, clock = [0.0], [], crypto.KeyCache.__init__.__defaults__[0]
+        with mock.patch.object(crypto, "open_wrapped_key", lambda *args: Key(unwrap(*args))), \
+                mock.patch.object(crypto.KeyCache.__init__, "__defaults__", (lambda: clock() + skew[0],)), \
+                mock.patch.object(archive, "_check_cut", watched):
+            self.assertEqual(self.writer().run()[0].state, "current")
+        self.assertEqual(refused, [{"error": "payload_unavailable", "reason": "key_deadline"}] * 2)
+        self.assertGreater(len(reading), 1)
+        self.assertEqual((set(reading), most, alive), ({0}, [1], [0]))
+
+    def test_p55c_U11_the_check_of_an_archive_keeps_a_verdict_and_nothing_opened(self):
+        """D4 §15 (Amendment 26, part A). The check takes 40 s for each item, so all of it takes longer than 60 s."""
+        target = self.local_target()
+        self.enable([target])
+        opened, check, clock = crypto.open_sealed, archive._check_cut, crypto.KeyCache.__init__.__defaults__[0]
+        unwrap = crypto.open_wrapped_key
+        failure = {"error": "archive_failed", "reason": "verification_failed"}
+        for case, expected in (("control", None), ("deleted", None), ("changed", failure),
+                               ("withdrawn", {"error": "archive_failed", "reason": "incomplete", "detail": "pin_lost"}),
+                               ("expired", {"error": "payload_unavailable", "reason": "key_deadline"}),
+                               ("expired and damaged", {"error": "payload_unavailable", "reason": "key_deadline"}),
+                               ("expired and malformed", {"error": "payload_unavailable", "reason": "key_deadline"})):
+            alive, seen, items, skew, gone, keys, between = [0], [], [], [0.0], [], [0], []
+
+            class Text(bytes):
+                def __init__(self, _, alive=alive):
+                    alive[0] += 1
+
+                def __del__(self, alive=alive):
+                    alive[0] -= 1
+
+            class Key(bytes):
+                def __init__(self, _, keys=keys):
+                    keys[0] += 1
+
+                def __del__(self, keys=keys):
+                    keys[0] -= 1
+
+            def slow(key, tenant, unit, purpose, sealed, case=case, seen=seen, items=items, skew=skew, alive=alive,
+                     Text=Text):
+                seen.append(alive[0])
+                skew[0] += 60 if case.startswith("expired") and items else 40
+                if case == "expired and damaged" and items:
+                    raise InvalidTag()
+                if case == "expired and malformed" and items:
+                    raise ValueError("not a sealed copy")
+                items.append(unit)
+                return Text(opened(key, tenant, unit, purpose, sealed))
+
+            def checked(conn, tenant, scope_keys, refs, payload, case=case, items=items, gone=gone, keys=keys,
+                        between=between, Key=Key, **options):
+                def read(unit, digest):
+                    between.append(keys[0])
+                    if items and case == "deleted" and not case_done:
+                        self.assertTrue(self.store.remove(items[0]))
+                        gone.append((items[0], hashlib.sha256(kept[items[0]]).hexdigest(), kept[items[0]]))
+                        case_done.append(items[0])
+                    elif items and case == "withdrawn" and not case_done:
+                        self.sql("SELECT pg_terminate_backend(l.pid) FROM pg_locks l JOIN upms_meta.archive_pin p"
+                                 " ON ((l.classid::bigint << 32) | l.objid::bigint) = p.lock_key"
+                                 " WHERE l.locktype = 'advisory' AND l.objsubid = 1 AND p.tenant_id = %s", (self.tenant,))
+                        case_done.append("pin")
+                    kept[unit], good = payload(unit, digest)
+                    return kept[unit], good
+
+                def verdict(bad):
+                    """What stays of the check: a count for each thing that it asks of an item."""
+                    return {"payloads": {"referenced": len(units), "mismatched": bad, "undecryptable": bad},
+                            "sealed_records": {"checked": len(results), "undecryptable": 0},
+                            "scope_keys_missing": [], "wrapped_keys_invalid": 0}
+
+                kept, case_done = {}, []
+                units = [archive.parse_payload_ref(ref)[0] for ref in refs]
+                results = [r for r, in conn.execute("SELECT result_id FROM canonical.result_record WHERE tenant_id = %s"
+                                                    " AND sealed IS NOT NULL", (tenant,))]
+                with mock.patch.object(crypto, "open_wrapped_key", lambda *args: Key(unwrap(*args))):
+                    with mock.patch.object(crypto, "open_sealed", slow):
+                        found = check(conn, tenant, scope_keys, refs, read, **options)
+                    self.assertEqual((found, sorted(items)), (verdict(0), sorted(units + results)))
+                    if case == "control":                       # the verdict is of these bytes, not of the item's name
+                        def other(unit, digest):
+                            data = kept[unit]
+                            data = data[:-1] + bytes([data[-1] ^ 1]) if unit == units[0] else data
+                            return data, hashlib.sha256(data).hexdigest() == digest
+                        self.assertEqual(check(conn, tenant, scope_keys, refs, other), verdict(1))
+                if case == "changed":
+                    path, = Path(self.staging).rglob(f"payloads/{items[0]}")
+                    path.write_bytes(kept[items[0]][:-1] + bytes([kept[items[0]][-1] ^ 1]))
+                return found
+
+            with self.subTest(case), \
+                    mock.patch.object(crypto.KeyCache.__init__, "__defaults__",
+                                      (lambda skew=skew: clock() + skew[0],)), \
+                    mock.patch.object(archive, "_check_cut", checked):
+                copies = "SELECT name FROM canonical.backup_inventory WHERE state = 'current'"
+                before = set(self.sql(copies))
+                try:
+                    out = self.writer().run()[0].state
+                except UpmsError as error:
+                    out = error.to_dict()
+                    self.assertEqual(out.pop("part", None), f"payloads/{items[0]}" if case == "changed" else None)
+                for stored in gone:
+                    self.store.put(*stored)
+                if expected:                    # the failure of a target that was reached is named with it (F-B66-05)
+                    named = [(o["target_id"], o["state"], o["failure"]) for o in out.pop("outcomes", ())]
+                    reached = case in ("changed", "withdrawn")  # the time ends in the check, before any target
+                    self.assertEqual(named, [(target["target_id"], "failed", expected["reason"])] * reached)
+                self.assertEqual(out, expected or "current")
+                self.assertEqual(bool(set(self.sql(copies)) - before), expected is None)
+                self.assertEqual((set(seen), alive), ({0}, [0]), "an opened text waited for the next item")
+                self.assertEqual((set(between), keys), ({0}, [0]), "an opened key waited for the next item")
+                self.assertGreater(skew[0], 60)
+
+    def test_T180_U5_a_check_that_time_ends_keeps_the_pin_of_its_archive(self):
+        """§15: the covered act is refused and the pin stays until the build has ended. It protects the keys of the cut."""
+        self.enable([self.local_target()])
+        check, opened, skew, pins = archive._check_cut, crypto.open_wrapped_key, [0.0], []
+        clock, remove, removed = crypto.KeyCache.__init__.__defaults__[0], archive.backup_work.remove_tree, []
+
+        def slow(*args):
+            skew[0] += wait
+            return opened(*args)
+
+        def pinned():
+            with psycopg.connect(self.core_dsn) as conn:
+                return archive.pinned(conn, self.tenant)
+
+        def checked(*args, **options):
+            try:
+                return check(*args, **options)
+            finally:
+                pins.append(pinned())
+
+        def cleared(path, kind, **options):
+            """The failed build's own files. They hold what the pin protects, so it ends after them."""
+            if kind == "archive":
+                removed.append((pinned(), os.path.isdir(path)))
+            remove(path, kind, **options)
+            if kind == "archive":
+                removed.append((pinned(), os.path.isdir(path)))
+
+        for wait, expected in ((0, "current"), (60, {"error": "payload_unavailable", "reason": "key_deadline"})):
+            with self.subTest(seconds=wait), mock.patch.object(crypto, "open_wrapped_key", slow), \
+                    mock.patch.object(crypto.KeyCache.__init__, "__defaults__", (lambda: clock() + skew[0],)), \
+                    mock.patch.object(archive, "_check_cut", checked), \
+                    mock.patch.object(archive.backup_work, "remove_tree", cleared):
+                pins.clear(), removed.clear()
+                try:
+                    out = self.writer().run()[0].state
+                except UpmsError as error:
+                    out = error.to_dict()
+                    out.pop("part", None), out.pop("outcomes", None)
+                self.assertEqual(out, expected)
+                self.assertEqual(set(pins), {True})
+                if wait:
+                    self.assertEqual(removed, [(True, True), (True, False)], "the pin ended before the failed build")
+                self.assertFalse(pinned())
+
     # F-I5R-02: a target that left the configuration still holds its copies' place.
     def test_r02_a_historical_target_still_holds_its_place(self):
         a = self.local_target()
         self.enable([a])
         first = self.writer().run()[0]
-        b = dict(a, target_id=new_id())
+        b = dict(a, target_id=new_id(), retention="unknown")          # as a stored configuration states it
         w = self.writer()
         c = next(c for c in w.copies(a["target_id"]) if c["name"] == first.name)
         w.record(archive_id=c["archive_id"], target_id=b["target_id"], name=c["name"], cut=c["cut"],
@@ -1410,7 +2639,8 @@ class ScratchTargets(BackupCase):
 
         def due():
             with self.writer()._conn() as conn, mock.patch.object(archive_ops, "daily_slot", return_value=slot):
-                return archive_ops.due_targets(conn, self.tenant, backup._now())
+                return [t["target_id"] for t in archive_ops.trigger_status(conn, self.tenant, backup._now())
+                        if t["due"]]
         self.assertCountEqual(due(), [t["target_id"] for t in bad])
         self.assertEqual(self.outcomes(), [(t["target_id"], "failed", "scratch_target_unadmitted") for t in bad])
         self.build.assert_not_called()
@@ -1621,7 +2851,7 @@ class ThirdRepairs(_RepairHelpers, BackupCase):
         for _ in range(2):
             self.writer().run()
             self.assertTrue(os.path.exists(part))
-        p = backup.protection(self.committer._connection(), self.tenant)
+        p = self.writer().protection(self.committer._connection())
         self.assertEqual(p["targets"][0]["unproven_remnants"], [name + ".partial"])
 
     # F-I5S-02: a target identity is bound to its place for good.
@@ -1653,8 +2883,8 @@ class ThirdRepairs(_RepairHelpers, BackupCase):
         self.assertEqual((out.state, out.failure), ("failed", "target_rebound"))
         with open(os.path.join(b, name), "rb") as f:
             self.assertEqual(f.read(), b"unrelated")
-        p = backup.protection(self.committer._connection(), self.tenant)
-        self.assertFalse(p["targets"][0]["effective"])
+        p = self.writer().protection(self.committer._connection())
+        self.assertEqual((p["targets"][0]["effective"], p["targets"][0]["rebound"]), (False, True))
 
     # F-I5S-03: one physical place model, over historical holders too.
     def test_03_a_historical_bind_mount_alias_is_refused(self):
@@ -1761,11 +2991,11 @@ class FourthRepairs(_RepairHelpers, BackupCase):
                          ("failed", True, [name + ".partial"], "ownership_unproven"))
         self.writer().run()
         self.assertTrue(os.path.exists(part))                  # never deleted automatically
-        p = backup.protection(self.committer._connection(), self.tenant)
+        p = self.writer().protection(self.committer._connection())
         self.assertEqual(p["targets"][0]["unproven_remnants"], [name + ".partial"])
         # F-I5T-07: leaving the configuration does not hide the remnant.
         self.enable([self.local_target()])
-        p = backup.protection(self.committer._connection(), self.tenant)
+        p = self.writer().protection(self.committer._connection())
         self.assertIn({"target_id": t["target_id"], "name": name + ".partial"},
                       p["unconfigured_unproven_remnants"])
 
@@ -1955,11 +3185,11 @@ class FifthRepairs(_RepairHelpers, BackupCase):
         self.assertFalse(backup.off_machine(self.remote_target("gd", "upms"), None))   # unresolved
         self.enable([self.remote_target()])
         self.assertEqual(self.writer().run()[0].state, "current")
-        p = backup.protection(self.committer._connection(), self.tenant)
+        p = self.writer().protection(self.committer._connection())
         self.assertFalse(p["targets"][0]["verified_off_machine"])
         self.assertIsNone(p["newest_verified_off_machine"])
         self.assertIn("no_verified_off_machine_copy", p["warnings"])
-        self.assertEqual(p["would_lose"], {"row": "none", "text": "everything"})
+        self.assertEqual(p["would_lose"], {"row": "none", "text": "No off-machine recovery established"})
 
     # F-I5U-04: with no provider hash, the copy is hashed as it streams back, not downloaded.
     def test_u04_verification_without_a_provider_hash_writes_nothing_locally(self):
@@ -1969,12 +3199,21 @@ class FifthRepairs(_RepairHelpers, BackupCase):
 
         def no_hashes(self_):
             return [{k: v for k, v in e.items() if k != "Hashes"} for e in real(self_)]
+        streams = []
+        read_digest = backup.RcloneTarget._read_digest
+
+        def stream(self_, name, size):
+            streams.append(name)
+            return read_digest(self_, name, size)
+
         with mock.patch.object(backup.RcloneTarget, "_listing", no_hashes), \
+                mock.patch.object(backup.RcloneTarget, "_read_digest", stream), \
                 mock.patch.object(backup.RcloneTarget, "fetch", side_effect=AssertionError("downloaded")):
             out = self.writer().run()[0]
             self.assertEqual(out.state, "current")
-            tgt = backup.open_target(t, rclone_config=self.rclone_conf)
+            self.assertEqual(streams, [out.name + ".partial", out.name])
             size = os.path.getsize(os.path.join(t["locator"]["path"], out.name))
+            tgt = backup.open_target(t, rclone_config=self.rclone_conf)
             self.assertFalse(tgt.verify(out.name, size, "0" * 64))
             self.assertFalse(tgt.verify(out.name, size + 1, "0" * 64))
 
@@ -2090,10 +3329,10 @@ class SixthRepairs(_RepairHelpers, BackupCase):
         self.assertFalse(c["off_machine"])
         conf = self.changed_conf("via", "type = alias\nremote = gd:backups")
         self.assertTrue(backup.off_machine(t, backup.rclone_config_dump(conf)))
-        p = backup.protection(self.committer._connection(), self.tenant)
+        p = self.writer().protection(self.committer._connection())
         self.assertFalse(p["targets"][0]["verified_off_machine"])
         self.assertIsNone(p["newest_verified_off_machine"])
-        self.assertEqual(p["would_lose"], {"row": "none", "text": "everything"})
+        self.assertEqual(p["would_lose"], {"row": "none", "text": "No off-machine recovery established"})
         out = self.writer(rclone_config=conf).run()[0]
         self.assertEqual((out.state, out.failure), ("failed", "target_rebound"))
         self.assertEqual(dict(self.state_of(t["target_id"]))[first.name], "current")
@@ -2111,10 +3350,10 @@ class SixthRepairs(_RepairHelpers, BackupCase):
             first = self.writer().run()[0]
         (c,) = self.writer().copies(t["target_id"])
         self.assertTrue(c["off_machine"])
-        # Without the stand-in the same name resolves on this machine: the copy keeps the place
-        # it was written to, and the target is not reused under the new meaning.
-        p = backup.protection(self.committer._connection(), self.tenant)
-        self.assertEqual(p["newest_verified_off_machine"]["name"], first.name)
+        with mock.patch.object(backup, "physical_place", return_value=("remote", "drive", "elsewhere", "archive")):
+            p = self.writer().protection(self.committer._connection())
+        self.assertIsNone(p["newest_verified_off_machine"])
+        self.assertEqual(p["targets"][0]["last_verified_success"]["name"], first.name)
         out = self.writer().run()[0]
         self.assertEqual((out.state, out.failure), ("failed", "target_rebound"))
 
@@ -2174,14 +3413,15 @@ class SeventhRepairs(_RepairHelpers, BackupCase):
 
         def lost_second_record(w, **kw):
             if kw["state"] == "failed" and kw["prior_state"] == "staged" and not kw["may_exist"]:
-                raise OSError("local log append failed")
+                raise rl.CopyUnavailable(copy="local", reason="io_error")
             return real(w, **kw)
         with off_machine_stand_in(), \
                 mock.patch.object(archive, "build",
                                   side_effect=UpmsError("archive_failed", reason="incomplete")), \
                 mock.patch.object(backup.Writer, "record", lost_second_record):
-            with self.assertRaises(OSError):
+            with self.assertRaises(UpmsError) as caught:             # the build failed first (F-B62-03)
                 self.writer().run()
+        self.assertEqual(caught.exception.to_dict(), {"error": "archive_failed", "reason": "incomplete"})
         (c,) = self.writer().copies(t["target_id"])
         self.assertEqual((c["state"], c["may_exist"], c["claimed"], c["off_machine"]),
                          ("staged", False, [], False))

@@ -4,12 +4,14 @@ from __future__ import annotations
 import io
 import json
 import unittest
+from contextlib import ExitStack
 from unittest import mock
 
-from upms import authz, cli, coordination, delivery, mcp, reads, refsize
+from upms import authz, checkpoint, cli, coordination, daemon, delivery, mcp, reads, refsize, release
+from upms.errors import UpmsError
 from upms.ids import new_id
 
-from .test_session_capture import CaptureCase, NONE
+from .test_session_capture import CaptureCase, NONE, fields
 
 
 class CoordinationCase(CaptureCase):
@@ -38,6 +40,10 @@ class CoordinationCase(CaptureCase):
     def create(self, conn=None, choice=None, **fields):
         args, offer = self.offer(conn, **fields)
         label = args["key"] if isinstance(args["key"], str) else args["key"].get("identifier", "label")
+        while token := offer["continuation_token"]:         # §12.1 item 1: every page before the choice
+            out = self.send(conn or self.mcp, "record_coordination", continuation_token=token)
+            page = json.loads(out["result"])["key_offer"]
+            offer = {**page, "offer_id": offer["offer_id"]}
         env = self.write(args, offer, choice or {"new": {"label": label, "language": "en"}}, conn)
         self.assertIsNone(env["error"])
         return env["result"]
@@ -55,7 +61,104 @@ class CoordinationCase(CaptureCase):
         return json.loads(out["result"])["lines"][0]
 
 
+class RemovalRead(CoordinationCase):
+    def test_p72_coordination_snapshot_cannot_open_a_withdrawn_key(self):
+        target = self.create(value="old coordination value")["revision_id"]
+        cache, scope = self.inst.committer.key_cache, self.ids["scope"]
+        original = coordination._open
+        opened = []
+
+        def cross(conn, committer, revision, purpose, sealed):
+            if revision == target and not opened:
+                def fence(txn):
+                    cache.drop_subject(target)
+                    release.fence(txn, [scope])
+                committer.internal(fence)
+                try:
+                    return original(conn, committer, revision, purpose, sealed)
+                finally:
+                    opened.append(cache.holds(identity, 1))
+            return original(conn, committer, revision, purpose, sealed)
+
+        identity, = self.sql("SELECT key_id FROM canonical.key_inventory WHERE subject_ref=%s", (target,))[0]
+        with mock.patch.object(coordination, "_open", side_effect=cross):
+            self.line(target)
+        self.assertEqual(opened, [False], "an old coordination snapshot refilled the invalidated key")
+
+
 class KeysAndConflicts(CoordinationCase):
+    def test_p46_stale_coordination_writes_report_only_a_readable_current_revision(self):
+        label = "revision " + new_id()
+        first = self.create(key=label)
+        revision = first["revision_id"]
+        args, offer = self.offer(key=label)
+        stale = self.write(args, offer, {"supersede": revision}, expected_revision=new_id())
+        with self.subTest("explicit precondition"):
+            self.assertEqual(stale["error"], {"error": "revision_conflict", "current_revision": revision})
+        active = self.write(args, offer, {"supersede": revision})["result"]["revision_id"]
+        cases = (("record_coordination", {**args, "key_offer_ref": offer["offer_id"],
+                                          "key_choice": {"supersede": revision}}),
+                 ("close_coordination", {"revision": revision, "to_status": "fulfilled", "declarations": NONE}))
+
+        def errors(requests):
+            return [self.envelope(self.send(self.mcp, operation, request_id=request, **wire))["error"]
+                    for (operation, wire), request in zip(cases, requests)]
+
+        requests = [new_id(), new_id()]
+        with self.subTest("readable current revision"):
+            self.assertEqual(errors(requests), [{"error": "revision_conflict", "current_revision": active}] * 2)
+        self.sql("UPDATE canonical.record SET restriction_tags = ARRAY['embargo'] WHERE revision_id = %s",
+                 (active,))
+        with self.subTest("replay after narrowing"):
+            self.assertEqual(errors(requests), [{"error": "revision_conflict"}] * 2)
+        self.assertEqual(errors([new_id(), new_id()]), [{"error": "revision_conflict"}] * 2)
+
+    def test_a_refused_expand_with_a_task_reference_that_is_no_text_is_an_ordinary_refusal(self):
+        for task_ref in ("\ud800", "a\x00b", "", "t" * 129, 7):
+            with self.subTest(task_ref=task_ref):
+                out = self.send(self.mcp, "expand", revision=new_id(), task_ref=task_ref)
+                self.assertIn(self.envelope(out)["error"]["error"], ("plan_invalid", "not_found_or_unauthorized"))
+
+    def test_a_task_reference_that_is_no_text_stores_and_shows_nothing(self):
+        """F-GP50R-02: it is refused before the write or the read, and not when the answer is accounted."""
+        saved = self.envelope(self.send(self.mcp, "save_note", request_id=new_id(), text="Synthetic task note.",
+                                        declarations=NONE))
+        self.assertIsNone(saved["error"])
+        source = saved["result"]["revision_id"]
+        rendering = {"of_revision": source, "of_span": 0, "declarations": NONE, "edits": [
+            {"insert_at": 0, "text": "Annotation. ", "link_ref": source, "basis": "fixture"}]}
+        good = self.send(self.mcp, "add_rendering", request_id=new_id(), **rendering)
+        self.assertIsNone(self.envelope(good)["error"])         # only its task is wrong below
+        record = self.create()["revision_id"]
+        tables = [self.sql(f"SELECT count(*) FROM canonical.{name}") for name in ("event", "rendering")]
+        for task_ref in ("\ud800", "a\x00b", "", "t" * 129, 7):
+            for op, args in (("save_note", {"request_id": new_id(), "text": "Synthetic refused note.",
+                                            "declarations": NONE}),
+                             ("save_checkpoint", {"request_id": new_id(), "declarations": NONE,
+                                                  **{k: v for k, v in fields().items() if k != "task_ref"}}),
+                             ("get_context", {}),       # what continues the checkpoint's task
+                             ("add_rendering", {"request_id": new_id(), **rendering}),
+                             ("expand", {"revision": source}), ("expand", {"revision": record})):
+                results = "SELECT count(*) FROM canonical.idempotency"
+                (stored,), = self.sql(results)
+                with (self.subTest(op, task_ref=task_ref), ExitStack() as untouched):
+                    # A checkpoint's name is an argument of the save: its own capture refuses it, for good (D4 6.2).
+                    for owner, name in ((reads, "expand"), (reads, "_text"), (daemon.overview, "get"), (self.inst.store, "stage"),
+                                        (daemon.capture, "_quota" if op == "save_checkpoint" else "_capture")):
+                        untouched.enter_context(mock.patch.object(owner, name, side_effect=AssertionError(name + " began")))
+                    refused = self.envelope(self.send(self.mcp, op, task_ref=task_ref, **args))["error"]
+                    self.assertEqual(refused, {"error": "plan_invalid", "reason": "task_ref"})
+                    self.assertEqual(self.sql(results), [(stored + (op == "save_checkpoint"),)])
+        self.assertEqual([self.sql(f"SELECT count(*) FROM canonical.{name}")
+                          for name in ("event", "rendering")], tables)
+        # The owner's own entry, and a correction, reach the same store.
+        saving = {**fields("a\x00b"), "request_id": new_id()}
+        refused = self.envelope(self.ok(self.connection("cli"), "save_checkpoint", **saving))["error"]
+        self.assertEqual(refused, {"error": "plan_invalid", "reason": "task_ref"})
+        with self.assertRaises(UpmsError) as error:
+            checkpoint.prefix(fields("a\x00b"))
+        self.assertEqual(error.exception.to_dict(), {"error": "plan_invalid", "reason": "task_ref"})
+
     def test_T55_W6_key_choices_system_key_and_duplicate_registry(self):
         label = f"driver-{new_id()}"
         first = self.create(key=label, kind="ownership_claim")
@@ -251,6 +354,13 @@ class DecisionIntegrity(CoordinationCase):
                 self.assertTrue(exposure.startswith("releases:"))
         reported = self.record_decision(self.decision(), conn)["result"]["revision_id"]
         self.assertEqual(self.line(reported)["decision"]["status"], "reported")
+        # W-26: no surface that D1 §11 keeps out hides in a decision under a new name (F-SW26-02).
+        (logical,), = self.sql("SELECT logical_id FROM canonical.record WHERE revision_id = %s", (reported,))
+        history = self.send(self.mcp, "get_history", logical_id=logical, detail="full")
+        inspected, = [r["decision"] for r in json.loads(history["result"])["revisions"] if r["revision_id"] == reported]
+        for shown in (self.line(reported)["decision"], inspected):
+            self.assertEqual(set(shown), {"status", "kind", "decider", "authority_basis_ref", "effective_interval", "labels",
+                                          "purpose", "display"})
 
     def test_DEC1_interpretation_and_later_withdrawal_labels(self):
         event = self.direct("source of an interpretation")

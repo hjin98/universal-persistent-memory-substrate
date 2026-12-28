@@ -350,6 +350,32 @@ class ProductionRouting(unittest.TestCase):
     def _ready_held(self, reason):
         self._hold(reason, self._ordinary)
 
+    def test_rp64_the_host_admits_an_archive_restore_before_the_offer_acts(self):
+        """F-RP64-01, I-1: neither the kit is read nor a work folder made for a target or an input that is refused."""
+        from upms import restore_command
+
+        self._unenrolled()
+        fresh = self.root / "ordinary"
+        fresh.mkdir()
+        cfg = self._with(tenant="fixture", data_dir=str(fresh / "data"), pg_data=str(fresh / "data/pg"),
+                         socket=str(fresh / "runtime/upms.sock"))
+        archive, kit = put(self.root / "archive", ""), put(self.tree.paths.mounts / "verify/kit", "")
+        with patch.object(restore_command, "_read_kit", side_effect=AssertionError("the kit was read")), \
+                redirect_stderr(StringIO()):
+            self.assertNotEqual(restore_command.main(cfg, ["--archive", str(archive), "--kit", str(kit)]), 0)
+        self.assertFalse(os.path.lexists(restore_command._test_root(Path(cfg.data_dir))))
+
+    def test_rp64_an_enrolled_target_is_refused_before_the_offer_acts(self):
+        from upms import restore_command
+
+        self._enrolled_ledger()
+        cfg = self._with(tenant="fixture")
+        archive, kit = put(self.root / "archive", ""), put(self.root / "kit", "")
+        with patch.object(restore_command, "_read_kit", side_effect=AssertionError("the kit was read")), \
+                redirect_stderr(StringIO()):
+            self.assertNotEqual(restore_command.main(cfg, ["--archive", str(archive), "--kit", str(kit)]), 0)
+        self.assertFalse(os.path.lexists(restore_command._test_root(Path(cfg.data_dir))))
+
     def test_path_only_entry_classifies_the_configured_pgdata(self):
         data_dir = self.root / "configured-data"
         data_dir.mkdir()
@@ -555,7 +581,7 @@ class ProductionRouting(unittest.TestCase):
 
         self._enrolled_ledger()
         with patch.object(upgrade.Server, "admit", side_effect=AssertionError("legacy PostgreSQL helper")):
-            self._hold("stopped_source_unproved", lambda: upgrade.upgrade(self.cfg))
+            self._hold("stopped_source_unproved", lambda: upgrade.prepare_gate_b(self.cfg))
             self._hold("current_proof_required", lambda: upgrade.abandon_prepared(self.cfg))
 
     def test_W12_E10_busy_distinct_endpoint_refuses_before_sweep_and_stop(self):
@@ -735,6 +761,7 @@ class ProductionRouting(unittest.TestCase):
         inst = SimpleNamespace(cfg=cfg, fenced=daemon.threading.Event(), committer=SimpleNamespace(disk=disk),
                                replica=None, purge=None, archives=None, restore_pending=None,
                                configuration_applied=Mock(return_value=True), require_serving=Mock(),
+                               while_serving=nullcontext,
                                core_conninfo="fixture", start=Mock(), close=Mock())
         lane_worker = Mock()
         restore_args = restore_command.argparse.Namespace(
@@ -755,7 +782,7 @@ class ProductionRouting(unittest.TestCase):
             for suffix in (".cutover", ".lease"):
                 self._hold("instance_running", lambda: acquire(cfg, suffix=suffix).__enter__())
             with patch.object(daemon, "runtime_acquisition", acquire):
-                self._hold("instance_busy", lambda: upgrade.upgrade(cfg), code="unsupported_in_slice")
+                self._hold("instance_busy", lambda: upgrade.prepare_gate_b(cfg), code="unsupported_in_slice")
                 self._hold("instance_running", lambda: cli._restore_job("fixture", restore_args))
                 self._hold("instance_running", lambda: cli.init(
                     data_dir=cfg.data_dir, config_dir=cfg.owner_dir,
@@ -813,8 +840,10 @@ class ProductionRouting(unittest.TestCase):
             with patch.object(daemon, "_start_thread") as threads:
                 server.start_workers()
                 threads.assert_any_call(server._expire_staging)
+                threads.assert_any_call(server._expire_staging, True)
                 server.restore_opened({"state": "open"})
             inst.configuration_applied.assert_called()
+            inst.require_serving.reset_mock()               # each answer checked the session too
             with patch.object(server, "_stop", Mock(wait=Mock(side_effect=(False, True)))):
                 self.assertIsNone(in_thread(server._watch_serving))
             inst.require_serving.assert_called_once_with(registry=False)
@@ -903,7 +932,7 @@ class ProductionRouting(unittest.TestCase):
               patch.object(cli, "_initialize", side_effect=AssertionError("initialized instance")),
               daemon.runtime_acquisition(cfg)):
             for reason, code, direct in (
-                ("instance_busy", "unsupported_in_slice", lambda: upgrade.upgrade(cfg)),
+                ("instance_busy", "unsupported_in_slice", lambda: upgrade.prepare_gate_b(cfg)),
                 ("instance_running", "restore_incomplete", lambda: cli._restore_job("fixture", args)),
                 ("instance_running", "restore_incomplete", child_restore),
                 ("instance_running", "restore_incomplete", lambda: init(host_fixture.Path(cfg.socket).parent)),
@@ -1105,13 +1134,13 @@ class ProductionRouting(unittest.TestCase):
         committer = SimpleNamespace(data_dir=cfg.data_dir, tenant_id="fixture", kms=object(),
                                     conninfo="fixture", internal=first_effect)
         ops = SimpleNamespace(committer=committer)
-        inst = SimpleNamespace(cfg=cfg, replica=SimpleNamespace(startup_replay=False),
+        inst = SimpleNamespace(cfg=cfg, replica=SimpleNamespace(startup_replay=False, gated=False),
                                logged=ops, kms=committer.kms, store=object(), _log_key=b"fixture")
         archives = archive_ops.ArchiveOperations.__new__(archive_ops.ArchiveOperations)
         archives.instance = inst
         archives.closing = SimpleNamespace(is_set=lambda: False)
         archives.busy = SimpleNamespace(acquire=lambda **_: self.fail("archive dispatch crossed the gate"))
-        archives.deadline = None
+        archives.deadline, archives.kept_results = None, {}
         archives.principal = "fixture"
         archives.hook = first_effect
         writer = archives.writer(controlled=False)
@@ -1202,7 +1231,7 @@ class ProductionRouting(unittest.TestCase):
         put(self.switch, "disabled\n")
         holder = SimpleNamespace(instance=SimpleNamespace(cfg=self.cfg, fenced=SimpleNamespace(is_set=lambda: False)),
                                  _admission=Lock(), _quiescing=False, _active_requests=0)
-        conn = SimpleNamespace(handle=lambda _: self.fail("dispatched before admission"))
+        conn = SimpleNamespace(handle=lambda _: self.fail("dispatched before admission"), _agent_accounts=lambda op: False)
         for op in ("restore_acknowledge", "restore_attest_continuity", "restore_resolve", "restore_review",
                    "restore_repair_payloads", "restore_prepare_live", "backup_status", "backup_inventory",
                    "backup_kit", "backup_config_set", "backup_run", "backup_reconcile", "cancel_deletion",
@@ -1380,8 +1409,9 @@ class ProductionRouting(unittest.TestCase):
 
         put(self.switch, "disabled\n")
         inst = SimpleNamespace(cfg=self.cfg, fenced=Mock(is_set=Mock(return_value=False)),
-                               require_serving=Mock(), retry_replica=Mock(), replica=SimpleNamespace(
-                                   startup_replay=False, backups=Mock()), index_jobs=Mock(),
+                               require_serving=Mock(), retry_replica=Mock(), _record_mirror=Mock(),
+                               recheck_repairs=Mock(), replica=SimpleNamespace(
+                                   startup_replay=False, gated=False, mirror_failure=None, backups=Mock()), index_jobs=Mock(),
                                committer=SimpleNamespace(
                                    disk=SimpleNamespace(refresh=Mock(), status=Mock(return_value={"state": "available"})),
                                    label_model=object()),
@@ -1397,14 +1427,15 @@ class ProductionRouting(unittest.TestCase):
             for method in (daemon.Daemon._watch_serving, daemon.Daemon._detect_deferred_languages,
                            daemon.Daemon._monitor_disk, daemon.Daemon._purge_deletions,
                            daemon.Daemon._refresh_segments, daemon.Daemon._project_hubs,
-                           daemon.Daemon._expire_staging, daemon.Daemon._retry_replica,
+                           daemon.Daemon._expire_staging, lambda held: daemon.Daemon._expire_staging(held, True),
+                           daemon.Daemon._retry_replica,
                            daemon.Daemon._replica_backups):
                 holder._stop = Mock(wait=Mock(side_effect=(False, True)),
                                     is_set=Mock(side_effect=(False, True)))
                 method(holder)
             self._hold("gate_b_enablement_closed", lambda: daemon.Daemon._embed_labels_once(holder))
             for probe in (*probes, inst.require_serving, inst.retry_replica, inst.replica.backups.tick,
-                          inst.index_jobs.refresh_segments, inst.committer.disk.refresh,
+                          inst.recheck_repairs, inst.index_jobs.refresh_segments, inst.committer.disk.refresh,
                           inst.index_outbox.drain_ready, inst.projection.run):
                 probe.assert_not_called()
         holder.shutdown.assert_called_once()
@@ -2236,10 +2267,14 @@ class ProductionRouting(unittest.TestCase):
             place.mkdir(mode=0o700)
             put(place / "held", "")
             put(place / "kept", "")
+        attempted = []
+        expected = {"size": 12, "sha256": "a" * 64, "revision": 1}
         writer = SimpleNamespace(copies=lambda _: [{"state": "unreachable", "current_at": 1, "may_exist": True,
-                                                    "name": "copy", "archive_id": "a"}],
-                                 kms=SimpleNamespace(get_secret=lambda _: b"fixture"))
-        target = SimpleNamespace(fetch=lambda *_: (_ for _ in ()).throw(OSError()))
+                                                    "name": "copy", "backup_id": "b"}],
+                                 _conn=lambda: nullcontext(None), tenant_id="t",
+                                 proved=lambda *_: {"b": SimpleNamespace(witness=expected)},
+                                 _verify_present=backup.Writer._verify_present)
+        target = SimpleNamespace(remote=False, verify=lambda *args: attempted.append(args) or False)
 
         def put_archive(place):
             backup.LocalTarget("fixture", str(place)).put(str(source), "copy")
@@ -2252,7 +2287,8 @@ class ProductionRouting(unittest.TestCase):
 
         def verify_returns(place):
             writer.staging_root = str(place / "archive-staging")
-            backup.Writer.verify_returns(writer, "fixture", target, {"copy"})
+            with patch.object(backup, "current_config", return_value=None):
+                backup.Writer.verify_returns(writer, "fixture", target, {"copy"})
 
         def log_copy(place, log=None):
             log = place if log is None else log
@@ -2270,8 +2306,15 @@ class ProductionRouting(unittest.TestCase):
             with self.subTest(operation=operation.__name__):
                 before = set((self.root / "ordinary").iterdir())
                 operation(self.root / "ordinary")
+                if operation is verify_returns:
+                    self.assertEqual(attempted, [("copy", expected["size"], expected["sha256"])])
+                    self.assertEqual(set((self.root / "ordinary").iterdir()), before)
+                    self._hold("scratch_target_unadmitted", lambda: operation(slot / "placed"),
+                               code="schema_unsupported")
+                    self.assertEqual(len(attempted), 1)
+                    continue
                 self.assertNotEqual(set((self.root / "ordinary").iterdir()), before)
-                if operation in (verify_returns, log_copy):
+                if operation is log_copy:
                     self._hold("scratch_target_unadmitted", lambda: operation(slot / "placed"),
                                code="schema_unsupported")
                     continue

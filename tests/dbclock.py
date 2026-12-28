@@ -1,4 +1,4 @@
-"""The controllable database clock (evidence 1.89 §1 principle 2, F-A16C8-03).
+"""The controllable database clock (evidence 1.90 §1 principle 2, F-A16C8-03).
 
 Every SQL time function a UPMS session calls without a schema (now, clock_timestamp,
 statement_timestamp, transaction_timestamp) resolves through the database's search_path to these,

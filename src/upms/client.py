@@ -9,7 +9,7 @@ import socket
 
 from . import credentials
 from .errors import CODES, UpmsError
-from .protocol import read_frame, write_frame
+from .protocol import ProtocolError, encode_frame, read_frame, send_frame
 
 
 def _raise(frame: dict) -> None:
@@ -18,6 +18,10 @@ def _raise(frame: dict) -> None:
     if code in CODES:
         raise UpmsError(code, **fields)
     raise ConnectionError("unexpected answer from upmsd")
+
+
+class RequestEncodingError(ValueError):
+    """The request could not be framed locally. No bytes were sent."""
 
 
 class Client:
@@ -43,8 +47,7 @@ class Client:
         s.connect(self._path)
         self._sock = s
         self._r, self._w = s.makefile("rb"), s.makefile("wb")
-        write_frame(self._w, self.greeting())
-        answer = read_frame(self._r)
+        answer = self._exchange(self.greeting())
         if answer is None:
             raise ConnectionError("upmsd closed the connection")
         if "error" in answer:
@@ -56,8 +59,7 @@ class Client:
     def call(self, op: str, /, **args) -> dict:
         """``op`` is positional-only: an argument of that name, or ``self``, is data (F-I8BR-02)."""
         rid, self._next = self._next, self._next + 1
-        write_frame(self._w, {"id": rid, "op": op, "args": args}, declared_files=True)
-        answer = read_frame(self._r)
+        answer = self._exchange({"id": rid, "op": op, "args": args}, declared_files=True)
         if answer is None:
             raise ConnectionError("upmsd closed the connection")
         if answer.get("id") != rid:
@@ -65,6 +67,33 @@ class Client:
         if "error" in answer:
             _raise(answer)
         return answer["result"]
+
+    def _exchange(self, frame, **options):
+        try:
+            data = encode_frame(frame, **options)
+        except (ProtocolError, ValueError, TypeError, RecursionError):
+            raise RequestEncodingError from None
+        self._w.write(data)
+        self._w.flush()
+        return read_frame(self._r)
+
+    def interrupt(self) -> None:
+        """End the connection from another thread: a call that waits for its answer never reads it."""
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except (OSError, AttributeError):
+            pass
+
+    def forget(self, *, closing: bool) -> None:
+        """Let go of the last answer, which the reader's buffer still holds; with ``closing``, after
+        ``interrupt``, also of one that nobody read."""
+        read = getattr(self, "_r", None)
+        if closing:
+            self.close()
+        elif self._sock is not None:
+            self._r = self._sock.makefile("rb")
+        if read is not None and not read.closed:
+            read.close()
 
     def close(self) -> None:
         if self._sock is not None:
@@ -86,8 +115,24 @@ class Client:
 class IndexClient(Client):
     """The indexer authenticates as itself, without an owner's credential."""
 
-    def __init__(self, socket_path: str, places: credentials.CredentialPlaces) -> None:
+    def __init__(self, socket_path: str, places: credentials.CredentialPlaces, guard=None) -> None:
+        self.guard = guard
         super().__init__(socket_path, b"", credentials.read_credential(places.path("indexer")))
 
     def greeting(self) -> dict:
-        return {"op": "indexer_hello", "credential": self._transmitter.hex()}
+        from .index_jobs import worker_build
+
+        return {"op": "indexer_hello", "credential": self._transmitter.hex(), "build": worker_build()}
+
+    def _exchange(self, frame, **options):
+        if self.guard is None:
+            return super()._exchange(frame, **options)
+        try:
+            self.guard.check()
+            send_frame(self._sock, encode_frame(frame, **options), self.guard.admit)
+            reply = read_frame(self._r)
+            self.guard.check()
+            return reply
+        except BaseException:
+            self.close()
+            raise

@@ -2,20 +2,26 @@
 from __future__ import annotations
 
 import contextlib
+import errno
+from concurrent.futures import ThreadPoolExecutor
 import io
+from itertools import product
 import json
 import os
 from pathlib import Path
 import tempfile
 import threading
+import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
 import psycopg
 
-from upms import authz, bootstrap, capture, checkpoint, cli, config, crypto, daemon, delivery, mcp, reads
-from upms import recovery_log, release, restore, tokens
+from upms import authz, bootstrap, capture, checkpoint, cli, config, crypto, daemon, deferred_language, delivery, mcp, reads
+from upms import keys, recovery_log, release, restore, tokens
 from upms.client import Client
+from upms.committer import request_ref
 from upms.errors import UpmsError
 from upms.ids import new_id
 from upms.objectstore import ObjectStore, STAGING_EXPIRY_SECONDS
@@ -76,9 +82,22 @@ class CaptureCase(skeleton.SessionCase):
         return self.envelope(self.ok(conn or self.mcp, "save_checkpoint", **values, **args))
 
     def latest(self, task):
+        owner, scope = self.ids["owner"], self.ids["scope"]
+        caller = authz.Caller(owner)
+        committer = self.inst.committer
+        key = checkpoint.task_key(committer, scope, task)
         with reads.read_snapshot(self.core_dsn) as conn:
-            return checkpoint.latest(conn, self.inst.committer, self.inst.store,
-                                     caller=authz.Caller(self.ids["owner"]), scope=self.ids["scope"], task_ref=task)
+            rows, _ = checkpoint.latest_rows(
+                conn, self.tenant, [scope], 2**63 - 1, lambda _: None,
+                lambda rev: authz.readable(conn, caller, rev), key, principal=owner, check=lambda: None)
+            row = rows.get((scope, key))
+            if row is None:
+                return None
+            target = reads.target(conn, caller, self.tenant, row.revision)
+            position, payload, _ = checkpoint.project(
+                conn, committer, self.inst.store, caller, row.revision, target=target, check=lambda: None)
+            payload["watermark_position"] = position
+            return {"revision_id": row.revision, "payload": payload}
 
     def turn(self, role="agent", **args):
         args.setdefault("session_id", self.mcp.session_id)
@@ -149,7 +168,8 @@ class Checkpoints(CaptureCase):
         payload = result["payload"]
         self.assertEqual(payload["watermark_position"], pos)
         self.assertEqual(payload["confirmed_work"], [
-            {"text": "reported progress", "evidence_refs": [], "claimed_by": "session:" + self.mcp.session_id},
+            {"text": "reported progress", "evidence_refs": [], "claimed_by": "session:" + self.mcp.session_id,
+             "status": "claimed by session:" + self.mcp.session_id},
             {"text": "referenced progress", "evidence_refs": [evidence]}])
         for key in checkpoint.FIELDS - {"confirmed_work"}:
             self.assertEqual(payload[key], v[key])
@@ -162,6 +182,603 @@ class Checkpoints(CaptureCase):
                          (second,))
         self.assertEqual([a for a, _ in spans], [0] + [b for _, b in spans[:-1]])
         self.assertEqual(spans[-1][1], payload_bytes)
+
+    def exchange(self, requests, transmitter="mcp", begin=lambda number: None, after=lambda number: None):
+        """The replies to ``requests`` on one connection of the daemon's own frame loop, without what differs each time;
+        a refusal in an envelope is accounted. ``begin`` and ``after`` run around the work for each request."""
+        frames, replies, dispatch = io.BytesIO(), io.BytesIO(), self.d.dispatch
+
+        def dispatched(conn, frame):
+            if frame["op"] != "session_open":
+                begin(frame["id"])
+            args = frame["args"]
+            if transmitter == "cli" and frame["op"] == "add_restriction_tag" and {"target", "tag"} <= args.keys():
+                question = dispatch(conn, {"id": frame["id"], "op": "restriction_tag_question",
+                                           "args": {key: args[key] for key in ("target", "tag")}})
+                if "result" in question:
+                    args["confirmation_token"] = question["result"]["confirmation_token"]
+                else:
+                    after(frame["id"])
+                    return question
+            reply = dispatch(conn, frame)
+            if frame["op"] != "session_open":
+                after(frame["id"])
+            return reply
+
+        write_frame(frames, {"op": "hello", "owner_credential": self.secret["owner"].hex(),
+                             "transmitter_credential": self.secret[transmitter].hex()})
+        if transmitter == "mcp":
+            write_frame(frames, {"id": len(requests), "op": "session_open", "args": {
+                "request_id": new_id(), "integration": {"name": "codex", "build": "t"}}})
+        for number, (op, args) in enumerate(requests):
+            write_frame(frames, {"id": number, "op": op, "args": args})
+        frames.seek(0)
+        with mock.patch.object(self.d, "dispatch", dispatched):
+            self.d.serve(daemon.Connection(self.d, daemon.Peer(1, os.geteuid(), os.getegid())), frames, replies)
+        answers = [json.loads(line) for line in replies.getvalue().splitlines()][-len(requests):]
+        self.assertEqual([answer.pop("id", None) for answer in answers], [*range(len(requests))], "the connection was closed")
+        for number, answer in enumerate(answers):
+            if "envelope" in answer.get("result", ()):
+                answers[number] = answer = json.loads(answer["result"]["envelope"])
+                self.assertEqual(self.release_row(answer["release_record_ref"])[:2], ("size_only", 0))
+        return answers
+
+    @contextlib.contextmanager
+    def store_away(self, fails):
+        """While ``fails(n)`` holds for the KMS call number ``n``, that call finds the key store's file gone (F-B26-01)."""
+        kms, calls = self.inst.committer.kms, []
+
+        def reading(act):
+            def called(*args):
+                calls.append(act.__name__)
+                if not fails(len(calls) - 1):
+                    return act(*args)
+                os.rename(kms._path, kms._path + ".away")
+                try:
+                    return act(*args)
+                finally:
+                    os.rename(kms._path + ".away", kms._path)
+            return called
+
+        with mock.patch.object(kms, "wrap", reading(kms.wrap)), mock.patch.object(kms, "unwrap", reading(kms.unwrap)):
+            yield calls
+
+    def durable(self):
+        """How many events, stored requests and results there are, and the log's last position."""
+        return *self.sql("SELECT (SELECT count(*) FROM canonical.event), (SELECT count(*) FROM canonical.idempotency),"
+                         " (SELECT count(*) FROM canonical.result_record)")[0], self.inst.logged.log.head
+
+    def test_p37r_a_save_that_the_kms_or_a_rotation_stops_is_refused_and_can_be_sent_again(self):
+        """D4 §15 (F-B23-02, F-B26-06). Each call to the KMS during a save fails in turn, with and without a rotation
+        just before the commit; then the old scope key is destroyed too. The agent gets its envelope, nothing is stored,
+        and the same request on the same connection commits once."""
+        kms, committer, scope = self.inst.committer.kms, self.inst.committer, self.ids["scope"]
+        commit, saves = committer.commit_bound, {"save_note": lambda: {"text": "A note beside a rotation.", "marks": []},
+                                                 "save_checkpoint": fields}
+
+        def run(op, fail=None, rotate=False, destroy=False):
+            """The replies to one save sent three times, and whether its KMS call number ``fail`` came."""
+            saving, came, states = False, 0, []
+
+            def fails(_):
+                nonlocal came
+                came += saving
+                return saving and came - 1 == fail
+
+            def committing(**args):
+                nonlocal rotate, saving
+                if rotate and saving:
+                    rotate = saving = False
+                    out = keys.rotate_scope_key(committer, scope)
+                    if destroy:
+                        kms.destroy_scope_key(out["retired"])
+                    saving = True
+                return commit(**args)
+
+            def begin(number):
+                nonlocal saving
+                saving = number == 0                        # only the first save is disturbed
+                states.append(self.durable())
+
+            args = {**saves[op](), "declarations": NONE, "request_id": new_id()}
+            with self.store_away(fails), mock.patch.object(committer, "commit_bound", committing):
+                answers = self.exchange([(op, args)] * 3, begin=begin)
+            states.append(self.durable())
+            self.assertEqual(states[-1][0], states[0][0] + 1)
+            return answers, came > fail if fail is not None else None, states
+
+        def refused(outcome, reason):
+            (first, second, third), _, states = outcome
+            self.assertEqual(first["error"], {"error": "payload_unavailable", "reason": reason})
+            self.assertEqual(states[1], states[0], "a refused save left something behind")
+            self.assertEqual(second["result"]["revision_id"], third["result"]["revision_id"])
+
+        for op, rotate in ((op, rotate) for op in saves for rotate in (False, True)):
+            fail, came = 0, True
+            while came:
+                with self.subTest(op=op, rotate=rotate, fail=fail):
+                    came = False
+                    outcome = run(op, fail, rotate)
+                    came = outcome[1]
+                    if came:
+                        refused(outcome, "kms")
+                fail += 1
+            # The key of the text, the same for the fields, the key of the result; a note's key is wrapped again.
+            self.assertGreaterEqual(fail - 1, 5 if rotate and op == "save_note" else 3)
+        with self.subTest("the scope key is gone"):
+            refused(run("save_note", rotate=True, destroy=True), "key")
+        with self.subTest("a checkpoint takes the current one"):
+            answers, *_ = run("save_checkpoint", rotate=True, destroy=True)
+            self.assertEqual([answer["error"] for answer in answers], [None] * 3)
+            self.assertEqual(len({answer["result"]["revision_id"] for answer in answers}), 1)
+
+    def test_p37r2_a_change_that_the_kms_stops_says_how_far_it_came(self):
+        """D4 §§14.2, 15 (F-B26-02). Each call to the KMS during a change fails in turn. Before its entry is in the log
+        nothing has happened; after it the request is pending, its repeat too, until one gets the outcome. Then only
+        the result can be missing."""
+        committer, log = self.inst.committer, self.inst.logged.log
+
+        def note():
+            return self.direct("old words")
+
+        def grant():
+            (current,), = self.sql("SELECT coalesce(max(revision_no), 0) FROM canonical.session_grant WHERE session_id = %s",
+                                   (self.mcp.session_id,))
+            return {"session_id": self.mcp.session_id, "expected_revision": current,
+                    "grant": {**bootstrap.DEFAULT_SESSION_GRANT, "read": False}}
+
+        changes = {"correct": lambda: {"target_revision": note(), "replacement": "new words"},
+                   "redact": lambda: {"event_revision": note(), "remove_spans": [{"byte_start": 0, "byte_end": 3}]},
+                   "add_restriction_tag": lambda: {"target": note(), "tag": "health"},
+                   "set_session_grant": grant}
+
+        def run(op, fail):
+            """One change sent five times: its call ``fail`` fails, then all do, then none twice, then all again."""
+            args, sending, came, heads = {**make(), "request_id": new_id()}, None, 0, [log.head]
+            ref = request_ref(committer.request_key, self.tenant, self.ids["owner"], args["request_id"])
+            stored = []
+
+            def fails(_):
+                nonlocal came
+                came += sending == 0
+                return sending in (1, 4) or sending == 0 and came - 1 == fail
+
+            def begin(number):
+                nonlocal sending
+                sending = number
+                if number == 4:                             # the result is opened again
+                    committer.key_cache.drop_subject(stored[-1][0][0])
+
+            def after(number):
+                heads.append(log.head)
+                stored.append(self.sql("SELECT result_ref, outcome FROM canonical.idempotency WHERE request_ref = %s", (ref,)))
+
+            with self.store_away(fails):
+                answers = self.exchange([(op, args)] * 5, "cli", begin, after)
+            if came <= fail:
+                return False
+            outage = {"error": "payload_unavailable", "reason": "kms"}
+            for number in (0, 1):
+                self.assertEqual(stored[number], [])
+                logged = heads[number + 1] > heads[0]
+                expected = {**outage, "pending": True, "request_id": args["request_id"]} if logged else outage
+                error = answers[number]["error"]
+                self.assertEqual(error if isinstance(error, dict) else answers[number], expected)
+            entries = [e.position for e in log.entries() if e.body.get("request_binding", {}).get("request_ref") == ref.hex()]
+            self.assertEqual(len(entries), 1, "the change is in the log more than once")
+            self.assertEqual(log.resolved()[entries[0]].body["kind"], "commit")
+            again, replay = (answer["result"] for answer in answers[2:4])
+            self.assertEqual(again, {**replay, "replayed": False})
+            self.assertTrue(replay["replayed"])
+            error = answers[4]["error"]
+            self.assertEqual(error if isinstance(error, dict) else answers[4],
+                             {**outage, "outcome": "committed", "request_id": args["request_id"],
+                              "result_available": False})
+            self.assertEqual(heads[3:], heads[3:4] * 3)
+            pending.append(heads[1] > heads[0])
+            return True
+
+        for op, make in changes.items():
+            pending, fail, came = [], 0, True
+            while came:
+                with self.subTest(op, fail=fail):
+                    came = False
+                    came = run(op, fail)
+                fail += 1
+            self.assertIn(True, pending, op)
+            self.assertEqual(False in pending, op in ("correct", "redact"), op)     # their text is staged first
+
+    @contextlib.contextmanager
+    def standby_away(self, committed=()):
+        """The standby does not answer. A canonical transaction of the operations in ``committed`` is done by then."""
+        committer = self.inst.committer
+        real, commit, now = committer._transaction, committer.commit_bound, []
+
+        @contextlib.contextmanager
+        def transaction(conn, **options):
+            if not now:                       # this cut leaves reply accounting usable
+                with real(conn, **options):
+                    yield
+                return
+            if now and now[-1] in committed:
+                with real(conn, **options):
+                    yield
+            raise UpmsError("replica_unavailable")
+
+        def commit_bound(**args):
+            now.append(args["operation"])
+            try:
+                return commit(**args)
+            finally:
+                now.pop()
+
+        with mock.patch.object(committer, "_transaction", transaction), \
+                mock.patch.object(committer, "commit_bound", commit_bound):
+            yield
+
+    def refusal(self, answer):
+        return answer["error"] if isinstance(answer.get("error"), dict) else answer
+
+    def test_p39_a_change_that_the_standby_stops_says_how_far_it_came(self):
+        """D4 §§14.2, 14.5 (F-P37R2-04, F-B29-05). The standby is lost after the canonical commit, and is still away at
+        the repeat. The first answer is that the change is pending. The repeat completes the decision from the row, so it
+        names the outcome, but only to this request. Then the result follows."""
+        log, args = self.inst.logged.log, {"target": self.direct("old words"), "tag": "health", "request_id": new_id()}
+        outage = {"error": "replica_unavailable"}
+        with self.standby_away(committed=("restriction_tag",)):
+            first, = self.exchange([("add_restriction_tag", args)], "cli")
+        self.assertEqual(self.refusal(first), {**outage, "pending": True, "request_id": args["request_id"]})
+        position = log.head
+        self.assertNotIn(position, log.resolved())
+        with self.standby_away():
+            other, = self.exchange([("add_restriction_tag", {**args, "tag": "legal"})], "cli")
+            self.assertEqual(self.refusal(other), {"error": "idempotency_conflict"})
+            self.assertNotIn(position, log.resolved())      # nor does it act on the entry (F-GP39-01)
+            second, other = self.exchange([("add_restriction_tag", args),
+                                           ("add_restriction_tag", {**args, "tag": "legal"})], "cli")
+            with mock.patch.object(self.inst.logged.handlers["restriction_tag"], "authorize",
+                                   side_effect=UpmsError("forbidden")):
+                revoked, = self.exchange([("add_restriction_tag", args)], "cli")
+        self.assertEqual(log.resolved()[position].body["kind"], "commit")
+        self.assertEqual(self.refusal(second), {**outage, "outcome": "committed",
+                                                "result_available": False, "request_id": args["request_id"]})
+        self.assertEqual(self.refusal(other), {"error": "idempotency_conflict"})
+        self.assertEqual(self.refusal(revoked), {"error": "forbidden"})
+        third, = self.exchange([("add_restriction_tag", args)], "cli")
+        self.assertEqual((third["result"]["outcome"], third["result"]["replayed"]), ("committed", True))
+        self.assertEqual(log.head, position + 1)
+
+        # Amendment 14 §14.2, e: authorization also holds at selection of a
+        # dependency refusal, after replay has already read the committed row.
+        ops = self.inst.logged
+        handler = ops.handlers["restriction_tag"]
+        authorize = handler.authorize
+        consent = log.entry(position).body["replayable_state"]["consent"]
+        withdrawn = False
+
+        def late_withdrawal(_):
+            nonlocal withdrawn
+            withdrawn = True
+            raise UpmsError("replica_unavailable")
+
+        def only_while_authorized(*given, **options):
+            if withdrawn:
+                raise UpmsError("forbidden")
+            return authorize(*given, **options)
+
+        with mock.patch.object(handler, "authorize", side_effect=only_while_authorized), \
+                self.assertRaises(UpmsError) as stopped:
+            ops.run(principal=self.ids["owner"], request_id=args["request_id"], operation="restriction_tag",
+                    args={**{k: v for k, v in args.items() if k != "request_id"}, "consent": consent},
+                    finish=late_withdrawal)
+        self.assertTrue(withdrawn)
+        self.assertEqual(stopped.exception.to_dict(), {"error": "forbidden"})
+
+    def test_p39_a_committed_change_is_decided_while_its_result_cannot_be_opened(self):
+        """D4 §14.2 (d) (F-B29-05): the committed row holds all that the decision states, so neither the change's own
+        repeat nor a later change waits for the key of its result. The repeat says what it lacks."""
+        committer, ops = self.inst.committer, self.inst.logged
+
+        def stopped():
+            """A change that is committed and has no decision, and its result's key is not in memory."""
+            args = {"target_revision": self.direct("old words"), "replacement": "new words", "request_id": new_id()}
+            failpoint = delivery.Failpoints({"commit.before_decision": "fail"})
+            with mock.patch.object(ops, "hook", failpoint.hit):
+                self.exchange([("correct", args)], "cli")
+            position = ops.log.head
+            self.assertNotIn(position, ops.log.resolved())
+            (result,), = self.sql("SELECT result_ref FROM canonical.idempotency WHERE log_position = %s", (position,))
+            committer.key_cache.drop_subject(result)
+            return args, position
+
+        for name in ("its repeat", "the start"):
+            args, position = stopped()
+            with self.subTest(name), self.store_away(lambda _: True):
+                if name == "its repeat":
+                    answer, = self.exchange([("correct", args)], "cli")
+                    self.assertEqual(self.refusal(answer),
+                                     {"error": "payload_unavailable", "reason": "kms", "outcome": "committed",
+                                      "result_available": False, "request_id": args["request_id"]})
+                else:
+                    self.assertEqual(ops.resolve_unresolved(), [(position, "committed")])
+                self.assertEqual(ops.log.resolved()[position].body["kind"], "commit")
+            answer, = self.exchange([("correct", args)], "cli")
+            self.assertTrue(answer["result"]["replayed"])
+
+    def test_p39_an_outage_after_the_decision_says_what_stands(self):
+        """D4 §§13.2, 15 (F-P37R2-04, F-B29-05): the change is in force while its end cannot be recorded."""
+        def grant():
+            return {"session_id": self.mcp.session_id, "expected_revision": self.sql(
+                        "SELECT coalesce(max(revision_no), 0) FROM canonical.session_grant WHERE session_id = %s",
+                        (self.mcp.session_id,))[0][0], "grant": bootstrap.DEFAULT_SESSION_GRANT}
+
+        old = self.direct("old words")
+        for op, args in (("correct", {"target_revision": old, "replacement": "new words"}),
+                         ("redact", {"event_revision": self.direct("other words"),
+                                     "remove_spans": [{"byte_start": 0, "byte_end": 3}]}),
+                         ("add_restriction_tag", {"target": self.direct("more words"), "tag": "health"}),
+                         ("set_session_grant", grant())):
+            for code in ("replica_unavailable", "barrier_deadline_failed"):
+                with self.subTest(op, code=code):
+                    request = {**args, "request_id": args.setdefault("request_id", new_id())}
+                    with mock.patch.object(release, "wait_for_senders", side_effect=UpmsError(code)):
+                        answer, = self.exchange([(op, request)], "cli")
+                    more = ({"outcome": "committed", "result_available": False, "request_id": request["request_id"]}
+                            if code == "replica_unavailable" else {})
+                    self.assertEqual(self.refusal(answer), {"error": code, **more})
+
+    def test_p39_a_replacement_that_a_later_change_completes_is_published(self):
+        """D4 §8.2 steps 5-7. The next change completes a pending correction and wakes the publication worker."""
+        ops, store, committer = self.inst.logged, self.inst.store, self.inst.committer
+        handler, publish = ops.handlers["correction"], store.publish
+
+        def waiting():
+            args = {"target_revision": self.direct("old words"), "replacement": "new words", "request_id": new_id()}
+            with self.store_away(lambda n: n == 1):
+                answer, = self.exchange([("correct", args)], "cli")
+            self.assertTrue(self.refusal(answer)["pending"])
+            return ops.log.entry(ops.log.head).body["replayable_state"]["replacement"]
+
+        others = iter([self.direct(f"another note {n}") for n in range(3)])
+
+        def another():
+            answer, = self.exchange([("add_restriction_tag", {"target": next(others), "tag": "health",
+                                                              "request_id": new_id()})], "cli")
+            self.assertEqual(answer["result"]["outcome"], "committed")
+
+        def staging_task():
+            self.assertTrue(ops.publication_ready.is_set() or handler.unpublished)
+            with mock.patch.object(self.d, "_stop", mock.Mock(is_set=mock.Mock(side_effect=[False, False, True]))):
+                self.d._publish_payloads()
+
+        held = []
+
+        def publishing(staged, **options):
+            held.append((committer._commit_lock._is_owned(), len(ops._lock._turns)))
+            return publish(staged, **options)
+
+        revision = waiting()
+        self.assertFalse(store.exists(revision))
+        with mock.patch.object(store, "publish", publishing):
+            another()
+            self.assertEqual(held, [])
+            self.assertTrue(ops.publication_ready.is_set())
+            staging_task()
+        self.assertEqual(held, [(False, 0)], "the file is written under the commit lock or the operations' lock")
+        self.assertTrue(store.exists(revision))
+        self.assertEqual(handler.unpublished, set())
+        for deleted in (False, True):
+            with self.subTest(deleted=deleted):
+                revision = waiting()
+                with mock.patch.object(store, "publish", side_effect=OSError(5, "synthetic")):
+                    another()
+                    staging_task()
+                self.assertEqual((store.exists(revision), handler.unpublished), (False, {revision}))
+                if deleted:
+                    self.sql("INSERT INTO canonical.tombstone SELECT %s, %s, 1, now(), 'event', now(), %s",
+                             (self.tenant, revision, new_id()))
+                staging_task()
+                self.assertEqual((store.exists(revision), handler.unpublished), (not deleted, set()))
+        with self.subTest("its own request is stopped at the file"):
+            result = ops.run(principal=self.ids["owner"], request_id=new_id(), operation="correction", args={
+                "target_revision": self.direct("old words"), "replacement": "new words", "actor_session": None})
+            with mock.patch.object(store, "publish", side_effect=OSError(5, "synthetic")), \
+                    self.assertRaises(UpmsError) as stopped:
+                handler.finish(result)
+            self.assertEqual(stopped.exception.to_dict(), {"error": "payload_unavailable", "reason": "payload_io"})
+            staging_task()
+            self.assertTrue(store.exists(result.result["revision_id"]))
+
+    def test_p42r2_a_later_error_is_independent_of_earlier_publication(self):
+        ops, store = self.inst.logged, self.inst.store
+        args = {"target_revision": self.direct("old words"), "replacement": "new words", "request_id": new_id()}
+        with self.store_away(lambda n: n == 1):
+            answer, = self.exchange([("correct", args)], "cli")
+        self.assertTrue(self.refusal(answer)["pending"])
+        revision = ops.log.entry(ops.log.head).body["replayable_state"]["replacement"]
+        original = UpmsError("forbidden")
+        with mock.patch.object(ops, "publish_waiting", side_effect=RuntimeError("failed publisher")) as publish:
+            with self.assertRaises(UpmsError) as later:
+                with ops._operation_lock():
+                    ops._resolve_before(ops.log.head + 1)
+                    raise original
+            self.assertIs(later.exception, original)
+            publish.assert_not_called()
+        self.assertFalse(store.exists(revision))
+        self.assertTrue(ops.publication_ready.is_set())
+        with mock.patch.object(self.d, "_stop", mock.Mock(is_set=mock.Mock(side_effect=[False, False, True]))):
+            self.d._publish_payloads()
+        self.assertTrue(store.exists(revision))
+
+    def test_p42r3_publication_continues_after_one_bad_text_and_pauses(self):
+        logged = self.inst.logged
+        handler = logged.handlers["correction"]
+        with mock.patch.object(handler, "unpublished", {new_id(), new_id()}):
+            bad, good = list(handler.unpublished)
+            attempted = []
+
+            def publish(committer, store, revision):
+                attempted.append(revision)
+                if revision == bad:
+                    raise RuntimeError("synthetic fault")
+
+            stop = mock.Mock(is_set=mock.Mock(side_effect=[False, False, True]))
+            stop.wait.return_value = False
+            logged.publication_ready.set()
+            with mock.patch.object(self.d, "_stop", stop), mock.patch.object(capture, "publish_live", publish):
+                self.d._publish_payloads()
+            self.assertEqual(attempted, [bad, good])
+            self.assertEqual(handler.unpublished, {bad})
+            stop.wait.assert_not_called()
+
+    def test_p42r4_wake_publishes_new_text_while_only_old_failure_pauses(self):
+        logged = self.inst.logged
+        handler = logged.handlers["correction"]
+        bad, fresh = new_id(), new_id()
+        attempted = []
+        now = 0
+        times = iter((0, 1, 29, 30))
+
+        def wake(timeout):
+            nonlocal now
+            now = next(times)
+            if now == 1:
+                handler.unpublished.add(fresh)
+
+        def publish(committer, store, revision):
+            attempted.append((now, revision))
+            if revision == bad and now < 30:
+                raise OSError("synthetic")
+
+        stop = mock.Mock(is_set=mock.Mock(side_effect=[False, False] * 4 + [True]))
+        stop.wait.return_value = False
+        ready = mock.Mock(wait=wake)
+        with mock.patch.object(handler, "unpublished", {bad}), mock.patch.object(logged, "publication_ready", ready), \
+                mock.patch.object(self.d, "_stop", stop), mock.patch.object(capture, "publish_live", publish), \
+                mock.patch.object(daemon, "time", mock.Mock(wraps=time, monotonic=lambda: now)):
+            self.d._publish_payloads()
+            self.assertEqual(handler.unpublished, set())
+        self.assertEqual(attempted, [(0, bad), (1, fresh), (30, bad)])
+
+    @contextlib.contextmanager
+    def failing_log(self, kind):
+        """The local log reports an error for its next entry of this kind, which it wrote; it cannot be synchronized
+        until the context's list is empty."""
+        local, key, held = self.inst.logged.log.local, self.inst.logged.log.key, [True]
+        append, sync = local.append, local.sync
+
+        def failing(position, framed):
+            append(position, framed)
+            if held and recovery_log.parse(key, framed).body["kind"] == kind:
+                raise recovery_log.CopyUnavailable(copy="local", reason="io_error")
+
+        def syncing():
+            if held:
+                raise recovery_log.CopyUnavailable(copy="local", reason="io_error")
+            sync()
+
+        with mock.patch.object(local, "append", failing), mock.patch.object(local, "sync", syncing):
+            yield held
+
+    def test_p43r2_no_processor_works_for_an_uncertain_identity(self):
+        """D4 §6.2 with Amendment 13 (D-225; F-B40-01): every capture settles its identity before the text goes to the
+        language processor. Another identity is captured meanwhile."""
+        target = self.direct("a readable original")
+        saves = {"capture_direct": ("cli", {"text": "own words", "scope": self.ids["scope"]}),
+                 "save_note": ("mcp", {"text": "own words", "marks": [], "declarations": NONE}),
+                 "save_checkpoint": ("mcp", {**fields(), "declarations": NONE}),
+                 "add_rendering": ("mcp", {"of_revision": target, "of_span": 0, "declarations": NONE,
+                                           "edits": [{"insert_at": 0, "text": "source: ", "basis": "speaker",
+                                                      "link_ref": target}]})}
+        for op, (transmitter, args) in saves.items():
+            with self.subTest(op), self.failing_log("restriction_tag") as held:
+                change = {"target": self.direct("old words"), "tag": "health", "request_id": new_id()}
+                pending = {"error": "recovery_log_unavailable"}
+                answer, = self.exchange([("add_restriction_tag", change)], "cli")
+                self.assertEqual(self.refusal(answer), pending)
+                save = op, {**args, "request_id": change["request_id"]}
+                manifests = "SELECT count(*) FROM canonical.input_manifest"
+                before = self.sql(manifests)
+                with mock.patch.object(capture, "spans_for", wraps=capture.spans_for) as processor:
+                    answer, = self.exchange([save], transmitter)
+                    self.assertEqual((self.refusal(answer), processor.call_count), (pending, 0))
+                    self.assertEqual(self.sql(manifests), before)
+                    other, = self.exchange([(op, {**args, "request_id": new_id()})], transmitter)
+                    self.assertGreater(processor.call_count, 0, other)
+                    processor.reset_mock()
+                    held.clear()                            # the entry is there: the identity is taken
+                    answer, = self.exchange([save], transmitter)
+                    self.assertEqual((self.refusal(answer), processor.call_count), ({"error": "idempotency_conflict"}, 0))
+                answer, = self.exchange([("add_restriction_tag", change)], "cli")
+                self.assertEqual(answer["result"]["outcome"], "committed")
+
+    def test_p43r2_a_replacement_whose_decision_is_found_later_is_published(self):
+        """D4 §8.2 (F-B40-07, F-RP42R2-03): another request completes a correction or redaction, and the log reports an
+        error for the decision that it wrote. The next request finds the decision. The text is owed all the same."""
+        ops, store = self.inst.logged, self.inst.store
+        ops.resolve_unresolved()                # another test left a correction, whose text is not staged
+        for handler in ("correction", "redaction"):
+            ops.handlers[handler].unpublished.clear()
+        commit = self.inst.committer.commit_bound
+
+        def unanswered(**args):                 # the commit stands, and its answer is lost
+            result = commit(**args)
+            if args["operation"] in ("correction", "redaction"):
+                raise UpmsError("replica_unavailable")
+            return result
+
+        for (op, args), known in product((("correct", {"replacement": "new words"}),
+                                          ("redact", {"remove_spans": [{"byte_start": 0, "byte_end": 3}]})), (True, False)):
+            with self.subTest(op, known=known):
+                target = {"correct": "target_revision", "redact": "event_revision"}[op]
+                request = {**args, target: self.direct("old words"), "request_id": new_id()}
+                with mock.patch.object(ops.log, "flush_pending", side_effect=recovery_log.CopyUnavailable):
+                    answer, = self.exchange([(op, request)], "cli")
+                self.assertTrue(self.refusal(answer)["pending"])
+                position = ops.log.head
+                revision = ops.log.entry(position).body["replayable_state"]["replacement"]
+                if not known:                       # so the next request finds the change in its row
+                    with mock.patch.object(self.inst.committer, "commit_bound", unanswered):
+                        answer, = self.exchange([(op, request)], "cli")
+                    self.assertTrue(self.refusal(answer)["pending"])
+                self.assertFalse(ops.handlers[{"correct": "correction", "redact": "redaction"}[op]].unpublished)
+                with self.failing_log("commit") as held:
+                    for found in (False, True):
+                        self.assertEqual(position in ops.log.resolved(), found)
+                        change = {"target": self.direct("another note"), "tag": "health", "request_id": new_id()}
+                        answer, = self.exchange([("add_restriction_tag", change)], "cli")
+                        if not found:
+                            self.assertEqual(self.refusal(answer), {
+                                "error": "recovery_log_unavailable", "pending": True, "request_id": change["request_id"]})
+                            held.clear()
+                            ops.log.settle()
+                    self.assertEqual(answer["result"]["outcome"], "committed")
+                self.assertFalse(store.exists(revision))
+                self.assertTrue(ops.publication_ready.is_set())
+                ops.publish_waiting()
+                self.assertTrue(store.exists(revision))
+
+    def test_p42r2_checkpoint_and_replacement_staging_io_is_typed(self):
+        old = self.direct("old words")
+        for operation, args in (
+                ("save_checkpoint", fields()),
+                ("correct", {"target_revision": old, "replacement": "replacement"})):
+            with self.subTest(operation), mock.patch.object(self.inst.store, "stage",
+                                                           side_effect=OSError(5, "synthetic")):
+                response, = self.exchange([(operation, {**args, "request_id": new_id()})], "cli")
+            error = self.refusal(response)
+            self.assertEqual((error.get("error"), error.get("reason")), ("payload_unavailable", "payload_io"))
+
+    def test_p37r_history_reads_a_checkpoint_once(self):
+        """D4 §9.6 (F-B23-01): no opened copy waits for a second read of the same file."""
+        saved = fields()
+        revision = self.checkpoint(saved, conn=self.connection("cli"))["result"]["revision_id"]
+        (logical,), = self.sql("SELECT logical_id FROM canonical.record WHERE revision_id = %s", (revision,))
+        with mock.patch.object(self.inst.store, "get", wraps=self.inst.store.get) as get:
+            out = self.ok(self.connection("cli"), "get_history", logical_id=logical, detail="full")
+        row, = json.loads(out["result"])["revisions"]
+        self.assertIn(saved["objective"], row["text"])
+        self.assertEqual([call.args[0] for call in get.call_args_list], [revision])
 
     def test_checkpoint_direct_R_and_no_exposure(self):
         v = fields()
@@ -180,7 +797,8 @@ class Checkpoints(CaptureCase):
         original = fields()
         good = {**original, "objective": "legal replacement"}
         for changed, first_error in (({"objective": "-----BEGIN PRIVATE KEY-----"}, "never_store_match"),
-                                     ({"confirmed_work": 1.5}, "capture_rejected")):
+                                     ({"confirmed_work": 1.5}, "capture_rejected"),
+                                     ({"task_ref": "a\x00b"}, "plan_invalid")):       # F-B52-04
             rid = new_id()
             bad = {**original, **changed}
             args = {"request_id": rid, "declarations": NONE}
@@ -198,8 +816,9 @@ class Checkpoints(CaptureCase):
         v = fields()
         args = {"request_id": new_id(), "declarations": NONE}
         rev = self.checkpoint(v, **args)["result"]["revision_id"]
-        retry = self.checkpoint({**v, "objective": "-----BEGIN PRIVATE KEY-----"}, **args)
-        self.assertEqual(retry["error"], {"error": "idempotency_conflict"})
+        for changed in ({"objective": "-----BEGIN PRIVATE KEY-----"}, {"task_ref": "a\x00b"}, {"task_ref": "\ud800"}):
+            retry = self.checkpoint({**v, **changed}, **args)       # D4 6.1: the record first (F-B52-04)
+            self.assertEqual(retry["error"], {"error": "idempotency_conflict"})
         self.assertEqual(self.checkpoint(v, **args)["result"]["revision_id"], rev)
         self.assertEqual(self.latest(v["task_ref"])["revision_id"], rev)
 
@@ -228,26 +847,28 @@ class Checkpoints(CaptureCase):
             self.assertEqual(result["attribution"]["author"], author)
             self.assertIn(f"claimed by {author}", got["content"])
             self.assertEqual([w.get("claimed_by") for w in doc["confirmed_work"]],
-                             [author, None, author, author, author])
+                             [author, None, None, author, author])
             self.assertNotIn("watermark_position", got["result"] + got["content"])
             token = tokens.verify(self.inst.server_key, result["watermark"], kind="watermark",
                                   tenant=self.tenant, principal=self.ids["owner"])
             self.assertEqual((token.position, token.scopes), (pos, (self.ids["scope"],)))
-            self.assertEqual(self.release_row(env["release_record_ref"])[5], [rev])
+            self.assertEqual([w["evidence_refs"] for w in doc["confirmed_work"]],
+                             [[], [readable], [readable], [], ["not a revision"]])      # D4 §7.2 (F-CJ-01)
+            self.assertEqual(sorted(self.release_row(env["release_record_ref"])[5]), sorted([rev, readable]))
 
     def test_checkpoint_expand_continues_the_projected_document(self):
-        v = {**fields(), "objective": "résumé " * 1800}
+        v = {**fields(), "objective": "résumé " * 1300}
         rev = self.checkpoint(v, declarations=NONE)["result"]["revision_id"]
         args = {"revision": rev, "detail": "index"}
         pieces = []
-        for _ in range(40):   # about 20 pages; header sizes vary, so leave headroom
+        for _ in range(40):   # about 19 pages: well inside one reading allowance
             out = self.expand(**args, max_content=1900)
             env = self.envelope(out)
             self.assertIn(env["status"], ("cut", "complete"))
             self.assertLessEqual(env["sizes"]["content_ref"], 1900)
             body = out["content"].split("\n", 2)[2].rsplit("\n", 1)[0]
             self.assertNotIn("watermark_position", body)
-            pieces.append(body)
+            pieces.append(json.loads(body))        # a part of a checkpoint is one quoted text
             if env["status"] == "complete":
                 break
             args = {"continuation": json.loads(out["result"])["continuation_token"]}
@@ -385,8 +1006,10 @@ class Turns(CaptureCase):
             r = self.turn(declarations=[{"kind": "referent", "referent_ref": ref}])
             self.assertEqual(r, {"error": "declaration_referent_unreadable"})
         for c in (self.connection("cli"), self.mcp):
-            self.assertEqual(self.call(c, "capture_turn", role="agent", text="not accepted",
-                                       request_id=new_id(), session_id=self.mcp.session_id)["error"], "forbidden")
+            wire = self.call(c, "capture_turn", role="agent", text="not accepted",
+                             request_id=new_id(), session_id=self.mcp.session_id)
+            refused = wire if "error" in wire else self.envelope(wire["result"])["error"]
+            self.assertEqual(refused["error"], "forbidden")
         self.assertNotIn("capture_turn", mcp.TOOL_OPERATIONS.values())
 
 
@@ -445,6 +1068,197 @@ class Recovery(CaptureCase):
         self.assertEqual(self.envelope(response)["error"]["error"], "payload_unavailable")
         self.assertIsNone(response["content"])
 
+    def test_p42_the_status_reads_no_payload_and_a_later_look_takes_a_readable_text_off_the_list(self):
+        """W-79: the scheduled check verifies bytes and status reads only its cached result."""
+        revisions = [self.direct(f"Repair fixture {number}") for number in range(3)]
+        expected = set(revisions)
+        store = self.inst.store
+        paths = [Path(store._committed_path(revision)) for revision in revisions]
+        saved = [path.read_bytes() for path in paths]
+        for path, data in zip(paths, saved):
+            path.unlink()
+            self.addCleanup(path.write_bytes, data)
+        type(self).restart(lambda: 1000)
+        self.mcp = self.session()
+        store, conn = self.inst.store, self.connection("cli")
+        self.assertIsNone(self.inst.replica)
+
+        def check_status():
+            client = skeleton.FakeClient(self, conn)
+            stdout = io.StringIO()
+            with (mock.patch.object(cli.config, "load", return_value=self.cfg),
+                  mock.patch.object(cli, "_client", return_value=contextlib.nullcontext(client)),
+                  mock.patch.object(cli, "disable_dumps"), contextlib.redirect_stdout(stdout)):
+                self.assertEqual(cli.main(["--config", "test-config", "status"]), 0)
+            rows = [{"revision_id": revision, "state": "payload_unavailable"} for revision in sorted(expected)]
+            for status in (self.ok(conn, "status"), json.loads(stdout.getvalue())):
+                self.assertEqual(status.get("payload_repairs_label"), "Last checked")
+                self.assertEqual([row for row in status["payload_repairs"] if row["revision_id"] in revisions], rows)
+
+        tick, get = [1000], store.get
+        store.clock = lambda: tick[0]
+
+        def five_minutes(fault=None):
+            tick[0] += 300
+            with (mock.patch.object(daemon.capture, "expire_uncommitted", side_effect=fault),
+                  mock.patch.object(daemon.lifecycle, "expire_stages", side_effect=fault) as last):
+                for loop in ((), (True,)):          # the clean-ups, and the check in a loop of its own
+                    stop = mock.Mock(wait=mock.Mock(side_effect=(False, True)))
+                    with mock.patch.object(self.d, "_stop", stop):
+                        self.d._expire_staging(*loop)
+                    self.assertEqual(stop.wait.call_args_list, [mock.call(300)] * 2)
+                last.assert_called_once()           # it does not wait for the fault of the other clean-up
+
+        for revision in revisions:
+            answer = self.expand(revision=revision)
+            self.assertEqual(self.envelope(answer)["error"]["error"], "payload_unavailable")
+            self.assertIsNone(answer["content"])
+
+        waiting, finish = threading.Event(), threading.Event()
+
+        def read(unit, digest):
+            self.assertTrue(threading.current_thread().name.startswith("repair-recheck"),
+                            "status opened a listed payload")
+            if unit == revisions[1] and tick[0] == 1900:
+                waiting.set()
+                self.assertTrue(finish.wait(15))
+            return get(unit, digest)
+
+        with (mock.patch.object(store, "get", read),
+              ThreadPoolExecutor(max_workers=1, thread_name_prefix="repair-recheck") as pool):
+            check_status()
+            paths[0].write_bytes(saved[0])
+            pool.submit(five_minutes, OSError(errno.EIO, "another folder")).result(10)
+            expected.remove(revisions[0])       # the recheck does not wait for a clean-up that fails (F-RP52-01)
+            check_status()
+            paths[1].write_bytes(b"wrong bytes")
+            pool.submit(five_minutes).result(10)
+            check_status()
+            paths[1].write_bytes(saved[1])
+            worker = pool.submit(five_minutes, daemon.LogError("fixture"))
+            try:
+                self.assertTrue(waiting.wait(10))
+                check_status()
+            finally:
+                finish.set()
+            worker.result(15)
+            expected.remove(revisions[1])
+            check_status()
+
+    def test_p54s_a_clean_up_that_hangs_does_not_hold_up_the_check_of_repaired_texts(self):
+        """8.2, F-B48-10: the loops that the service starts, each with one turn after five minutes."""
+        with mock.patch.object(daemon, "_start_thread") as started:
+            self.d.start_workers()
+        loops = [call.args for call in started.call_args_list if call.args[0] == self.d._expire_staging]
+        for owner, name in ((daemon.capture, "expire_uncommitted"), (daemon.lifecycle, "expire_stages")):
+            entered, release, checked, turn = threading.Event(), threading.Event(), threading.Event(), threading.local()
+
+            def wait(seconds):
+                self.assertEqual(seconds, 300)
+                turn.taken, taken = True, getattr(turn, "taken", False)
+                return taken
+
+            def hang(*args):
+                entered.set()
+                self.assertTrue(release.wait(30))
+
+            with (self.subTest(name), mock.patch.object(self.d, "_stop", mock.Mock(wait=wait)),
+                  mock.patch.object(daemon.capture, "expire_uncommitted"),
+                  mock.patch.object(daemon.lifecycle, "expire_stages"), mock.patch.object(owner, name, side_effect=hang),
+                  mock.patch.object(self.inst, "recheck_repairs", side_effect=checked.set) as recheck):
+                threads = [threading.Thread(target=loop, args=args) for loop, *args in loops]
+                try:
+                    for thread in threads:
+                        thread.start()
+                    self.assertTrue(entered.wait(10))
+                    self.assertTrue(checked.wait(10), "the check waits for a clean-up that hangs")
+                finally:
+                    release.set()
+                    for thread in threads:
+                        thread.join(30)
+                recheck.assert_called_once()        # one loop does it, so two checks never overlap
+
+    def test_W79_owner_sees_only_abandoned_unfinished_deferred_reads(self):
+        from upms import lexical
+
+        limit = deferred_language.STALLED_READS
+        revisions = [self.direct(f"Deferred read fixture {number}") for number in range(limit + 1)]
+        refs = dict(self.sql("SELECT revision_id, payload_ref FROM canonical.event WHERE revision_id = ANY(%s)",
+                             (revisions,)))
+        started = {ref: threading.Event() for ref in revisions}
+        finish = {ref: threading.Event() for ref in revisions}
+        timeout = threading.Event()
+        store = self.inst.store
+        get = store.get
+        owner = self.connection("cli")
+
+        class ControlledRead(threading.Thread):
+            def join(self, seconds=None):
+                if seconds == deferred_language.READ_SECONDS:
+                    if not timeout.wait(15):
+                        raise AssertionError("controlled deadline was never released")
+                else:
+                    super().join(seconds)
+
+        def held(unit, digest):
+            started[unit].set()
+            if not finish[unit].wait(30):
+                raise AssertionError("fixture never released its read")
+            return get(unit, digest)
+
+        def visible(count):
+            status = self.ok(owner, "status")
+            reads = status["coverage"]["deferred_language"]
+            self.assertEqual({key: value for key, value in reads.items() if key.startswith("stalled_reads")},
+                             {"stalled_reads": count, "stalled_reads_limit": limit} if count else {})
+            client = skeleton.FakeClient(self, owner)
+            output = io.StringIO()
+            with (mock.patch.object(cli.config, "load", return_value=self.cfg),
+                  mock.patch.object(cli, "_client", return_value=contextlib.nullcontext(client)),
+                  mock.patch.object(cli, "disable_dumps"), contextlib.redirect_stdout(output)):
+                self.assertEqual(cli.main(["--config", "test-config", "status"]), 0)
+            self.assertEqual(json.loads(output.getvalue())["coverage"]["deferred_language"], reads)
+
+        def deferred(revision):
+            with self.assertRaises(UpmsError) as error:
+                deferred_language._sealed(store, refs[revision])
+            self.assertEqual(error.exception.to_dict(), {"error": "payload_unavailable", "reason": "payload_io"})
+
+        with (ThreadPoolExecutor(max_workers=1) as pool,
+              ThreadPoolExecutor(max_workers=1, thread_name_prefix="ordinary-payload") as ordinary_pool,
+              mock.patch.object(store, "get", held),
+              mock.patch.object(deferred_language, "threading", SimpleNamespace(Thread=ControlledRead)),
+              mock.patch.object(deferred_language, "_stalled", {}) as stalled):
+            first = pool.submit(deferred, revisions[0])
+            ordinary = ordinary_pool.submit(lexical.fetch, store, refs[revisions[-1]])
+            try:
+                self.assertTrue(started[revisions[0]].wait(10))
+                self.assertTrue(started[revisions[-1]].wait(10))
+                visible(0)
+                timeout.set()
+                first.result(10)
+                for revision in revisions[1:limit]:
+                    deferred(revision)
+                    self.assertTrue(started[revision].wait(10))
+                visible(limit)
+                refused = self.envelope(self.call(self.mcp, "status")["result"])
+                self.assertEqual(refused["error"], {"error": "forbidden", "reason": "transmitter"})
+                finish[revisions[0]].set()
+                stalled[refs[revisions[0]]].join(10)
+                visible(limit - 1)
+                for revision in revisions[1:limit]:
+                    finish[revision].set()
+                    stalled[refs[revision]].join(10)
+                visible(0)
+                self.assertFalse(ordinary.done())
+            finally:
+                timeout.set()
+                for gate in finish.values():
+                    gate.set()
+                for thread in stalled.values():
+                    thread.join(10)
+            self.assertTrue(ordinary.result(10))
+
     def test_C2_loss_after_on_demand_publication_returns_object_unavailable(self):
         revision = self.direct("original committed payload")
         ref, = self.sql("SELECT payload_ref FROM canonical.event WHERE revision_id = %s", (revision,))[0]
@@ -454,15 +1268,15 @@ class Recovery(CaptureCase):
         self.assertTrue(store.remove(unit))
         publish = reads._publish_ref
 
-        def lose_after_publication(object_store, payload_ref):
-            publish(object_store, payload_ref)
+        def lose_after_publication(committer, object_store, payload_ref):
+            publish(committer, object_store, payload_ref)
             self.assertTrue(object_store.exists(unit))
             self.assertTrue(object_store.remove(unit))
 
         # The staged copy can be published, then lost before the reader retries.
         with mock.patch.object(reads, "_publish_ref", side_effect=lose_after_publication) as recover:
             response = self.expand(revision=revision, detail="full")
-        recover.assert_called_once_with(store, ref)
+        recover.assert_called_once_with(self.inst.committer, store, ref)
         self.assertEqual(self.envelope(response)["error"], {"error": "payload_unavailable", "reason": "object"})
         self.assertIsNone(response["content"])
         self.assertIsNone(response["result"])
@@ -522,7 +1336,8 @@ class Grants(CaptureCase):
             code = cli.main(["--config", "test-config", "explain-access", "--session", self.mcp.session_id])
         self.assertEqual(code, 1)
         self.assertEqual(stdout.getvalue(), "")
-        self.assertEqual(stderr.getvalue().strip(), "upms: release_unavailable")
+        self.assertEqual([line for line in stderr.getvalue().splitlines() if not line.startswith("upmsd: ")],
+                         ["upms: release_unavailable"])     # this process is the server too
         self.assertEqual(self.sql("SELECT count(*) FROM canonical.release WHERE operation = 'explain_access'"), before)
 
     def test_GRANT1_append_replay_and_session_isolation(self):
@@ -604,14 +1419,17 @@ class Grants(CaptureCase):
         skeleton.Containment.review(self, scope, rid)
         self.assertEqual(self.envelope(self.expand(revision=direct))["error"]["error"], "scope_contained")
         self.assertEqual(self.revise(current=1)["result"]["outcome"], "committed")
-        self.assertIn("text withheld during restore review", self.expand(revision=direct)["content"])
+        reply = self.expand(revision=direct)
+        self.assertIsNone(self.envelope(reply)["error"])
+        self.assertIn("text withheld during restore review", reply["content"])
 
     def test_GRANT1_W5_manage_and_MCP_change_refused(self):
         for expected in (0, 500):
             self.assertEqual(self.revise(current=expected, manage=True)["result"]["result"],
                              {"error": "forbidden", "reason": "session_manage"})
         with mock.patch.object(self.inst.logged, "run", wraps=self.inst.logged.run) as run:
-            self.assertEqual(self.revise(conn=self.mcp)["error"], "forbidden")
+            refused = self.envelope(self.revise(conn=self.mcp)["result"])
+            self.assertEqual(refused["error"], {"error": "forbidden", "reason": "transmitter"})
             run.assert_not_called()
         self.assertNotIn("set_session_grant", mcp.TOOL_OPERATIONS.values())
         self.assertEqual(self.explain()["reason"], "default_session_grant")
@@ -622,7 +1440,7 @@ class Grants(CaptureCase):
         allowed, fn = daemon.OPERATIONS["set_session_grant"]
         with mock.patch.dict(daemon.OPERATIONS, {"set_session_grant": ((*allowed, "mcp"), fn)}):
             refusal = self.revise(conn=self.mcp)
-        self.assertEqual((refusal["error"], refusal["reason"]), ("forbidden", "transmitter"))
+        self.assertEqual(self.envelope(refusal["result"])["error"], {"error": "forbidden", "reason": "transmitter"})
 
     def test_GRANT1_V18_authorization_precedes_stale_grant_revision(self):
         scope = self.ids["scope"]

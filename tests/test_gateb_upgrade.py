@@ -617,7 +617,7 @@ class UpgradeEntry(unittest.TestCase):
               patch.object(host, "require_capacity", capture),
               patch.object(adapter.SupervisorAdapter, "plan", stop_after_plan),
               self.assertRaises(PlannedOnly)):
-            upgrade.upgrade(self.cfg)
+            upgrade.prepare_gate_b(self.cfg)
         instance = self.box.live.parent
         scratch = tuple(self.box.tree.paths.mounts / role.removeprefix("scratch:")
                         for role in model.PROFILE_SCRATCH)
@@ -663,7 +663,7 @@ class UpgradeEntry(unittest.TestCase):
                 points = []
                 with (patch.object(os, "fstatvfs", capacity),
                       patch.object(adapter.SupervisorAdapter, "plan", ordinary_plan)):
-                    self.box._hold("prepare_capacity_unproved", lambda: upgrade.upgrade(self.cfg, hook=points.append))
+                    self.box._hold("prepare_capacity_unproved", lambda: upgrade.prepare_gate_b(self.cfg, hook=points.append))
                 self.assertEqual(bool(planned), timing == "apply")
                 self.assertEqual(points, [])
                 self.assertEqual(self.stores(), saved)
@@ -709,7 +709,7 @@ class UpgradeEntry(unittest.TestCase):
         cuts = []
         with (patch.object(LedgerStore, "confirm_durable", confirm_then_lose_space),
               patch.object(os, "fstatvfs", capacity)):
-            self.box._hold("prepare_capacity_unproved", lambda: upgrade.upgrade(self.cfg, hook=cuts.append))
+            self.box._hold("prepare_capacity_unproved", lambda: upgrade.prepare_gate_b(self.cfg, hook=cuts.append))
         self.assertTrue(confirmed)
         self.assertEqual(cuts, [])
         self.assertEqual(self.stores(), before)
@@ -733,7 +733,7 @@ class UpgradeEntry(unittest.TestCase):
 
                 def prepare():
                     try:
-                        upgrade.upgrade(self.cfg, hook=cuts.append)
+                        upgrade.prepare_gate_b(self.cfg, hook=cuts.append)
                     finally:
                         if displaced.exists():
                             displaced.rename(path)
@@ -759,7 +759,7 @@ class UpgradeEntry(unittest.TestCase):
 
     def assert_stopped_source_hold(self):
         saved = self.stores()
-        self.box._hold("stopped_source_unproved", lambda: upgrade.upgrade(self.cfg))
+        self.box._hold("stopped_source_unproved", lambda: upgrade.prepare_gate_b(self.cfg))
         self.assertEqual(self.stores(), saved)
 
     def test_E23_prepare_requires_control_file(self):
@@ -810,7 +810,7 @@ class UpgradeEntry(unittest.TestCase):
 
     def test_E23_prepare_kill_then_exact_projections_and_early_launch_hold(self):
         cfg = self.cfg
-        kill_at(self, lambda hit: upgrade.upgrade(cfg, hook=hit), "ledger-after-rename")
+        kill_at(self, lambda hit: upgrade.prepare_gate_b(cfg, hook=hit), "ledger-after-rename")
         ledger = Chains.decode(self.box.ledger.read_bytes()).ledger
         self.assertEqual([row.kind for row in ledger.records], ["enrolled", "prepared"])
         self.assertEqual(ledger.records[-1].data[1][0].system_identifier, str(SYSTEM_IDENTIFIER))
@@ -846,14 +846,14 @@ class UpgradeEntry(unittest.TestCase):
                 previous = matching
             box.ledger.write_bytes(Chains(prepared.ledger, prepared.policy_log).encode())
 
-        upgrade.upgrade(self.cfg)
+        upgrade.prepare_gate_b(self.cfg)
         rows = Chains.decode(box.ledger.read_bytes()).ledger.records
         self.assertEqual(rows[-1].kind, "inventory")
         self.assertEqual(rows[-1].data, (cases.phase(prepared).digest, cases.phase(prepared).data[0]))
-        self.box._hold("protected_transaction_held_by_b0d", lambda: upgrade.upgrade(self.cfg))
+        self.box._hold("protected_transaction_held_by_b0d", lambda: upgrade.prepare_gate_b(self.cfg))
 
     def test_E25_abandon_at_raw_prepared_selects_rescind(self):
-        upgrade.upgrade(self.cfg)
+        upgrade.prepare_gate_b(self.cfg)
         before = self.stores()
         original_plan = adapter.SupervisorAdapter.plan
         with patch.object(adapter.SupervisorAdapter, "plan", autospec=True, side_effect=original_plan) as plan:
@@ -862,11 +862,11 @@ class UpgradeEntry(unittest.TestCase):
         self.assertEqual(self.stores(), before)
 
     def test_E23_capture_retry_surfaces_existing_hold(self):
-        upgrade.upgrade(self.cfg)
+        upgrade.prepare_gate_b(self.cfg)
         before = self.stores()
         current = adapter.Reconciliation(model.Outcome.HOLD, "first_write_observation_changed")
         with patch.object(adapter.SupervisorAdapter, "reconcile_one", return_value=current):
-            self.box._hold(current.reason, lambda: upgrade.upgrade(self.cfg))
+            self.box._hold(current.reason, lambda: upgrade.prepare_gate_b(self.cfg))
         self.assertEqual(self.stores(), before)
 
     def test_reconcile_with_readiness_only_executes_projection_operations(self):
@@ -1072,7 +1072,7 @@ class UpgradeEntry(unittest.TestCase):
             self.assertEqual(self.stores(), with_copy)
         finally:
             path.unlink()
-        self.box._hold("readiness_absent", lambda: upgrade.upgrade(self.cfg))
+        self.box._hold("readiness_absent", lambda: upgrade.prepare_gate_b(self.cfg))
         self.box._hold("readiness_absent", lambda: upgrade.abandon_prepared(self.cfg))
         self.assertEqual(self.stores(), before)
         self.assertEqual(upgrade.reconcile_gate_b(self.cfg), "projected")
@@ -1412,10 +1412,13 @@ class ImageRefusals(unittest.TestCase):
         filename = self.path / self.image
         for test in (False, True):
             with self.subTest(test=test), patch.object(restore_command, "_read_kit", return_value=self.kit):
+                command = (SimpleNamespace(pg_bin="unused"), SimpleNamespace(archive=str(filename), test=test),
+                           str(self.path))
                 with self.assertRaises(UpmsError) as caught:
-                    restore_command._run_archive(SimpleNamespace(pg_bin="unused"),
-                                                 SimpleNamespace(archive=str(filename), test=test),
-                                                 str(self.path), lambda _: None)
+                    if test:
+                        restore_command._run_archive(*command, lambda _: None)
+                    else:       # a live restore checks the file before its offer (Amendment 11)
+                        restore_command._validated_selection(*command)
                 self.assertEqual(caught.exception.fields["reason"], "framing")
         physical_id = new_id()
         (self.path / physical_id).mkdir()

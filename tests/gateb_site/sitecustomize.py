@@ -91,13 +91,11 @@ def bind_upms(root):
         proc=root / "proc", sys=root / "sys", dev=root / "dev")
     gateb_entry.pwd = SimpleNamespace(getpwuid=lambda _: SimpleNamespace(pw_dir=str(root / "home")))
 
-    def spawn(checks):
-        script = Path(hostcheck.checker.__file__).absolute()
-        return subprocess.Popen([sys.executable, "-IB", str(script), "--data-dir", checks.data_dir,
-                                 "--root", str(root), "--serve"],
-                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    def launch(command, **options):
+        # The product's own launch. Only the fixture host is added to its command.
+        return subprocess.Popen([*command, "--root", str(root)], **options)
 
-    hostcheck.HostChecks._spawn = spawn
+    hostcheck.subprocess = SimpleNamespace(**{**vars(subprocess), "Popen": launch})
     sys._upms_fixture_bound = root
 
 

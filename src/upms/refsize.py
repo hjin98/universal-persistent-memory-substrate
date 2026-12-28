@@ -4,9 +4,9 @@ Sizes are counted with ``o200k_base`` through ``tiktoken`` 0.14.0, from a local 
 encoding file pinned by its SHA-256 (``ENCODING_SHA256``, the hash ``tiktoken`` itself expects).
 ``upmsd`` makes no outbound connection (profile §3.1), so the file is never fetched: it is read
 from ``<data_dir>/tokenizer/o200k_base.tiktoken``, parsed here (``tiktoken``'s own loader would
-also write a cache copy). Without it, or with a different file, ``upmsd`` still starts and serves
-the owner's direct entry, but every agent-facing result is ``release_unavailable``, since it
-cannot be sized and so cannot be recorded (reading I-74).
+also write a cache copy). Without it, or with a different file, ``upmsd`` still starts,
+but every answer that must be sized is ``release_unavailable``, the receipt of a direct entry
+included: nothing is then captured (reading I-74).
 
 ``StandInTokens`` is a deterministic approximation for tests and development checks only. Its
 identity names it, so every release record it sized says so; ``upmsd`` uses it only when
@@ -55,17 +55,25 @@ def parse_ranks(data: bytes) -> dict[bytes, int]:
 
 class ReferenceTokens:
     def __init__(self, path: str) -> None:
-        import tiktoken
-
-        if tiktoken.__version__ != TIKTOKEN_VERSION:
-            raise TokenizerUnavailable(f"tiktoken {tiktoken.__version__} is not the pinned {TIKTOKEN_VERSION}")
+        try:
+            import tiktoken
+        except ImportError:
+            tiktoken = None
+        if tiktoken is None or tiktoken.__version__ != TIKTOKEN_VERSION:
+            raise TokenizerUnavailable(f"Install tiktoken {TIKTOKEN_VERSION} and restart upmsd.")
+        encoding_file = f"tokenizer/{ENCODING}.tiktoken"
         try:
             with open(path, "rb") as f:
                 data = f.read()
-        except OSError as e:
-            raise TokenizerUnavailable(f"no encoding file: {type(e).__name__}") from None
+        except OSError as error:
+            problem = "is missing" if isinstance(error, FileNotFoundError) else "cannot be read"
+            raise TokenizerUnavailable(
+                f"{encoding_file} {problem}. Install a readable copy of the pinned file (SHA-256 {ENCODING_SHA256}) in the "
+                "instance data directory and restart upmsd.") from None
         if hashlib.sha256(data).hexdigest() != ENCODING_SHA256:
-            raise TokenizerUnavailable("the encoding file is not the pinned one")
+            raise TokenizerUnavailable(
+                f"{encoding_file} is the wrong file. Replace it with the pinned file (SHA-256 {ENCODING_SHA256}) "
+                "and restart upmsd.")
         self._enc = tiktoken.Encoding(name=ENCODING, pat_str=PATTERN, mergeable_ranks=parse_ranks(data),
                                       special_tokens=SPECIAL)
 

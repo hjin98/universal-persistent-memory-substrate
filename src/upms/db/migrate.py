@@ -1,8 +1,8 @@
-"""Schema versions and migrations (D4 0.36 §5.4).
+"""Schema versions and migrations (D4 0.86 §5.4).
 
 The database schema has a version; this code knows versions 1..``CODE_VERSION``.
-A database at an unknown (newer) version is rejected with ``schema_unsupported``,
-never read with defaults. A database at an older version is migrated.
+``admission`` is that section's table: it says for a recorded set of steps whether a start, an
+upgrade or a restore may use it. An unknown step is rejected, never read with defaults.
 
 Each migration is recorded in ``upms_migration.record`` with the SHA-256 of its
 definition, so a changed migration file is detected rather than silently
@@ -18,15 +18,11 @@ trusted. Two kinds exist:
   migration is a new forward migration, so no restriction, tombstone, barrier
   or history row is dropped and no erased byte is restored (T16 part a).
 
-Migrations of an existing instance run offline, on an isolated server (the migration and serving
-contract, proposal 0.4, M1 to M9). ``upms upgrade`` (``upgrade.py``) starts that server as its own
-child on a private socket whose ``hba_file`` admits only the bootstrap superuser, migrates, validates
-the registry with ``require_current``, and stops it again, verified, before it reports. No service
-role can authenticate to that server, so exclusion does not depend on anything a serving process
-holds. This module therefore checks nothing about other sessions: ``migrate`` refuses at once only
-when another migration holds the migration lock (``migration_running``; it never waits), and its
-callers (the upgrade, ``upms init``, restore's staged clusters, an archive test's scratch database)
-own the isolation.
+An existing instance is migrated offline and in one transaction by ``upms upgrade`` (``upgrade.py``,
+``upgrade_in_place.py``), which calls ``migrate_connection`` inside its own transaction. This module
+checks nothing about other sessions: ``migrate`` refuses at once only when another migration holds the
+migration lock (``migration_running``; it never waits), and its callers (the upgrade, ``upms init``,
+restore's staged clusters, an archive test's scratch database) own the isolation.
 
 Serving processes (``upmsd`` and every ``upms-worker``) open a serving session (``serve``) before any
 other database session and check the registry on it (M4). A role that cannot read the registry (a
@@ -37,6 +33,10 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import itertools
+import os
+import sys
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from importlib import resources
 from typing import Callable
@@ -45,6 +45,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from ..errors import UpmsError
+from .serving import ServingDSN, connect
 
 # A batched step: (connection, cursor or None) -> new cursor, or None when done.
 BatchFn = Callable[[psycopg.Connection, object], object]
@@ -90,6 +91,7 @@ SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_databa
                      AND (database IS NULL OR database = current_database()))
    AND NOT EXISTS (SELECT 1 FROM pg_prepared_xacts WHERE database = current_database())
 """
+RESTORE_STATE_SCHEMA = 3
 PHYSICAL_CUSTODY_SCHEMA = 32
 ANALYSIS_GENERATION_SCHEMA = 36
 HUB_CUSTODY_SCHEMA = 40
@@ -97,7 +99,7 @@ HUB_CUSTODY_SCHEMA = 40
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "canonical", "ddl", sql_file="0001_canonical.sql"),
     Migration(2, "backup", "ddl", sql_file="0002_backup.sql"),
-    Migration(3, "restore", "ddl", sql_file="0003_restore.sql"),
+    Migration(RESTORE_STATE_SCHEMA, "restore", "ddl", sql_file="0003_restore.sql"),
     Migration(4, "credentials", "ddl", sql_file="0004_credentials.sql"),
     Migration(5, "scope_keys", "ddl", sql_file="0005_scope_keys.sql"),
     Migration(6, "instance_config", "ddl", sql_file="0006_instance_config.sql"),
@@ -137,8 +139,37 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(43, "observed_time_precision", "ddl", sql_file="0043_observed_time_precision.sql"),
     Migration(44, "manifest_exclusions", "ddl", sql_file="0044_manifest_exclusions.sql"),
     Migration(45, "worker_registry", "ddl", sql_file="0045_worker_registry.sql"),
+    Migration(46, "secondary_proof", "ddl", sql_file="0046_secondary_proof.sql"),
+    Migration(47, "archive_custody", "ddl", sql_file="0047_archive_custody.sql"),
+    Migration(48, "archive_looks", "ddl", sql_file="0048_archive_looks.sql"),
+    Migration(49, "opening", "ddl", sql_file="0049_opening.sql"),
+    Migration(50, "secondary_custody", "ddl", sql_file="0050_secondary_custody.sql"),
+    Migration(51, "checkpoint_part", "ddl", sql_file="0051_checkpoint_part.sql"),
 )
 CODE_VERSION = MIGRATIONS[-1].version
+
+# Reviewed with each step (§5.4 point 2): plain SQL that needs no work outside the transaction, leaves no
+# effect after a rollback, moves no sequence and changes no existing row outside ``serving``. The value is
+# the step's digest, so a changed step is undeclared. Only a step that an admitted upgrade can lack is here.
+ONE_TRANSACTION = {
+    41: "ec5c95af2906dd2e48c2767c8728141b576d8211ea8e690f7eee515fa4aab952",
+    43: "881daa2fd41a71e9a3ec4a332a18d02d61b6ca53c29bc266eadb5aa6582646c5",
+    44: "a74f54167b18e3969822ccc490543372692b96fd35e40246517c95e5c5759679",
+    45: "4dcf7355c6662168a0b040ca9db62a8ba90e87bec8df1069ed0c53e7694d65b2",
+    46: "f4c1c2bf0fa598300d93c6234f8bc5e973a57a235e3bc78b627d41f8959c2c60",
+    47: "b0deb10e7b0343e82efb9e87ce330aa31cbfcba18985c3db19967e311d95afaf",
+    48: "3cea9af1dde157529ff46136e73a1b2ae76fd1f8e1a9188ae41e9750aebf89cb",
+    49: "fd02e8b816d2de4cc215138e5bd04db4939dbc0e465f787ef66953492c21fef0",
+    50: "0b6668d40d14c18a1141204b162519eef4b4c59042fe34d4ba47ea646f354a0b",
+    51: "eafc46dccaa13151c088f4ceb459f7c3458c9b8e06805f665fc4b7bea1d5ea06",
+}
+
+READ, MIGRATE, REJECT = "READ", "MIGRATE", "REJECT"
+_BASE = frozenset(m.version for m in MIGRATIONS if m.version <= HUB_CUSTODY_SCHEMA)
+# Registries admitted to migration planning: through 40 with any subset of 41, 43 and 44,
+# or a complete predecessor registry from 45 onward. The offline plan also checks ONE_TRANSACTION.
+UPGRADE_FROM = (frozenset(_BASE | set(extra) for n in range(4) for extra in itertools.combinations((41, 43, 44), n))
+                | {frozenset(m.version for m in MIGRATIONS if m.version <= end) for end in range(45, CODE_VERSION)})
 
 _LOCK_KEY = 0x55504D53_4D494752  # "UPMSMIGR"
 
@@ -162,46 +193,99 @@ class Report:
     applied: list[int] = field(default_factory=list)
     resumed: list[int] = field(default_factory=list)
     version: int = 0
+    state: str = ""                     # what ``upms upgrade`` did; empty for a plain migration
 
 
-def _recorded(conn: psycopg.Connection) -> dict[int, tuple[str, str, object]]:
+def step_list(value: object) -> dict[int, str]:
+    """The steps that a mark or an archive's manifest lists: pairs of a version and a digest in ascending
+    order, so none is there twice. Anything else is a ``ValueError``; no reader makes a dictionary of the
+    list before this check."""
+    if (not isinstance(value, list) or not value
+            or any(not isinstance(pair, (list, tuple)) or [type(item) for item in pair] != [int, str] for pair in value)
+            or any(first >= second for (first, _), (second, _) in itertools.pairwise([[0, ""], *value]))):
+        raise ValueError("not a list of steps")
+    return {version: digest for version, digest in value}
+
+
+def _recorded(conn: psycopg.Connection) -> dict[int, tuple[str, str, object, str]]:
     exists = conn.execute(
         "SELECT to_regclass('upms_migration.record') IS NOT NULL").fetchone()[0]
     if not exists:
         return {}
-    rows = conn.execute("SELECT version, digest, state, cursor FROM upms_migration.record").fetchall()
-    return {v: (d, s, c) for v, d, s, c in rows}
+    rows = conn.execute("SELECT version, digest, state, cursor, name FROM upms_migration.record").fetchall()
+    recorded = {version: step for version, *step in rows}
+    if len(recorded) != len(rows):
+        raise UpmsError("schema_unsupported", reason="step_recorded_twice")
+    return {version: tuple(step) for version, step in recorded.items()}
+
+
+def _steps(migrations: tuple[Migration, ...] | None) -> tuple[Migration, ...]:
+    return MIGRATIONS if migrations is None else migrations
+
+
+def changed(migration: Migration, step: tuple) -> bool:
+    """Whether a recorded step, as ``admission`` takes it, is not this one: another text or another name."""
+    return step[0] != migration.digest() or len(step) == 4 and step[3] != migration.name
+
+
+def admission(recorded: dict, action: str, migrations: tuple[Migration, ...] | None = None) -> str:
+    """The table of D4 §5.4 for ``start``, ``upgrade`` or ``restore``; the first row that fits decides.
+
+    ``recorded`` maps each recorded step to its digest and state, and for a registry (``_recorded``) to its
+    cursor and name. An archive records the digests of applied steps only."""
+    known = {m.version: m for m in _steps(migrations)}
+    if not recorded or any(version not in known or changed(known[version], step) or step[1] != "applied"
+                           for version, step in recorded.items()):
+        return REJECT
+    steps = frozenset(recorded)
+    if steps == frozenset(known):
+        return READ
+    if action != "start" and steps in UPGRADE_FROM:
+        return MIGRATE
+    top = max(steps)
+    if action == "restore" and top < HUB_CUSTODY_SCHEMA and steps == {v for v in known if v <= top}:
+        return MIGRATE
+    return REJECT
 
 
 def _check_known(recorded: dict, migrations: tuple[Migration, ...]) -> None:
     known = {m.version: m for m in migrations}
-    for version, (digest, _state, _cursor) in recorded.items():
+    for version, step in recorded.items():
         m = known.get(version)
         if m is None:
             raise UpmsError("schema_unsupported", schema_version=version,
                             code_version=migrations[-1].version)
-        if m.digest() != digest:
+        if changed(m, step):
             raise UpmsError("schema_unsupported", schema_version=version,
                             reason="migration_definition_changed")
 
 
 def current_version(conn: psycopg.Connection,
-                    migrations: tuple[Migration, ...] = MIGRATIONS) -> int:
+                    migrations: tuple[Migration, ...] | None = None) -> int:
     """The applied schema version, after checking every recorded step is known and unchanged."""
     recorded = _recorded(conn)
-    _check_known(recorded, migrations)
-    applied = [v for v, (_d, s, _c) in recorded.items() if s == "applied"]
+    _check_known(recorded, _steps(migrations))
+    applied = [v for v, step in recorded.items() if step[1] == "applied"]
     return max(applied, default=0)
 
 
 def require_current(conn: psycopg.Connection,
-                    migrations: tuple[Migration, ...] = MIGRATIONS) -> None:
+                    migrations: tuple[Migration, ...] | None = None) -> None:
     """Refuse to serve unless the database is exactly at this code's version (upmsd start).
 
     Every registered step must be applied, not only the last: a database that recorded a later
     step without an earlier one (a branch registry lacking a step another branch added) is not at
-    this version. Its reported version is the last step before the first one missing."""
-    recorded = _recorded(conn)
+    this version. Its reported version is the last step before the first one missing. A registry
+    that the session may not or cannot read is refused as ``registry_unreadable``."""
+    migrations = _steps(migrations)
+    try:
+        recorded = _recorded(conn)
+    except psycopg.Error:
+        if conn.closed:
+            raise                                       # the session is lost; that says nothing of the registry
+        raise UpmsError("schema_unsupported", reason="registry_unreadable") from None
+    if admission(recorded, "start", migrations) == READ:
+        return
     _check_known(recorded, migrations)
     version = 0
     for m in migrations:
@@ -211,35 +295,45 @@ def require_current(conn: psycopg.Connection,
         version = m.version
 
 
-def serve(conninfo: str) -> psycopg.Connection:
-    """A serving session, with the registry checked on it (M4).
+def on_cluster(conn: psycopg.Connection, pg_data: str) -> bool:
+    """Whether a session is on the cluster in the data directory ``pg_data`` (§5.4 Serving). The system
+    identifier is the first field of its control file."""
+    try:
+        with open(os.path.join(pg_data, "global", "pg_control"), "rb") as control:
+            identifier = int.from_bytes(control.read(8), sys.byteorder)
+    except OSError:
+        return False
+    found, = conn.execute("SELECT system_identifier FROM pg_catalog.pg_control_system()").fetchone()
+    return found % (1 << 64) == identifier
+
+
+def serve(conninfo: str, own=None) -> psycopg.Connection:
+    """A registry session (§5.4 Serving), with the registry checked on it.
 
     The caller keeps the returned connection open for as long as it serves and closes it to stop;
     its loss fences the caller (M5). An incompatible registry refuses the start as
-    ``require_current`` does; a role that may not read the registry refuses it as
-    ``registry_unreadable`` (SQLSTATE 42501, never message text)."""
-    conn = psycopg.connect(conninfo, autocommit=True)
+    ``require_current`` does. ``own`` tells from the session whether it is on the caller's instance."""
+    conn = connect(ServingDSN(conninfo, nullcontext), autocommit=True)
     try:
-        try:
-            require_current(conn)
-        except psycopg.errors.InsufficientPrivilege:
-            raise UpmsError("schema_unsupported", reason="registry_unreadable") from None
+        require_current(conn)
+        if own is not None and not own(conn):
+            raise UpmsError("schema_unsupported", reason="another_instance")
     except BaseException:
         conn.close()
         raise
     return conn
 
 
-def migrate(conninfo: str, migrations: tuple[Migration, ...] = MIGRATIONS, *, hook=None) -> Report:
+def migrate(conninfo: str, migrations: tuple[Migration, ...] | None = None, *, hook=None) -> Report:
     """Apply every pending migration in order; resume an interrupted batched one."""
     with psycopg.connect(conninfo, autocommit=True) as conn:
         return migrate_connection(conn, migrations, hook=hook)
 
 
-def migrate_connection(conn: psycopg.Connection, migrations: tuple[Migration, ...] = MIGRATIONS, *, hook=None) -> Report:
+def migrate_connection(conn: psycopg.Connection, migrations: tuple[Migration, ...] | None = None, *, hook=None) -> Report:
     """Apply migrations on the caller's writable, autocommit admin connection; the caller owns the
     isolation (M1)."""
-    report = Report()
+    migrations, report = _steps(migrations), Report()
     if not conn.execute("SELECT pg_try_advisory_lock(%s)", (_LOCK_KEY,)).fetchone()[0]:
         raise UpmsError("unsupported_in_slice", reason="migration_running")     # never waits (M2)
     try:

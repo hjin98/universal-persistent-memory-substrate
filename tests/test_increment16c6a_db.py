@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import json
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import Context
+from datetime import datetime, timezone
+from functools import partial
 from itertools import chain
 from pathlib import Path
 from threading import Barrier, Event
@@ -11,11 +14,13 @@ from unittest.mock import patch
 
 from psycopg.errors import InsufficientPrivilege
 
-from upms import authz, bootstrap, capture, config, delivery, embedding, graph, lang, overview, search, tokens
+from upms import (authz, bootstrap, capture, checkpoint, config, crypto, delivery, embedding, graph, hub_storage, keys,
+                  lang, overview, search, tokens)
 from upms.ids import new_id
 
 from . import test_deletion, test_increment11e_db
 from .test_increment11a_db import word
+from .test_overview import SCAN_CLOCK
 from .test_session_capture import NONE, fields
 
 
@@ -23,7 +28,7 @@ class CrossScope(test_increment11e_db.RetrievalFixture):
     def second_scope(self):
         # The pilot provisions one human per tenant. Relax just that provisioning
         # constraint in this dedicated test database to exercise real read policy.
-        self.sql("DROP INDEX canonical.principal_one_human")
+        self.sql("DROP INDEX IF EXISTS canonical.principal_one_human")
         scope, owner = new_id(), new_id()
         key = self.inst.committer.kms.create_scope_key()
 
@@ -67,6 +72,315 @@ class CrossScope(test_increment11e_db.RetrievalFixture):
         self.assertEqual(set(result["effective_scope"]), {self.scope, other})
         self.assertEqual(result["groups"]["exact"], [home, away])
         self.assertEqual(result["coverage"]["execution"]["total"]["status"], "exact")
+
+
+class UsableScope(test_increment11e_db.RetrievalFixture):        # its own database: a second scope stays in one
+    second_scope = CrossScope.second_scope
+
+    def test_CT3_02_one_usable_scope_is_enough_for_the_query_vector(self):
+        """D4 §14.6, §10.3 item 7: the query is embedded for the one scope whose tier A can use it, and the
+        other scope's tier is named. Without a usable scope no model is asked, and both are named."""
+        other, _ = self.second_scope()
+        self.put("Synthetic record about a quokka.")
+        self.build()
+        self.build(tier="A")
+        for eligible, uses in ((True, True), (False, False)):
+            with self.subTest(home_scope_eligible=eligible):
+                if not eligible:
+                    self.sql("UPDATE canonical.scope_config SET eligible_processors = '[]' WHERE scope_id = %s",
+                             (self.scope,))
+                with patch.object(search, "_query_vector", wraps=search._query_vector) as asked:
+                    envelope, result, _ = self.search(query_text="quokka", consequence_class="explanation")
+                self.assertIsNone(envelope["error"], envelope)
+                execution = result["coverage"]["execution"]
+                self.assertEqual({s["scope"]: s["reason"] for s in execution["skipped"] if s["route"] == "similarity"},
+                                 {other: "processor_ineligible"} if uses else
+                                 dict.fromkeys((self.scope, other), "processor_ineligible"))
+                self.assertEqual((asked.called, result["budget"]["internal_tokens"]["value"] > 0,
+                                  execution["similarity"]["status"], result["absence"]), (uses, uses, "partial", None))
+
+
+
+class WithdrawnScope(test_increment11e_db.RetrievalFixture):     # its own database, for the same reason
+    second_scope = CrossScope.second_scope
+
+    def test_X7_a_later_page_names_no_scope_whose_read_right_is_gone(self):
+        """D4 §10.9: a continuation is judged again against current eligibility."""
+        term = word()
+        records = [self.put(f"{term} home record {n}") for n in range(3)]
+        # The first page's release record lives in the scope that sorts first, and its reader owns it.
+        # There the own-record entitlement (D4 §7.1) would keep a right, so the other scope sorts last.
+        draw = new_id
+        with patch(f"{__name__}.new_id", side_effect=lambda: next(i for i in iter(draw, None) if i > self.scope)):
+            other, _ = self.second_scope()
+        self.build()
+        self.build(tier="A")            # a vector is asked for, so the window's mark holds the reasons of both scopes
+        with patch.object(search, "_query_vector", return_value=(None, "embedding_model", 0)):
+            _, first, _ = self.search(query_text=term, page_size=1, consequence_class="explanation")
+            self.assertIn(other, [s["scope"] for s in first["coverage"]["execution"]["skipped"]])
+            self.inst.committer.internal(lambda txn: txn.insert("permission_revision", {
+                "scope_id": other, "revision_no": 2, "entries": [{"who": "owner", "rights": "rwcm"}]}))
+            env, second, text = self.search(query_text=term, continuation_token=first["continuation_token"])
+        self.assertIsNotNone(second, env)
+        self.assertEqual(second["effective_scope"], [self.scope])
+        self.assertIn(second["groups"]["exact"][0], records)
+        self.assertNotIn(other, json.dumps([env, second]) + text)
+
+
+class PublicationWindow(test_increment11e_db.RetrievalFixture):
+    def test_P13_publish_between_pages(self):
+        term = word()
+        records = [self.put(f"{term} exact record {n}") for n in range(4)]
+        self.build()
+        first, _ = self.visible_search(term, page_size=1, consequence_class="explanation")
+        self.assertTrue(first["continuation_token"])
+
+        def waiting(page):
+            spans = page["coverage"]["processing"]["unprocessed"]["embedding"]["spans"]
+            return {ref for ref, _ in spans}
+
+        self.assertEqual(first["coverage"]["execution"]["similarity"]["status"], "partial")
+        self.assertTrue(set(records) <= waiting(first))
+        self.build(tier="A")
+        pages = [first]
+        with patch.object(search, "_query_vector", side_effect=AssertionError("page ran inference")):
+            while pages[-1]["continuation_token"]:
+                self.assertLess(len(pages), len(records))
+                page, _ = self.visible_search(term, continuation_token=pages[-1]["continuation_token"])
+                self.assertEqual(page["coverage"]["execution"]["similarity"]["status"], "partial")
+                self.assertTrue(waiting(page).isdisjoint(records))
+                pages.append(page)
+        self.assertCountEqual([ref for page in pages for ref in page["groups"]["exact"]], records)
+        for page in pages:
+            self.assertEqual(len(page["groups"]["exact"]), 1)
+            self.assertEqual([(s["scope"], s["reason"]) for s in page["coverage"]["execution"]["skipped"]
+                              if s["route"] == "similarity"], [(self.scope, "a_unbuilt")])
+
+
+class ContextPublicationWindow(test_increment11e_db.RetrievalFixture):     # its own database: tier A is unbuilt at first
+    def test_W43_a_walk_of_get_context_goes_on_after_a_publication_and_nothing_else(self):
+        """D4 §10.3 step 7 (Amendment 9 A17). The changes come in an order in which each finds tier A unbuilt."""
+        server, out, conn = self.mcp_server()
+
+        def begun(number):
+            """Page one of a walk over ``number`` long notes, their references and the arguments of the walk."""
+            task, term = word("task"), word("topic")
+            notes = [self.put(f"{term} note {n}. " + "数据 分析 结果 需要 验证 安全 状态 以及 记录 进度 " * 10)
+                     for n in range(number)]
+            self.build()
+            self.assertIsNone(self.checkpoint({**fields(task), "objective": term}, conn, declarations=NONE)["error"])
+            args = {"task_ref": task, "detail": "excerpt"}
+            env, page, text = self.tool(server, out, "get_context", **args)
+            self.assertIsNone(env["error"])
+            self.assertIn("a_unbuilt", [part["reason"] for part in page["retrieval"]["coverage"]["skipped"]])
+            self.assertTrue(page["continuation_token"])
+            return page, text, notes, args
+
+        def following(page, args):
+            return self.tool(server, out, "get_context", **args, continuation_token=page["continuation_token"])
+
+        def shown(page):
+            return [item["revision_ref"] for item in page["retrieval"]["items"]]
+
+        with patch.object(overview, "time", SCAN_CLOCK), \
+                patch.object(search, "_query_vector", side_effect=AssertionError("a page ran inference")):
+            with self.subTest("the right to the next hit is gone"):
+                first, _, _, args = begun(4)
+                hidden = shown(following(first, args)[1])[0]           # known to come next
+                self.assertNotIn(hidden, shown(first))
+                self.embargo(hidden)
+                env, page, text = following(first, args)
+                self.assertNotIn(hidden, json.dumps([env, page]) + (text or ""))
+                if page is None:
+                    self.assertIn("position_unsatisfied", json.dumps(env["error"]))
+
+            with self.subTest("a new checkpoint"):
+                first, _, _, args = begun(4)
+                saved = self.checkpoint({**fields(args["task_ref"]), "objective": "another aim"}, conn, declarations=NONE)
+                self.assertIsNone(saved["error"])
+                env, page, _ = following(first, args)
+                self.assertIsNone(page, "a page mixed the old window with the new checkpoint")
+                self.assertEqual(env["error"]["error"], "position_unsatisfied")
+
+            with self.subTest("tier A is published"):
+                page, text, notes, args = begun(6)
+                coverage = page["retrieval"]["coverage"]
+                reason = text[text.index("Retrieval: "):].splitlines()[0]
+                self.assertIn("a_unbuilt", reason)
+                self.build(tier="A")
+                self.assertTrue(self.sql("SELECT 1 FROM canonical.segment WHERE tier = 'A' AND state = 'published'"))
+                hits, pages = shown(page), 1
+                while page["continuation_token"]:
+                    env, page, text = following(page, args)
+                    self.assertIsNone(env["error"])
+                    self.assertEqual(page["retrieval"]["coverage"], coverage)
+                    self.assertIn(reason, text.splitlines())
+                    self.assertLessEqual(env["sizes"]["content_ref"], 1500)
+                    hits += shown(page)
+                    pages += 1
+                self.assertGreaterEqual(pages, 3)
+                self.assertCountEqual(hits, notes)
+
+
+class WindowReasons(test_increment11e_db.RetrievalFixture):     # its own database: tier A is unbuilt at first
+    def test_W43_every_page_of_a_window_gives_the_reason_of_its_first(self):
+        """D4 §10.3 step 7 (Amendment 9 A17), whatever the reason: before tier A is built it stands beside one
+        cause for each scope, and after that alone."""
+        server, out, conn = self.mcp_server()
+        task, term = word("task"), word("topic")
+        for n in range(4):
+            self.put(f"{term} note {n}. " + "数据 分析 结果 需要 验证 安全 状态 以及 记录 进度 " * 10)
+        self.build()
+        self.assertIsNone(self.checkpoint({**fields(task), "objective": term}, conn, declarations=NONE)["error"])
+
+        def context(**token):
+            env, page, text = self.tool(server, out, "get_context", task_ref=task, detail="excerpt", **token)
+            self.assertIsNone(env["error"])
+            return page["retrieval"]["coverage"], page["continuation_token"], [
+                line for line in text.splitlines() if line.startswith("Retrieval: ")]
+
+        def found(**request):
+            _, page, _ = self.search(page_size=1, consequence_class="explanation", **request)
+            told = page["coverage"]["execution"]
+            return (told["similarity"], [part for part in told["skipped"] if part["route"] == "similarity"]), \
+                page["continuation_token"], None
+
+        def same(first, following, reason):
+            told, token, text = first
+            self.assertIn(reason, json.dumps(told))
+            self.assertTrue(token)
+            with patch.object(search, "_query_vector", side_effect=AssertionError("a page ran inference")):
+                again = following(continuation_token=token)
+            self.assertEqual((again[0], again[2]), (told, text))
+
+        with patch.object(overview, "time", SCAN_CLOCK):
+            for built in (False, True):
+                if built:
+                    self.build(tier="A")
+                with self.subTest("the checkpoint may not be embedded", built=built):
+                    with patch.object(search.embedding, "policy", return_value=None):
+                        same(context(), context, "processor_ineligible")
+            # Two reasons of the query's own, one of them the bare code of a refusal that names none.
+            for reason in ("embedding_timeout", "processing_deferred"):
+                with self.subTest(reason=reason):
+                    with patch.object(search, "_query_vector", return_value=(None, reason, 0)):
+                        pages = (context(), context), (found(query_text=term), partial(found, query_text=term))
+                    for first, following in pages:
+                        same(first, following, reason)
+            issue = tokens.issue
+            # Older forms cannot give their window's reason again: one had only a mark for it, one put another word
+            # in its place, and one said nothing because its page showed no hit (F-B42-06, F-B46-01).
+            for name, lost, added in (("a mark", "v", {"g": True}), ("another word", "", {"v": "query_vector_unavailable"}),
+                                      ("no hit", "vh", {}), ("no window", "f", {})):
+                def older(key, **claims):
+                    extra = claims.get("extra") or {}
+                    if claims["kind"] == "continuation":
+                        self.assertIn("r", extra)
+                        claims["extra"] = {**{k: v for k, v in extra.items() if k not in "r" + lost}, **added}
+                    return issue(key, **claims)
+
+                with patch.object(tokens, "issue", older), \
+                        patch.object(search, "_query_vector", return_value=(None, "embedding_timeout", 0)):
+                    asked = {"search": found(query_text=term)[1],            # `f` is only its mark of the window
+                             **({} if lost == "f" else {"get_context": context()[1]})}
+                for operation, token in asked.items():
+                    with self.subTest("a token of an older form", name=name, operation=operation):
+                        env, page, _ = (self.search(continuation_token=token) if operation == "search" else self.tool(
+                            server, out, "get_context", task_ref=task, detail="excerpt", continuation_token=token))
+                        self.assertIsNone(page)
+                        self.assertEqual((env["error"]["error"], env["error"]["reason"]),
+                                         ("position_unsatisfied", "token"))
+
+
+class SelectedParts(test_increment11e_db.RetrievalFixture):
+    def test_P13_empty_missing_and_mixed_parts(self):
+        from dataclasses import replace
+
+        term = word()
+        good = self.put(f"{term} before damage")
+        self.build()
+        self.build(tier="A")
+        with patch.object(search, "_query_vector", side_effect=AssertionError("no selected body")), patch.object(
+                embedding.LocalModel, "get", side_effect=AssertionError("admission loaded the model")):
+            empty, _ = self.visible_search(term, filters={"languages": ["de"]}, semantic_text=term,
+                                           task_ref=word())
+            pending = self.put(f"{word()} waits for its embedding")
+            self.sql("UPDATE canonical.span SET committed_at = '2015-03-02T00:00:00Z' WHERE revision_id = %s",
+                     (pending,))
+            waiting, _ = self.visible_search(term, semantic_text=term, task_ref=word(), filters={
+                "time": {"from": "2015-03-01T00:00:00+00:00", "to": "2015-03-31T00:00:00+00:00"}})
+        # D4 §10.4, R-46: the tier is built. With nothing of the population to compare, and with text that
+        # only waits for its embedding, it is available and absence is stated.
+        for answer in (empty, waiting):
+            self.assertEqual(answer["budget"]["internal_tokens"]["value"], 0)
+            self.assertEqual(answer["coverage"]["execution"]["similarity"]["status"], "evaluated")
+            self.assertEqual([s for s in answer["coverage"]["execution"]["skipped"] if s["route"] == "similarity"], [])
+            self.assertEqual(answer["absence"], "No item of the population satisfies the plan at these versions.")
+        self.assertEqual([ref for ref, _ in waiting["coverage"]["processing"]["unprocessed"]["embedding"]["spans"]],
+                         [pending])
+
+        native = search.index.published
+        phantom = new_id()
+
+        def mixed_catalog(*args, **kwargs):
+            parts = native(*args, **kwargs)
+            if kwargs.get("tier") == "A":
+                return [replace(parts[0], identity=phantom), *parts]
+            return parts
+
+        with patch.object(search.index, "published", mixed_catalog), patch.object(
+                search, "_query_vector", wraps=search._query_vector) as asked:
+            mixed, _ = self.visible_search(term)
+        asked.assert_called_once()
+        self.assertIn("missing", [s["reason"] for s in mixed["coverage"]["execution"]["skipped"]
+                                  if s["route"] == "similarity"])
+        item = next(i for i in mixed["items"] if i["revision_ref"] == good)
+        self.assertIn("similarity", [m["route"] for m in item["exact_facts"]["route_matches"]])
+        with patch.object(search.index, "published", mixed_catalog), patch.object(
+                search, "_query_vector", return_value=(None, "embedding_model", 0)):
+            failed, _ = self.visible_search(term)
+        self.assertEqual({s["reason"] for s in failed["coverage"]["execution"]["skipped"]
+                          if s["route"] == "similarity"}, {"missing", "embedding_model"})
+        self.sql("DELETE FROM serving.a_body WHERE tenant_id = %s AND scope_id = %s",
+                 (self.tenant, self.scope))
+        with patch.object(search, "_query_vector", side_effect=AssertionError("missing body")):
+            missing, _ = self.visible_search(term)
+        self.assertIsNone(missing["absence"])
+        self.assertIn("missing", [s["reason"] for s in missing["coverage"]["execution"]["skipped"]
+                                  if s["route"] == "similarity"])
+
+    def test_D187_a_store_with_many_damaged_parts_still_serves_its_exact_hits_page_by_page(self):
+        """The exact hits need no part of tier A. A page's token names no damaged part, so that its size
+        is that of a sound store's; each page still counts the parts."""
+        from dataclasses import replace
+
+        term = word()
+        records = [self.put(f"{term} exact record {n}") for n in range(3)]
+        self.build()
+        self.build(tier="A")
+        native, sizes = search.index.published, {}
+        for lost in (1, 200):
+            phantoms = [new_id() for _ in range(lost)]
+
+            def damaged(*args, **kwargs):
+                parts = native(*args, **kwargs)
+                return [*(replace(parts[0], identity=name) for name in phantoms), *parts] \
+                    if kwargs.get("tier") == "A" else parts
+
+            with self.subTest(lost=lost), patch.object(search.index, "published", damaged), patch.object(
+                    search, "_query_vector", return_value=(None, "embedding_model", 0)):
+                found, args = [], {"page_size": 1, "consequence_class": "recall"}
+                while args:
+                    self.assertLess(len(found), len(records))
+                    page, _ = self.visible_search(term, **args)
+                    found += page["groups"]["exact"]
+                    self.assertEqual([(s["reason"], s.get("parts")) for s in page["coverage"]["execution"]["skipped"]
+                                      if s["route"] == "similarity" and s["scope"] == self.scope], [("missing", lost)])
+                    token = page["continuation_token"]
+                    sizes.setdefault(lost, len(token or ""))
+                    args = {"continuation_token": token} if token else None
+                self.assertCountEqual(found, records)
+        self.assertLess(sizes[200] - sizes[1], 16)
 
 
 class RetrievalRules(test_increment11e_db.RetrievalFixture):
@@ -502,9 +816,9 @@ class AuditSearch(test_increment11e_db.RetrievalFixture):
         self.build()
         page_texts = search._page_texts
 
-        def lose_payload_on_delivery(*args):
+        def lose_payload_on_delivery(*args, **kwargs):
             with patch.object(self.jobs, "read", side_effect=UpmsError("payload_unavailable", reason="body_missing")):
-                return page_texts(*args)
+                return page_texts(*args, **kwargs)
 
         with patch.object(search, "_page_texts", side_effect=lose_payload_on_delivery):
             result, text = self.visible_search(query, consequence_class="explanation")
@@ -519,7 +833,7 @@ class AuditSearch(test_increment11e_db.RetrievalFixture):
 
 
 class CoverageConditions(test_increment11e_db.RetrievalFixture):
-    """O4 (core 6.34 §15; evidence 1.89): the whole set of incomplete states in one instance. Each stands
+    """O4 (core 6.34 §15; evidence 1.90): the whole set of incomplete states in one instance. Each stands
     under its own dimension and none is stated as absence. A record is never archived in this slice (D4 §10.1)."""
 
     def asked(self, text, **options):
@@ -603,6 +917,7 @@ class CoverageConditions(test_increment11e_db.RetrievalFixture):
             answer = self.asked("확인합니다")
             self.assertEqual((answer.absent, answer.found, answer.n_gram_only, answer.waiting, answer.skipped),
                              (False, [fallback], 1, (0, 0), set()))
+            self.assertIn("degraded: n-gram only, 1 span(s), languages: ko", answer.text)
 
         # Untraversed: the walk over a record's relations ends at its bound (core §14.2), and says so.
         with self.subTest(state="untraversed"):
@@ -632,6 +947,158 @@ class CoverageConditions(test_increment11e_db.RetrievalFixture):
             self.assertEqual(self.refusal(query_text=missing, filters={"archive_included": True})["error"],
                              "plan_invalid")
 
+    def test_T60_the_answer_names_the_languages_that_n_grams_alone_serve(self):
+        korean = "설명을 확인합니다"
+        revision = self.put(korean, ((korean, "ko", "Hang"),))
+        at, = self.sql("SELECT committed_at FROM canonical.span WHERE revision_id = %s", (revision,))[0]
+        self.build()
+        answer = self.asked("확인합니다", filters={"languages": ["ko"], "time": {"from": at.isoformat()}})
+        self.assertGreater(answer.n_gram_only, 0)
+        self.assertIn('"ko"', json.dumps(answer.result["coverage"]["processing"]["unprocessed"]),
+                      "the coverage names no language that only n-grams serve")
+        coverage = answer.result["coverage"]["processing"]["unprocessed"]
+        self.assertEqual(coverage["n_gram_only_status"], "degraded: n-gram only")
+        self.assertEqual(coverage["n_gram_only_spans"], 1)
+        self.assertEqual(coverage["n_gram_only_languages"], ["ko"])
+        self.assertFalse(answer.absent)
+
+    def test_T60_only_languages_of_the_readable_population_are_named_and_they_count_in_the_size(self):
+        """D4 §10.5: the names cover the plan's population, so neither a hidden record's language nor a
+        filtered one; a language with its own analyzer (§9.1) is none of them."""
+        thai, lao, chinese = "ตรวจสอบ", "ກວດສອບ", "我们检查文件"
+        self.put(thai, ((thai, "th", "Thai"),))
+        self.put("Synthetic " + thai, (("Synthetic ", "en", "Latn"), (thai, "th", "Thai")))
+        self.put(chinese, ((chinese, "zh-Hans", "Hans"),))
+        self.embargo(self.put(lao, ((lao, "lo", "Laoo"),)))
+        for asked, named in ((["th", "lo", "en", "zh-Hans"], ["th"]), (["en", "zh-Hans"], []), (["lo"], [])):
+            with self.subTest(languages=asked):
+                out = self.send(self.mcp, "search", query_text=thai, consequence_class="explanation",
+                                filters={"languages": asked})
+                envelope = self.envelope(out)
+                unprocessed = json.loads(out["result"])["coverage"]["processing"]["unprocessed"]
+                self.assertEqual((unprocessed["n_gram_only_languages"], unprocessed["n_gram_only_spans"]),
+                                 (named, 2 * len(named)))
+                if named:
+                    self.assertEqual(unprocessed["n_gram_only_status"], "degraded: n-gram only")
+                    self.assertIn("degraded: n-gram only, 2 span(s), languages: th", out["content"])
+                else:
+                    self.assertIsNone(unprocessed["n_gram_only_status"])
+                    self.assertNotIn("degraded: n-gram only", out["content"])
+                # The names are in the sent JSON, which the structure part of the size counts (§10.10).
+                self.assertEqual(envelope["sizes"]["structure_ref"] + envelope["sizes"]["content_ref"],
+                                 self.sizer.count(out["result"]) + self.sizer.count(out["content"]))
+
+
+
+class WholeGap(test_increment11e_db.RetrievalFixture):
+    """A store of its own: the thousand controls would fill the pages of the other cases."""
+
+    def test_T56_a_gap_of_1000_commits_is_covered_and_one_more_leaves_a_stale_hub_that_hides_what_it_must(self):
+        """D4 §11.3 with the product's own 1,000 commits: no bound is lowered. Each commit that fills
+        the gap writes a control that the reader may see (Amendment 16). The 200 ms of a read are switched off here
+        (SCAN_CLOCK); test_overview has the case of their expiry."""
+        kept, embargoed, erased = (self.create(value=f"{name} commitment {word()}")["revision_id"]
+                                   for name in ("Kept", "Embargoed", "Erased"))
+        for number in range(12):                # so that a view has later pages, a stale one too
+            self.create(value=f"Commitment {number} {word()}")
+        self.inst.projection.run()
+
+        def gap():
+            """The commits beyond the hub's watermark that wrote a readable record or control of the scope,
+            counted apart from the product's own query."""
+            return self.sql("SELECT count(DISTINCT o.commit_position) FROM canonical.outbox o"
+                            " JOIN canonical.record r USING (tenant_id, commit_position)"
+                            " WHERE tenant_id = %s AND r.home_scope = %s AND r.kind <> 'release'"
+                            " AND r.restriction_tags = '{}' AND o.outbox_position >"
+                            " (SELECT max(outbox_position) FROM serving.hub_change WHERE tenant_id = %s)",
+                            (self.tenant, self.scope, self.tenant))[0][0]
+
+        def fill(commits):
+            def write(txn):
+                ref = new_id()
+                txn.insert("record", {"revision_id": ref, "logical_id": ref, "kind": "control", "schema_version": 1,
+                                      "source_classes": ["A"], "home_scope": self.scope, "owner": self.ids["owner"]})
+                txn.insert("control", {"revision_id": ref, "control_kind": "scope_config",
+                                       "target_refs": [self.scope], "state": "applied"})
+                txn.advance_epoch(self.scope)
+                txn.outbox("scope_reconfigured", [self.scope])
+            for _ in range(commits):
+                self.inst.committer.internal(write)
+            # Old ones, so that they are counted and the walk stays short.
+            self.sql("UPDATE canonical.outbox SET committed_at = now() - interval '10 days'"
+                     " WHERE event_kind = 'scope_reconfigured'")
+
+        def read(level):
+            """Check every page, including a record beyond L0's first page."""
+            task, shown, first, more = new_id(), set(), None, {}
+            with patch.object(overview, "time", test_increment11e_db.SCAN_CLOCK):
+                for _ in range(32):
+                    page = self.inspect("get_overview", level=level, scope=self.scope, task_ref=task,
+                                        detail="excerpt", **more)
+                    first = first or page
+                    for field in ("stale", "partial"):
+                        self.assertEqual(page[field], first[field], (level, field))
+                    self.assertEqual(page["consistency_token"] is None, first["consistency_token"] is None)
+                    self.assertTrue(all((line["stale"], line["partial"]) == (first["stale"], first["partial"])
+                                        for line in page["lines"]))
+                    shown.update(line["revision_id"] for line in page["lines"] if line["title"] == "Coordination")
+                    if not page["continuation_token"]:
+                        self.assertTrue(level != "L0" or more, "the view had only one page")
+                        return first, shown & {kept, embargoed, erased}
+                    more = {"continuation_token": page["continuation_token"]}
+            self.fail("overview did not finish")
+
+        for level in ("L0", "L1"):
+            self.assertEqual((gap(), read(level)[1]), (0, {kept, embargoed, erased}))
+        # The restriction and the deletion are the oldest commits of the gap.
+        self.embargo(embargoed)
+        self.drop([erased], self.owner)
+        fill(1000 - gap())
+        for commits, stale in ((1000, False), (1001, True)):
+            for level in ("L0", "L1"):
+                with self.subTest(commits=commits, level=level):
+                    self.assertEqual(gap(), commits)
+                    body, shown = read(level)
+                    self.assertEqual((body["stale"], body["partial"], body["consistency_token"] is None), (stale,) * 3)
+                    self.assertEqual({(line["stale"], line["partial"]) for line in body["lines"]}, {(stale, stale)})
+                    # Late or not, the hub shows nothing that a barrier has withdrawn.
+                    self.assertEqual(shown, {kept})
+            fill(1)
+        while self.inst.projection.run():
+            pass
+        body, shown = read("L1")
+        self.assertEqual((gap(), body["stale"], body["partial"], shown), (0, False, False, {kept}))
+        self.assertTrue(body["consistency_token"])
+
+
+class IdleProjectionVersion(test_increment11e_db.RetrievalFixture):
+    def test_p44_an_idle_version_change_reads_current_canonical_lines(self):
+        old = [self.put(f"Canonical text {n}") for n in range(3)]
+        self.inst.projection.drain_ready(1024)
+        durable, = self.sql("SELECT max(commit_position) FROM serving.hub_change")[0]
+        version = overview.PROJECTION_VERSION + 1
+        with patch.object(overview, "time", test_increment11e_db.SCAN_CLOCK), \
+                patch.object(overview, "SCAN_COMMITS", 1), patch.object(overview, "PROJECTION_VERSION", version):
+            for _ in range(2):
+                self.assertEqual(self.inst.projection.run(), 0)
+                page = self.inspect("get_overview", level="L1", detail="excerpt")
+                self.assertEqual(page["projection_version"], version)
+                self.assertFalse(page["stale"])
+                self.assertIsNotNone(page["as_of"])
+                cut = tokens.verify(self.inst.server_key, page["consistency_token"], kind="snapshot",
+                                    tenant=self.tenant, principal=self.ids["owner"])
+                self.assertGreaterEqual(cut.position, durable)
+                seen = {}
+                for _ in range(20):
+                    seen.update((line["sources"][0]["revision_id"], line["excerpt"]) for line in page["lines"]
+                                if line["title"] == "Recent event" and line["sources"][0]["revision_id"] in old)
+                    token = page["continuation_token"]
+                    if token is None:
+                        break
+                    page = self.inspect("get_overview", level="L1", detail="excerpt", continuation_token=token)
+                    self.assertFalse(page["stale"])
+                self.assertIsNone(token)
+                self.assertEqual(seen, {ref: f"Canonical text {n}" for n, ref in enumerate(old)})
 
 
 class AuditProjection(test_increment11e_db.RetrievalFixture):
@@ -703,14 +1170,141 @@ class AuditProjection(test_increment11e_db.RetrievalFixture):
         self.create(value="Open item in the prior projection")
         self.inst.projection.run()
         self.put("An event committed after the version boundary.")
+        self.put("Another commit beyond the durable prefix and the one-commit read cap.")
         with patch.object(overview, "PROJECTION_VERSION", overview.PROJECTION_VERSION + 1), \
                 patch.object(overview, "SCAN_COMMITS", 1), \
                 patch.object(overview, "time", test_increment11e_db.SCAN_CLOCK):
             result = self.inspect("get_overview", level="L0")
-        self.assertTrue(result["lines"])
-        self.assertTrue(result["stale"] and result["partial"])
-        self.assertIsNone(result["consistency_token"])
-        self.assertTrue(all(line["stale"] and line["partial"] for line in result["lines"]))
+            self.assertTrue(result["lines"])
+            self.assertTrue(result["stale"] and result["partial"])
+            self.assertIsNone(result["consistency_token"])
+            self.assertTrue(all(line["stale"] and line["partial"] for line in result["lines"]))
+            self.inst.projection.drain_ready(1024)
+            result = self.inspect("get_overview", level="L0")
+            self.assertFalse(result["stale"] or result["partial"])
+            self.assertIsNotNone(result["consistency_token"])
+
+    def test_p32r3_a_new_projection_version_serves_no_old_line_and_loses_no_change(self):
+        """F-B32-04, core §10.5.3, D4 §11.3. The prior version showed eight characters of an event. The reference
+        is the view from before the change of the version, made from the same canonical records."""
+        text = "Original excerpt under the projection rule."
+        store, short = hub_storage.store_event, []
+
+        def eight(txn, scope, revision, fields):
+            short.append(revision)
+            return store(txn, scope, revision, {**fields, "excerpt": fields["excerpt"][:8]})
+
+        def view():
+            page = last = self.inspect("get_overview", level="L1", detail="excerpt")
+            lines = list(page["lines"])
+            while last["continuation_token"]:
+                last = self.inspect("get_overview", level="L1", detail="excerpt",
+                                    continuation_token=last["continuation_token"])
+                self.assertEqual(last["stale"], page["stale"])
+                lines += last["lines"]
+            self.assertEqual(len(lines), page["total"])
+            events = {line["sources"][0]["revision_id"]: line.get("excerpt") for line in lines
+                      if line["title"] == "Recent event"}
+            changes = {source["revision_id"]: line["changes"] for line in lines if line["title"] == "Change"
+                       for source in line["sources"]}
+            return page, events, changes
+
+        with patch.object(hub_storage, "store_event", eight):
+            old = self.put(text)
+            self.inst.projection.drain_ready(1024)
+        self.assertIn(old, short)
+        with patch.object(overview, "time", test_increment11e_db.SCAN_CLOCK):
+            _, events, before = view()
+            self.assertEqual(events[old], text[:8])           # the control: this version uses its own rows
+            last = self.sql("SELECT max(commit_position) FROM serving.hub_change")[0][0]
+            late = [self.put(f"Row {n} after the version boundary.") for n in range(2)]
+            with patch.object(overview, "PROJECTION_VERSION", overview.PROJECTION_VERSION + 1):
+                with patch.object(overview, "SCAN_COMMITS", 1):
+                    page, events, changes = view()
+                self.assertTrue(page["stale"] and page["partial"])
+                self.assertEqual(tokens.verify(self.inst.server_key, page["watermark"], kind="watermark",
+                                               tenant=self.tenant, principal=self.ids["owner"]).position, last)
+                self.assertEqual((events[old], changes), (text, before))
+                self.assertFalse(set(late) & set(events))
+                with patch.object(hub_storage, "store_event", eight):
+                    self.inst.projection.drain_ready(1024)
+                self.assertLessEqual(set(late), set(short))
+                with patch.object(overview, "SCAN_COMMITS", 1):
+                    page, events, changes = view()
+                self.assertFalse(page["stale"])
+                self.assertIsNotNone(page["consistency_token"])
+                self.assertEqual([events[ref] for ref in (old, *late)], [text, "Row 0 af", "Row 1 af"])
+                self.assertEqual({ref: kinds for ref, kinds in changes.items() if ref not in late}, before)
+                self.assertLessEqual(set(late), set(changes))
+
+    def test_p32r3_no_page_opens_a_text_whose_key_was_withdrawn_while_it_was_built(self):
+        """F-B32-02, D4 §15: the page has read its rows and the wrapped keys when the deletion comes. It begins
+        again and opens nothing of the deleted record. The deletion holds at once; its answer and the purge wait for
+        the page (§13.2), so the barrier alone has to do it."""
+        needle = word()
+        cases = (("search hit", lambda: self.put(f"{needle} synthetic hit"), "search"),
+                 ("event", lambda: self.put(f"{needle} synthetic event"), "assembly"),
+                 ("commitment", lambda: self.create(value=f"{needle} synthetic value")["revision_id"], "assembly"),
+                 ("checkpoint", lambda: self.checkpoint(fields(f"{needle} task"), declarations=NONE)["result"][
+                     "revision_id"], "assembly"))
+        for kind, make, moment in cases:
+            with self.subTest(kind=kind):
+                revision = make()
+                if moment == "search":
+                    self.build()
+                self.inst.projection.drain_ready(1024)
+                owner, name = (checkpoint, "latest_rows") if moment == "assembly" else (search, "_page_texts")
+                step, unseal, dropped, opened = getattr(owner, name), crypto.open_sealed, [], []
+
+                token, request = self.preview([revision], self.owner)[0], new_id()
+
+                def delete():
+                    self.assertEqual(self.call(self.owner, "delete_confirm", confirmation_token=token, request_id=request),
+                                     {"id": 7, "error": "barrier_deadline_failed"})
+
+                def then_deleted(*args, **kwargs):
+                    if not dropped:
+                        Context().run(delete)       # as another request, which is no part of this read
+                        wrapped, = self.sql("SELECT count(*) FROM canonical.key_inventory WHERE subject_ref = %s"
+                                            " AND key_kind = 'unit_data' AND octet_length(wrapped_key) > 0", (revision,))[0]
+                        self.assertEqual(wrapped, 1)
+                        dropped.append(revision)
+                    return step(*args, **kwargs)
+
+                def noted(key, tenant, unit, purpose, sealed):
+                    if dropped:
+                        opened.append(f"{unit} {purpose}")
+                    return unseal(key, tenant, unit, purpose, sealed)
+
+                args = {"task_ref": needle} if moment == "search" else {}
+                with patch.object(overview, "time", test_increment11e_db.SCAN_CLOCK), \
+                        patch.object(search, "_query_vector", return_value=(None, "embedding_model", 0)), \
+                        patch.object(owner, name, then_deleted), patch.object(crypto, "open_sealed", noted):
+                    reply = self.call(self.mcp, "get_context" if args else "get_overview", detail="excerpt", **args)
+                self.assertEqual(dropped, [revision])
+                self.assertIsNone(self.envelope(self.confirm(token, self.owner, request))["error"])
+                self.assertEqual([what for what in opened if revision in what], [])
+                self.assertIn("result", reply, reply)
+                out = reply["result"]
+                self.assertIsNone(self.envelope(out)["error"], out)
+                self.assertNotIn("synthetic", out["content"])
+                self.assertFalse(json.loads(out["result"])["stale"])
+
+    def test_p32r3_the_purge_drops_a_key_that_was_cached_again_after_the_barrier(self):
+        """F-B32-02, D4 §15: a read whose snapshot is older than the deletion can bring the key back into the cache."""
+        revision = self.put("synthetic event with a cached key")
+        row, = self.sql("SELECT key_id, key_version, wrapped_key, scope_key_ref FROM canonical.key_inventory"
+                        " WHERE subject_ref = %s AND key_kind = 'unit_data'", (revision,))
+        cache = self.inst.committer.key_cache
+        deletion = self.drop([revision], self.owner)["deletion_id"]
+        self.assertFalse(cache.holds(row[0], row[1]))
+        self.inst.committer.unwrap(row[0], row[1], revision, bytes(row[2]), row[3])
+        self.assertTrue(cache.holds(row[0], row[1]))
+        with patch.object(keys, "retirement_plan", return_value=((), ("", 0))):     # as while a backup holds the key
+            self.finish_purge(deletion)
+        self.assertEqual(self.sql("SELECT state, octet_length(wrapped_key) FROM canonical.key_inventory"
+                                  " WHERE key_id = %s", (row[0],)), [("destroy_pending", 0)])
+        self.assertFalse(cache.holds(row[0], row[1]))
 
     def test_V36_each_control_has_a_kind_and_opaque_source(self):
         correction = self.put("Old wording in correction fixture.")
@@ -762,8 +1356,8 @@ class AuditCheckpoint(test_increment11e_db.RetrievalFixture):
             self.assertEqual(checkpoints, {latest, second} if operation == "get_overview" else {latest})
             changes = {source["revision_id"] for line in lines if line["kind"] == "change"
                        for source in line["sources"]}
-            self.assertTrue({second, after} <= changes)
-            self.assertTrue({first, prior, latest}.isdisjoint(changes))
+            # The overview starts at the reader's last checkpoint of any task, the continuation at the task's.
+            self.assertEqual(changes, {after} if operation == "get_overview" else {second, after})
 
 class AuditDelivery(test_increment11e_db.RetrievalFixture):
     def test_T17_CM1_CM3_CM5_CM7_mcp_tap_matches_task_accounting(self):
@@ -794,7 +1388,7 @@ class AuditDelivery(test_increment11e_db.RetrievalFixture):
                 memory = self.sizer.count(payload) + self.sizer.count(rendering)
                 if operation == "search":
                     whole = memory
-                    memory = sum(self.sizer.count(excerpt) + self.sizer.count(json.dumps(excerpt, ensure_ascii=False))
+                    memory = sum(2 * self.sizer.count(json.dumps(excerpt, ensure_ascii=False))
                                  for item in data["items"]
                                  for excerpt in (item["excerpt"], item.get("original_excerpt")) if excerpt is not None)
                     structure = whole - memory
@@ -908,9 +1502,8 @@ class AuditDelivery(test_increment11e_db.RetrievalFixture):
         self.assertEqual(usage, tuple(map(sum, zip(*debit))))
 
     def test_CM4_reserved_mode_and_Q3_1_missing_query_are_typed_refusals(self):
-        refused = self.call(self.mcp, "reserve_context")
-        self.assertEqual(refused["error"], "unsupported_in_slice")
-        self.assertEqual(set(refused), {"id", "error", "operation"})
+        refused = json.loads(self.call(self.mcp, "reserve_context")["result"]["envelope"])      # accounted, too (§13.1)
+        self.assertEqual(refused["error"], {"error": "unsupported_in_slice", "operation": "unknown"})
         with self.assertRaisesRegex(config.ConfigError, "unknown setting: context_mode"):
             config.parse(b'context_mode = "assembled"')
         env, result, text = self.search()
@@ -1012,6 +1605,7 @@ class AuditDelivery(test_increment11e_db.RetrievalFixture):
             with self.subTest(change=change):
                 marker = word()
                 target = self.put(f"Private assembled {marker}.")
+                request = new_id()
                 if change == "deletion":
                     token, _, _ = self.preview([target], self.owner)
                 reached = Event()
@@ -1025,13 +1619,17 @@ class AuditDelivery(test_increment11e_db.RetrievalFixture):
                         if change == "tag":
                             self.embargo(target)
                         elif change == "deletion":
-                            self.assertIsNone(self.envelope(self.confirm(token, self.owner))["error"])
+                            blocked = self.call(self.owner, "delete_confirm", confirmation_token=token,
+                                                request_id=request)
+                            self.assertEqual(blocked, {"id": 7, "error": "barrier_deadline_failed"})
                         else:
                             self.assertEqual(self.revise(read=False)["result"]["outcome"], "committed")
                     finally:
                         held.release(point)
                     reply = pending.result(timeout=30)
                 self.inst.delivery.failpoints = delivery.Failpoints()
+                if change == "deletion":
+                    self.assertIsNone(self.envelope(self.confirm(token, self.owner, request))["error"])
                 if "error" in reply:
                     self.assertIn(reply["error"], {"release_revoked", "release_unavailable"})
                 else:
@@ -1428,7 +2026,9 @@ class AuditReadAccess(test_increment11e_db.RetrievalFixture):
 
     def test_V42_low_confidence_canonical_tag_feeds_search_coverage(self):
         body = "Synthetic low confidence text."
-        with patch.object(lang, "_detect", return_value=("en", 0.75)):
+        # In this process: the language process would not see the patch.
+        with patch.object(lang, "tag", lambda text, **_: lang.identify(text)), \
+                patch.object(lang, "_detect", lambda texts: [("en", 0.75) for _ in texts]):
             revision = self.capture_text(body)
         self.assertEqual(self.sql("SELECT language, language_confidence::float, byte_start, byte_end"
                                   " FROM canonical.span WHERE revision_id = %s", (revision,)),
@@ -1445,6 +2045,8 @@ class AuditReadAccess(test_increment11e_db.RetrievalFixture):
     def test_P_RES_second_person_is_resolved_before_any_inference(self):
         query = word()
         revision = self.put(f"Fixture {query}.")
+        self.build()
+        self.build(tier="A")              # no query is embedded without a tier that can use it (F-CT3-02)
         with patch.object(search, "_query_vector", return_value=(None, "model_unbound", 0)) as inference:
             answer, _ = self.visible_search(f"you {query}")
         self.assertEqual(answer["groups"]["exact"], [revision])
@@ -1462,23 +2064,22 @@ class AuditReadAccess(test_increment11e_db.RetrievalFixture):
         refs = [self.create(self.owner, key=label, value="Fixture key")["revision_id"] for label in labels]
         request = {"request_id": new_id(), "kind": "commitment", "key": key, "value": "Synthetic offer.",
                    "declarations": NONE}
-        first = self.inspect("record_coordination", **request)["key_offer"]
+        out = self.send(self.mcp, "record_coordination", **request)
+        first = json.loads(out["result"])["key_offer"]
         self.assertEqual(first["total"], 6)
+        # One cap for the walk: each row fits alone under it, in both forms, and the five together do not.
+        alone = [self.sizer.count(json.dumps({"key_offer": {**first, "similar_open_records": [row]}}))
+                 for row in first["similar_open_records"]]
+        cap = 2 * max(alone) + 250          # room for a continuation in both forms
+        self.assertLess(cap, 5 * (self.sizer.count(out["result"]) + self.sizer.count(out["content"])) // 6)
         self.embargo(refs[0])
-        retry = self.send(self.mcp, "record_coordination", **request, max_content=200)
-        envelope = self.envelope(retry)
-        self.assertEqual(envelope["counts"]["total"], 5)
-        if retry["result"] is None:
-            self.assertEqual(envelope["status"], "budget_limited")
-            self.assertEqual(envelope["counts"]["remaining"], 5)
-            args = {"offer_ref": first["offer_id"], "max_content": 850}
-        else:
-            args = {**request, "max_content": 200}
+        args = {**request, "max_content": cap}
         seen = []
         for _ in range(8):
             current = self.inspect("record_coordination", **args)["key_offer"]
             self.assertEqual(current["offer_id"], first["offer_id"])
             self.assertEqual(current["total"], 5)
+            self.assertTrue(current["similar_open_records"])
             seen.extend(row["revision_id"] for row in current["similar_open_records"])
             self.assertEqual(current["remaining"], 5 - len(seen))
             if current["continuation_token"] is None:
@@ -1603,7 +2204,10 @@ class AuditBudget(test_increment11e_db.RetrievalFixture):
         self.create(key="fixture " + query, value="visible coordination fixture")
         none = (None, "embedding_model", 0)
         args = {"query_text": query, "consequence_class": "explanation"}
-        with patch.object(search, "_query_vector", return_value=none):
+        # Both answers are read at one moment: a waiting span ages in whole seconds between them (D4 10.5).
+        stats, moment = search._waiting_stats, datetime.now(timezone.utc)
+        with patch.object(search, "_query_vector", return_value=none), \
+                patch.object(search, "_waiting_stats", side_effect=lambda spans, at: stats(spans, moment)):
             clean, before, before_text = self.search(**args)
             private = self.create(key="private " + query, value="hidden coordination fixture")["revision_id"]
             self.embargo(private)
@@ -1617,18 +2221,18 @@ class AuditBudget(test_increment11e_db.RetrievalFixture):
         self.assertEqual(before["plan"]["admission"], after["plan"]["admission"])
 
         now = [0.0]
-        real = authz.readable
+        real = authz.readable_revisions
 
-        def hidden_work(conn, caller, rev, *args, **kwargs):
-            allowed = real(conn, caller, rev, *args, **kwargs)
-            if rev == private:
-                self.assertFalse(allowed)
+        def hidden_work(conn, caller, revisions, *args, **kwargs):
+            allowed = real(conn, caller, revisions, *args, **kwargs)
+            if private in revisions:
+                self.assertNotIn(private, allowed)
                 now[0] = search.WORK_BUDGET * 2
             return allowed
 
         with patch.object(search, "_query_vector", return_value=none), \
                 patch.object(search, "time", SimpleNamespace(monotonic=lambda: now[0])), \
-                patch.object(authz, "readable", side_effect=hidden_work):
+                patch.object(authz, "readable_revisions", side_effect=hidden_work):
             cut, result, text = self.search(**args)
         self.assertEqual(cut["status"], "budget_limited")
         self.assertIn("work_budget", result["coverage"]["execution"]["events"])

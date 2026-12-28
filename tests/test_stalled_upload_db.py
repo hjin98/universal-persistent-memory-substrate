@@ -1,4 +1,4 @@
-"""BK-2, captures during a stalled upload (evidence 1.89 section 4.13; Amendment 6 point 5, D-216).
+"""BK-2, captures during a stalled upload (evidence 1.90 section 4.13).
 
 The daemon runs with all its background loops and publishes a real archive through its transfer process.
 rclone's local backend stands in for F-REMOTE. In front of it, a program named rclone holds the upload
@@ -77,9 +77,9 @@ class Stall(CaptureCase):
         before = {ref for ref, in self.sql("SELECT revision_id FROM canonical.event")}
 
         def capture(due):
-            reply = self.call(self.connection("cli"), "capture_direct", request_id=new_id(),
-                              text=f"Synthetic capture during a stalled upload, {new_id()}.")
-            return time.monotonic() - due, reply
+            text = f"Synthetic capture during a stalled upload, {new_id()}."
+            reply = self.call(self.connection("cli"), "capture_direct", request_id=new_id(), text=text)
+            return time.monotonic() - due, reply, text
 
         with ThreadPoolExecutor(count + 1) as pool:     # a thread for each capture: none waits for another
             upload = pool.submit(self.ok, self.connection("cli"), "backup_run", target=self.target["target_id"])
@@ -99,24 +99,27 @@ class Stall(CaptureCase):
                 self.assert_held(upload)
             finally:
                 self.release()
-            latencies = [latency for latency, _ in answers]
+            latencies = [latency for latency, _, _ in answers]
             print(f"\n{self.id()}: {len(answers)} of {count} captures answered during a stall of {stalled:.1f} s."
                   f"{'' if FULL and count == 600 else ' This run does not count for BK-2.'}"
                   f" Latencies in ms, in order of issue: {[round(1000 * value) for value in latencies]}", flush=True)
             self.assertEqual(len(late), 0, "captures without an answer when the last one was due")
-            refused = [reply for _, reply in answers if reply.get("result", {}).get("outcome") != "committed"]
+            refused = [reply for _, reply, _ in answers if reply.get("result", {}).get("outcome") != "committed"]
             self.assertEqual(refused, [])
             self.assertLessEqual(max(latencies), TARGET)
             outcome, = upload.result(120)["outcomes"]
         self.assertEqual(outcome["state"], "current")
         self.assertEqual(os.listdir(self.provider), [outcome["name"]])
         # Acknowledged means durable: a new instance finds every capture and its text.
-        revisions = {reply["result"]["result"]["revision_id"] for _, reply in answers}
+        expected = {reply["result"]["result"]["revision_id"]: text for _, reply, text in answers}
+        revisions = set(expected)
         self.assertEqual(len(revisions), count)
         self.d._stop.set()
         self.restart()
         self.assertEqual({ref for ref, in self.sql("SELECT revision_id FROM canonical.event")} - before, revisions)
         self.assertEqual({ref for ref in revisions if not self.inst.store.exists(ref)}, set())
+        for ref, text in expected.items():
+            self.assertIn(text, self.expand(self.connection("cli"), revision=ref, detail="full")["content"])
 
 
 class ShortStall(Stall):

@@ -4,13 +4,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib
-import json
 import os
 import sys
 from pathlib import Path
 
 from . import analysis, diagnostics, isolation, kstar, plant, qualification, reports
-from .records import VERSION, digest, evidence, protection_evidence, read, write
+from .records import VERSION, digest, evidence, parse_packet, protection_evidence, read, write, write_bytes
 
 
 def _kstar(*, parts, budget, span_text, tokenizer_path, internal_floors, structure_floors, returned_context_floors,
@@ -75,12 +74,9 @@ def _generate(packet, public_dir, oracle_dir, questions_dir):
         sizes["bench"] = purpose == "bench"
     else:
         raise ValueError("invalid corpus purpose")
-    if purpose in {"comparative", "bench"}:
-        if sizes["category_minimum"] != 0:
-            raise ValueError("independent study draws cannot be quota-filled")
-        sizes.update(context_budget=packet["context_budget"], tokenizer_path=packet["tokenizer_path"])
+    sizes.update(context_budget=packet["context_budget"], tokenizer_path=packet["tokenizer_path"])
     configuration = {**packet, **sizes}
-    if purpose in {"comparative", "bench"} and sizes["held_out"]:
+    if sizes["held_out"]:
         qualification.require_eligible_generators((plant.GENERATOR,))
     if purpose == "comparative" and sizes["held_out"]:
         plan = qualification.comparison_draw_plan(packet["paired_attempt"])
@@ -130,11 +126,10 @@ def main(argv=None):
                            for file in sorted(Path(__file__).resolve().parent.glob(pattern))},
     })
     try:
-        # Non-generator commands write to a protected run directory.
+        # The generator manifest can be visible outside oracle custody.
         if args.action != "generate":
-            with (run / "input.json").open("xb") as stream:
-                stream.write(raw)
-        packet = json.loads(raw)
+            write_bytes(run / "input.json", raw)
+        packet = parse_packet(raw)
         if args.action == "generate":
             _generate(packet, args.public, args.oracle, args.questions)
             with (args.oracle / "input.json").open("xb") as stream:
@@ -147,7 +142,7 @@ def main(argv=None):
         elif args.action == "lineage-enroll":
             result = qualification.Lineage(packet["root"]).enroll(packet["plan"])
         elif args.action == "lineage-assess":
-            result = qualification.Lineage(packet["root"]).assess(packet["number"], packet["rows"])
+            result = qualification.Lineage(packet.pop("root")).assess(**packet)
         else:
             if args.action == "kstar":
                 packet["adapter"] = _adapter(args.adapter)
@@ -155,6 +150,10 @@ def main(argv=None):
                 journal.mkdir(mode=0o700)
                 packet["attempt_sink"] = lambda number, stage, item: write(
                     journal / f"{number:08}.{stage}.json", item)
+            if args.action == "shortcut-check":
+                draws = run / "draws"
+                draws.mkdir(mode=0o700)
+                packet["draw_sink"] = lambda number, pairs: write(draws / f"{number:08}.json", pairs)
             if args.action == "kstar-inventory":
                 packet["judge"] = _adapter(args.adapter)
             if args.action == "retrieval-report":
@@ -165,7 +164,12 @@ def main(argv=None):
         write(run / "result.json", result)
     except Exception as error:
         # A run manifest shows its failure. Do not print input fragments in a diagnostic.
-        reason = {"reason": error.reason} if isinstance(error, qualification.IneligibleGenerator) else {}
+        if isinstance(error, qualification.IneligibleGenerator):
+            reason = {"reason": error.reason}
+        elif isinstance(error, qualification.RefusedSubmission):
+            reason = {"reason": str(error)}
+        else:
+            reason = {}
         write(run / "failure.json", {"error_type": type(error).__name__, **reason, **pending})
         print("study command failed; consult the private run record", file=sys.stderr)
         return 1

@@ -3,11 +3,12 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
+import re
 import time
 import unittest
 from unittest.mock import patch
 
-from upms import (analyzer, bootstrap, capture, delivery, embedding, escalation, lang, lexical, release, rendering,
+from upms import (analyzer, bootstrap, capture, crypto, delivery, embedding, escalation, lang, lexical, opening, release, rendering,
                   search, sessions, similarity)
 from upms.errors import UpmsError
 from upms.ids import new_id
@@ -91,19 +92,22 @@ class WaitingFixture(RetrievalFixture):
         self.assertEqual(out.outcome, "committed")
         return self.stamp(scope, out.result["revision_id"], seconds, visible)
 
-    def publish(self, scope, tier, refs, *, ordinals=None):
+    def publish(self, scope, tier, refs, *, ordinals=None, embedding_version=2):
         # Select the named E0 inputs at the scheduler. The real worker builds and commits the tier.
         def choose(conn, scope, tier, program, used, barrier, **kwargs):
             return [span for revision in refs for span in lexical.spans(
                 conn, self.tenant, scope, 1, 2**63 - 1, revision=revision)
                     if ordinals is None or span.number in ordinals]
 
-        with patch.object(self.jobs, "_missing", side_effect=choose):
-            segment = self.builder().build(scope, APPEND, tier=tier, embedding_version=2)
+        # Install this fixture's exact catalog cut through the ordinary selector.
+        with (patch.object(self.jobs, "_missing", side_effect=choose),
+              patch.object(self.jobs, "_retrieval_batch", return_value={})):
+            segment = self.builder().build(scope, APPEND, tier=tier, embedding_version=embedding_version)
         self.assertIsNotNone(segment)
         self.assertEqual(self.sql("SELECT state FROM canonical.segment WHERE segment_id = %s",
                                   (segment.identity,)), [("published",)])
         self.assertFalse(set(refs) - self.published(scope, tier), (scope, tier, segment.span_ranges))
+        return segment
 
     def published(self, scope, tier):
         rows = self.sql("SELECT span_ranges FROM canonical.segment WHERE tenant_id=%s AND scope_id=%s"
@@ -277,6 +281,7 @@ class SkippedParts(WaitingFixture):
         self.assertIsNotNone(page)
         self.assertLessEqual(min_items, len(page["items"]))
         self.assertLessEqual(len(page["items"]), 5)
+        self.assertTrue(page["continuation_token"])
         self.assertTrue(set(page["groups"]["exact"]) <= set(matches))
         self.assertEqual(page["coverage"]["execution"]["total"]["value"], len(matches))
         return page, raw["content"]
@@ -296,7 +301,8 @@ class SkippedParts(WaitingFixture):
 
         with patch.object(self.jobs, "segment_key", unavailable), patch.object(
                 search, "_query_vector", return_value=(zeros(embedding.DIMENSIONS), None, 1)):
-            page, content = self.page_with_matches(matches)
+            # Its structure takes 5,890 to 6,000 of the 6,000 tokens, by the random identifiers.
+            page, content = self.page_with_matches(matches, min_items=4)
         self.check_group(page, "similarity", "A", "missing", 60)
         self.check_group(page, "similarity", "A", "key", 20)
         self.assertIn("60 parts", content)
@@ -317,7 +323,8 @@ class SkippedParts(WaitingFixture):
         matches, bad, query = self.exact_parts("E1")
         self.sql("DELETE FROM serving.e1_body WHERE segment_id=ANY(%s)", (list(bad),))
         with patch.object(search, "_query_vector", return_value=NO_VECTOR):
-            page, _ = self.page_with_matches(matches, **query)
+            # The random identifiers decide whether the fifth item still fits.
+            page, _ = self.page_with_matches(matches, min_items=4, **query)
             self.assertEqual(page["coverage"]["execution"]["total"]["value"], 6)
             native = self.jobs.read
             lost = set(bad.values())
@@ -328,7 +335,7 @@ class SkippedParts(WaitingFixture):
                 return native(conn, span)
 
             with patch.object(self.jobs, "read", unavailable):
-                page, content = self.page_with_matches(matches, **query)
+                page, content = self.page_with_matches(matches, min_items=4, **query)
         for route in ("query_text", "alternative:1"):
             self.check_group(page, route, "E1", "canonical_or_key_unavailable", len(bad), len(bad))
         self.assertIn("80 parts", content)
@@ -360,7 +367,7 @@ class SkippedParts(WaitingFixture):
         with patch.object(search, "_query_vector", return_value=NO_VECTOR), \
                 patch.object(self.jobs, "evaluate", stop_after_matches):
             page, content = self.page_with_matches(matches,
-                                                   min_items=1 if tier == "E2" else 5, **query)
+                                                   min_items=1 if tier == "E2" else 4, **query)
         group = "lexical" if tier == "E1" else "structural"
         routes = [entry["member"] for entry in page["plan"]["routes"] if entry["group"] == group]
         for route in routes:
@@ -417,6 +424,7 @@ class SkippedBoundaries(WaitingFixture):
         rendered = self.stamp(self.b, self.applied_rendering(source), 22)
         self.publish(self.a, "E1", peer_refs)
         self.publish(self.b, "E1", [source, rendered])
+        self.publish(self.a, "A", peer_refs)  # exercise a real query failure beside the E1 failure
         index_key = self.jobs.index_key
         unavailable = {self.b}
 
@@ -425,11 +433,12 @@ class SkippedBoundaries(WaitingFixture):
                 raise UpmsError("payload_unavailable", reason="index_key")
             return index_key(conn, scope, version, **kwargs)
 
-        with (patch.object(search, "_query_vector", return_value=NO_VECTOR),
+        with (patch.object(search, "_query_vector", return_value=NO_VECTOR) as query,
               patch.object(self.jobs, "index_key", side_effect=key)):
             for missed in (1, 2):
                 with self.subTest(scopes=missed):
                     _, page, _ = self.answer(alternatives=["cobalt note"])
+                    self.assertEqual(query.call_count, missed)
                     execution = page["coverage"]["execution"]
                     self.assertEqual(execution["population"]["value"], 4)
                     self.assertEqual(execution["evaluated"]["value"], 4 - 2 * missed)
@@ -602,6 +611,28 @@ class AvailabilityWindows(WaitingFixture):
                         " (segment_id, tenant_id, scope_id, postings, summary, statistics)"
                         " VALUES (%s,%s,%s,%s,%s,%s)", row)
 
+    def test_a_part_that_the_kms_keeps_shut_counts_as_unavailable(self):
+        self.grant(False)
+        notes = [self.put_spans(self.b, 1, 20 + i, "Cobalt note for issue #4711.") for i in range(2)]
+        for tier in ("A", "E1"):
+            self.publish(self.b, tier, notes)
+        native = self.jobs.committer.kms.unwrap
+        parts = {identity for identity, in self.sql("SELECT segment_id FROM canonical.segment WHERE tier = 'A'")}
+        for error, reason in ((crypto.KmsUnavailable(), "kms"), (crypto.ScopeKeyAbsent(), "key")):
+            def unwrap(ref, wrapped, context):
+                if any(part.encode() in context for part in parts):
+                    raise error
+                return native(ref, wrapped, context)
+
+            with self.subTest(reason=reason), patch.object(self.jobs.committer.kms, "unwrap", unwrap), patch.object(
+                    search, "_query_vector", return_value=([0.0] * embedding.DIMENSIONS, None, 1)):
+                env, page, _ = self.answer(page_size=5)
+                self.assertIsNone(env["error"])
+                self.assertEqual([(row["reason"], row["parts"]) for row in page["coverage"]["execution"]["skipped"]
+                                  if row["route"] == "similarity"], [(reason, 1)])
+                unavailable = page["coverage"]["availability"]["unavailable_parts"]
+                self.assertEqual((unavailable["status"], unavailable["value"]), ("exact", 1))
+
     def test_availability_is_a_lower_bound_across_candidate_windows(self):
         from numpy import zeros
 
@@ -630,14 +661,24 @@ class AvailabilityWindows(WaitingFixture):
         ref = self.put_spans(self.b, 1, 20, "Cobalt note.")
         for tier in ("E1", "A"):
             self.publish(self.b, tier, [ref])
-        self.remove_a_body(ref)
-        with patch.object(search, "_query_vector", return_value=NO_VECTOR):
+        with patch.object(search, "_query_vector", return_value=NO_VECTOR) as query:
             _, page, _ = self.answer()
+        query.assert_called_once()
         self.assertEqual(len(page["items"]), 1)
         self.assertIsNone(page["continuation_token"])
         self.assertEqual(page["coverage"]["execution"]["similarity"]["status"], "unevaluated")
         self.assertEqual(page["coverage"]["availability"]["unavailable_parts"],
                          {"value": 0, "unit": "part", "status": "lower_bound"})
+
+        # A missing body is now known at selection, even without a query.
+        self.remove_a_body(ref)
+        with patch.object(search, "_query_vector", side_effect=AssertionError("missing body")):
+            _, page, _ = self.answer()
+        self.assertEqual(len(page["items"]), 1)
+        self.assertIsNone(page["continuation_token"])
+        self.assertEqual(page["coverage"]["execution"]["similarity"]["status"], "partial")
+        self.assertEqual(page["coverage"]["availability"]["unavailable_parts"],
+                         {"value": 1, "unit": "part", "status": "exact"})
 
     def test_availability_is_a_lower_bound_on_each_page_of_one_window(self):
         from numpy import zeros
@@ -952,9 +993,13 @@ class WaitingPublication(WaitingFixture):
         self.assertEqual(waiting["embedding"]["status"], "unknown")
         self.assertEqual(self.embedding_entry(filters={**self.window, "languages": ["en"]})["spans"], 0)
         self.sql("UPDATE serving.index_retry SET retry_at=statement_timestamp() WHERE revision_id=%s", (ref,))
+        # D4 §9.5 as amended (D-245): only a text that cannot be opened lets a rebuild with a gap take over. This
+        # text opens; its embedding fails. The old segments keep serving, and the span still waits.
+        serving = {part.identity for part in self.descriptors()}
         with patch.object(model, "passage", side_effect=fail_second):
             rebuilt = self.builder().build(self.b, REBUILD, tier="A", embedding_version=2)
-        self.assertIn(rebuilt.identity, {part.identity for part in self.descriptors()})
+        self.assertNotIn(rebuilt.identity, serving)
+        self.assertEqual({part.identity for part in self.descriptors()}, serving)
         self.assertEqual(self.embedding_entry()["spans"], 1)
         self.sql("UPDATE serving.index_retry SET retry_at=statement_timestamp() WHERE revision_id=%s", (ref,))
         self.builder().build(self.b, APPEND, tier="A", embedding_version=2)
@@ -1174,10 +1219,17 @@ class WaitingCases(WaitingFixture):
         self.assertIn("embedding: 26 spans", self.line({"content": text}))
 
     def test_Q4_7c(self):
-        self.base(match=False)
+        cases, _ = self.base(match=False)
         env, result, out = self.answer(query_text="quasar", consequence_class="decision_basis")
         self.assertIsNone(env["error"])
         self.assertEqual(result["coverage"]["execution"]["similarity"]["status"], "evaluated")
+        self.assertIsNone(result["absence"])
+        self.assertIn("border_note", result["coverage"]["processing"])
+        self.check_reference(result)
+        for scope, (index_wait, _, _) in cases.items():
+            self.publish(scope, "E1", [index_wait])
+        env, result, out = self.answer(query_text="quasar", consequence_class="decision_basis")
+        self.assertIsNone(env["error"])
         self.assertEqual(result["absence"], search.ABSENCE)
         self.check_reference(result)
         line = self.line(out)
@@ -1186,7 +1238,9 @@ class WaitingCases(WaitingFixture):
             self.assertIn(f"{ref} span {number}", line)
 
     def test_Q4_7d(self):
-        self.base()
+        cases, target = self.base()
+        for scope, (index_wait, _, _) in cases.items():
+            self.publish(scope, "E1", [index_wait])
         with patch.object(search, "_query_vector", return_value=NO_VECTOR):
             _, before, _ = self.answer()
             for seconds in (1, 500):
@@ -1195,8 +1249,11 @@ class WaitingCases(WaitingFixture):
             self.put_spans(self.b, 1, -500)
             self.assertEqual(len(self.refs), 12)
             _, after, _ = self.answer()
-        self.assertEqual((before["coverage"]["execution"]["total"]["status"],
-                          after["coverage"]["execution"]["total"]["status"]), ("exact", "exact"))
+        for result in (before, after):
+            self.assertEqual(result["coverage"]["execution"]["total"], {"status": "exact", "unit": "item", "value": 1})
+            self.assertNotIn("border_note", result["coverage"]["processing"])
+            self.assertEqual(result["groups"]["exact"], [target])
+        self.assertEqual(before["groups"], after["groups"])
         self.check_reference(after)
         self.assertEqual(self.summary(before), self.summary(after))
 
@@ -1612,10 +1669,15 @@ class WaitingCases(WaitingFixture):
     def test_barrier_before_commit_rebuilds(self):
         self.base()
         victim = self.put_spans(self.a, 1, 0)
+        peer = self.connection("cli")
+        peer.owner = self.peer
+        token, request = self.preview([victim], peer)[0], new_id()
 
         def drop():
             with patch.object(self.inst.delivery, "failpoints", delivery.Failpoints()):
-                self.barrier_delete(victim)
+                # The deletion holds at once; its answer waits for the open page (§13.2).
+                self.assertEqual(self.call(peer, "delete_confirm", confirmation_token=token, request_id=request),
+                                 {"id": 7, "error": "barrier_deadline_failed"})
             self.refs.pop(victim)
 
         point, crossing = self.crossing(AFTER_ASSEMBLY, drop)
@@ -1624,6 +1686,7 @@ class WaitingCases(WaitingFixture):
         self.assertEqual(point.fired, [AFTER_ASSEMBLY] * 2)
         self.assertIsNone(envelope["error"])
         self.check_reference(body)
+        self.assertIsNone(self.envelope(self.confirm(token, peer, request))["error"])
 
     def test_suppressing_search_right_is_fenced(self):
         _, target = self.base()
@@ -1818,6 +1881,11 @@ class WaitingCases(WaitingFixture):
             self.put_spans(self.b, 1, 250, "Cobalt fixture match.")
         without_ballast = {"time": {**self.window["time"], "to": (self.start + timedelta(seconds=1000)).isoformat()}}
         with patch.object(search, "CANDIDATE_CAP", 3):
+            _, pending, _ = self.answer(filters=without_ballast)
+            self.assertEqual(pending["coverage"]["execution"]["similarity"]["status"], "partial")
+            self.assertIn("exact_status_unknown", {part["reason"] for part in pending["coverage"]["execution"]["skipped"]})
+            self.assertIn("border_note", pending["coverage"]["processing"])
+            self.publish(self.b, "E1", [base[self.b][0]])
             _, first, _ = self.answer(filters=without_ballast)
             self.assertEqual(first["coverage"]["execution"]["similarity"]["status"], "evaluated")
             self.assertIsNotNone(first["continuation_token"])
@@ -1913,9 +1981,9 @@ class WaitingCases(WaitingFixture):
             native = committer.internal
             commits = 0
 
-            def cut_after_commit(work):
+            def cut_after_commit(work, **options):
                 nonlocal commits
-                result = native(work)
+                result = native(work, **options)
                 commits += 1
                 if commits == cut:
                     os.kill(os.getpid(), signal.SIGKILL)
@@ -2023,3 +2091,50 @@ with Client(path, bytes.fromhex(owner), bytes.fromhex(service)) as client:
         with reads.read_snapshot(self.core_dsn) as conn:
             group = sessions.group_of(conn, session, position, self.tenant)
             self.assertIn(exposure, release.releases_covered(conn, group, position, self.tenant))
+
+
+class WaitingToOpen(WaitingFixture):
+    def test_p68r_the_text_names_records_that_wait_to_open(self):
+        """Amendment 18, 12.5: a reader sees "saved, waiting to open" with the age and the reason, beside the text of
+        what was found. A scope that was not looked through to its end makes the number a lower bound (10.5)."""
+        found = self.put_spans(self.b, 1, 10, "Cobalt fixture match. ")
+        native = search.opening_population
+
+        def one_scope(conn, tenant, caller, scope, *rest):
+            return ([], False) if scope == self.a else native(conn, tenant, caller, scope, *rest)
+
+        def no_scope(*args):
+            return [], False
+
+        def lines(population, total, status, records, reasons):
+            with patch.object(search, "opening_population", population):
+                envelope, result, out = self.answer(filters={})
+            self.assertIsNone(envelope["error"])
+            self.assertEqual(result["groups"]["exact"], [found])
+            census = result["coverage"]["processing"]["unprocessed"]["opening"]
+            self.assertEqual([census[name] for name in ("total", "status", "records", "reasons")],
+                             [total, status, records, reasons])
+            return [line for line in out["content"].splitlines() if "waiting to open" in line]
+
+        self.assertEqual(lines(native, 0, "exact", [], {}), [])
+        waiting = []
+        for reason in ("queued", "kms"):
+            with patch.object(opening, "LIMIT", 3):
+                original = self.put_spans(self.b, 4, 20)
+                answer = self.envelope(self.send(self.connection("cli"), "redact", event_revision=original,
+                                                 request_id=new_id(), remove_spans=[{"byte_start": 0, "byte_end": 8}]))
+                self.assertIsNone(answer["error"], answer)
+            waiting.insert(0, answer["result"]["revision_id"])
+            self.sql("UPDATE canonical.opening SET reason = %s WHERE revision_id = %s", (reason, waiting[0]))
+        for population, status, amount in ((native, "exact", ""), (one_scope, "lower_bound", "at least ")):
+            with self.subTest(status=status):
+                line, = lines(population, 2, status, waiting, {"kms": 1, "queued": 1})
+                self.assertRegex(line, rf"^Saved, waiting to open: {amount}2 records \(oldest \d+ s; reason: kms 1, queued 1\)\."
+                                       rf" Named records: {', '.join(waiting)}\.$")
+        with self.subTest("unknown reason"):
+            self.sql("UPDATE canonical.opening SET reason = 'unknown' WHERE revision_id = ANY(%s)", (waiting,))
+            line, = lines(native, 2, "exact", waiting, {"unknown": 2})
+            self.assertIn("; reason: unknown 2).", line)
+        with self.subTest("unknown number"):
+            self.assertEqual(lines(no_scope, None, "unknown", [], None),
+                             ["Saved, waiting to open: an unknown number of records (reason: unknown)."])

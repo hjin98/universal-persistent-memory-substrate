@@ -41,14 +41,15 @@ import threading
 from dataclasses import dataclass, field
 from typing import Callable
 
-import psycopg
+from .db.serving import connect
 from .restore_coverage import CoverageUnavailable
 
-from . import authz, canonical, escalation, release
+from . import authz, canonical, crypto, escalation, release
+from .canonical import escape
 from .committer import Committer
 from .config import DEFAULT_TASK_CONTENT_REF, DEFAULT_TASK_ENGINE_MS
 from .errors import UpmsError
-from .ids import new_id
+from .ids import is_id, new_id
 
 # D2 1.11 §7.3's per-response limit for the recall class (D-120, D-122: proposed defaults
 # until the owner sets them). An acknowledgement carries no content.
@@ -69,7 +70,7 @@ TASK_REF_TOKENS = 32
 
 def task_ref_fits(sizer, value) -> bool:
     """Whether ``value``'s JSON string, as the envelope renders it, is within ``TASK_REF_TOKENS``."""
-    return sizer.count(json.dumps(value, ensure_ascii=False)) <= TASK_REF_TOKENS
+    return sizer.count(render(value)) <= TASK_REF_TOKENS
 
 
 class Failpoints:
@@ -81,11 +82,13 @@ class Failpoints:
              "capture.after_stage", "capture.after_commit_before_rename",
              "log.before_local_append", "log.after_local_append", "log.before_offsite_send",
              "log.drop_offsite_ack", "log.after_offsite_ack", "commit.before_decision",
-             "barrier.before_ack", "migration.mid_batch", "upgrade.after_launch_record", "upgrade.after_launch", "upgrade.after_maintenance_start",
-             "upgrade.after_validation", "upgrade.after_stop", "restore.before_log_apply",
+             "barrier.before_ack", "migration.mid_batch", "upgrade.before_launch", "upgrade.after_launch", "upgrade.after_maintenance_start",
+             "upgrade.before_confirmation", "upgrade.mark_written", "upgrade.mark_placed", "upgrade.after_mark",
+             "upgrade.before_commit", "upgrade.after_commit", "upgrade.mark_unlinked", "upgrade.after_validation", "upgrade.after_stop", "restore.before_log_apply",
              "archive.after_snapshot", "archive.mid_upload", "archive.after_partial", "archive.after_move", "archive.after_record",
              "archive.before_old_delete", "shutdown.before_archive", "reconcile.mid_scan",
              "redact.after_stage", "commit.mid_canonical_transaction",
+             "opening.before_batch", "opening.before_open",
              "replica.mid_disable", "replica.mid_resync", "replica.after_local_append",
              "replica.before_canonical", "replica.before_decision", "replica.after_switch_commit",
              "index.mid_build", "segment.mid_publish", "index_rotation.mid_publish", "processing.after_input_before_outcome", "purge.mid_rewrite", "purge.before_mirror", "restore.mid_load", "restore.after_load", "restore.after_proof",
@@ -137,32 +140,53 @@ class NothingFits(Exception):
     """No item fits the content bound; ``next_calls`` says how to obtain it."""
 
     def __init__(self, next_calls: list[dict], counts: dict | None = None, *,
-                 minimum: int | None = None, later_minimum: int = 0, replay: dict | None = None) -> None:
+                 minimum: int | None = None, later_minimum: int = 0, replay: dict | None = None,
+                 page: Content | None = None, requested_minimum: int | None = None) -> None:
         self.next_calls = next_calls
         self.counts = counts or {}
         self.minimum = minimum
         self.later_minimum = later_minimum
         self.replay = replay
+        self.page = page        # the notice with its required page material and no item, if that fits (D4 §11.1)
+        self.requested_minimum = requested_minimum  # the pending overview/context page in the requested layer
 
-    def recovery(self, remaining, class_limit):
-        if self.minimum is not None:
-            # A later row that no class can hold is judged before the allowance: a restart could
-            # only send again the rows the agent holds (D4 0.69 §10.10, R-41, D-202).
+    @staticmethod
+    def _escalate(estimate):
+        return [{"call": "escalate", "by": "owner_direct_entry", "estimated_content_ref": estimate}], None
+
+    def recovery(self, remaining, class_limit, *, max_content=None):
+        # Without ``minimum`` the size of a restart is not known, and it is offered without one.
+        minimum = self.minimum or 0
+        if self.requested_minimum is not None:
+            requested = self.requested_minimum
+            affordable = class_limit if remaining is None else min(remaining, class_limit)
+            if max_content is not None and max_content < requested <= affordable:
+                return [{"call": "repeat_without_max_content", "estimated_content_ref": requested}], None
+            if self.next_calls and max(minimum, self.later_minimum) <= class_limit:
+                if max(minimum, self.later_minimum) > affordable:
+                    return self._escalate(self.later_minimum)
+            elif affordable < requested <= class_limit:
+                return self._escalate(requested)
+            else:
+                return [], "page_over_limits"
+        else:
+            # A later row that no class can hold is judged before the allowance (R-41).
             if self.later_minimum > class_limit:
                 return [], "page_over_limits"
-            if remaining is not None and remaining < max(self.minimum, self.later_minimum):
-                estimate = self.later_minimum if remaining < self.later_minimum else self.minimum
-                return [{"call": "escalate", "by": "owner_direct_entry",
-                         "estimated_content_ref": estimate}], None
-            if self.minimum > class_limit:
+            if remaining is not None and remaining < max(minimum, self.later_minimum):
+                estimate = self.later_minimum if remaining < self.later_minimum else minimum
+                return self._escalate(estimate)
+            if minimum > class_limit or not self.next_calls:
                 return [], "page_over_limits"
-            if self.next_calls:
-                return [{"estimated_content_ref": self.minimum, **call} for call in self.next_calls], None
-        return self.next_calls, None if self.next_calls else "page_over_limits"
+        return [{"estimated_content_ref": self.minimum, **call} for call in self.next_calls], None
 
 
 class EnvelopeTooLarge(RuntimeError):
     """A metadata result does not fit in one control envelope."""
+
+
+class CutReply(release.Reassemble):
+    """Release-time projection ran out of budget. A fresh page still needs its bounded cut reply."""
 
 
 @dataclass
@@ -188,7 +212,16 @@ class Content:
     inspection_items: frozenset[str] = frozenset()  # Historical support for labels on released items.
     spans: list[tuple[str, int, int]] = field(default_factory=list)  # Revision and UTF-8 byte interval.
     recovery_unavailable: str | None = None
+    measured_ref: int | None = None  # Size of both finished parts, measured under the assembly deadline.
     prepare: Callable | None = None   # Finalize the envelope inside the checked release transaction.
+    deletion_metadata: frozenset[str] = frozenset()  # W-99 identities checked by the deletion projection.
+
+
+def notice_page(sizer, bound, parts, counts, detail=None, **fields):
+    """The page with the fixed notice, its required material and no item, if its two forms fit (D4 §11.1)."""
+    size = sizer.count(parts[0]) + sizer.count(parts[1])
+    return Content(parts[1], [], "budget_limited", detail, counts, result=parts[0], measured_ref=size,
+                   **fields) if size <= bound else None
 
 
 @dataclass(frozen=True)
@@ -220,8 +253,20 @@ class Outbound:
                 "right_id": self.right_id}
 
 
-def render(fields: dict) -> str:
-    return json.dumps(fields, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+def render(value) -> str:
+    """One line of JSON: the form of a result, and of every authored text inside a text rendering.
+
+    A line of UPMS never begins with a quotation mark, and an authored text is always inside a pair,
+    its own marks and line breaks escaped. So it cannot pass for a header, a status or a notice, and
+    a reader can tell exactly what it said (D1 F-49, D4 §10.5)."""
+    return escape(json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
+
+
+UNASSESSED = "unassessed"
+
+
+def support_text() -> str:
+    return f"support {UNASSESSED}"
 
 
 class Delivery:
@@ -232,6 +277,13 @@ class Delivery:
         self.failpoints = failpoints or Failpoints()
         self.initial_allowance = allowance
         self.initial_engine_ms = engine_ms
+        self.cutoffs = {"work": 0, "time": 0}       # since the service started, in memory only (D4 §20)
+        self._cutoffs_lock = threading.Lock()
+
+    def count_cutoff(self, cap: str) -> None:
+        """One more build for an agent session that a cap ended after it judged a hidden change (D4 §11.3)."""
+        with self._cutoffs_lock:
+            self.cutoffs[cap] += 1
 
     # -------------------------------------------------- the task allowance
     def allowance(self, caller: authz.Caller, task_ref: str | None) -> release.Allowance | None:
@@ -249,7 +301,7 @@ class Delivery:
     def remaining(self, caller: authz.Caller, allowance: release.Allowance | None) -> int | None:
         if allowance is None:
             return None
-        with psycopg.connect(self.committer.conninfo, autocommit=True) as c:
+        with connect(self.committer.conninfo, autocommit=True) as c:
             return release.allowance_remaining(c, self.committer.tenant_id, caller.session_id, allowance)
 
     # -------------------------------------------------- the envelope
@@ -307,7 +359,18 @@ class Delivery:
                 "result": result, "error": error}
 
     # -------------------------------------------------- content-bearing results
-    def read(self, *, caller: authz.Caller, connection_id: str, process_id: str, operation: str,
+    def read(self, *, discard=None, **kwargs) -> Outbound:
+        with self.committer.reading(()) as reader:
+            try:
+                out = self._read(reader=reader, **kwargs)
+            finally:
+                if discard is not None:
+                    discard()
+        if out.right_id is not None:
+            self.failpoints.hit("release.after_commit_before_send")
+        return out
+
+    def _read(self, *, reader, caller: authz.Caller, connection_id: str, process_id: str, operation: str,
              class_limit: int, max_content: int | None, task_ref: str | None, scopes: list[str] | Callable,
              home_scope: str, build: Callable[[int, str], Content],
              proactive: bool = False,
@@ -325,31 +388,47 @@ class Delivery:
         memory text is bound by the class's limit and ``max_content``, the rest by
         ``structure_limit``, and the task allowance is charged with both."""
         allowance = self.allowance(caller, task_ref)
-        search_release = callable(scopes)
-        for _ in range(MAX_REASSEMBLY):
+        bind_scopes = callable(scopes)
+        search_release = operation == "search" and bind_scopes
+        release_id = new_id()               # An attempt that did not commit has not used it.
+        cut_reply = False
+        for attempt in range(MAX_REASSEMBLY + 1):
+            if attempt == MAX_REASSEMBLY and not cut_reply:
+                break                       # Only a cut reply gets a final safety-only attempt.
+            refusal = UpmsError("release_unavailable")
             remaining = self.remaining(caller, allowance)
             bound = min(x for x in (class_limit, max_content, remaining) if x is not None)
             split = None
             if structure_limit is not None:
                 split = Bounds(min(x for x in (class_limit, max_content) if x is not None), structure_limit,
                                remaining)
-            effective = scopes() if search_release else scopes
+            since = self.committer.key_cache.invalidated()
+            effective = scopes() if bind_scopes else scopes
             held = release.hold(self.committer, scopes=effective, connection_id=connection_id,
-                                process_id=process_id, proactive=proactive or caller.route == "proactive")
-            release_id = new_id()
+                                process_id=process_id, proactive=proactive or caller.route == "proactive",
+                                caller=caller, deletion_preview_ref=deletion_preview_ref, reader=reader)
             try:
                 size_bound = bound if split is None else split
-                content = build(size_bound, release_id, effective) if search_release else build(size_bound, release_id)
-            except release.Reassemble:
+                with self.committer.key_cache.reading(since):
+                    content = build(size_bound, release_id, effective) if bind_scopes else build(size_bound, release_id)
+            except (release.Reassemble, crypto.KeyWithdrawn) as lost:
                 release.cancel(self.committer, held.right_id)
+                cut_reply = isinstance(lost, CutReply)
+                refusal = next((arg for arg in lost.args if isinstance(arg, UpmsError)), refusal)
                 continue
             except (CoverageUnavailable, NothingFits) as failure:
-                release.cancel(self.committer, held.right_id)
+                content = getattr(failure, "page", None)
+                if content is None:
+                    release.cancel(self.committer, held.right_id)
+                # The recovery meets the balance that this page leaves (D4 §11.1).
+                left = remaining if content is None or remaining is None else remaining - content.measured_ref
                 if isinstance(failure, CoverageUnavailable):
                     calls, reason, counts = [], "coverage_unavailable", {}
                 else:
-                    calls, reason = failure.recovery(remaining, class_limit)
+                    calls, reason = failure.recovery(left, class_limit, max_content=max_content)
                     counts = failure.counts
+                    if calls and calls[0].get("call") == "repeat_without_max_content" and task_ref is not None:
+                        calls[0]["task_ref"] = task_ref
                     if allowance is not None and calls and calls[0].get("call") == "escalate":
                         recovery = failure.replay or next(iter(failure.next_calls), {})
                         op = recovery.get("tool", "upms_" + operation).removeprefix("upms_")
@@ -376,17 +455,22 @@ class Delivery:
                         calls[0] = {**calls[0], "approval_ref": ref,
                                     **({"task_ref": task_ref} if task_ref is not None else {})}
                 publishes_ref = any("tool" in call or "approval_ref" in call for call in calls)
-                return self.envelope_only(caller=caller, operation=operation, class_limit=class_limit,
-                                          max_content=max_content, remaining=remaining, counts=counts,
-                                          next_calls=calls, home_scope=home_scope, task_ref=task_ref,
-                                          structure_limit=structure_limit, recovery_unavailable=reason,
-                                          validate=budget_validate if publishes_ref else None,
-                                          deletion_preview_ref=deletion_preview_ref if publishes_ref else None,
-                                          key_offer_ref=budget_key_offer_ref if publishes_ref else None)
+                if content is None:
+                    return self.envelope_only(caller=caller, operation=operation, class_limit=class_limit,
+                                              max_content=max_content, remaining=remaining, counts=counts,
+                                              next_calls=calls, home_scope=home_scope, task_ref=task_ref,
+                                              recovery_unavailable=reason,
+                                              validate=budget_validate if publishes_ref else None,
+                                              deletion_preview_ref=deletion_preview_ref if publishes_ref else None,
+                                              key_offer_ref=budget_key_offer_ref if publishes_ref else None)
+                content.next_calls, content.recovery_unavailable = calls, reason
+                content.key_offer_ref = budget_key_offer_ref if publishes_ref else None
             except BaseException:
                 release.cancel(self.committer, held.right_id)
                 raise
-            whole = self.sizer.count(content.text or "") + (self.sizer.count(content.result) if content.result else 0)
+            whole = content.measured_ref
+            if whole is None:
+                whole = self.sizer.count(content.text or "") + (self.sizer.count(content.result) if content.result else 0)
             if split is None:
                 c_ref, g_ref = whole, 0
                 over = c_ref > bound
@@ -415,19 +499,24 @@ class Delivery:
                 return sizes
 
             text, sizes = envelope() if content.prepare is None else (None, None)
+
             try:
                 if content.validate is not None:
                     self.failpoints.hit("release.after_assemble_before_commit")
                 self.failpoints.hit("release.before_commit")
-                release.commit(self.committer, held, caller=caller, operation=operation, items=content.items,
-                               release_id=release_id, sizes=sizes, allowance=allowance, require_all=True,
-                               hub_lines=content.hub_lines, key_offer_ref=content.key_offer_ref,
-                               validate=content.validate, plan_ref=content.plan_ref,
-                               deletion_preview_ref=deletion_preview_ref, inspection_items=content.inspection_items,
-                               spans=content.spans, search_home_scope=home_scope if search_release else None,
-                               prepare_sizes=prepare_sizes if content.prepare is not None else None)
-            except (release.Overdrawn, release.Reassemble):
+                with self.committer.key_cache.reading(since):
+                    release.commit(self.committer, held, caller=caller, operation=operation, items=content.items,
+                                   release_id=release_id, sizes=sizes, allowance=allowance, require_all=True,
+                                   hub_lines=content.hub_lines, key_offer_ref=content.key_offer_ref,
+                                   validate=content.validate, plan_ref=content.plan_ref,
+                                   deletion_preview_ref=deletion_preview_ref, inspection_items=content.inspection_items,
+                                   spans=content.spans, search_home_scope=home_scope if search_release else None,
+                                   prepare_sizes=prepare_sizes if content.prepare is not None else None,
+                                   rebuild=bind_scopes, deletion_metadata=content.deletion_metadata)
+            except (release.Overdrawn, release.Reassemble, crypto.KeyWithdrawn) as lost:
                 release.cancel(self.committer, held.right_id)
+                cut_reply = isinstance(lost, CutReply)
+                refusal = next((arg for arg in lost.args if isinstance(arg, UpmsError)), refusal)
                 continue                                   # assembled again under the new state
             except _Injected:
                 release.cancel(self.committer, held.right_id)
@@ -437,21 +526,17 @@ class Delivery:
                 if e.code in ("release_unavailable", "release_revoked"):
                     raise UpmsError(e.code) from None
                 raise
-            self.failpoints.hit("release.after_commit_before_send")
             return Outbound(text, content.text, held.right_id, release_id, sizes, content.result)
-        raise UpmsError("release_unavailable")
+        raise refusal
 
     # -------------------------------------------------- results without memory content
     def envelope_only(self, *, caller: authz.Caller, operation: str, class_limit: int,
                       max_content: int | None, remaining: int | None, counts: dict, next_calls: list[dict],
-                      home_scope: str, task_ref: str | None, structure_limit: int | None = None,
+                      home_scope: str, task_ref: str | None,
                       validate: Callable | None = None, deletion_preview_ref: str | None = None,
                       key_offer_ref: str | None = None, recovery_unavailable: str | None = None) -> Outbound:
-        """Record an envelope-only ``budget_limited`` answer (§10.10) with its recovery or reason.
-        A result that counts its structure apart states its structure fields here too (D186R-4)."""
-        extra = {} if structure_limit is None else {"g_ref": 0, "structure_limit": structure_limit}
-        if recovery_unavailable is not None:
-            extra["recovery_unavailable"] = recovery_unavailable
+        """Record an envelope-only ``budget_limited`` answer (§10.10) with its recovery or reason."""
+        extra = {} if recovery_unavailable is None else {"recovery_unavailable": recovery_unavailable}
         return self._size_only(caller=caller, operation=operation, home_scope=home_scope, task_ref=task_ref,
                                fields=dict(status="budget_limited", detail=None, class_limit=class_limit,
                                            max_content=max_content, remaining=remaining, counts=counts,
@@ -460,22 +545,101 @@ class Delivery:
 
     def acknowledge(self, *, caller: authz.Caller, operation: str, home_scope: str, task_ref: str | None,
                     result: dict | None = None, error: dict | None = None,
-                    max_content: int | None = None, detail: str | None = None) -> Outbound:
+                    max_content: int | None = None, detail: str | None = None,
+                    bare=False, validate: Callable | None = None, answer: bool | None = None,
+                    opening_ref=None, connection_id=None, process_id=None) -> Outbound:
         """A write's acknowledgement (identities, status and counts, never the submitted
-        content) or a refusal: an envelope with ``C_ref`` 0 (§10.10)."""
-        remaining = self.remaining(caller, self.allowance(caller, task_ref))
-        return self._size_only(caller=caller, operation=operation, home_scope=home_scope, task_ref=task_ref,
-                               fields=dict(status="refused" if error else "complete", detail=detail,
-                                           class_limit=CLASS_LIMITS["write"], max_content=max_content,
-                                           remaining=remaining, counts={}, next_calls=[], result=result,
-                                           error=error))
+        content) or a refusal: an envelope with ``C_ref`` 0 (§10.10). A refusal holds nothing opened,
+        unless the caller calls it an ``answer`` (D4 §15)."""
+        answer = error is None if answer is None else answer
+        remaining = None if bare else self.remaining(caller, self.allowance(caller, task_ref))
+        fields = dict(status="refused" if error else "complete", detail=detail,
+                      class_limit=CLASS_LIMITS["write"], max_content=max_content,
+                      remaining=remaining, counts={}, next_calls=[], result=result, error=error)
+        if opening_ref is not None:
+            out = self._opening_answer(caller, operation, task_ref, fields, opening_ref, connection_id, process_id,
+                                       validate)
+            if out is not None:
+                return out
+            if error is not None:
+                fields["error"] = {"error": "not_found_or_unauthorized"}
+        revision = error.get("current_revision") if error and error.get("error") == "revision_conflict" else None
+        if is_id(revision):
+            def readable(txn):
+                if not authz.readable(txn.conn, caller, revision):
+                    raise release.Reassemble()
+
+            try:
+                return self._size_only(caller=caller, operation=operation, home_scope=home_scope,
+                                       task_ref=task_ref, fields=fields, validate=readable, answer=answer)
+            except release.Reassemble:
+                fields["error"] = {k: v for k, v in error.items() if k != "current_revision"}
+        return self._size_only(caller=caller, operation=operation, home_scope=home_scope,
+                               task_ref=task_ref, fields=fields, bare=bare, validate=validate, answer=answer)
+
+    def _opening_answer(self, caller, operation, task_ref, fields, revision, connection_id, process_id, validate):
+        from . import opening, reads
+
+        tenant = self.committer.tenant_id
+        inspection = authz.Caller(caller.principal, caller.session_id, "inspection")
+        part = "error" if fields["error"] else "result"
+        for _ in range(MAX_REASSEMBLY):
+            with reads.read_snapshot(self.committer.conninfo) as conn:
+                status = opening.state(conn, tenant, revision, expected=part == "result")
+                if status is None:
+                    return None
+                removed = status["state"] == "removed"
+                readable = authz.deleted_link if removed else authz.readable
+                if not readable(conn, inspection, revision):
+                    return None
+                if part == "error" and not opening.waiting(status):
+                    if not removed:
+                        raise UpmsError("release_unavailable")
+                    return None
+                scope, = conn.execute("SELECT home_scope FROM canonical.record WHERE revision_id=%s",
+                                      (revision,)).fetchone()
+            held = release.hold(self.committer, scopes=[scope], caller=caller,
+                                connection_id=connection_id, process_id=process_id)
+            release_id = new_id()
+            try:
+                answer = {**fields, part: {**fields[part], "opening": status}}
+                text, e_ref = self.envelope(self._fields(operation=operation, c_ref=0,
+                                                       release_id=release_id, **answer))
+                sizes = release.Sizes(0, e_ref, self.sizer.identity)
+
+                def current(txn):
+                    latest = opening.state(txn.conn, tenant, revision, expected=part == "result")
+                    keys = ("state", "reason")
+                    if latest is None or any(latest.get(k) != status.get(k) for k in keys):
+                        raise release.Reassemble()
+                    if validate is not None:
+                        validate(txn)
+
+                self.failpoints.hit("release.after_assemble_before_commit")
+                release.commit(self.committer, held, caller=caller, operation=operation, items=[revision],
+                               release_id=release_id, sizes=sizes, allowance=self.allowance(caller, task_ref),
+                               validate=current, require_all=True, rebuild=True,
+                               inspection_items=frozenset({revision}),
+                               removed_items=frozenset({revision}) if removed else frozenset())
+            except release.Reassemble:
+                release.cancel(self.committer, held.right_id)
+                continue
+            except BaseException:
+                release.cancel(self.committer, held.right_id)
+                raise
+            self.failpoints.hit("release.after_commit_before_send")
+            return Outbound(text, None, held.right_id, release_id, sizes)
+        raise UpmsError("release_unavailable")
 
     def _size_only(self, *, caller: authz.Caller, operation: str, home_scope: str, task_ref: str | None,
                    fields: dict, validate: Callable | None = None, deletion_preview_ref: str | None = None,
-                   key_offer_ref: str | None = None) -> Outbound:
+                   key_offer_ref: str | None = None, bare=False, answer=True) -> Outbound:
         release_id = new_id()
         envelope = self._fields(operation=operation, c_ref=0, release_id=release_id, **fields)
-        if caller.session_id is None and operation == "explain_access":
+        if bare:
+            text = render(fields["error"] or fields["result"])
+            e_ref = self.sizer.count(text)
+        elif caller.session_id is None and operation == "explain_access":
             text, e_ref = self._fixed(envelope)        # §10.10's envelope cap is agent-facing
         else:
             text, e_ref = self.envelope(envelope)
@@ -485,7 +649,7 @@ class Delivery:
             release.account(self.committer, caller=caller, operation=operation, home_scope=home_scope,
                             release_id=release_id, e_ref=e_ref, unit=self.sizer.identity,
                             allowance=self.allowance(caller, task_ref), validate=validate,
-                            deletion_preview_ref=deletion_preview_ref, key_offer_ref=key_offer_ref)
+                            deletion_preview_ref=deletion_preview_ref, key_offer_ref=key_offer_ref, answer=answer)
         except _Injected:
             raise UpmsError("release_unavailable") from None
         return Outbound(text, None, None, release_id, release.Sizes(0, e_ref, self.sizer.identity))

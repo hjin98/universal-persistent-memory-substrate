@@ -52,7 +52,8 @@ class Version:
         fields = asdict(self)
         if self.text_basis == "source":
             del fields["text_basis"]
-        return f"e5-{self.number}-" + hashlib.sha256(canonical.dumps(fields)).hexdigest()
+        return f"e5-{self.number}-" + hashlib.sha256(canonical.dumps(
+            {**fields, "checkpoint_reference_lists": "omitted"})).hexdigest()
 
     def body_bounds(self, text, start, end):
         if self.text_basis == "body" and start < end:
@@ -96,23 +97,34 @@ def _verified(directory, name, expected):
     return data
 
 
+def _tokenizer(directory):
+    """Use the same pinned tokenizer for admission without starting inference."""
+    try:
+        from tokenizers import Tokenizer
+
+        tokenizer = _verified(directory, "tokenizer.json", TOKENIZER_SHA256)
+        codec = Tokenizer.from_str(tokenizer.decode("utf-8"))
+        codec.no_truncation()
+        codec.no_padding()
+        # The pinned Unigram model keeps a native cache of input pieces (default 10,000), which
+        # would retain request text past its request (F-A16C8R-01). Capacity 0 stores nothing; the
+        # output is unchanged. Done before the model is shared, so no request races it.
+        codec.model._resize_cache(0)
+        codec.model._clear_cache()
+        return codec
+    except UpmsError:
+        raise
+    except Exception:
+        raise UpmsError("payload_unavailable", reason="embedding_model") from None
+
+
 class Model:
     def __init__(self, directory):
         os.environ["ORT_DISABLE_TELEMETRY"] = "1"
         os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
         try:
-            from tokenizers import Tokenizer
-
             model = _verified(directory, "model.onnx", MODEL_SHA256)
-            tokenizer = _verified(directory, "tokenizer.json", TOKENIZER_SHA256)
-            self.tokenizer = Tokenizer.from_str(tokenizer.decode("utf-8"))
-            self.tokenizer.no_truncation()
-            self.tokenizer.no_padding()
-            # The pinned Unigram model keeps a native cache of input pieces (default 10,000), which
-            # would retain request text past its request (F-A16C8R-01). Capacity 0 stores nothing; the
-            # output is unchanged. Done before the model is shared, so no request races it.
-            self.tokenizer.model._resize_cache(0)
-            self.tokenizer.model._clear_cache()
+            self.tokenizer = _tokenizer(directory)
             import onnxruntime as ort
 
             ort.disable_telemetry_events()
@@ -193,6 +205,13 @@ class LocalModel:
         self.model = None
         self.lock = Lock()
 
+    def count(self, text):
+        if self.directory is None:
+            raise UpmsError("processor_ineligible")
+        if self.model is not None:
+            return self.model.count(text)
+        return len(_tokenizer(self.directory).encode(text, add_special_tokens=False).ids)
+
     def get(self):
         if self.directory is None:
             raise UpmsError("processor_ineligible")
@@ -210,6 +229,16 @@ def policy(conn, tenant, scope):
         " WHERE s.tenant_id = %s AND s.scope_id = %s AND s.containment IS NULL"
         " AND c.eligible_processors ? %s", (tenant, scope, PROCESSOR)).fetchone()
     return row[0] if row else None
+
+
+def allowed_since(conn, tenant, scope):
+    """Since when the scope has allowed the processor without a break. A restore's review ends a containment."""
+    return conn.execute(
+        "SELECT min(c.committed_at) FROM canonical.scope_config c WHERE c.tenant_id = %s AND c.scope_id = %s"
+        " AND c.revision_no >= coalesce((SELECT max(o.revision_no + (NOT o.eligible_processors ? %s)::int)"
+        " FROM canonical.scope_config o WHERE o.tenant_id = c.tenant_id AND o.scope_id = c.scope_id"
+        " AND (o.restore_ref IS NOT NULL OR NOT o.eligible_processors ? %s)), 0)",
+        (tenant, scope, PROCESSOR, PROCESSOR)).fetchone()[0]
 
 
 def request_vector(local_model, processing, label, version=None, remaining=None):

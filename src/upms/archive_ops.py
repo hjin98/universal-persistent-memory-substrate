@@ -7,18 +7,25 @@ import tempfile
 import threading
 from contextlib import contextmanager, nullcontext
 from contextvars import copy_context
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from time import monotonic
 
 import psycopg
+from .db.serving import connect
 
-from . import archive, backup, backup_worker, crypto, disable_marker, gateb_entry, keys, reconcile
+from . import archive, archive_looks, backup, backup_worker, disable_marker, gateb_entry, keys, reconcile, recovery_log
 from .errors import UpmsError
 
 SHUTDOWN_SECONDS = 120
 DELETION_ARCHIVE_DELAY = timedelta(minutes=10)
 ROTATION_INTERVAL = timedelta(days=365)
 ARCHIVE_RETRY_DELAY = timedelta(minutes=1)
+CHECK_SECONDS = 30
+
+
+def after(at, duration):
+    """``duration`` of elapsed time after ``at``. A sum in the session's time zone follows its clock changes."""
+    return at.astimezone(timezone.utc) + duration
 
 
 def daily_slot(now, schedule):
@@ -31,58 +38,57 @@ def daily_slot(now, schedule):
     return slot.astimezone(now.tzinfo)
 
 
-def trigger_status(conn, tenant, now):
+def trigger_status(conn, tenant, now, writer=None):
     cfg = backup.current_config(conn, tenant)
     if cfg is None:
         return []
     status = []
-    purge = conn.execute(
-        "SELECT d.purged_position, coalesce((surface->>'committed_at')::timestamptz, d.barrier_at)"
-        " FROM canonical.deletion d CROSS JOIN LATERAL jsonb_array_elements(d.surfaces) surface"
-        " WHERE d.tenant_id = %s AND d.purged_position IS NOT NULL AND surface->>'surface' = 'payload'"
-        " ORDER BY d.purged_position DESC LIMIT 1", (tenant,)).fetchone()
+    proved = writer.proved(conn, backup.archive_copies(conn, tenant)) if writer else {}
     for target in cfg["targets"]:
         tid = target["target_id"]
         configured, enabled_position = conn.execute(
             "SELECT committed_at, commit_position FROM canonical.backup_config"
             " WHERE tenant_id = %s AND targets @> jsonb_build_array(jsonb_build_object('target_id', %s::text))"
             " ORDER BY revision_no LIMIT 1", (tenant, tid)).fetchone()
-        last, covered, interrupted, current = conn.execute(
-            "SELECT max(attempt_at), max(lower(covered_positions)) FILTER (WHERE attempt = 'succeeded'),"
+        last, interrupted, current, inventory_position = conn.execute(
+            "SELECT max(attempt_at),"
             " bool_or(state IN ('staged', 'verified') AND attempt IS NULL),"
-            " count(*) FILTER (WHERE state IN ('current', 'unreachable') AND current_at IS NOT NULL)"
+            " count(DISTINCT name) FILTER (WHERE state IN ('current', 'unreachable') AND current_at IS NOT NULL), max(commit_position)"
             " FROM canonical.backup_inventory WHERE tenant_id = %s AND kind = 'archive' AND target = %s",
             (tenant, tid)).fetchone()
+        covered = max((p.copy["cut"] for p in proved.values()
+                       if p.eligible and p.copy["target_id"] == tid), default=0)
         latest = max(configured, last) if last else configured
         scheduled = latest < daily_slot(now, target["schedule"])
-        # A success cut before the purge does not discharge the deletion trigger.
+        # A success cut before a purge does not discharge its deletion trigger, and a later purge does
+        # not move the deadline of an earlier one: the first that no success covers counts (D4 §14.5).
         # Slow or failing targets may retry once per minute until a cut covers it.
-        after_deletion = (target["policy"] == "single" and purge is not None and purge[0] > enabled_position
-                          and (covered is None or covered < purge[0]))
+        purged, = conn.execute(
+            "SELECT min(coalesce((surface->>'committed_at')::timestamptz, d.barrier_at))"
+            " FROM canonical.deletion d CROSS JOIN LATERAL jsonb_array_elements(d.surfaces) surface"
+            " WHERE d.tenant_id = %s AND d.purged_position > %s AND surface->>'surface' = 'payload'",
+            (tenant, max(enabled_position, covered))).fetchone()
+        after_deletion = target["policy"] == "single" and purged is not None
         keep = 1 if target["policy"] == "single" else target["keep_latest"]
         can_retry = last is None or now - last >= timedelta(minutes=1)
-        due = scheduled or can_retry and (after_deletion or interrupted or current > keep)
-        trigger = {"target_id": tid, "due": due, "scheduled_missed": scheduled, "pending_deletion": None}
+        due = scheduled or can_retry and (after_deletion or interrupted)
+        trigger = {"target_id": tid, "due": due, "scheduled_missed": scheduled,
+                   "retention_pending": current > keep, "inventory_position": inventory_position, "pending_deletion": None}
         if after_deletion:
-            due_by = purge[1] + DELETION_ARCHIVE_DELAY
+            due_by = after(purged, DELETION_ARCHIVE_DELAY)
             trigger["pending_deletion"] = {"due_by": reconcile.utc(due_by), "overdue": now > due_by}
         status.append(trigger)
     return status
 
 
-def due_targets(conn, tenant, now):
-    return [target["target_id"] for target in trigger_status(conn, tenant, now) if target["due"]]
-
-
 def rotation_status(conn, tenant):
-    return [{"scope": scope, "version": version, "next_due": reconcile.utc(at + ROTATION_INTERVAL)}
+    return [{"scope": scope, "version": version, "next_due": reconcile.utc(after(at, ROTATION_INTERVAL))}
             for scope, version, at in conn.execute(
                 "SELECT scope_id, version, committed_at FROM canonical.scope_key_version"
                 " WHERE tenant_id = %s AND state = 'live' ORDER BY scope_id", (tenant,))]
 
 
-class Cancelled(Exception):
-    pass
+Cancelled = backup.Cancelled
 
 
 class ArchiveOperations:
@@ -97,6 +103,11 @@ class ArchiveOperations:
         self.transfer = None
         self.deadline = None
         self.scheduled_refusal = None
+        self.retention_retry = None
+        self.look_threads = {}
+        self.kept_results = {}
+        self.observe_wake = threading.Event()
+        self.next_observation = 0
         self._published_markers = set()
 
     def check(self):
@@ -133,7 +144,136 @@ class ArchiveOperations:
                              staging_root=os.path.join(cfg.data_dir, "archive-staging"), pg_bin=cfg.pg_bin,
                              recovery_principal=self.principal, transfer=self._transfer,
                              allocation_bytes=cfg.allocation_bytes, build_seconds=remaining, hook=self.hook,
-                             check=self.check if controlled else None)
+                             check=self.check if controlled else None, kept_results=self.kept_results)
+
+    def settle_looks(self):
+        cfg = self.instance.cfg
+        with archive_looks.transaction(self.instance.core_conninfo, cfg.tenant) as conn:
+            archive_looks.settle(conn, cfg.tenant, backup._now())
+        writer = self.writer(controlled=False)
+        with writer._conn() as conn:
+            targets = (backup.current_config(conn, cfg.tenant) or {}).get("targets", [])
+        for target in targets:
+            proved = self._look_proofs(writer, target["target_id"])
+            with archive_looks.transaction(self.instance.core_conninfo, cfg.tenant) as conn:
+                self._look_files(conn, target, proved)
+
+    def _look_proofs(self, writer, target):
+        tenant = writer.tenant_id
+        with writer._conn() as conn:
+            copies = [c for c in backup.archive_copies(conn, tenant, target) if c["exit_basis"] is None]
+            files = archive_looks.files(conn, tenant, [c["backup_id"] for c in copies])
+            missing = [c for c in copies if not files.get(c["backup_id"], {}).get("proof")]
+            known = archive_looks.proved(conn, writer, copies, files)
+            return [*known.values(), *writer.proved(conn, missing, nonblocking=True).values()]
+
+    def check_protection(self):
+        if self.closing.is_set() or monotonic() < self.next_observation:
+            return
+        self.next_observation = monotonic() + archive_looks.INTERVAL
+        cfg = self.instance.cfg
+        if self.kept_results:
+            try:
+                self.writer(controlled=False)._close_kept()
+            except (OSError, UpmsError, psycopg.Error) as error:
+                self.log("archive_check", kind=type(error).__name__)
+        with archive_looks.transaction(self.instance.core_conninfo, cfg.tenant) as conn:
+            current = backup.current_config(conn, cfg.tenant) or {}
+            archive_looks.prune(conn, cfg.tenant)
+        self.look_threads = {key: thread for key, thread in self.look_threads.items() if thread.is_alive()}
+        for settings in current.get("targets", []):
+            for kind in ("list", "read"):
+                key = settings["target_id"], kind
+                thread = self.look_threads.get(key)
+                if thread is None:
+                    thread = threading.Thread(target=copy_context().run, args=(self._observe, settings, kind), daemon=True)
+                    self.look_threads[key] = thread
+                    thread.start()
+
+    def _observe(self, settings, kind):
+        cfg = self.instance.cfg
+        try:
+            if kind == "read":
+                with gateb_entry.admit(cfg):          # an uncertain append must not last until the next entry (F-RP51W-02)
+                    self.instance.logged.log.settle()
+            proved = self._look_proofs(self.writer(controlled=False), settings["target_id"]) if kind == "read" else []
+            with archive_looks.transaction(self.instance.core_conninfo, cfg.tenant) as conn:
+                entered = self._enter_look(conn, settings, kind, proved)
+            if entered is None:
+                return
+            look, name, witness, place = entered
+            path = os.path.join(cfg.owner_dir, "backup", "rclone.conf") if settings["class"] == "remote" else ""
+            try:
+                with gateb_entry.admit(cfg, gateb_entry.Transaction.LAUNCH), \
+                        tempfile.TemporaryFile(dir=cfg.data_dir) as lease, backup_worker.start(
+                            path, cfg.tenant, nullcontext(lease.fileno()), data_dir=cfg.data_dir,
+                            observe_seconds=CHECK_SECONDS if kind == "list" else 0,
+                            observer=f"{settings['target_id']}-{kind}") as transfer:
+                    if path:
+                        transfer.config_dump()
+                    outcome = transfer.target(settings).look(name, witness, place)
+            except (OSError, UpmsError):
+                outcome = {"error": "target_unavailable"}
+            # Keep the observed answer and this slot through a failed recording.
+            while True:
+                try:
+                    with archive_looks.transaction(self.instance.core_conninfo, cfg.tenant) as conn:
+                        archive_looks.close(conn, cfg.tenant, look, outcome, backup._now())
+                    return
+                except psycopg.Error as error:
+                    self.log("archive_check", kind=type(error).__name__)
+                    if self.closing.wait(15):
+                        return
+        except (OSError, UpmsError, psycopg.Error) as error:
+            self.log("archive_check", kind=type(error).__name__)
+
+    def _look_files(self, conn, settings, proved):
+        tenant, tid = self.instance.cfg.tenant, settings["target_id"]
+        files = archive_looks.files(conn, tenant, (p.copy["backup_id"] for p in proved))
+        for pub in proved:
+            bid = pub.copy["backup_id"]
+            proof = pub.receipt
+            if bid not in files:
+                loc = settings["locator"]
+                place = ("remote", loc["backend"], loc["remote"], loc["path"].strip("/")) if pub.copy["off_machine"] \
+                    else ("unresolved", tid)
+                archive_looks.register(conn, tenant, bid, pub.copy["name"], place, pub.witness, landed=True, proof=proof)
+            elif not files[bid].get("proof"):
+                archive_looks.update(conn, tenant, bid, {"proof": proof})
+
+    def _enter_look(self, conn, settings, kind, proved):
+        tenant, tid = self.instance.cfg.tenant, settings["target_id"]
+        epoch = archive_looks.epoch(conn, tenant, settings)
+        if epoch is None or len(backup.archive_bindings(conn, tenant).get(tid, ())) != 1:
+            return None
+        candidates = {c["backup_id"] for c in backup.archive_copies(conn, tenant, tid)
+                      if c["exit_basis"] is None and c["attempt"] != "failed"}
+        self._look_files(conn, settings, proved)
+        now = backup._now()
+        files = archive_looks.files(conn, tenant, ["", *candidates])
+        basis = files.pop("", {}).get("basis")
+        if kind == "list":
+            scope = {bid: file["landed"] for bid, file in files.items()}
+            return archive_looks.enter(conn, tenant, kind, tid, epoch, scope, now), None, None, None
+        for pub in sorted(proved, key=lambda p: backup._rotation_order(p.copy), reverse=True):
+            bid = pub.copy["backup_id"]
+            if not pub.eligible or bid not in files:
+                continue
+            if opened := files[bid].get("open"):
+                archive_looks.close(conn, tenant, opened, {"status": "given_up"}, now)
+                continue
+            checks = archive_looks.state(files[bid], epoch)
+            if pub.witness and archive_looks.due(checks, now, basis):
+                look = archive_looks.enter(conn, tenant, kind, tid, epoch, {bid: True}, now)
+                if look:
+                    return look, pub.copy["name"], pub.witness, files[bid]["place"]
+            if archive_looks.view(checks, pub.witness, now, basis)["check_state"] == "verified":
+                break
+        return None
+
+    def _wake_check(self):
+        self.next_observation = 0
+        self.observe_wake.set()
 
     @gateb_entry.guarded(lambda self, *args, **kwargs: self.instance.cfg, gateb_entry.Transaction.LAUNCH)
     def run(self, targets=None):
@@ -145,6 +285,7 @@ class ArchiveOperations:
             self.cancelled.clear()
             return [vars(out) for out in self.writer().run(targets=targets)]
         finally:
+            self._wake_check()
             self.busy.release()
 
     def reconcile(self, owner, restore_id, targets, none):
@@ -164,32 +305,49 @@ class ArchiveOperations:
 
     @gateb_entry.guarded(lambda self: self.instance.cfg, gateb_entry.Transaction.LAUNCH)
     def tick(self):
-        if self.closing.is_set():
+        if self.closing.is_set() or not self.busy.acquire(blocking=False):
             return
-        if self.busy.acquire(blocking=False):
+        try:
+            writer = self.writer()
+            reconcile.expire_due(writer)
+            now = backup._now()
+            with writer._conn() as conn:
+                triggers = trigger_status(conn, writer.tenant_id, now, writer)
+            due = [t["target_id"] for t in triggers if t["due"]]
+            if not due or self.scheduled_refusal and now < self.scheduled_refusal[1]:
+                if not due:
+                    self.scheduled_refusal = None
+                self._retry_retention(writer, triggers, now)
+                return
+            self.scheduled_refusal = None
+            succeeded = False
             try:
-                if self.closing.is_set():
-                    return
-                writer = self.writer()
-                # Policy expiry never needs to contact a provider.
-                reconcile.expire_due(writer)
-                now = backup._now()
-                if self.scheduled_refusal is not None and now < self.scheduled_refusal[1]:
-                    return
-                with writer._conn() as conn:
-                    due = due_targets(conn, writer.tenant_id, now)
-                self.scheduled_refusal = None
-                if due:
-                    try:
-                        writer.run(targets=due)
-                    except UpmsError as error:
-                        disk_reserve = error.code == "archive_failed" and error.fields.get("reason") == "disk_reserve"
-                        if not disk_reserve and error.code != "restore_unresolved":
-                            raise
-                        reason = "disk_reserve" if disk_reserve else error.code
-                        self.scheduled_refusal = (reason, backup._now() + ARCHIVE_RETRY_DELAY)
+                succeeded = all(out.state == "current" for out in writer.run(targets=due))
+            except UpmsError as error:
+                reason = error.fields.get("reason") if error.code == "archive_failed" else error.code
+                if reason not in ("disk_reserve", "restore_unresolved", "payload_unavailable"):
+                    raise
+                self.scheduled_refusal = (reason, backup._now() + ARCHIVE_RETRY_DELAY)
             finally:
-                self.busy.release()
+                if not succeeded:
+                    self._retry_retention(writer, triggers, now)
+                self._wake_check()
+        finally:
+            self.busy.release()
+
+    def _retry_retention(self, writer, triggers, now):
+        pending = tuple((t["target_id"], t["inventory_position"]) for t in triggers
+                        if t["retention_pending"])
+        signature, retry_at, delay = self.retention_retry or (None, now, 0)
+        if pending and (pending != signature or now >= retry_at):
+            delay = delay if pending == signature else 0
+            try:
+                failed = writer.retry_retention([target for target, _ in pending])
+            except (OSError, UpmsError, psycopg.Error, backup.InventoryFault, recovery_log.LogError) as error:
+                self.log("retention_retry", kind=type(error).__name__)
+                failed = True
+            delay = min(3600, max(60, delay * 2)) if failed else 0
+            self.retention_retry = (pending, backup._now() + timedelta(seconds=delay), delay)
 
     @gateb_entry.guarded(lambda self: self.instance.cfg, gateb_entry.Transaction.LAUNCH)
     def publish_disable_markers(self):
@@ -236,7 +394,7 @@ class ArchiveOperations:
         with tempfile.NamedTemporaryFile(dir=self.instance.cfg.data_dir) as source:
             source.write(encoded)
             source.flush()
-            with writer.locked() as lock_fd:
+            with writer.locked(work=False) as lock_fd:
                 # Try local targets even when the remote worker cannot start.
                 for settings in pending:
                     try:
@@ -320,7 +478,7 @@ class ArchiveOperations:
                 with writer._conn() as conn:
                     cfg = backup.current_config(conn, writer.tenant_id)
                 if cfg and cfg["targets"]:
-                    with writer.locked() as lock_fd, writer.transfer_session(lock_fd, cfg["targets"]) as transfer:
+                    with writer.locked(work=False) as lock_fd, writer.transfer_session(lock_fd, cfg["targets"]) as transfer:
                         for t, target, failure in writer._preflight(cfg, cfg["targets"], transfer):
                             names = []
                             if target is not None:
@@ -352,40 +510,47 @@ class ArchiveOperations:
             result = {"copies": copies, "scans": scans,
                       "restore_sources": reconcile.source_copies(conn, writer.tenant_id),
                       "reconciliation": reconcile.provider_entries(conn, writer.tenant_id)}
-            replica = getattr(self.instance, "replica", None)
-            if replica is not None and replica.backups is not None:
-                result["replica_copies"] = replica.backups.inventory(conn, writer.tenant_id)
-            elif conn.execute("SELECT 1 FROM canonical.restore_record WHERE tenant_id = %s"
-                              " AND fault_class IN ('node_loss', 'site_loss', 'corruption') LIMIT 1",
-                              (writer.tenant_id,)).fetchone() is not None:
-                from .replica_backup import Repository
+            from . import secondary_custody
+            from .replica_backup import Repository
 
-                result["replica_copies"] = Repository.inventory(conn, writer.tenant_id)
+            targets = secondary_custody.inventory(conn, writer.tenant_id)
+            replica = getattr(self.instance, "replica", None)
+            repository = replica.backups if replica is not None else None
+            observed = repository.observed_target if repository is not None else None
+            if repository is not None and observed is None:
+                targets.append({"role": "repository", "target_id": None, "epoch": None,
+                                "state": "unproved", "coverage": "unknown", "through": None})
+            if targets:
+                result["secondary_targets"] = targets
+            if secondary_custody.available(conn):
+                copies = Repository.inventory(conn, writer.tenant_id, observed)
+                if repository is not None or copies or conn.execute(
+                        "SELECT 1 FROM canonical.restore_record WHERE tenant_id = %s"
+                        " AND fault_class IN ('node_loss', 'site_loss', 'corruption') LIMIT 1",
+                        (writer.tenant_id,)).fetchone() is not None:
+                    result["replica_copies"] = copies
             return result
 
     @gateb_entry.guarded(lambda self, *args, **kwargs: self.instance.cfg)
     def rotate(self, scope, *, due_only=False):
         with self.rotation:
             inst = self.instance
-            with psycopg.connect(inst.core_conninfo, autocommit=True) as conn:
+            with connect(inst.core_conninfo, autocommit=True) as conn:
                 row = conn.execute(
                     "SELECT committed_at FROM canonical.scope_key_version WHERE tenant_id = %s"
                     " AND scope_id = %s AND state = 'live'", (inst.cfg.tenant, scope)).fetchone()
             if row is None:
                 raise UpmsError("not_found_or_unauthorized")
-            if due_only and backup._now() < row[0] + ROTATION_INTERVAL:
+            if due_only and backup._now() < after(row[0], ROTATION_INTERVAL):
                 return None
-            try:
-                return keys.rotate_scope_key(inst.committer, scope, hook=inst.failpoints.hit)
-            except crypto.KmsUnavailable:
-                raise UpmsError("payload_unavailable", reason="kms") from None
+            return keys.rotate_scope_key(inst.committer, scope, hook=inst.failpoints.hit)
 
     @gateb_entry.guarded(lambda self: self.instance.cfg)
     def rotate_due(self):
         if self.closing.is_set():
             return
         inst = self.instance
-        with psycopg.connect(inst.core_conninfo, autocommit=True) as conn:
+        with connect(inst.core_conninfo, autocommit=True) as conn:
             scoped = conn.execute("SELECT scope_id FROM canonical.scope WHERE tenant_id = %s"
                                   " AND scope_type = 'personal'", (inst.cfg.tenant,)).fetchall()
         for scope, in scoped:

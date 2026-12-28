@@ -2,13 +2,13 @@
 from collections import OrderedDict
 from dataclasses import dataclass
 import threading
-import time
 
-from .crypto import KeyCache
+from .crypto import EXPIRY_SECONDS, KeyCache
 from .errors import UpmsError
+from .process import elapsed
 
 DEFAULT_BYTES = 4 << 30
-REFRESH_LEAD_SECONDS = 5
+REFRESH_LEAD_SECONDS = 20        # before a search asks for a copy anew itself (``crypto.SHORT_SECONDS``)
 REFRESH_RECENT_SECONDS = 600
 
 
@@ -22,8 +22,11 @@ class Copy:
     valid: bool = True
     last_used: float | None = None
 
+    def ended(self, clock):
+        return clock() >= KeyCache.expires_at(self.unwrapped_at)
+
     def check(self, clock):
-        if not self.valid or clock() >= KeyCache.expires_at(self.unwrapped_at):
+        if not self.valid or self.ended(clock):
             raise UpmsError("payload_unavailable", reason="key")
 
 
@@ -95,13 +98,13 @@ class SegmentCache:
                 self._remove(identity, invalidate=True)
 
     def _schedule(self, deadline):
-        if self.clock is not time.monotonic:
+        if self.clock is not elapsed:
             return
         if self._expiry is not None:
             if deadline >= self._expiry_deadline:
                 return
             self._expiry.cancel()
-        timer = threading.Timer(max(0, deadline - self.clock()), lambda: self._expire(timer))
+        timer = threading.Timer(min(max(0, deadline - self.clock()), EXPIRY_SECONDS), lambda: self._expire(timer))
         self._expiry, self._expiry_deadline = timer, deadline
         timer.daemon = True
         timer.start()

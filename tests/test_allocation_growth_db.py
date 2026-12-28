@@ -1,4 +1,4 @@
-"""W-18 (evidence 1.89 section 4.4; D4 section 16, disk admission) on an ordinary data directory.
+"""W-18 (evidence 1.90 section 4.4; D4 section 16, disk admission) on an ordinary data directory.
 
 The directory holds what an instance keeps there: the PostgreSQL cluster with its write-ahead log, the
 objects, the keys and the local log. An empty file stands only for what is already in use at the start.
@@ -8,7 +8,9 @@ Everything after that is written by captures, indexing, embedding and purge rewr
 of real growth. ``ShortGrowth`` runs the same steps from 256 MiB below the boundary. It guards the code
 from day to day and is no evidence for W-18."""
 import base64
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 from pathlib import Path
 from threading import Event, Thread
@@ -21,9 +23,11 @@ from upms import bootstrap, config, daemon, resources, worker
 from upms.errors import UpmsError
 from upms.ids import new_id
 
-from . import base
+from . import base, test_restore_assembly
 from .pgcluster import Cluster
+from .test_increment10b import MODEL_DIR
 from .test_increment11a_db import SearchCase
+from .test_restore_assembly import PG_BIN, UNIX, released
 
 MIB, GIB = 1 << 20, 1 << 30
 FULL = os.environ.get("UPMS_W18_FULL") == "1"
@@ -338,3 +342,152 @@ class WholeAllocationIsReserve(Allocated):
                                  expected_revision=1, entries=[{"who": "owner", "rights": "r---"},
                                                                {"who": "other", "rights": "----"}])["outcome"],
                          "committed")
+
+
+WAITING = ("SELECT processing_kind, outcome, count(*) FROM canonical.processing WHERE invoker = 'indexer' GROUP BY 1, 2")
+
+
+@unittest.skipUnless(UNIX and PG_BIN and MODEL_DIR, "requires local daemon processes and the pinned embedding model")
+class ServedGrowth(test_restore_assembly.ServedProcess, unittest.TestCase):
+    """The short growth again, with upmsd, upms-worker and `upms add` each in a process of its own, on the directory that
+    `upms init` made: 4 GiB allocated, so the reserve is 2 GiB. No evidence for the row's 12 GiB."""
+    allocation = 4 * GIB
+    boundary = allocation - 2 * GIB
+    room = 64 * MIB
+    file = staticmethod(Growth.file)
+
+    def finished(self):
+        """The finished jobs of the index worker, by kind."""
+        return dict(self.sql_target("SELECT processing_kind, count(*) FROM canonical.processing WHERE invoker='indexer'"
+                                    " AND outcome IN ('completed', 'partial') GROUP BY 1"))
+
+    def test_W18_the_processes_together_stop_at_the_reserve_and_barriers_and_purge_continue(self):
+        from upms import credentials
+        from upms.client import IndexClient
+        from upms.index_jobs import REBUILD
+
+        self.assertEqual(self.product_cfg.allocation_bytes, self.allocation)
+        root = self.product_cfg.data_dir
+        sentence = "The harbour crew repaired lantern {} before the morning tide. "
+        with self.client() as client:
+            seeds = [self.capture(client, "".join(sentence.format(100 * n + k) for k in range(8))) for n in range(12)]
+        for _ in range(8):
+            with self.index_worker("--once") as process:
+                process.stderr.read()
+        with (Path(root) / "already-in-use").open("wb") as empty:  # the starting fill, and only that
+            empty.truncate(self.boundary - self.room - measured(root))
+        before, sizes, stop, stored, notes = self.finished(), [], Event(), [], []
+
+        def meter():
+            while not stop.wait(0.1):
+                sizes.append((time.monotonic(), measured(root)))
+
+        def beside():
+            """Whether the worker has finished indexing and embedding since the growth began."""
+            now = self.finished()
+            return all(sum(now.get(kind, 0) for kind in kinds) > sum(before.get(kind, 0) for kind in kinds)
+                       for kinds in (("e1_segment", "e2_rule_extraction"), ("embedding",)))
+
+        def capture_files():
+            text = self.file(MIB // 2)
+            while not stop.wait(1):                                # the ordinary lane starts only between captures
+                if len(stored) == 3 and not beside():              # the notes go on
+                    continue
+                with self.client() as client:
+                    reply = client.call("capture_direct", request_id=new_id(), file_bytes=text, file_type="text")
+                    stored.append(reply["outcome"])
+
+        def refused(work):
+            while not stop.is_set():
+                try:
+                    work()
+                except UpmsError as error:
+                    self.assertEqual(error.code, "disk_reserve")
+                    stop.wait(0.5)
+
+        def capture_notes():
+            while not stop.wait(0.5):
+                if len(notes) >= 5 and not beside():        # the index of each note comes before embedding's turn
+                    continue
+                done = self.front("add", sentence.format(len(notes)) * 16)
+                notes.append(done.returncode)
+                if done.returncode:
+                    self.assertIn("disk_reserve", done.stderr)
+
+        log = Path(self.root) / "worker-log"
+        jobs = [(meter,), (refused, capture_files), (capture_notes,)]
+        with log.open("wb") as lines, self.index_worker(stderr=lines) as process, ThreadPoolExecutor(len(jobs)) as pool:
+            running = [pool.submit(*job) for job in jobs]
+            try:
+                began = time.monotonic()
+                ongoing_purge = None
+                while not Growth.settled(self, sizes):
+                    if ongoing_purge is None and stored and notes.count(0):
+                        with self.client() as client:
+                            token = self.preview(client, seeds[2])
+                            ongoing_purge = released(client, client.call(
+                                "delete_confirm", request_id=new_id(), confirmation_token=token))["deletion_id"]
+                        self.assertLess(measured(root), self.boundary, "growth already stopped")
+                        self.assertTrue(self.sql_target(
+                            "SELECT 1 FROM canonical.segment WHERE state = 'published'"
+                            " AND first_position <= (SELECT commit_position FROM canonical.record WHERE revision_id=%s)"
+                            " AND covered_watermark >= (SELECT commit_position FROM canonical.record WHERE revision_id=%s)",
+                            (seeds[2], seeds[2])))
+                    time.sleep(0.2)
+                    for job in running:
+                        if job.done():
+                            job.result()
+                            self.fail("a writer ended before the boundary")
+                    self.assertLess(time.monotonic() - began, 600, "the boundary was not reached: "
+                                    f"{sizes[:1]} {sizes[-1:]} stored={stored} notes={Counter(notes)}"
+                                    f" before={before} now={self.finished()}"
+                                    f" queue={self.sql_target(WAITING)}"
+                                    f" worker={log.read_text()[-1500:]}")
+                self.assertIsNotNone(ongoing_purge)
+                late = self.front("add", "A synthetic note at the boundary.")
+                self.assertEqual((late.returncode, "disk_reserve" in late.stderr), (1, True))
+                cfg = self.product_cfg
+                places = credentials.CredentialPlaces(cfg.owner_dir, cfg.service_dir)
+                (scope,), = self.sql_target("SELECT home_scope FROM canonical.record WHERE revision_id=%s", (seeds[0],))
+                for tier in ("E1", "E2", "A"):
+                    with self.subTest(tier=tier), IndexClient(cfg.socket, places) as indexer:
+                        deadline = time.monotonic() + 30
+                        while True:
+                            with self.assertRaises(UpmsError) as refused_job:
+                                indexer.call("index_begin", scope=scope, mode=REBUILD, tier=tier, lane="ordinary",
+                                             attempt=new_id())
+                            error = refused_job.exception
+                            if error.code == "disk_reserve":
+                                break
+                            # The transport can lose the lane to ingestion before reaching disk admission.
+                            self.assertEqual(error.code, "processing_deferred")
+                            self.assertIn(error.fields.get("reason"), {"capture_priority", "worker_saturated",
+                                                                        "worker_lock"})
+                            self.assertLess(time.monotonic(), deadline, "no reserve verdict for this tier")
+                            time.sleep(0.1)
+                # A barrier, and a purge that rewrites its segments, go on.
+                with self.client() as client:
+                    self.assertNotIn("error", released(client, client.call(
+                        "suppress", request_id=new_id(), target_revision=seeds[0])))
+                    token = self.preview(client, seeds[1])
+                    gone = released(client, client.call("delete_confirm", request_id=new_id(), confirmation_token=token))
+                deadline = time.monotonic() + 120
+                while self.sql_target("SELECT state FROM canonical.deletion WHERE deletion_id=%s",
+                                      (gone["deletion_id"],))[0][0] not in ("purged_live", "managed_complete", "complete"):
+                    self.assertLess(time.monotonic(), deadline, "the purge did not end")
+                    time.sleep(0.2)
+                self.assertIn(self.sql_target("SELECT state FROM canonical.deletion WHERE deletion_id=%s",
+                                              (ongoing_purge,))[0][0], ("purged_live", "managed_complete", "complete"))
+                self.assertIsNone(process.poll())
+            finally:
+                stop.set()
+            for job in running:
+                job.result(120)
+        peak, after = max(size for _, size in sizes), self.finished()
+        print("W-18 processes: " + json.dumps({"peak_over_boundary_mib": round((peak - self.boundary) / MIB, 1),
+              "files": len(stored), "notes": notes.count(0), "refused_notes": notes.count(1), "before": before,
+              "after": after, "seconds": round(sizes[-1][0] - sizes[0][0])}), flush=True)
+        self.assertLessEqual(peak, self.boundary + Growth.overshoot)
+        self.assertGreater(notes.count(0), 0)
+        self.assertTrue(beside(), "no indexing or no embedding beside the captures")
+        self.assertIn(b"index_job_refused disk_reserve", log.read_bytes())

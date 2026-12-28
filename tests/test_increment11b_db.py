@@ -83,6 +83,8 @@ class Expand(SearchCase):
         pieces = list(chunks.split(model, raw, self.spans_of(revision),
                                    embedding.served(self.tenant)))
         _, expanded, _ = self.expand(revision=revision, chunk=number)
+        self.assertEqual(expanded["coverage"]["availability"]["deletion_markers"],
+                         {"unit": None, "value": None, "status": "not_evaluated"})
         expansion = expanded["items"][0]["expansion"]
         self.assertEqual(expansion["chunk"], number)
         a, b = expansion["byte_range"]
@@ -450,8 +452,12 @@ class RepairsTwo(SearchCase):
 
     def test_R2_05_unknown_structure_counts_spans_not_yet_indexed(self):
         self.put("An unindexed English note.")
+        self.build(tier="A")                # its vectors are there: only the lexical index is missing
         _, result, _ = self.discover()
-        self.assertGreaterEqual(result["unknown_structure"]["value"], 1)
+        self.assertEqual(result["unknown_structure"]["value"], 1)
+        self.build()
+        _, result, _ = self.discover()
+        self.assertEqual(result["unknown_structure"]["value"], 0)
 
     def test_R2_06_a_discover_page_after_an_eligibility_change_is_refused_but_not_after_a_write(self):
         w = word()
@@ -521,7 +527,7 @@ class RepairsThree(SearchCase):
         self.assertEqual(discover._month(datetime(2019, 7, 31, 21, tzinfo=timezone(timedelta(hours=-6)))), "2019-08")
         self.assertEqual(discover._month(datetime(2019, 8, 1, 2, tzinfo=timezone(timedelta(hours=5)))), "2019-07")
 
-    def test_R3_01_a_partly_stopped_narrowed_count_leaves_its_sizes_unknown(self):
+    def test_R3_01_a_partly_stopped_narrowed_count_keeps_its_counted_cells(self):
         from upms import discover
         w = word()
         event = self.put(f"{w} september note")
@@ -531,22 +537,25 @@ class RepairsThree(SearchCase):
         self.build()
         window = {"time": {"from": "2019-09-01T00:00:00+00:00", "to": "2019-09-30T23:59:59+00:00"}}
         _, root, _ = self.discover(filters=window)
-        native, calls = discover.count, []
+        native = discover._coordination
 
-        def counted(*args, **kwargs):
-            calls.append(1)
-            if len(calls) % 2 == 0:
-                # The narrowed count stops at its coordination records, after counting the events.
-                with patch.object(discover, "_coordination", lambda *a, **k: ([], "work_budget")):
-                    return native(*args, **kwargs)
-            return native(*args, **kwargs)
-        with patch.object(discover, "count", side_effect=counted):
+        def stopped(*args, visit, **kwargs):
+            # Both filters have been checked for the first coordination record when the cap expires.
+            called = []
+
+            def counted(scope, month, matched):
+                called.append(matched)
+                visit(scope, month, matched)
+
+            native(*args, visit=counted, **kwargs)
+            self.assertTrue(any(called))
+            return [], "work_budget"
+
+        with patch.object(discover, "_coordination", side_effect=stopped):
             _, narrowed, _ = self.search(query_text=w, refines_plan=root["plan_ref"])
-        # The event cell was counted alike in both, but the narrowed count is a lower bound: its
-        # size is 0 and unknown, and it is listed. The coordination cell is missing from the
-        # stopped count: how much of it was pursued is unknown (F-11B-R2-04's partial paths).
-        self.assertEqual(self.cell(narrowed, "2019-09"), {"value": 0, "unit": "record", "status": "unknown"})
-        self.assertEqual(self.cell(narrowed, "2019-09", "coordination")["status"], "unknown")
+        zero = {"value": 0, "unit": "record", "status": "lower_bound"}
+        self.assertEqual(self.cell(narrowed, "2019-09"), zero)
+        self.assertEqual(self.cell(narrowed, "2019-09", "coordination"), zero)
 
     def test_R3_03_past_the_listed_cells_both_counts_are_offered(self):
         w = word()
@@ -571,13 +580,13 @@ class RepairsThreeHidden(SearchCase):
         from upms import discover
         now = [0.0]
         fake = type("Clock", (), {"monotonic": staticmethod(lambda: now[0])})
-        native = discover.rendering.inactive
+        native = discover.authz.readable_revisions
 
-        def inactive(conn, tenant, revisions):
-            if list(revisions) == [readable]:
-                now[0] = 10 ** 6     # the deadline passes at the readable record, nowhere else
-            return native(conn, tenant, revisions)
-        with patch.object(discover, "time", fake), patch.object(discover.rendering, "inactive", inactive):
+        def judged(conn, caller, revisions, *args):
+            if readable in revisions:
+                now[0] = 10 ** 6     # the deadline passes at the batch of the readable record, nowhere else
+            return native(conn, caller, revisions, *args)
+        with patch.object(discover, "time", fake), patch.object(discover.authz, "readable_revisions", judged):
             _, result, _ = self.discover(filters={"kinds": ["coordination"]})
         return result["counts"], result["coverage"]["execution"]
 
@@ -600,8 +609,9 @@ class RepairsThreeSearch(SearchCase):
     discover = RepairsTwo.discover
     dated = RepairsTwo.dated
 
-    def narrowed_after(self, spent):
-        """A narrowing whose ``execute`` reports ``spent`` seconds of engine time."""
+    def narrowed_after(self, spent, share):
+        """A narrowing whose ``execute`` reports ``spent`` seconds of engine time, and whose counts have
+        ``share`` of the engine cap for themselves."""
         from upms import search as search_module
         w = word()
         self.put(f"{w} an event")
@@ -614,13 +624,15 @@ class RepairsThreeSearch(SearchCase):
             outcome = native(*args, **kwargs)
             outcome.elapsed = spent
             return outcome
-        with patch.object(search_module, "execute", side_effect=timed):
+        with patch.object(search_module, "execute", side_effect=timed), \
+                patch.object(search_module, "UNEXPLORED_SHARE", share):
             return self.search(query_text=w, filters={"kinds": ["event"]}, refines_plan=root["plan_ref"])
 
     def test_R3_01_the_unexplored_counts_get_only_the_engine_time_the_search_left(self):
-        # The class's whole cap spent by the search: the counts stop at once (F-11B-R2-03), and
-        # the stop is reported as R3-04 asks: status, every field, the search's own coverage kept.
-        envelope, narrowed, text = self.narrowed_after(1e6)
+        # Beyond their share (none here; F-FS7-02) the counts have only what the search left. It spent the
+        # class's whole cap: they stop at once (F-11B-R2-03), and the stop is reported as R3-04 asks:
+        # status, every field, the search's own coverage kept.
+        envelope, narrowed, text = self.narrowed_after(1e6, share=0)
         execution = narrowed["coverage"]["execution"]
         self.assertEqual(execution["unexplored"]["status"], "budget_limited")
         stops = [s for s in execution["skipped"] if s["route"] == "unexplored"]
@@ -636,11 +648,162 @@ class RepairsThreeSearch(SearchCase):
         self.assertIn("counts budget_limited", text)
 
     def test_R3_04_unstopped_counts_are_complete(self):
-        envelope, narrowed, _ = self.narrowed_after(0.0)
+        # Counted within their share, whatever the search spent; or, past it, in the time the search left.
+        for spent, share in ((1e6, 0.25), (0.0, 0)):
+            with self.subTest(spent=spent, share=share):
+                envelope, narrowed, _ = self.narrowed_after(spent, share)
+                execution = narrowed["coverage"]["execution"]
+                self.assertEqual(execution["unexplored"]["status"], "complete")
+                self.assertEqual(envelope["status"], "complete")
+                self.assertEqual(execution["evaluated"]["status"], "exact")
+
+    def test_FS7_02_a_search_that_uses_its_whole_budget_still_states_the_unexplored_sizes(self):
+        """D4 §10.7: the final answer lists the unexplored parts with their sizes. The search's own clock
+        passes its deadline once the population is fixed, before any route runs."""
+        from types import SimpleNamespace
+        from upms import search as search_module
+        w = word()
+        for month, records in (("2016-10", 3), ("2016-11", 4), ("2016-12", 2)):
+            for k in range(records):
+                self.dated(self.put(f"{w} {month} {k}"), f"{month}-10T09:00:00+00:00")
+        _, root, _ = self.discover(filters={"time": {"from": "2016-10-01T00:00:00+00:00",
+                                                     "to": "2016-12-31T00:00:00+00:00"}})
+        clock, population = [0.0], search_module.index.Snapshot
+
+        def slow(*args, **kwargs):
+            snapshot = population(*args, **kwargs)
+            clock[0] = 1e6
+            return snapshot
+        with patch.object(search_module, "time", SimpleNamespace(monotonic=lambda: clock[0])), \
+                patch.object(search_module, "index", SimpleNamespace(**{**vars(search_module.index), "Snapshot": slow})):
+            envelope, narrowed, _ = self.search(query_text=w, refines_plan=root["plan_ref"],
+                                                filters={"time": {"from": "2016-12-01T00:00:00+00:00"}})
         execution = narrowed["coverage"]["execution"]
+        self.assertIn("work_budget", execution["events"])
+        self.assertEqual(envelope["status"], "budget_limited")            # the search's own stop
+        self.assertEqual({c["month"]: c["size"] for c in execution["unexplored"]["cells"]},
+                         {"2016-10": {"value": 3, "unit": "record", "status": "exact"},
+                          "2016-11": {"value": 4, "unit": "record", "status": "exact"}})
         self.assertEqual(execution["unexplored"]["status"], "complete")
-        self.assertEqual(envelope["status"], "complete")
-        self.assertEqual(execution["evaluated"]["status"], "exact")
+        self.assertFalse([s for s in execution["skipped"] if s["route"] == "unexplored"])
+
+    def test_F54_a_record_of_several_spans_counts_once_and_by_any_of_its_spans(self):
+        """D1 F-54, D4 §10.7: sizes are counts of records. Each span is read in a batch of its own here."""
+        from upms import discover
+        w = word()
+        for spans in ((("English ", "en"), ("Deutsch ", "de"), ("noch mehr", "de")),
+                      (("English ", "en"), ("and more", "en"))):
+            text = f"{w} " + "".join(part for part, _ in spans)
+            pieces = [(f"{w} " + spans[0][0], spans[0][1], "Latn"), *((part, lang, "Latn") for part, lang in spans[1:])]
+            self.dated(self.put(text, pieces), "2016-05-10T09:00:00+00:00")
+        self.build()
+        _, root, _ = self.discover(filters={"time": {"from": "2016-05-01T00:00:00+00:00",
+                                                     "to": "2016-05-31T00:00:00+00:00"}})
+        with patch.object(discover._CountConnection, "batch_size", return_value=1):
+            _, narrowed, _ = self.search(query_text=w, refines_plan=root["plan_ref"], filters={"languages": ["de"]})
+        # Of the two records, the one without German text is left out.
+        self.assertEqual([(c["month"], c["size"]) for c in narrowed["coverage"]["execution"]["unexplored"]["cells"]],
+                         [("2016-05", {"value": 1, "unit": "record", "status": "exact"})])
+
+    def test_P13_setup_consumes_the_same_build_cap(self):
+        from upms import search as engine
+        term = word()
+        self.put(f"{term} record")
+        self.build()
+        _, root, _ = self.discover()
+        now, observed = [1000.0], []
+        access, execute = engine._release_access, engine.execute
+
+        def slow_access(*args, **kwargs):
+            rows = access(*args, **kwargs)
+            now[0] += 0.3
+            return rows
+
+        def measured(*args, **kwargs):
+            observed.append(kwargs["metadata_deadline"] - now[0])
+            return execute(*args, **kwargs)
+
+        with patch.object(engine, "_release_access", slow_access), patch.object(
+                engine, "accounting_clock", side_effect=lambda: now[0]), patch.object(
+                engine, "WORK_BUDGET", 1.0), patch.object(engine, "execute", measured):
+            env, result, _ = self.search(query_text=term, refines_plan=root["plan_ref"])
+        self.assertIsNotNone(result, env)
+        self.assertTrue(observed)
+        self.assertLessEqual(observed[0], 0.701)
+
+    def test_P13_native_count_timeout_preserves_the_search_snapshot(self):
+        import time
+        from upms import discover, search as engine
+        term = word()
+        ref = self.put(f"{term} exact")
+        self.build()
+        _, root, _ = self.discover()
+        elapsed = []
+        native = discover.readable_scopes
+
+        def slow(conn, tenant, caller):
+            if isinstance(conn, discover._CountConnection):
+                start = time.monotonic()
+                try:
+                    conn.execute("SELECT pg_sleep(20)")
+                finally:
+                    elapsed.append(time.monotonic() - start)
+            return native(conn, tenant, caller)
+
+        with patch.object(discover, "readable_scopes", slow), patch.object(engine, "WORK_BUDGET", 3.0), \
+                patch.object(engine, "UNEXPLORED_SHARE", 0.2 / 3.0):
+            env, result, _ = self.search(query_text=term, refines_plan=root["plan_ref"])
+        self.assertIsNotNone(result, env)
+        self.assertTrue(elapsed)
+        self.assertLess(elapsed[0], 1.5)        # 0.2 s are given; a loaded machine may take longer to cancel
+        self.assertIn(ref, result["groups"]["exact"])
+        left = result["coverage"]["execution"]["unexplored"]
+        self.assertTrue(left["cells"])
+        for row in left["cells"] + left["by_scope_kind"]:
+            self.assertEqual(row["size"], {"value": None, "unit": "record", "status": "unknown"})
+        self.assertEqual(result["coverage"]["execution"]["unexplored"]["status"], "budget_limited")
+
+    def test_FS7_02_the_counts_and_the_search_share_one_engine_cap(self):
+        """D4 §§10.3 step 7, 10.6: one cap bounds the build. Counts that never end take their share and no
+        more, the search gets the rest, and only time that it leaves goes to the counts again."""
+        from types import SimpleNamespace
+        from upms import discover, search as search_module
+        w = word()
+        self.put(f"{w} an event")
+        self.build()
+        _, root, _ = self.discover()
+        cap = 2.0
+        native, execute = discover.unexplored, search_module.execute
+        for spent, again in ((1.5, False), (1.2, False), (0.1, True)):
+            clock, given, searched = [1000.0], [], []
+
+            def endless(*args, stop, **kwargs):
+                began = clock[0]
+                while stop() is None and clock[0] < began + 10 * cap:
+                    clock[0] += 0.01
+                given.append(clock[0] - began)
+                return native(*args, stop=stop, **kwargs)
+
+            def timed(*args, **kwargs):
+                searched.append(min(kwargs["budget"], kwargs["metadata_deadline"] - clock[0]))
+                outcome = execute(*args, **kwargs)
+                clock[0] += spent
+                outcome.elapsed = spent
+                return outcome
+            with self.subTest(spent=spent), \
+                    patch.object(search_module, "time", SimpleNamespace(monotonic=lambda: clock[0])), \
+                    patch.object(search_module, "accounting_clock", lambda: clock[0]), \
+                    patch.object(search_module, "WORK_BUDGET", cap), \
+                    patch.object(discover, "unexplored", endless), patch.object(search_module, "execute", timed):
+                envelope, narrowed, _ = self.search(query_text=w, filters={"kinds": ["event"]},
+                                                    refines_plan=root["plan_ref"])
+                share = search_module.UNEXPLORED_SHARE * cap
+                self.assertAlmostEqual(given[0], share, delta=0.02)
+                self.assertAlmostEqual(searched[0], cap - given[0], delta=0.001)
+                self.assertEqual(len(given), 2 if again else 1)
+                self.assertLessEqual(clock[0] - 1000.0, max(cap, share + spent) + 0.03)
+                self.assertEqual((envelope["status"], narrowed["coverage"]["execution"]["unexplored"]["status"]),
+                                 ("budget_limited", "budget_limited"))
 
     def test_R3_01_a_write_between_pages_leaves_the_unexplored_size_unchanged(self):
         w = word()
@@ -828,9 +991,8 @@ class RepairsFour(SearchCase):
             envelope, narrowed, _ = self.search(query_text=w, filters={"kinds": ["event"]},
                                                 refines_plan=root["plan_ref"])
         self.assertIsNotNone(narrowed, envelope)
-        # Both unexplored counts (root and narrowed) are bounded by the held right's scopes.
-        self.assertEqual(len(within), 2)
-        self.assertEqual(within, [frozenset([self.ids["scope"]])] * 2)
+        # One traversal serves both counts inside the held right.
+        self.assertEqual(within, [frozenset([self.ids["scope"]])])
 
 
 class RepairsAstraOne(SearchCase):
@@ -908,17 +1070,18 @@ class RepairsAstraOne(SearchCase):
         """A discover whose clock passes the deadline while its events are counted."""
         from upms import discover as discover_module, search as search_module
         now = [0.0]
-        native_count, native_population = discover_module.count, search_module._population
+        native_count, native_filter = discover_module.count, search_module._filter_spans
 
         def counted(*args, **kwargs):
             return native_count(*args, clock=lambda: now[0], **kwargs)
 
         def population(*args, **kwargs):
-            spans = native_population(*args, **kwargs)
-            now[0] = 1e6                     # the work of counting them takes the budget (any cap)
+            spans = native_filter(*args, **kwargs)
+            if spans:
+                now[0] = 1e6                 # the work of counting them takes the budget (any cap)
             return tuple(spans) * repeat
         with patch.object(discover_module, "count", side_effect=counted), \
-                patch.object(search_module, "_population", side_effect=population):
+                patch.object(search_module, "_filter_spans", side_effect=population):
             return self.discover(filters={"kinds": ["event"]})
 
     def test_I11B_03_an_event_only_count_past_its_deadline_is_budget_limited(self):
@@ -1022,6 +1185,8 @@ class OwnerD193D194(SearchCase):
                 calls = left["next_calls"]
                 self.assertEqual(len(calls), expected, calls)
                 self.assertEqual(calls[0]["args"]["filters"], root["filters"])
+                for call in calls[1:]:              # the narrowing's filters inside the root's
+                    self.assertEqual(call["args"]["filters"], {**root["filters"], **filters})
                 for call in calls:
                     self.assertTrue(discover_module.filters_fit(self.sizer, call["args"]["filters"]))
 

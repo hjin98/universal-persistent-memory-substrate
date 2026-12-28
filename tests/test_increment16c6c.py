@@ -6,17 +6,26 @@ from pathlib import Path
 import pty
 import os
 import tempfile
+from threading import Thread
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from tools import dependency_gate
 from tools.study.records import evidence
-from upms import cli, daemon, delivery, recovery_log
+from upms import cli, daemon, delivery, recovery_log, terminal
 from upms.errors import UpmsError
 
 from .test_daemon import make_config
 from .test_recovery_log import op
+
+
+def type_at_the_prompt(master, input_bytes):
+    """What came before the prompt was read by lines; its bytes may be others, and a paste in it is refused."""
+    shown = b""
+    while b"\x1b[?2004h" not in shown:
+        shown += os.read(master, 4096)
+    os.write(master, input_bytes)
 
 
 class Terminal(unittest.TestCase):
@@ -26,7 +35,7 @@ class Terminal(unittest.TestCase):
             (b"\x1b[?2004;1$yA\x1b[200~" + "字\n".encode() + b"x\x1b[201~Z\n",
              "A字\nxZ", [[0, 1, "A"], [1, 7, "R"]]),
             (b"\x1b[?2004;1$y\x1b[200~clip\x1b[201~middle\x1b[200~more\x1b[201~\n",
-             "clipmiddlemore", [[0, 14, "R"]]),
+             None, None),                       # two pastes, or one that holds the marks: refused
             (b"\x1b[?2004;1$y\x1b[200~clip\x1b[201~tail\n", "cliptail", [[0, 8, "R"]]),
             (b"\x1b[200~pasted\x1b[201~\n", "pasted", None),
             (b"unmarked\n", "unmarked", None),
@@ -38,8 +47,15 @@ class Terminal(unittest.TestCase):
                     with (os.fdopen(os.dup(slave), "r", encoding="utf-8") as stdin,
                           os.fdopen(os.dup(slave), "w", encoding="utf-8") as stderr,
                           patch("sys.stdin", stdin), patch("sys.stderr", stderr)):
-                        self.assertEqual(os.write(master, input_bytes), len(input_bytes))
-                        self.assertEqual(cli._prompt_input(""), (expected, classes))
+                        person = Thread(target=type_at_the_prompt, args=(master, input_bytes), daemon=True)
+                        person.start()
+                        if expected is None:
+                            with self.assertRaises(UpmsError) as refused:
+                                terminal.read("")
+                            self.assertEqual(refused.exception.to_dict()["reason"], "incomplete_input")
+                        else:
+                            self.assertEqual(terminal.read(""), (expected, classes))
+                        person.join(10)
                 finally:
                     os.close(slave)
                     os.close(master)

@@ -37,6 +37,13 @@ def stop_cluster() -> None:
 atexit.register(stop_cluster)
 
 
+def database_outage(message="private diagnostic"):
+    """What a session raises that its server has ended (``db.serving``)."""
+    error = psycopg.OperationalError(message)
+    error.outage = True
+    return error
+
+
 class DbCase(unittest.TestCase):
     """A fresh, migrated database per test class."""
 

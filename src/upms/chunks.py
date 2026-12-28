@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from array import array
 from bisect import bisect_left, bisect_right
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from itertools import chain, pairwise
 from operator import attrgetter
@@ -357,6 +357,22 @@ def _pack(tokenizer, text, version, region):
         start = stop
     if pending is not None:
         yield pending
+
+
+def checkpoint_chunks(tokenizer, raw, spans, version):
+    """Give the structural parser only contiguous retained bytes, restarting it at every omission."""
+    number, first = 0, 0
+    spans = tuple(spans)
+    for end, (_, _, hi) in enumerate(spans, 1):
+        if end < len(spans) and spans[end][1] == hi:
+            continue
+        lo = spans[first][1]
+        local = [(n, a - lo, b - lo) for n, a, b in spans[first:end]]
+        for piece in split(tokenizer, raw[lo:hi], local, version):
+            yield replace(piece, number=number, start=piece.start + lo, end=piece.end + lo,
+                          spans=tuple((n, a + lo, b + lo) for n, a, b in piece.spans))
+            number += 1
+        first = end
 
 
 def split(tokenizer, raw: bytes, spans, version: Version):

@@ -9,7 +9,8 @@ from types import SimpleNamespace
 from unittest import SkipTest
 from unittest.mock import patch
 
-from upms import authz, delivery, embedding, escalation, mcp, overview, refsize, search, tokens
+from upms import authz, delivery, embedding, escalation, index, index_jobs, mcp, overview, reads, refsize, search, tokens
+from upms.errors import UpmsError
 from upms.ids import new_id
 
 from . import test_coordination, test_increment11a_db, test_increment16b_db, test_skeleton
@@ -94,7 +95,7 @@ class Retrieval11e(RetrievalFixture):
             self.assertEqual(env["error"]["estimate"], self.four_seconds())
             ref = env["error"]["approval_ref"]
             self.assertEqual(self.grant_state(ref)[0], escalation.REQUEST)
-            self.assertEqual(self.call(conn, "approve", approval_ref=ref)["error"], "forbidden")
+            self.assertEqual(self.envelope(self.ok(conn, "approve", approval_ref=ref))["error"]["error"], "forbidden")
             self.assertEqual(self.tool(server, out, "search", approval_ref=ref, task_ref=first_task)[0]["error"],
                              {"error": "not_found_or_unauthorized"})
             raw, _ = self.direct_cli(["approve", ref, "--json"], operation="approve")
@@ -334,18 +335,23 @@ class Retrieval11e(RetrievalFixture):
         self.assertIn("the deployment we discussed", result["plan"]["unresolved"])
         self.assertIn(source, result["groups"]["exact"])
 
-    def test_T164_session_gap_is_rendered_and_other_session_does_not_inherit_it(self):
+    def test_T164_session_gap_is_rendered_to_each_reader_whom_the_answer_may_show_its_records(self):
+        """D4 §10.5: "for each session whose records the answer may show", so also another session and the owner."""
         server, out, conn = self.mcp_server()
         needle = word()
         note = self.note(conn, text=needle)["result"]["revision_id"]
+        gap = "captured session records are missing declarations"
+        self.assertNotIn(gap, self.visible_search(needle)[0]["coverage"]["capture"]["known_gaps"])
         self.sql("UPDATE canonical.event SET declarations_state = 'missing' WHERE revision_id = %s", (note,))
         for cls in ("recall", "explanation", "decision_basis"):
             _, result, text = self.tool(server, out, "search", query_text=needle, consequence_class=cls)
-            gap = "captured session records are missing declarations"
             self.assertIn(gap, result["coverage"]["capture"]["known_gaps"])
             self.assertIn(gap, text)
-        other, _ = self.visible_search(needle)
-        self.assertNotIn(gap, other["coverage"]["capture"]["known_gaps"])
+        for reader in (self.mcp, self.connection("cli")):
+            _, result, text = self.search(reader, query_text=needle)
+            self.assertEqual(result["groups"]["exact"], [note])
+            self.assertIn(gap, result["coverage"]["capture"]["known_gaps"])
+            self.assertIn(gap, text)
 
     def test_CM6_T160_context_retrieval_and_overview_citations_at_both_layers(self):
         server, out, conn = self.mcp_server()
@@ -383,11 +389,19 @@ class Retrieval11e(RetrievalFixture):
             self.assertIn(f"record {revision} span 0", text)
             self.assertIn("support unassessed", text)
             self.assertLessEqual(env["sizes"]["content_ref"], env["bounds"]["class_limit"])
+        self.create(key="paper " + word(), value="Bring the paper.")       # hub text that cites no span (T160)
         with patch.object(overview, "time", SCAN_CLOCK):
-            _, view, text = self.tool(server, out, "get_overview")
-        self.assertIsNotNone(view)
-        self.assertTrue(any(line.get("label") == "orientation" for line in view["lines"]))
-        self.assertIn("orientation", text)
+            args, uncited = {}, []
+            while not uncited:                                             # a page may hold the checkpoint alone
+                _, view, text = self.tool(server, out, "get_overview", **args)
+                self.assertIsNotNone(view)
+                uncited = [line for line in view["lines"] if line["title"] == "Coordination"]
+                args = {"continuation_token": view["continuation_token"]}
+                self.assertTrue(uncited or args["continuation_token"], "the commitment is on no page")
+        uncited, = uncited
+        self.assertFalse(any(source.get("spans") for source in uncited["sources"]))
+        self.assertEqual(uncited.get("label"), "orientation")
+        self.assertIn(f"[orientation] Coordination [{uncited['handle']}]", text)
 
     def test_CM6_hub_and_retrieval_use_their_content_shares(self):
         rows = [overview.Line(f"line-{i}", "Hub fixture", "scope",
@@ -395,10 +409,11 @@ class Retrieval11e(RetrievalFixture):
         hit = {"revision_ref": "target", "selected_span": {"span": ["target", 0]},
                "source_classes": ["A"], "attribution": {"channel": "direct_entry", "witness": "owner"},
                "excerpt": "retrieval material " * 35, "exact_facts": {"eligible_at": 1}}
+        view = overview.Page([], None, None, lambda kind, *_: kind, "selection",
+                             position=1, retrieval_position=1)
         result = overview.pack(
-            rows, None, None, 1, False, 0, None, "excerpt", "L0", "get_context", "selection",
-            lambda kind, *_: kind, "release", 1500, self.sizer,
-            retrieval=([(hit, hit, []) for _ in range(12)], {"status": "complete"}, None), retrieval_position=1)
+            rows, None, None, view, "excerpt", "L0", "get_context", "release", 1500, self.sizer,
+            retrieval=([(hit, hit, []) for _ in range(12)], {"status": "complete"}, None))
         answer = json.loads(result.result)
         self.assertGreater(len(answer["lines"]), 0)
         self.assertGreater(answer["retrieval"]["returned"], len(answer["lines"]))
@@ -461,3 +476,53 @@ class Retrieval11e(RetrievalFixture):
             direct = self.envelope(self.send(self.owner, "record_coordination", request_id=new_id(), **args))
             self.assertEqual(direct["error"], env["error"])
         self.assertEqual(self.sql("SELECT count(*) FROM canonical.coordination"), [(before,)])
+
+
+class VectorAfterCorrection(RetrievalFixture):
+    def test_W90_R3_a_corrected_language_tag_leaves_the_vector_of_the_note_in_use(self):
+        """Core §9.4: a language correction withdraws the exact entries of the older tag. The vector is of the text alone,
+        so the search by similarity goes on with it, and nothing is embedded again."""
+        note = self.capture_text("The login form accepts the pass phrase again.")
+        self.build(tier="A", embedding_version=2)
+        version = embedding.VERSIONS[2]
+        before = {loc.revision: vec.tobytes() for loc, vec in self.rows(version)}
+        vector = next(vec for loc, vec in self.rows(version) if loc.revision == note)
+        with patch.object(self.inst, "cfg", replace(self.inst.cfg, retrieval_configuration=2)), \
+                patch.object(search, "_query_vector", return_value=(vector, None, 1)):
+            for tag in (None, "de", "fr"):
+                with self.subTest(tag=tag):
+                    if tag is not None:
+                        self.applied("correct", note, conn=self.owner, language_tag={"span": 0, "tag": tag})
+                    result, _ = self.visible_search("Sign in works", page_size=5,
+                                                    routes={"lexical": '"phrase with no exact match"'})
+                    self.assertIn(note, [hit["revision_ref"] for hit in result["items"]])
+                    self.assertEqual({loc.revision: vec.tobytes() for loc, vec in self.rows(version)}, before)
+
+    def test_W90_R3_a_corrected_language_tag_withdraws_the_exact_entries_and_embeds_nothing_again(self):
+        """The same correction, seen at the parts of the index. A new vector with the same bytes would be a needless one."""
+        note = self.capture_text("The registration form accepts the pass phrase again.")
+        for tier in ("E1", "E2", "A"):
+            self.build(tier=tier, **({"embedding_version": 2} if tier == "A" else {}))
+
+        def parts():
+            """Of each tier: whether it holds the note, and all its bodies."""
+            with reads.read_snapshot(self.core_dsn) as conn:
+                spans = index.Snapshot(conn, self.tenant, self.scope, {(note, 0)}).spans
+                tiers = {tier: index.published(conn, self.tenant, self.scope, tier) for tier in ("E1", "E2", "A")}
+                return ({tier: not index.coverage(spans, segments)[1] for tier, segments in tiers.items()},
+                        {segment.identity for segment in tiers["A"]})
+
+        held, bodies = parts()
+        self.assertEqual(held, {"E1": True, "E2": True, "A": True})
+        with patch.object(embedding.Model, "embed", side_effect=AssertionError("a text was embedded again")) as model:
+            for tag in ("de", "fr"):
+                with self.subTest(tag=tag):
+                    self.applied("correct", note, conn=self.owner, language_tag={"span": 0, "tag": tag})
+                    self.assertEqual(parts(), ({"E1": False, "E2": False, "A": True}, bodies))
+                    with self.assertRaises(UpmsError) as nothing_to_do:
+                        self.build(index_jobs.APPEND, tier="A", embedding_version=2)
+                    self.assertEqual(nothing_to_do.exception.fields.get("reason"), "index_not_due")
+                    for tier in ("E1", "E2"):
+                        self.build(index_jobs.APPEND, tier=tier)
+                    self.assertEqual(parts(), ({"E1": True, "E2": True, "A": True}, bodies))
+        model.assert_not_called()

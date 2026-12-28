@@ -13,7 +13,7 @@ unknown. What comes before differs:
 - ``UpgradeOfPredecessorRecordsDb``: the same interruptions, on records that schema-40 code wrote with
   its own keys. ``UPMS_PREDECESSOR_TREE`` names an export of that code (``tests/README.md``).
 
-The rules are D4 0.85 §5.4 and T16 (a). How an operator runs an upgrade is not ratified: these tests
+The rules are D4 0.86 §5.4 and T16 (a). How an operator runs an upgrade is not ratified: these tests
 call the migrator directly, with no instance running.
 """
 import hashlib
@@ -34,7 +34,7 @@ from upms.db import migrate
 from upms.errors import UpmsError
 from upms.ids import new_id
 
-from . import test_daemon
+from . import test_daemon, upgrade_child
 from .base import DbCase, cluster
 from .test_increment11e_db import RetrievalFixture
 
@@ -140,8 +140,11 @@ def _schema(dsn):
 
 
 def _rows(dsn):
-    """Every row but the migration record's, in any order: steps 41 to 45 change none of them."""
-    return _digest(sorted(_dump(dsn, "--data-only", "--exclude-table=upms_migration.record")))
+    """Compare the predecessor's rows across the offline migration."""
+    with psycopg.connect(dsn) as conn:
+        empty = upgrade_child.earlier_relations(conn)
+    return _digest(sorted(upgrade_child.earlier_columns(
+        _dump(dsn, "--data-only", "--exclude-table=upms_migration.record", *empty))))
 
 
 def _killed_inside_batch(dsn, number):
@@ -317,6 +320,15 @@ class UpgradeFromEightATipDb(_Parent, RetrievalFixture):
 class UpgradeFromEightBTipDb(_Parent, RetrievalFixture):
     parent = (*FORTY, 44)
     refused_at = 40
+
+
+class UpgradeFromFortyEightDb(_Parent, RetrievalFixture):
+    parent = tuple(step.version for step in migrate.MIGRATIONS if step.version <= 48)
+    refused_at = 48
+
+    def check_schema(self):
+        super().check_schema()
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.opening"), [(0,)])
 
 
 class _KilledInEachBatch(_UpgradeMatrix):

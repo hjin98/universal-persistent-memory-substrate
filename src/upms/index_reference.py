@@ -35,9 +35,40 @@ def _mode(language, script):
     primary, *suffix = language.lower().split("-")
     if primary == "en":
         return "en"
-    if primary == "zh" and (suffix[:1] == ["hans"] or (not suffix and script == "Hans")):
+    if primary == "zh" and (suffix[:1] == ["hans"] or (not suffix and script in {"Hans", "Hani"})):
         return "zh"
     return "fallback"
+
+
+def _span_mode(span):
+    """The rule of a span, with a name of its own for a corrected traditional one (D4 §12.3)."""
+    mode = _mode(span.language, span.script)
+    return "corrected-Hant" if mode == "fallback" and span.corrected and span.script == "Hant" else mode
+
+
+def _without_outer(text):
+    """The normalized ``text`` without the punctuation and white space around it."""
+    text = "".join(_normal(text))
+    outer = [regex.match(r"[\p{P}\p{White_Space}]", c) is not None for c in text]
+    return text[outer.index(False):len(text) - outer[::-1].index(False)] if False in outer else ""
+
+
+def _surely_absent(text, mode):
+    """Whether the lack of a hit for ``text`` proves that a span of this mode does not hold it (D4 §§9.1, 12.3)."""
+    text = _without_outer(text)
+    if mode not in ("zh", "corrected-Hant") or not regex.search(r"\p{Han}", text):
+        return True
+    if mode == "zh":
+        return len(text) >= 2 and all(regex.match(r"\p{Han}", c) for c in text)
+    return len(text) >= 3
+
+
+def _normal(text):
+    """The normalized form of each grapheme cluster of ``text``."""
+    katakana = {ord(chr(i)): uc.normalize("NFKC", chr(i)) for i in range(0xFF66, 0xFFA0)}
+    width = {**katakana, 0x3000: " ", **{i: chr(i - 0xFEE0) for i in range(0xFF01, 0xFF5F)}}
+    for cluster in regex.findall(r"\X", text):
+        yield uc.normalize("NFC", uc.normalize("NFC", cluster).casefold().translate(width)).casefold()
 
 
 def _canonical_tokens(span, payload):
@@ -45,11 +76,8 @@ def _canonical_tokens(span, payload):
     text = payload[span.start:span.end].decode()
     normal, ranges = [], []
     cursor = 0
-    katakana = {ord(chr(i)): uc.normalize("NFKC", chr(i)) for i in range(0xFF66, 0xFFA0)}
-    width = {**katakana, 0x3000: " ", **{i: chr(i - 0xFEE0) for i in range(0xFF01, 0xFF5F)}}
-    for cluster in regex.findall(r"\X", text):
+    for cluster, normalized in zip(regex.findall(r"\X", text), _normal(text), strict=True):
         end = cursor + len(cluster.encode())
-        normalized = uc.normalize("NFC", uc.normalize("NFC", cluster).casefold().translate(width)).casefold()
         normal.extend(normalized)
         ranges.extend([(cursor, end)] * len(normalized))
         cursor = end
@@ -153,6 +181,12 @@ def _predicate(tree, language, script, complemented=False, *, strict=False):
             values = [child(mode, tokens) for child in children]
             known = [value for value in values if value is not None]
             incomplete = len(known) != len(values)
+            if incomplete and mode in ("zh", "corrected-Hant"):
+                # One part can decide the whole whatever an unknown part is.
+                decisive = reduce is any
+                if not any(ok is decisive for ok, _ in known):
+                    return None
+                return decisive, set().union(*(hits for ok, hits in known if ok and decisive))
             if incomplete and not permits_partial:
                 return None
             if reduce(ok for ok, _ in known):
@@ -162,32 +196,49 @@ def _predicate(tree, language, script, complemented=False, *, strict=False):
         return combine
     if not isinstance(tree, (lexical.Term, lexical.Phrase)):
         raise ValueError("unknown reference predicate")
-    by_mode = {"en": _paths(tree.text, "en"), "zh": _paths(tree.text, "zh-Hans"),
-               "fallback": _paths(tree.text, "und")}
-    paths = ([path for forms in by_mode.values() for path in forms] if language.lower() == "und"
-             else by_mode[_mode(language, script)])
-    streams = {lane for lane, _ in paths}
-    applicable = {mode for mode, forms in by_mode.items() if any(lane in streams for lane, _ in forms)}
+    if language.lower() == "und":
+        modes = {"en", "zh", "fallback"}
+    elif language.lower() == "zh" and script == "Hani":
+        modes = {"zh", "fallback"}
+    else:
+        modes = {_mode(language, script)}
+
+    def forms_of(text):
+        by_mode = {"en": _paths(text, "en"), "zh": _paths(text, "zh-Hans"), "fallback": _paths(text, "und")}
+        paths = [path for mode, forms in by_mode.items() if mode in modes for path in forms]
+        streams = {lane for lane, _ in paths}
+        return paths, {mode for mode, forms in by_mode.items() if any(lane in streams for lane, _ in forms)}
+
+    # Amendment 13, Text 4: a corrected traditional span is asked without the outer punctuation and spaces. So is a
+    # span of the Chinese rule for an atom with Han (D4 §9.1).
+    asked_bare = {"corrected-Hant"} | ({"zh"} if regex.search(r"\p{Han}", tree.text) else set())
+    as_written, bare = forms_of(tree.text), forms_of(_without_outer(tree.text) or tree.text)
 
     def atom(mode, tokens):
-        if mode not in applicable:
+        paths, applicable = bare if mode in asked_bare else as_written
+        if (mode if mode != "corrected-Hant" else "fallback") not in applicable:
             return None
         hits = _atom(paths, tokens)
+        if not hits and not _surely_absent(tree.text, mode):
+            return None
         return (not hits, set()) if complemented else (bool(hits), hits)
 
     return atom
 
 
 def match(predicate, language, spans, read, *, script=None, edits=lambda span: (),
-          source_of=lambda span: None, raw_truth=False):
-    """Compile the raw predicate independently and scan the pinned canonical population."""
+          source_of=lambda span: None, raw_truth=False, unknown=None):
+    """Compile the raw predicate independently and scan the pinned canonical population. The set ``unknown``
+    receives the spans that the predicate leaves undecided."""
     query = _predicate(predicate, language, script)
     by_ref = {s.ref: s for s in spans}
     matches = {}
     citations = {}
     for span in spans:
         tokens = tuple(_canonical_tokens(span, read(span)))
-        answer = query(_mode(span.language, span.script), tokens)
+        answer = query(_span_mode(span), tokens)
+        if answer is None and unknown is not None:
+            unknown.add(span.ref)
         if answer is not None and answer[0]:
             ranges = tuple(sorted((a + span.start, b + span.start) for a, b in answer[1]))
             if span.original_revision is not None and not raw_truth:
@@ -216,7 +267,7 @@ def _insertion_mask(edits):
 def _added_hits(ranges, mask, query, original, read):
     copied = set()
     if original is not None:
-        result = query(_mode(original.language, original.script), tuple(_canonical_tokens(original, read(original))))
+        result = query(_span_mode(original), tuple(_canonical_tokens(original, read(original))))
         if result is not None and result[0]:
             copied = result[1]
     return tuple((a, b) for a, b in ranges
@@ -346,7 +397,7 @@ def exact(predicate, language, spans, read, *, edits=lambda span: (), fields=lam
                 truth = not decisive
             return truth, set().union(*(facts for value, facts in children if value is truth))
         query = _predicate(tree, language, script)
-        answer = query(_mode(span.language, span.script), tuple(_canonical_tokens(span, raw)))
+        answer = query(_span_mode(span), tuple(_canonical_tokens(span, raw)))
         if answer is None:
             return None, set()
         truth, ranges = answer

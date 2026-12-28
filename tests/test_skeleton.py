@@ -19,7 +19,7 @@ import time
 import unittest
 from unittest import mock
 
-from upms import authz, capture, daemon, delivery, mcp, refsize, release, tokens
+from upms import authz, capture, crypto, daemon, delivery, mcp, refsize, release, tokens
 from upms.errors import UpmsError
 from upms.ids import new_id
 
@@ -265,8 +265,9 @@ class Expand(SessionCase):
         """S-4: equal apart from the response's identity (its release record) and size."""
         other_tenant_style = new_id()
         a = self.envelope(self.ok(self.mcp, "expand", revision=other_tenant_style))
-        rel = self.sql("SELECT revision_id FROM canonical.record WHERE kind = 'release' LIMIT 1")
-        b = self.envelope(self.ok(self.mcp, "expand", revision=rel[0][0] if rel else new_id()))
+        unreadable = self.direct("Private text.")
+        self.sql("UPDATE canonical.record SET restriction_tags = ARRAY['embargo'] WHERE revision_id = %s", (unreadable,))
+        b = self.envelope(self.ok(self.mcp, "expand", revision=unreadable))
         for e in (a, b):
             e.pop("release_record_ref")         # the response's identity, and its size with it
             e.pop("sizes")
@@ -281,8 +282,7 @@ class Expand(SessionCase):
         while True:
             out = self.expand(**args)
             env = self.envelope(out)
-            body = out["content"].split("\n")[2]
-            got.append(body)
+            got.append(json.loads(out["content"].split("\n")[2]))
             self.assertLessEqual(self.c_ref(out), 2000)
             result = json.loads(out["result"])
             if env["status"] == "complete":
@@ -371,6 +371,80 @@ class Expand(SessionCase):
         self.assertEqual(self.inst.delivery.failpoints.fired, ["release.before_commit"])
         self.assertEqual(self.sql("SELECT count(*) FROM canonical.release_right WHERE state IN ('held','committed')"
                                   " AND send_owner_connection = %s", (self.mcp.connection_id,)), [(0,)])
+
+    def test_p55c_U7_U8_an_answer_that_is_built_late_is_refused_and_names_the_time(self):
+        """D4 §15 (Amendment 15). A read then sends nothing and leaves no right. A saved note stands: its repeat returns
+        it, and the late reply names the request and its outcome (§14.2). A stored refusal is an answer too, and it stays
+        the same one. "Disclose an `outcome` only if … currently authorized": without a right in the scope the late reply
+        is what it is for every request there."""
+        unit, late = self.note(text="synthetic note")["result"]["revision_id"], {"error": "payload_unavailable",
+                                                                                  "reason": "key_deadline"}
+        rights = "SELECT count(*) FROM canonical.release_right WHERE state IN ('held', 'committed')"
+        open_rights = self.sql(rights)
+        clock, slow = self.late(release, "commit")
+        with clock, slow:
+            out = self.ok(self.mcp, "expand", revision=unit)
+        self.assertEqual((self.envelope(out)["error"], out.get("result"), out.get("right_id")), (late, None, None))
+        self.assertEqual(self.sql(rights), open_rights)
+        gone = {"error": "not_found_or_unauthorized"}
+        for args, error, outcome in (({"text": "another synthetic note"}, None, "committed"),
+                                     ({"text": "key: AKIAABCDEFGHIJKLMNOP"}, True, "void"),
+                                     ({"text": "another synthetic note", "scope": new_id()}, gone, None)):
+            with self.subTest(outcome=outcome):
+                args["request_id"] = new_id()
+                notes = "SELECT count(*) FROM canonical.event"
+                before = self.sql(notes)[0][0]
+                clock, slow = self.late(self.inst.delivery, "acknowledge")
+                with clock, slow:
+                    out = self.note(**args)
+                self.assertEqual((out["error"], out["result"]), (gone if outcome is None else {
+                    **late, "result_available": False, "request_id": args["request_id"], "outcome": outcome}, None))
+                again = self.note(**args)
+                if error is True:
+                    self.assertEqual(again["error"]["error"], "never_store_match")
+                else:
+                    self.assertEqual(again["error"], error)
+                self.assertTrue(error or again["result"]["replayed"])
+                self.assertEqual(self.sql(notes)[0][0] - before, int(error is None))
+
+    def test_p55e_U8_a_late_reply_needs_the_right_of_its_moment(self):
+        """D4 §14.2: the outcome is for one who is "currently authorized". Here the right ends after the commit."""
+        authorize, acknowledge, request, gone = capture._authorize, self.inst.delivery.acknowledge, new_id(), []
+
+        def ends(*args, **options):
+            gone.append(True)
+            return acknowledge(*args, **options)
+
+        def current(*args):
+            if gone:
+                raise UpmsError("not_found_or_unauthorized")
+            return authorize(*args)
+
+        with mock.patch.object(self.inst.delivery, "acknowledge", ends), mock.patch.object(capture, "_authorize", current):
+            clock, slow = self.late(self.inst.delivery, "acknowledge")
+            with clock, slow:
+                out = self.note(text="a synthetic note", request_id=request)
+        self.assertEqual((out["error"], out["result"]), ({"error": "not_found_or_unauthorized"}, None))
+        self.assertTrue(self.note(text="a synthetic note", request_id=request)["result"]["replayed"])
+
+    def test_p55c_U7_a_finished_answer_goes_out_after_its_time(self):
+        """D4 §13.2, §15: with the key store away and its time over, exactly the checked bytes leave, for the connection
+        that has their right and for no other."""
+        unit = self.note(text="synthetic note")["result"]["revision_id"]
+        frames, frame = [], delivery.Outbound.frame
+        with mock.patch.object(delivery.Outbound, "frame", autospec=True,
+                               side_effect=lambda out: (frames.append(frame(out)), frames[-1])[1]):
+            out = self.ok(self.mcp, "expand", revision=unit)
+        self.assertIn("synthetic note", out["content"])
+        self.assertEqual([json.dumps(checked) for checked in frames], [json.dumps(out)])
+        other = self.session()
+        clock, slow = self.late(release, "begin_send")
+        with clock, slow, mock.patch.object(self.inst.kms, "unwrap", side_effect=crypto.KmsUnavailable):
+            self.assertEqual(self.call(other, "begin_send", right_id=out["right_id"])["error"], "not_found_or_unauthorized")
+            for op in ("begin_send", "end_send"):
+                self.ok(self.mcp, op, right_id=out["right_id"])
+        self.assertEqual(self.sql("SELECT state FROM canonical.release_right WHERE right_id = %s", (out["right_id"],)),
+                         [("sent",)])
 
     def test_a_failed_accounting_entry_leaves_the_write_and_its_retry_returns_it(self):
         """CM-8 (b), RETRY-1 (e): the note commits; the caller gets release_unavailable only."""

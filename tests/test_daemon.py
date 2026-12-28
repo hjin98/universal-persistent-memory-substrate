@@ -7,6 +7,7 @@ sandbox forbids Unix-domain sockets. ``SocketCases`` and ``InitCase`` need them 
 owner's terminal (``tests/README.md``)."""
 from __future__ import annotations
 
+import dataclasses
 import io
 import json
 import os
@@ -19,10 +20,12 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import contextmanager, redirect_stderr
+from unittest import mock
 
 import psycopg
 
-from upms import config, credentials, crypto, daemon, protocol, tokens
+from upms import config, credentials, crypto, daemon, protocol, recovery_log, refsize, replica, tokens
 from upms.client import Client
 from upms.committer import CommitterBusy
 from upms.errors import UpmsError
@@ -62,7 +65,7 @@ class DaemonCase(DbCase):
     """A provisioned tenant served by an ``Instance`` over the test cluster's connection."""
 
     applied = True
-    sizer = None                 # an agent-facing result needs one (reading I-74)
+    sizer = refsize.StandInTokens()          # what is sent is sized and recorded first (reading I-74)
     quota_bytes = 1 << 30
 
     @classmethod
@@ -100,7 +103,38 @@ class DaemonCase(DbCase):
         return c
 
     def call(self, conn: daemon.Connection, op: str, **args) -> dict:
+        # Existing owner fixtures exercise the mutation after the D-245 question has been answered.
+        if (op == "add_restriction_tag" and "confirmation_token" not in args and conn.transmitter_name == "cli"
+                and "target" in args and "tag" in args):
+            question = self.call(conn, "restriction_tag_question", target=args["target"], tag=args["tag"])
+            if "error" in question:
+                return question
+            args["confirmation_token"] = question["result"]["confirmation_token"]
         return conn.handle({"id": 7, "op": op, "args": args})
+
+    @contextmanager
+    def barrier_lines(self):
+        """The lines about barriers that ``upmsd`` logs in here, each as its kind, outcome and four times."""
+        lines, out = [], io.StringIO()
+        with redirect_stderr(out):
+            yield lines
+        for line in out.getvalue().splitlines():
+            if line.startswith("upmsd: barrier "):
+                names, values = zip(*(part.split("=") for part in line.split()[2:]))
+                self.assertEqual(names, ("kind", "outcome", "total", "waiting", "writing", "fence"))
+                self.assertRegex(" ".join(values), r"\A[a-z_]+ [a-z_]+ \d+\.\d{3}( (\d+\.\d{3}|null)){3}\Z")
+                lines.append((*values[:2], *(None if value == "null" else float(value) for value in values[2:])))
+
+    def late(self, owner, name, *, wait=60):
+        """The time of the request ends just before ``owner.name`` runs for the first time."""
+        cache, call, shift = self.inst.committer.key_cache, getattr(owner, name), [0.0]
+        clock = cache.clock
+
+        def slow(*args, **options):
+            shift[0] = shift[0] or wait
+            return call(*args, **options)
+
+        return mock.patch.multiple(cache, clock=lambda: clock() + shift[0]), mock.patch.object(owner, name, slow)
 
 
 def use_synchronous_disk_sample(instance):
@@ -176,6 +210,22 @@ class Operations(DaemonCase):
         with self.assertRaises(protocol.ProtocolError):
             c.handle({"id": True, "op": "ping", "args": {}})
 
+    def test_p80_an_agents_unknown_operation_is_accounted_under_a_fixed_name(self):
+        """D4 §13.1: each refusal of a session has an entry. The name that the agent sent is not written down."""
+        c = self.connection("mcp")
+        self.assertEqual(self.call(c, "session_open", request_id=new_id(),
+                                   integration={"name": "codex", "build": "t"})["result"]["outcome"], "committed")
+        for sent, refused in (("no_such_operation", "unsupported_in_slice"), (["a", "list"], "plan_invalid"),
+                              (None, "plan_invalid")):
+            with self.subTest(sent=sent):
+                reply = c.handle({"id": 3, "op": sent, "args": {}})
+                self.assertIn("result", reply)                          # an envelope, which names its entry
+                envelope = json.loads(reply["result"]["envelope"])
+                self.assertEqual(envelope["error"]["error"], refused)
+                self.assertEqual(self.sql("SELECT entry_kind, session_id, operation FROM canonical.release"
+                                          " WHERE release_id = %s", (envelope["release_record_ref"],)),
+                                 [("size_only", c.session_id, "unknown")])
+
     def test_direct_entry_through_the_socket_is_the_owners_capture_without_a_session(self):
         c, rid = self.connection(), new_id()
         r = self.call(c, "capture_direct", request_id=rid, text="Meeting moved to Thursday.")["result"]
@@ -201,8 +251,14 @@ class Operations(DaemonCase):
         self.assertEqual(r["outcome"], "committed")
         self.assertEqual(r["result"]["group_id"], "all-sessions-of:" + self.ids["owner"])
         self.assertEqual(c.session_id, r["result"]["session_id"])
-        self.assertEqual(self.call(c, "session_open", request_id=new_id(),
-                                   integration={"name": "codex", "build": "0.166.0"})["error"], "plan_invalid")
+        refused = self.call(c, "session_open", request_id=new_id(),
+                            integration={"name": "codex", "build": "0.166.0"})
+        self.assertIn("result", refused)
+        envelope = json.loads(refused["result"]["envelope"])
+        self.assertEqual(envelope["error"], {"error": "plan_invalid", "reason": "session_already_open"})
+        self.assertEqual(c.session_id, r["result"]["session_id"])
+        self.assertEqual(self.sql("SELECT entry_kind, session_id FROM canonical.release WHERE release_id = %s",
+                                  (envelope["release_record_ref"],)), [("size_only", c.session_id)])
 
     def test_no_receipt_carries_a_commit_position(self):
         """F-I8A-04: a consistency position leaves upmsd only as an opaque token (§5.1)."""
@@ -311,6 +367,30 @@ class Peers(DaemonCase):
         self.assertTrue(s.read)
 
 
+class SessionZone(DbCase):
+    def test_elapsed_day_across_spring_clock_change(self):
+        from unittest import mock
+
+        pg = cluster()
+        self.sql(f"ALTER DATABASE {self.dbname} SET timezone TO 'America/New_York'")
+        query = """SELECT current_setting('TimeZone'),
+                   extract(epoch FROM ((t + interval '1 day') - t))
+                   FROM (VALUES (timestamptz '2026-03-07 12:00:00-05')) AS sample(t)"""
+        self.assertEqual(self.sql(query), [("America/New_York", 23 * 3600)])
+        cfg = make_config(pg.root, new_id())
+        cfg = dataclasses.replace(cfg, pg_socket_dir="127.0.0.1" if pg.tcp else pg.sock, database=self.dbname)
+        with mock.patch.dict(os.environ, PGPORT=str(pg.port)):
+            for dsn in (cfg.core_conninfo(), cfg.worker_conninfo(), cfg.super_conninfo(pg.superuser)):
+                with self.subTest(dsn=dsn):
+                    self.assertEqual(self.sql(query, dsn=dsn), [("UTC", 24 * 3600)])
+        # The standby's session sets options of its own.
+        with mock.patch.object(replica._StandbyConnection, "connect", wraps=replica._StandbyConnection.connect) as connect:
+            with self.assertRaises(UpmsError), replica.Standby(self.super_dsn).connect():
+                pass                                            # refused later: this server is no standby
+        with psycopg.connect(*connect.call_args.args, **connect.call_args.kwargs) as conn:
+            self.assertEqual(conn.execute(query).fetchall(), [("UTC", 24 * 3600)])
+
+
 class Configuration(unittest.TestCase):
     """CONF-1's start-up branch: an invalid file stops the start (§17)."""
 
@@ -352,7 +432,8 @@ class Configuration(unittest.TestCase):
         from psycopg.conninfo import conninfo_to_dict
         cfg = config.parse(self.raw(pg_socket_dir="/a/p+q@r"))
         self.assertEqual(conninfo_to_dict(cfg.core_conninfo()), {"host": "/a/p+q@r", "dbname": "upms",
-                                                                 "user": "upms_core"})
+                                                                 "user": "upms_core",
+                                                                 "options": "-c timezone=UTC"})
         self.assertEqual(conninfo_to_dict(cfg.super_conninfo("u", "postgres"))["dbname"], "postgres")
 
     def test_a_path_that_would_break_the_file_is_refused(self):
@@ -426,7 +507,7 @@ class BootstrapRefusal(DbCase):
         return out
 
     def serve(self, cfg):
-        inst = daemon.Instance(cfg, core_conninfo=self.core_dsn)
+        inst = daemon.Instance(cfg, core_conninfo=self.core_dsn, sizer=refsize.StandInTokens())
         inst.start()
         use_synchronous_disk_sample(inst)
         d = daemon.Daemon(inst)
@@ -511,6 +592,55 @@ class BootstrapRefusal(DbCase):
             self.assertEqual(self.sql("SELECT count(*) FROM canonical.event"), [(2,)])
         finally:
             shutil.rmtree(root, ignore_errors=True)
+
+
+class LogAtStart(DbCase):
+    serve = BootstrapRefusal.serve
+
+    def test_p70_a_start_refuses_a_log_that_lacks_an_entry_the_store_names(self):
+        """F-B62-01, D4 §14.2 (b): only what the store does not name can be a write that never completed."""
+        root = tempfile.mkdtemp(prefix="ubr")
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        for d in ("data", "data/keys", "owner", "services"):
+            os.mkdir(os.path.join(root, d), 0o700)
+        cfg = make_config(root, "tenant-" + new_id()[:8])
+        daemon.bootstrap(cfg, quota_bytes=1 << 30, core_conninfo=self.core_dsn)
+        inst, conn = self.serve(cfg)
+        for _ in range(2):
+            (scope, revision, entries), = self.sql(
+                "SELECT scope_id, revision_no, entries FROM canonical.permission_revision WHERE tenant_id = %s"
+                " ORDER BY commit_position DESC, scope_id LIMIT 1", (cfg.tenant,))
+            inst.logged.run(principal=conn.owner, request_id=new_id(), operation="permission_revision",
+                            args={"scope_id": scope, "entries": entries, "expected_revision": revision})
+        inst.close()
+        with open(cfg.local_log, "rb") as f:
+            good = f.read()
+        frames, _ = recovery_log.read_frames(good)
+        last, = [e for e in recovery_log.authenticated_prefix(inst._log_key, frames)[-2:] if "decides" not in e.body]
+        before = b"".join(frames[:last.position - 1])
+
+        def start_with(raw):
+            with open(cfg.local_log, "wb") as f:
+                f.write(raw)
+            again = daemon.Instance(cfg, core_conninfo=self.core_dsn)
+            try:
+                again.start()
+            finally:
+                again.close()
+                with open(cfg.local_log, "rb") as f:
+                    left = f.read()
+            return left
+
+        for raw in (before + last.framed[:-1] + bytes([last.framed[-1] ^ 1]) + frames[last.position], before,
+                    before + last.framed[:-1], b""):
+            with self.subTest(size=len(raw)):
+                with self.assertRaises(recovery_log.LogError):
+                    start_with(raw)
+                with open(cfg.local_log, "rb") as f:
+                    self.assertEqual(f.read(), raw)
+        for tail in (b"", last.framed[:-1]):
+            with self.subTest(tail=len(tail)):
+                self.assertEqual(start_with(good + tail), good)
 
 
 class FailedStart(unittest.TestCase):
@@ -633,9 +763,9 @@ class InitCase(unittest.TestCase):
     """``upms init``, then ``upmsd`` and ``upms add`` as processes (reading I-72)."""
 
     def test_init_then_the_daemon_and_direct_entry(self):
-        root = tempfile.mkdtemp(prefix="ui", dir="/tmp")
+        root = tempfile.mkdtemp(prefix="ui")
         src = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
-        env = dict(os.environ)
+        env = {**os.environ, "UPMS_TEST_SIZER": "stand-in"}
 
         def entry(module: str) -> list[str]:          # -I ignores PYTHONPATH, so the path is set here
             return [sys.executable, "-I", "-c", isolated_entry(src, module)]

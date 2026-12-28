@@ -239,7 +239,9 @@ def run_bound(guard, obj, command, *, keys, cgroup_root, pin_root, uid, gid, bac
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    from .terminal import ArgumentParser
+
+    parser = ArgumentParser(description=__doc__)
     parser.add_argument("--guard", type=Path, required=True)
     parser.add_argument("--role", choices=tuple(BINDINGS), default="local")
     parser.add_argument("--bindings", type=Path, help="JSON containing provisioned numeric endpoints by class")

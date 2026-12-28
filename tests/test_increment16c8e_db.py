@@ -2,16 +2,22 @@
 runnable without Unix sockets. Process and daemon cases live in their socket-gated fixtures."""
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import os
 import shutil
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
+import psycopg
+
 from upms import authz, backup, credentials, delivery, history, reads, refsize, restore, restore_coverage, sessions
-from upms.capture import capture_direct
+from upms.capture import ClassRun, capture_direct
 from upms.errors import UpmsError
 from upms.ids import new_id
 from upms.objectstore import ObjectStore
@@ -47,8 +53,8 @@ class UnprovenCoverage(test_restore.RestoreCase):
         self.assertEqual(out["first"]["state"], "restore_unproven")
         self.assertEqual(out["proof"], "unproven_acknowledged")
         rid = out["restore_id"]
-        (proof, lower, upper), = self.q(out["core"], "SELECT proof, lower(gap_interval), upper(gap_interval)"
-                                        " FROM canonical.restore_record WHERE restore_id = %s", (rid,))
+        (proof, lower), = self.q(out["core"], "SELECT proof, lower(unproven_interval)"
+                                 " FROM canonical.restore_record WHERE restore_id = %s", (rid,))
         self.assertEqual(proof, "unproven_acknowledged")
         self.assertIsNotNone(lower)
         # Every earlier session is ended by the restore.
@@ -72,12 +78,9 @@ class UnprovenCoverage(test_restore.RestoreCase):
                 # expand states them in its coverage, get_history in its restore coverage.
                 lines = (body["coverage"].get("restore", []) if operation == "expand"
                          else body.get("restore_coverage", []))
-                named = [line for line in lines if rid in line]
-                self.assertEqual(len(named), 1, lines)
-                self.assertIn(start, named[0])
-                if upper is None:
-                    self.assertIn("gap end unknown", named[0])
-                self.assertIn(named[0], text)
+                self.assertEqual(lines, [f"records committed after {start} may be missing, including deletions,"
+                                         f" restrictive controls and objections (restore {rid})"])
+                self.assertIn(lines[0], text)
 
     def test_BK3_v_in_place_log_behind_the_replica_head_stays_unproven_through_begin(self):
         path = self.archive_cls()
@@ -94,9 +97,10 @@ class UnprovenCoverage(test_restore.RestoreCase):
         log_path = os.path.join(self.dir("surviving"), "local.log")
         with open(log_path, "wb") as f:
             f.write(behind)
-        out = restore.begin(self.validated(path), admin_conninfo=admin, core_conninfo=core, data_dir=data,
-                            pg_bin=test_restore.PG_BIN, confirm=lambda info: True, credentials=self.places(),
-                            surviving_log=log_path, surviving_log_in_place=True, replica_log=replica)
+        with mock.patch("builtins.input", return_value="yes"):
+            out = restore.begin(self.validated(path), admin_conninfo=admin, core_conninfo=core, data_dir=data,
+                                pg_bin=test_restore.PG_BIN, confirm=lambda info: True, credentials=self.places(),
+                                surviving=log_path, replica_log=replica, owner=self.live_owner())
         self.assertEqual(out["state"], "restore_unproven")
         (proof, basis), = self.q(core, "SELECT r.proof, s.continuity_candidate FROM upms_meta.restore_state s"
                                        " LEFT JOIN canonical.restore_record r USING (restore_id)"
@@ -144,9 +148,270 @@ class UnprovenCoverage(test_restore.RestoreCase):
         with reads.read_snapshot(stage["core"]) as conn:
             lines = restore_coverage.gap_lines(conn, self.tenant)
         lower = gap.lower.astimezone(timezone.utc).isoformat()
-        upper = gap.upper.astimezone(timezone.utc).isoformat()
-        self.assertTrue(any(rid in line and lower in line and upper in line for line in lines),
-                        "coverage did not report the acknowledged copy's gap")
+        self.assertEqual(lines, [f"records committed after {lower} may be missing, including deletions, restrictive"
+                                 f" controls and objections (restore {rid})"])
+
+
+class SurvivingLogAnswer(test_restore.RestoreCase):
+    """BK-3 (i), (iv), (v), (viii) with Amendment 4's question (D4 §14.4 step 2), through the command's
+    own staging step. The scratch cluster is this module's; the owner has re-authenticated before
+    this step. ``CopiedLogCommand`` runs the whole command."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        from upms.scope_controls import RestrictionTag
+
+        text = b"Synthetic pre-cut fixture."
+        cls.kept = capture_direct(cls.committer, cls.store, principal=cls.owner, scope=cls.ids["scope"],
+                                  request_id=new_id(), text=text,
+                                  input_modes=[ClassRun(0, len(text), "A")]).result["revision_id"]
+        cls.path = cls.archive_cls()
+        cls.cut_log = cls.local_log.raw()
+        cls.ops.handlers["restriction_tag"] = RestrictionTag()
+        changed = cls.ops.run(principal=cls.owner, request_id=new_id(), operation="restriction_tag",
+                              args={"target": cls.kept, "tag": "embargo"})
+        assert changed.outcome == "committed", changed.result
+        cls.ahead = cls.local_log.raw()
+
+    def stage(self, answer, *, log=None, replica=None, during=lambda path: None, nobody=False):
+        from contextlib import contextmanager, redirect_stdout
+        import io
+
+        from upms import restore_command
+
+        admin, core, data = self.fresh()
+        places = self.places()
+        path = os.path.join(self.dir("live"), "local.log")
+        Path(path).write_bytes(self.ahead if log is None else log)
+        cfg = SimpleNamespace(local_log=path, tenant=self.tenant)
+        stage = SimpleNamespace(core_conninfo=lambda: core, data_dir=data, key_store=None, pg_bin=PG_BIN,
+                                owner_dir=places.owner_dir, service_dir=places.service_dir)
+        args = SimpleNamespace(replica_log=None, test=False, fault_class=None)
+        terminal, asked = io.StringIO(), []
+        owner = None if nobody else self.live_owner()
+        self.staged = SimpleNamespace(admin=admin, data=data)
+
+        def answered(prompt):
+            asked.append((terminal.getvalue(), prompt))
+            during(path)
+            if answer is None:
+                raise EOFError
+            return answer
+
+        @contextmanager
+        def fixture_cluster(*_, **__):
+            yield admin
+
+        with (mock.patch.object(restore_command, "cluster", fixture_cluster), redirect_stdout(terminal),
+              mock.patch.object(restore_command, "_replica_log", lambda _: replica),
+              mock.patch("builtins.input", answered)):
+            out = restore_command._stage_archive(cfg, stage, self.validated(self.path), self.dir("work"), args,
+                                                 lambda _: None, in_place=True, gap_end=None, owner=owner)
+        if nobody:
+            self.assertEqual((asked, terminal.getvalue()), ([], ""), "a question to nobody")
+            return {**out, "core": core}
+        (shown, prompt), = asked
+        frames = rl_frames(self.ahead if log is None else log)
+        head = json.loads(shown)["surviving_local_log"]
+        self.assertEqual((head["position"], head["head_digest"], head["log"]["first_digest"]),
+                         (len(frames), hashlib.sha256(frames[-1]).hexdigest(), hashlib.sha256(frames[0]).hexdigest()))
+        self.assertIsNotNone(datetime.fromisoformat(head["time"]).tzinfo)
+        for words in ("uninterrupted log of the live writer", "never put back from a copied log or volume"):
+            self.assertIn(words, prompt)
+        return {**out, "core": core, "data": data, "places": places, "head": head}
+
+    def state(self, out):
+        return self.q(out["core"], "SELECT state, proof, log_source, log_head, fault_class FROM upms_meta.restore_state"
+                                   " WHERE restore_id = %s", (out["restore_id"],))[0]
+
+    def recorded(self, out):
+        return self.q(out["core"], "SELECT proof, continuity FROM canonical.restore_record WHERE restore_id = %s",
+                      (out["restore_id"],))[0]
+
+    def tags(self, out):
+        return self.q(out["core"], "SELECT restriction_tags FROM canonical.record WHERE revision_id = %s", (self.kept,))
+
+    def complete(self, out):
+        return restore._complete(core_conninfo=out["core"], places=restore.Places(out["data"]),
+                                 restore_id=out["restore_id"], hook=lambda _: None)
+
+    def test_BK3_i_only_the_owners_yes_makes_the_surviving_log_a_witness(self):
+        out = self.stage(" yes ")
+        self.assertEqual(self.state(out), ("replaying", "proven", "surviving_in_place", len(rl_frames(self.ahead)),
+                                           "corruption"))
+        self.assertEqual(self.complete(out)["proof"], "proven")
+        self.assertEqual(self.recorded(out), ("proven", {"local_log": {**out["head"], "answer": "yes"}}))
+        self.assertEqual(self.tags(out), [(["embargo"],)])
+
+    def test_BK3_viii_without_a_re_authenticated_owner_nobody_is_asked_and_nothing_is_proven(self):
+        out = self.stage("yes", nobody=True)
+        self.assertEqual(self.state(out), ("closed_unproven", "unproven", "surviving_copy",
+                                           len(rl_frames(self.ahead)), "corruption"))
+        stored, = self.q(out["core"], "SELECT continuity_candidate FROM upms_meta.restore_state")[0]
+        self.assertEqual(stored["local_log"]["answer"], "none")
+
+    def test_BK3_viii_every_other_answer_withholds_the_proof_and_the_log_still_supplies_entries(self):
+        for answer, kept in (("no", "no"), ("unknown", "unknown"), ("y", "invalid"), ("", "none"), (None, "none")):
+            with self.subTest(answer=answer):
+                out = self.stage(answer)
+                self.assertEqual(out["state"], "restore_unproven")
+                self.assertEqual(self.state(out), ("closed_unproven", "unproven", "surviving_copy",
+                                                   len(rl_frames(self.ahead)), "corruption"))
+                self.assertEqual(self.tags(out), [([],)], "the log's entries applied before the acknowledgment")
+                with reads.read_snapshot(out["core"]) as conn:
+                    shown = restore.status(conn, self.tenant)
+                self.assertEqual(shown["restore_unproven"]["restore_id"], out["restore_id"])
+                self.assertNotIn("continuity_candidate", shown)
+                warnings = []
+                opened = restore.acknowledge_unproven(
+                    out["restore_id"], core_conninfo=out["core"], data_dir=out["data"],
+                    confirm_warning=lambda line: warnings.append(line) or True, **self.entry(out))
+                self.assertEqual((opened["proof"], len(warnings)), ("unproven_acknowledged", 1))
+                self.assertEqual(self.recorded(out), ("unproven_acknowledged",
+                                                      {"local_log": {**out["head"], "answer": kept}}))
+                self.assertEqual(self.tags(out), [(["embargo"],)])
+                self.assertEqual(self.q(out["core"], "SELECT DISTINCT containment FROM canonical.scope"),
+                                 [(out["restore_id"],)])
+
+    def test_BK3_iv_v_a_yes_does_not_waive_the_rules_on_heads(self):
+        behind = rl_frames(self.cut_log)[:self.validated(self.path).manifest["log"]["last"] - 1]
+        self.assertTrue(behind)
+        for name, log, replica in (("behind the archive", b"".join(behind), None),
+                                   ("behind the replica", self.cut_log, self.ahead)):
+            with self.subTest(name):
+                out = self.stage("yes", log=log, replica=replica)
+                self.assertEqual(self.state(out)[:2], ("closed_unproven", "unproven"))
+                with reads.read_snapshot(out["core"]) as conn:
+                    offer = restore.status(conn, self.tenant).get("continuity_candidate")
+                stored, = self.q(out["core"], "SELECT continuity_candidate FROM upms_meta.restore_state")[0]
+                self.assertEqual(stored["local_log"], {**out["head"], "answer": "yes"})
+                # The local answer is no attestation of the replica, and is not part of its offer.
+                self.assertEqual(offer is None, replica is None)
+                if offer is not None:
+                    self.assertNotIn("local_log", offer)
+                    del stored["local_log"]
+                    self.assertEqual(offer, {**stored, "candidate_digest": restore.continuity_digest(stored)})
+
+    def test_BK3_a_log_that_changed_after_it_was_shown_is_not_used(self):
+        def appended(path):
+            Path(path).write_bytes(self.ahead + b"\0")
+
+        def put_back(path):
+            again = path + ".again"
+            Path(again).write_bytes(self.ahead)
+            os.replace(again, path)
+
+        for name, during in (("other bytes", appended), ("another file", put_back), ("removed", os.unlink)):
+            with self.subTest(name):
+                with self.assertRaises(UpmsError) as error:
+                    self.stage("yes", during=during)
+                self.assertEqual((error.exception.code, error.exception.fields["reason"]),
+                                 ("restore_incomplete", "surviving_log_changed"))
+                self.nothing_loaded(self.staged.admin, self.staged.data)
+
+    def nothing_loaded(self, admin, data):
+        self.assertFalse(os.path.exists(data))
+        self.assertEqual(self.q(admin, "SELECT nspname FROM pg_namespace WHERE nspname IN ('canonical', 'upms_meta')"), [])
+
+    def test_F_B9_02_the_restore_takes_no_proof_from_its_caller(self):
+        """The two substitutions of the review, and credentials that are not the owner's: each ends the restore
+        before anything is loaded, and without a question."""
+        from upms import crypto
+
+        path = os.path.join(self.dir("copied"), "local.log")
+        Path(path).write_bytes(self.ahead)
+        head = restore.log_head(restore._chain(test_backup.LOG_KEY, self.ahead, torn_tail_allowed=True))
+        asked = []
+        true = self.live_owner()
+        foreign = crypto.LocalKeyStore(os.path.join(self.dir("foreign"), "kms.json"))
+        foreign.put_secret(credentials.SERVER_KEY_SECRET, os.urandom(32))
+        service = credentials.read_credential(self.credential_places.path("mcp"))
+        cases = {"an answer": restore._Answer(self.owner, head, "yes"),
+                 "an answer of a nameless owner": restore._Answer("", head, "yes"),
+                 "a source head": restore._SourceHead(head["position"], head["head_digest"]),
+                 "a wrong credential": replace(true, credential=os.urandom(32)),
+                 "a service's credential": replace(true, credential=service),
+                 "another tenant": replace(true, tenant_id="other"),
+                 "another instance's server key": replace(true, instance=replace_kms(self, foreign))}
+        for name, owner in cases.items():
+            with self.subTest(name), mock.patch("builtins.input", side_effect=asked.append):
+                admin, core, data = self.fresh()
+                with self.assertRaises(UpmsError):
+                    restore.begin(self.validated(self.path), admin_conninfo=admin, core_conninfo=core, data_dir=data,
+                                  pg_bin=PG_BIN, confirm=lambda info: True, credentials=self.places(),
+                                  surviving=path, owner=owner)
+                self.nothing_loaded(admin, data)
+        self.assertEqual(asked, [])
+        with mock.patch("builtins.input", side_effect=lambda prompt: asked.append(prompt) or "yes"):
+            decided = restore._decide(new_id(), test_backup.LOG_KEY, tenant=self.tenant, surviving=path, owner=true)
+        self.assertEqual((decided.proof.proven, len(asked)), (True, 1))
+        for name, other in {"another restore's": decided, "a caller's": decided.proof}.items():
+            with self.subTest(decision=name):
+                _, core, data = self.fresh()
+                with self.assertRaises(UpmsError):
+                    restore._stage_loaded(core, restore.Places(data), new_id(), head["time"], other,
+                                         fault_class="corruption")
+                self.assertFalse(os.path.exists(data))
+
+    def test_p29_a_saved_yes_cannot_answer_for_a_copied_file(self):
+        from contextlib import redirect_stdout
+        import io
+
+        paths = [Path(self.dir(name), "local.log") for name in ("original", "copy")]
+        for path in paths:
+            path.write_bytes(self.ahead)
+        owner = self.live_owner()
+        with self.assertRaises(TypeError):
+            restore.LiveOwner(owner.credential, self.tenant, owner.instance, ask=lambda _: "yes")
+        terminal = io.StringIO()
+        with redirect_stdout(terminal), mock.patch("builtins.input", side_effect=["yes", EOFError]) as prompt:
+            original, copy = [restore._decide(new_id(), test_backup.LOG_KEY, tenant=self.tenant,
+                                             surviving=path, owner=owner) for path in paths]
+        self.assertEqual(prompt.call_count, 2)
+        first, second = [json.loads(line)["surviving_local_log"] for line in terminal.getvalue().splitlines()]
+        self.assertNotEqual(first["log"]["file"], second["log"]["file"])
+        self.assertEqual(first["head_digest"], second["head_digest"])
+        self.assertTrue(original.proof.proven)
+        self.assertFalse(copy.proof.proven)
+        self.assertEqual(copy.basis["local_log"]["answer"], "none")
+
+    def test_BK3_the_physical_restore_asks_only_a_re_authenticated_owner(self):
+        from upms import crypto, physical_restore
+
+        out = self.stage("yes")
+        entry = self.entry(out)
+        owner, kms = entry["owner_credential"], entry["auth"]._kms
+        cfg = SimpleNamespace(key_store=os.path.join(self.dir("nokeys"), "kms.json"), tenant=self.tenant)
+        path = os.path.join(self.dir("copied"), "local.log")
+        Path(path).write_bytes(self.ahead)
+        without = SimpleNamespace(get_secret=lambda _: None)
+        with psycopg.connect(out["core"], autocommit=True) as conn:
+            def present(typed, kms=kms):
+                with mock.patch.object(physical_restore.getpass, "getpass", side_effect=typed):
+                    found = physical_restore._live_owner(conn, cfg, kms)
+                with mock.patch("builtins.input", side_effect=["yes"]):
+                    return found and restore._decide(new_id(), test_backup.LOG_KEY, tenant=self.tenant, surviving=path, owner=found).proof
+
+            self.assertTrue(present([owner.hex()]).proven)
+            self.assertFalse(present([""]))
+            self.assertFalse(present([EOFError]))
+            empty = os.path.join(self.dir("emptykeys"), "kms.json")
+            crypto.LocalKeyStore(empty)
+            stores = {"kms": cfg, "key": SimpleNamespace(key_store=empty, tenant=self.tenant)}
+            for cause, cfg in stores.items():           # why nobody was asked (F-B33-08)
+                with mock.patch("sys.stderr", new_callable=io.StringIO) as said:
+                    self.assertFalse(present([owner.hex()], without), "no server key: nobody can authenticate")
+                self.assertEqual(said.getvalue(), f"upms: live_owner_not_asked cause={cause}\n")
+            for wrong in ("00" * 32, "not hex", credentials.read_credential(out["places"].path("mcp")).hex()):
+                with self.subTest(wrong=len(wrong)), self.assertRaises(UpmsError) as error:
+                    present([wrong])
+                self.assertEqual(error.exception.fields["reason"], "reauthentication_required")
+
+
+def replace_kms(case, kms):
+    """The case's instance with another key store."""
+    return test_restore.live_owner(case.super_dsn, kms, b"", case.tenant).instance
 
 
 def rl_frames(raw):
@@ -174,11 +439,69 @@ class CopiedLogCommand(test_restore_assembly.ProcessFixture, unittest.TestCase):
         shutil.rmtree(data)
         log.parent.mkdir(parents=True)
         log.write_bytes(copied)
-        refused = self.archive_command(source, "--reason", "fixture", input_text="yes\n" + owner + "\n")
+        refused = self.archive_command(source, "--reason", "fixture", input_text="yes\n" + owner + "\nyes\n")
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("restore_incomplete step=cutover reason=live_instance_unreadable", refused.stderr)
         self.assertFalse(Path(self.product_cfg.pg_data).exists(), "a refused restore published an instance")
         self.assertTrue(log.read_bytes() == copied, "refused cutover changed the copied log")
+
+    def replaced_log(self, answer):
+        """The command over an existing instance whose log was put back from a copy of its volume."""
+        with self.client() as client:
+            self.held = self.capture(client)
+            source = self.backup(client)
+            (scope,), = self.sql_target("SELECT DISTINCT scope_id FROM canonical.permission_revision")
+            changed = client.call("set_permissions", request_id=new_id(), scope_id=scope, expected_revision=1,
+                                  entries=[{"who": "owner", "rights": "rwcm"}, {"who": "other", "rights": "r---"}])
+            self.assertEqual(changed["outcome"], "committed")
+        owner = credentials.read_credential(self.places().path("owner")).hex()
+        self.stop()
+        log = Path(self.product_cfg.local_log)
+        copied = log.with_name("volume-backup")
+        shutil.copyfile(log, copied)
+        os.replace(copied, log)
+        out = self.archive_command(source, "--reason", "fixture", input_text="yes\n" + owner + "\n" + answer)
+        self.assertIn('"surviving_local_log"', out.stdout)
+        return self.result(out), scope
+
+    def test_BK3_i_command_takes_the_live_writers_log_on_the_owners_yes(self):
+        staged, scope = self.replaced_log("yes\n")
+        self.assertEqual(staged["state"], "replaying")
+        self.start()
+        self.assertEqual(self.sql_target("SELECT proof, continuity->'local_log'->>'answer'"
+                                         " FROM canonical.restore_record"), [("proven", "yes")])
+        self.assertEqual(self.sql_target("SELECT max(revision_no) FROM canonical.permission_revision"
+                                         " WHERE scope_id = %s", (scope,)), [(2,)])
+
+    def unproven(self, answer):
+        staged, scope = self.replaced_log(answer + "\n")
+        self.assertEqual(staged["state"], "restore_unproven")
+        rid = staged["restore_id"]
+        self.start()
+        with self.client() as client:
+            status = client.call("status")
+            self.assertEqual(status["restore_unproven"]["restore_id"], rid)
+            self.assertTrue(status["restore_unproven"]["interval"])
+            self.assertIn("deleted", status["acknowledgment_warning"])
+            with self.assertRaises(UpmsError) as closed:
+                client.call("capture_direct", request_id=new_id(), text="closed fixture")
+            self.assertEqual(closed.exception.code, "restore_unproven")
+            opened = client.call("restore_acknowledge", restore_id=rid, confirmed=True, **self.authorization())
+            self.assertEqual(opened["proof"], "unproven_acknowledged")
+            test_restore_assembly.loss_is_named(self, client, self.held, rid, status["restore_unproven"]["interval"][0])
+        self.assertEqual(self.sql_target("SELECT proof, continuity->'local_log'->>'answer'"
+                                         " FROM canonical.restore_record WHERE restore_id = %s", (rid,)),
+                         [("unproven_acknowledged", answer)])
+        self.assertEqual(self.sql_target("SELECT DISTINCT containment FROM canonical.scope"), [(rid,)])
+        # The log that is no witness still supplied its entries.
+        self.assertEqual(self.sql_target("SELECT max(revision_no) FROM canonical.permission_revision"
+                                         " WHERE scope_id = %s", (scope,)), [(2,)])
+
+    def test_BK3_viii_command_with_no_is_closed_and_then_contained(self):
+        self.unproven("no")
+
+    def test_BK3_viii_command_with_unknown_is_closed_and_then_contained(self):
+        self.unproven("unknown")
 
     def test_BK3_archive_only_command_reports_gap_after_acknowledgment(self):
         args = {"query_text": "archivedgapfixture", "consequence_class": "explanation"}
@@ -207,16 +530,15 @@ class CopiedLogCommand(test_restore_assembly.ProcessFixture, unittest.TestCase):
         with self.client() as client:
             result = test_restore_assembly.released(client, client.call("search", **args))
             lines = result.get("coverage", {}).get("restore", [])
-            named = [line for line in lines if rid in line]
-            self.assertEqual(len(named), 1)
-            self.assertTrue(start in named[0], "search omitted the restore interval")
+            sentence = test_restore_assembly.loss_is_named(self, client, kept, rid, start)
+            self.assertEqual(lines, [sentence], "search omitted the restore interval")
             self.assertFalse(lost in json.dumps(result), "search returned a post-cut record")
             # Scope provenance is independent of E1. A targeted read proves
             # the archived record survived even before an exact rebuild.
             archived = client.call("expand", revision=kept, detail="full")
             self.assertTrue(args["query_text"] in archived.get("content", ""), "the archived record was not readable")
             lines = test_restore_assembly.released(client, archived)["coverage"]["restore"]
-            self.assertTrue(any(rid in line and start in line for line in lines), "expand omitted the restore interval")
+            self.assertEqual(lines, [sentence], "expand omitted the restore interval")
 
 
     def test_BK4_contained_capture_after_bk3_acknowledgment_is_served_by_expand_and_search_states_no_absence(self):
@@ -371,7 +693,7 @@ class RemoteProtection(test_backup.BackupCase):
         os.close(fd)
 
     def statement(self, now=None):
-        return backup.protection(self.committer._connection(), self.tenant, now)
+        return self.writer().protection(self.committer._connection(), now=now)
 
     @test_backup.off_machine_stand_in()
     def test_BK6_first_failed_verification_then_verified_then_stale_off_machine_copy(self):
@@ -390,8 +712,7 @@ class RemoteProtection(test_backup.BackupCase):
         self.assertEqual((first.state, first.failure), ("failed", "verification_failed"))
         p = self.statement()
         self.assertEqual(p["warnings"], ["no_verified_off_machine_copy", "last_attempt_failed"])
-        self.assertEqual(p["l0_line"], "Backup: no verified off-machine copy; last archive attempt failed;"
-                                       " see upms backup status")
+        self.assertEqual(p["l0_line"], "Backup: no verified off-machine archive; last archive attempt failed; see upms backup status")
         self.assertIsNone(p["newest_verified_off_machine"])
         # The warning never blocks a capture.
         kept = capture_direct(self.committer, self.store, principal=self.owner, scope=self.ids["scope"],
@@ -485,9 +806,10 @@ class FixtureDateTime(datetime):
         return datetime.now(tz)
 
 backup._now = lambda: FixtureDateTime.now(timezone.utc)
-overview.datetime = FixtureDateTime
+overview.datetime = daemon.datetime = FixtureDateTime
 backup_worker.Remote.put = corrupt_first
-daemon.Daemon._maintenance = lambda self: None
+native_maintenance = daemon.Daemon._maintenance
+daemon.Daemon._maintenance = lambda self, observe=False: native_maintenance(self, observe) if observe else None
 with off_machine_stand_in():
     raise SystemExit(daemon.main(['--config', sys.argv[1]]))
 """
@@ -530,7 +852,6 @@ with off_machine_stand_in():
             self.assertEqual(status["l0_line"], line)
             budget = 1200
             fields = {"level": "L0", "detail": "index", "max_content": budget}
-            actual = []
             for _ in range(32):
                 reply = client.call("get_overview", **fields)
                 envelope = json.loads(reply["envelope"])
@@ -540,16 +861,15 @@ with off_machine_stand_in():
                 self.assertLessEqual(size, budget, "the warning page exceeded its L0 budget")
                 self.assertEqual(size, envelope["sizes"]["content_ref"])
                 self.assertTrue(isinstance(body, dict) and "lines" in body, "L0 content did not fit its budget")
-                for item in body["lines"]:
-                    if item.get("kind") == "backup_warning":
-                        actual.append(item["status"])
-                        self.assertTrue(item["status"] in reply["content"], "warning missing from rendered L0")
+                self.assertEqual(body.get("backup_warning"), line, "an L0 page did not carry exactly the expected warning")
+                self.assertEqual([reply[part].count("see upms backup status") for part in ("result", "content")],
+                                 [int(line is not None)] * 2)
+                self.assertTrue(line is None or line in reply["content"], "warning missing from rendered L0")
                 if body["continuation_token"] is None:
                     break
                 fields["continuation_token"] = body["continuation_token"]
             else:
                 self.fail("L0 paging failed to finish")
-            self.assertEqual(actual, [line] if line else [], "L0 did not carry exactly the expected warning line")
             expanded = client.call("expand", revision=known, detail="full")
             self.assertTrue("Synthetic known backup witness." in (expanded["content"] or ""), "warning blocked a read")
             test_restore_assembly.released(client, expanded)
@@ -573,12 +893,20 @@ with off_machine_stand_in():
             [first] = client.call("backup_run", target=target)["outcomes"]
             self.assertEqual((first["state"], first["failure"]), ("failed", "verification_failed"))
             failed = witnesses(client, known, ["no_verified_off_machine_copy", "last_attempt_failed"],
-                               "Backup: no verified off-machine copy; last archive attempt failed; see upms backup status")
+                               "Backup: no verified off-machine archive; last archive attempt failed; see upms backup status")
             self.assertIsNone(failed["newest_verified_off_machine"])
             self.assertTrue(failed["targets"][0]["configured"])
             self.assertFalse(failed["targets"][0]["effective"])
             [good] = client.call("backup_run", target=target)["outcomes"]
             self.assertEqual(good["state"], "current")
+            from time import monotonic, sleep
+
+            deadline = monotonic() + 10
+            while monotonic() < deadline:
+                checked = client.call("backup_status")["newest_verified_off_machine"]
+                if checked and checked["name"] == good["name"]:
+                    break
+                sleep(0.02)
             healthy = witnesses(client, known, [], None)
             # A failure after a verified success (F-S16CM2-05): only the attempt warning shows, the
             # verified copy stays newest and effective, and reads and captures still work.
@@ -587,10 +915,18 @@ with off_machine_stand_in():
             self.assertEqual((after["state"], after["failure"]), ("failed", "verification_failed"))
             later = witnesses(client, known, ["last_attempt_failed"],
                               "Backup: last archive attempt failed; see upms backup status")
-            self.assertEqual(later["newest_verified_off_machine"], healthy["newest_verified_off_machine"])
+            self.assertEqual(later["newest_verified_off_machine"]["name"], healthy["newest_verified_off_machine"]["name"])
             self.assertTrue(later["targets"][0]["effective"] and later["targets"][0]["verified_off_machine"])
             [good] = client.call("backup_run", target=target)["outcomes"]
             self.assertEqual(good["state"], "current")
+            from time import monotonic, sleep
+
+            deadline = monotonic() + 10
+            while monotonic() < deadline:
+                checked = client.call("backup_status")["newest_verified_off_machine"]
+                if checked and checked["name"] == good["name"]:
+                    break
+                sleep(0.02)
             healthy = witnesses(client, known, [], None)
             cut = datetime.fromisoformat(healthy["newest_verified_off_machine"]["cut_at"])
             boundary = cut + timedelta(hours=2 * healthy["targets"][0]["period_hours"])

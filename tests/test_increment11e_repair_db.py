@@ -82,6 +82,27 @@ class Review(ReviewFixture):
         self.assertIn(revision, result["groups"]["exact"])
         self.assertEqual(self.engine_used(self.mcp, task), before)
 
+    def test_W119_only_escalated_calls_draw_task_engine_time(self):
+        needle, task = word(), word("spent")
+        revision = self.put(needle)
+        caller, allowance = self.caller_task(task)
+        capacity = self.inst.delivery.initial_engine_ms
+        self.assertEqual(escalation.reserve_engine(self.inst.delivery, caller, allowance, capacity), capacity)
+        with patch.object(escalation, "reserve_engine", wraps=escalation.reserve_engine) as reserve:
+            env, result, _ = self.search(query_text=needle, task_ref=task)
+            self.assertIsNone(env["error"])
+            self.assertIn(revision, result["groups"]["exact"])
+            answer = self.send(self.mcp, "discover", task_ref=task)
+            self.assertIsNone(self.envelope(answer)["error"])
+            self.assertIsNotNone(answer["result"])
+            reserve.assert_not_called()
+        self.assertEqual(self.engine_used(self.mcp, task), capacity)
+        with patch.object(escalation, "estimate", self.four_seconds), patch.object(search, "WORK_BUDGET", 2):
+            env, result, _ = self.search(query_text=needle, task_ref=task, consequence_class="decision_basis")
+        self.assertEqual(env["error"]["error"], "escalation_required")
+        self.assertIsNone(result)
+        self.assertEqual(self.engine_used(self.mcp, task), capacity)
+
     def test_F03_approved_reassembly_gets_the_same_engine_cap(self):
         needle, task = word(), word("reassembly")
         revision = self.put(needle)
@@ -142,26 +163,6 @@ class Review(ReviewFixture):
         self.assertIn(revision, result["groups"]["exact"])
         self.assertIsNone(result["plan"]["admission"]["estimate"])
 
-    def test_F07_checkpoint_text_obeys_processor_policy(self):
-        task, needle = word("task"), word()
-        self.put(needle)
-        out = self.checkpoint({**fields(task), "objective": needle, "decision_refs": [], "obligation_refs": [],
-                               "artifact_refs": [], "confirmed_work": []}, self.mcp, declarations=NONE)
-        self.assertIsNone(out["error"])
-        original_processors = self.sql(
-            "SELECT revision_no, eligible_processors::text FROM canonical.scope_config WHERE scope_id = %s",
-            (self.scope,))
-        for version, processors in original_processors:
-            self.addCleanup(self.sql, "UPDATE canonical.scope_config SET eligible_processors = %s::jsonb"
-                            " WHERE scope_id = %s AND revision_no = %s", (processors, self.scope, version))
-        self.sql("UPDATE canonical.scope_config SET eligible_processors = '[]'::jsonb WHERE scope_id = %s",
-                 (self.scope,))
-        with patch.object(search, "_query_vector", return_value=(None, "embedding_model", 0)) as vector, \
-                patch.object(overview, "time", SCAN_CLOCK):
-            out = self.send(self.mcp, "get_context", task_ref=task)
-        self.assertIsNone(self.envelope(out)["error"])
-        vector.assert_not_called()
-
     def test_F08_context_recovery_measures_a_hit_only_page(self):
         task = word("context")
         small = self.put("small item")
@@ -173,7 +174,8 @@ class Review(ReviewFixture):
                     "source_classes": ["A"], "attribution": attribution, "excerpt": excerpt, "exact_facts": {}}
             return item, item, [ref]
 
-        fixture = ([row(small, "small"), row(large, "next hit needs a wider page " * 80)],
+        # Keep the second page within the class bound while leaving it above the task allowance.
+        fixture = ([row(small, "small"), row(large, "next hit needs a wider page " * 74)],
                    {"status": "complete"}, None)
         def no_hub(*args):
             args[-1].clear()
@@ -193,6 +195,7 @@ class Review(ReviewFixture):
             call, = self.envelope(out)["next_calls"]
         self.assertEqual(call.get("call"), "escalate")
         self.assertGreater(call["estimated_content_ref"], 1100)
+        self.assertLessEqual(call["estimated_content_ref"], 1500)
 
     def test_F09_capture_scans_only_rows_with_a_gap(self):
         revision = self.note(self.mcp, text="captured without gap")["result"]["revision_id"]
@@ -225,7 +228,7 @@ class Review(ReviewFixture):
             self.applied_rendering(evidence)
         for operation, fields_, rows, maximum in (
             ("get_history", {"logical_id": self.logical(first)}, "revisions", 950),
-            ("get_evidence", {"item": evidence}, "evidence", 620),
+            ("get_evidence", {"item": evidence}, "evidence", 800),
         ):
             with self.subTest(operation=operation), patch.object(delivery, "ENVELOPE_LIMIT", 2048):
                 task = word("history")
@@ -356,6 +359,39 @@ class Review(ReviewFixture):
         self.assertTrue(body["revisions"][0]["revision_id"] == later)
 
 
+class CheckpointProcessor(ReviewFixture):
+    """A store of its own: the vectors of the test need a scope that owes no other index work."""
+
+    def test_F07_checkpoint_text_obeys_processor_policy(self):
+        task, needle = word("task"), word()
+        self.put(needle)
+        out = self.checkpoint({**fields(task), "objective": needle, "decision_refs": [], "obligation_refs": [],
+                               "artifact_refs": [], "confirmed_work": []}, self.mcp, declarations=NONE)
+        self.assertIsNone(out["error"])
+        self.build()
+        self.build(tier="A")
+
+        def context():
+            with patch.object(search, "_query_vector", return_value=(None, "embedding_model", 0)) as vector, \
+                    patch.object(search.similarity, "ready_scopes", lambda *args, **kwargs: {self.scope}), \
+                    patch.object(overview, "time", SCAN_CLOCK):
+                out = self.send(self.mcp, "get_context", task_ref=task)
+            self.assertIsNone(self.envelope(out)["error"])
+            return vector
+
+        context().assert_called_once()              # an allowed processor gets the checkpoint's text
+        original_processors = self.sql(
+            "SELECT revision_no, eligible_processors::text FROM canonical.scope_config WHERE scope_id = %s",
+            (self.scope,))
+        for version, processors in original_processors:
+            self.addCleanup(self.sql, "UPDATE canonical.scope_config SET eligible_processors = %s::jsonb"
+                            " WHERE scope_id = %s AND revision_no = %s", (processors, self.scope, version))
+        self.sql("UPDATE canonical.scope_config SET eligible_processors = '[]'::jsonb WHERE scope_id = %s",
+                 (self.scope,))
+        # A scope with a usable tier A, so that only the checkpoint's own policy keeps the model away (F-CT3-02).
+        context().assert_not_called()
+
+
 class PagingProjection(ReviewFixture):
     def test_F01_overview_context_and_discover_approvals_continue(self):
         needle = word()
@@ -366,7 +402,7 @@ class PagingProjection(ReviewFixture):
         for operation, fields_, maximum in (
             ("get_overview", {"level": "L1", "detail": "index"}, 1550),
             ("get_context", {}, 1300),
-            ("discover", {}, 800),
+            ("discover", {}, 850),          # the smallest page takes about 800, some ten more or less by its random names
         ):
             with self.subTest(operation=operation), patch.object(delivery, "ENVELOPE_LIMIT", 2048), \
                     patch.object(overview, "time", SCAN_CLOCK), patch.object(

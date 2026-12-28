@@ -6,6 +6,8 @@ import unittest
 if __name__ == "__main__":
     from . import FIXTURE_ROOT, base, log_custody
 
+    if os.isatty(0):                    # a question that a test leaves open must not wait for whoever started the suite
+        os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
     logs = log_custody.start(os.environ["UPMS_FIXTURE_SITE"])
     try:
         argv = ([sys.argv[0], *sys.argv[1:]] if sys.argv[1:]

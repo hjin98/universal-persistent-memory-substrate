@@ -206,6 +206,32 @@ class Search(SearchCase):
         self.assertLessEqual(envelope["sizes"]["envelope_ref"], delivery.ENVELOPE_LIMIT)
 
 
+    def test_p81_a_corrected_or_redacted_item_that_was_put_away_stays_out_of_current_searches(self):
+        """D4 §12.4 (F-CC-02): the suppression holds for the item, until it is lifted."""
+        for operation, w in (("correct", word()), ("redact", word())):
+            with self.subTest(operation):
+                first = self.put(f"SECRET {w} a note put away")
+                self.assertIsNone(self.mutate("suppress", first, conn=self.owner)["error"])
+                args = {"replacement": f"{w} a mended note"} if operation == "correct" else {
+                    "remove_spans": [{"byte_start": 0, "byte_end": 7}]}
+                second = self.mutate(operation, first, conn=self.owner, **args)["result"]["revision_id"]
+                self.build()
+                found = {}
+                for state in ("suppressed", "lifted"):
+                    for intent in ("current_state", "task_continuation", "historical_recall"):
+                        _, result, _ = self.search(query_text=w, intent=intent)
+                        found[state, intent] = [(item["revision_ref"], item["correction_or_deletion_status"])
+                                                for item in result["items"] if item.get("revision_ref") is not None]
+                    self.assertIsNone(self.mutate("lift_suppression", second, conn=self.owner)["error"])
+                status = found["lifted", "current_state"][0][1]
+                self.assertNotEqual(status, "suppressed")
+                self.assertEqual(found, {
+                    ("suppressed", "current_state"): [], ("suppressed", "task_continuation"): [],
+                    ("suppressed", "historical_recall"): [(second, "suppressed")],
+                    **{("lifted", intent): [(second, status)]
+                       for intent in ("current_state", "task_continuation", "historical_recall")}})
+
+
 class SimilaritySearch(SearchCase):
     def test_T143_exact_answer_absence_and_the_recorded_plan(self):
         w = word()
@@ -226,7 +252,7 @@ class SimilaritySearch(SearchCase):
         plan = result["plan_ref"]
         fields, = self.sql("SELECT fields FROM canonical.plan WHERE plan_id = %s", (plan,))[0]
         self.assertEqual((fields["compiler_version"], fields["ordering_version"], fields["configuration"]),
-                         ("3", 1, 1))
+                         (search.COMPILER_VERSION, 1, 1))
         self.assertNotIn(w, json.dumps(fields))          # the asker's text is sealed, not in the clear
         self.assertEqual(self.sql("SELECT plan_ref FROM canonical.release WHERE release_id = %s",
                                   (envelope["release_record_ref"],)), [(plan,)])
@@ -1122,6 +1148,7 @@ class AstraTwoOther(SearchCase):
         w = word()
         target = self.put(f"{w} note")
         self.build()
+        self.build(tier="A")              # no query is embedded without a tier that can use it (F-CT3-02)
         now, fake = self.frozen()
         native = search.embedding.request_vector
         given = []
@@ -1445,12 +1472,13 @@ class AstraThree(SearchCase):
         w = word()
         revisions = [self.put(f"{w} deployment note {k}") for k in range(6)]
         self.build()
-        # No ready A tier (other tests of this class build one): the vector succeeds, nothing is compared.
+        # No ready A tier (other tests of this class build one): nothing could be compared, so no
+        # inference runs (F-CT3-02), and the tier is named as unbuilt.
         with patch.object(search, "CANDIDATE_CAP", 2), \
                 patch.object(search.similarity, "ready_scopes", lambda *args, **kwargs: set()):
             _, first, _ = self.search(query_text=w, page_size=1)
             self.assertEqual(self.similarity_of(first), ("partial", None, ["a_unbuilt"]))
-            self.assertGreater(first["budget"]["internal_tokens"]["value"], 0)      # inference ran
+            self.assertEqual(first["budget"]["internal_tokens"]["value"], 0)
             windows = self.walk(first)
         # Pages of the first window recompute it and name the unbuilt tier; every later window
         # says that the proposal window evaluated no similarity, never "first window only", down
@@ -1573,8 +1601,10 @@ class AstraThreeServed(SearchCase):
             yield replace(kwargs["catalog"][0], identity=new_id()), "missing", ()
         with patch.object(search, "CANDIDATE_CAP", 2), patch.object(search.similarity, "published_vectors", vectors):
             _, first, _ = self.search(query_text=w, page_size=1)
-            self.assertTrue(first["groups"]["similarity_only"], first["coverage"]["execution"]["similarity"])
             windows = self.walk_checked(first)
+        # A page of one gives its place to the exact items first, then to the proposals of the same window (D4 §10.10).
+        self.assertTrue(any(window["groups"]["similarity_only"] for window in windows
+                            if self.similarity_of(window) == ("partial", None, ["missing"])))
         # Proposals were served from part of the A tier: later windows still say it was partial.
         states = [self.similarity_of(window) for window in windows]
         later = [s for s in states if s[1] == "first_window_partial"]
@@ -1691,9 +1721,9 @@ class OwnerD186(SearchCase):
         self.assertLessEqual(sizes["structure_ref"], search.STRUCTURE_LIMITS["orientation"])
         excerpt = result["items"][0]["excerpt"]
         sizer = self.sizer             # the instance's sizer
-        # The memory text: the excerpt, once in the JSON and once in the rendering.
+        # The memory text: the excerpt, once in the JSON and once in the rendering, quoted in both.
         self.assertEqual(sizes["content_ref"],
-                         sizer.count(excerpt) + sizer.count(json.dumps(excerpt, ensure_ascii=False)))
+                         2 * sizer.count(json.dumps(excerpt, ensure_ascii=False)))
         self.assertEqual(sizes["content_ref"] + sizes["structure_ref"],
                          sizer.count(text) + sizer.count(json.dumps(result, sort_keys=True, ensure_ascii=False,
                                                                    separators=(",", ":"))))
@@ -1860,12 +1890,14 @@ class OwnerD186(SearchCase):
         measured, _, _ = self.search(query_text=w, page_size=1, task_ref=new_id())
         memory, structure = measured["sizes"]["content_ref"], measured["sizes"]["structure_ref"]
         # The allowance holds the measured page, but not with the re-issue's margin: the call is the
-        # owner's escalation, not a re-issue that may not fit.
-        with patch.object(self.inst.delivery, "initial_allowance", memory + structure + 1):
+        # owner's escalation, not a re-issue that may not fit. Midway, so that the few tokens by which
+        # one build differs from the next reach neither edge.
+        allowance = memory + structure + (structure // 20 + 32) // 2
+        with patch.object(self.inst.delivery, "initial_allowance", allowance):
             envelope, result, _ = self.search(query_text=w, page_size=1, max_content=1, task_ref=new_id())
         self.assertIsNone(result)
         call, = envelope["next_calls"]
-        self.assertEqual(call["call"], "escalate", call)
+        self.assertEqual(call.get("call"), "escalate", call)
 
     def test_F_I11AR5_02_an_inference_refused_for_its_tokens_counts_none(self):
         w = word()
@@ -1949,6 +1981,8 @@ class OwnerD187(SearchCase):
     def test_D187R_2_only_a_terminal_windows_last_page_offers_the_reissue(self):
         named = [self.put(f"a named record {k}") for k in range(3)]
         self.build()
+        # The database keeps the real limit of the class. The first search after a build is cold and can miss it.
+        self.search(query_text=" ".join(named), consequence_class="recall")
         now, fake = self.frozen()
         native = search._identifiers
 

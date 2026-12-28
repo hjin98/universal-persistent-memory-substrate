@@ -20,12 +20,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 import psycopg
+import regex
 
-from upms import analyzer, authz, capture, cli, index, index_reference, lang, lexical, mcp, reads, worker
+from upms import analyzer, authz, capture, cli, crypto, index, index_reference, lang, lexical, mcp, reads, worker
 from upms.errors import UpmsError
 from upms.ids import new_id
 from upms.index_jobs import APPEND, MERGE, REBUILD, IndexJobs
 from upms.objectstore import ObjectStore
+from upms.process import elapsed
 from upms.restore import Places
 
 from .test_daemon import DaemonCase, UNIX
@@ -38,10 +40,120 @@ def original_hits(predicate, language, span, raw, script=None):
     entries = defaultdict(lambda: defaultdict(list))
     for token in lexical.analyze_span(span, raw):
         entries[token.stream][token.position].append((token.text, token.advance, token.start, token.end))
-    return index._exact(compile_plan(predicate, language, script).root, entries)
+    rule = analyzer.rule(span.language, span.script)
+    truth, ranges = index._truth(compile_plan(predicate, language, script).root, rule, span.kind, entries)
+    return ranges if truth else None
 
 
 class Analyzer(unittest.TestCase):
+    def test_P22_only_a_local_statement_timeout_is_a_refusal_for_time(self):
+        from unittest.mock import Mock
+
+        from upms import search
+
+        for where, prior, now, diagnostic in (
+                ("setup", 0, 61, None), ("body", 0, 59.9995, None), ("body", 0, 61, None),
+                ("body", 10, 61, "timeout"), ("body", 60000, 61, "timeout"),
+                ("body", 0, 2, "timeout"), ("cleanup", 0, 61, None)):
+            with self.subTest(where=where, prior=prior, now=now):
+                error = psycopg.errors.QueryCanceled()
+                conn = Mock()
+                conn.transaction.return_value = nullcontext()
+                conn.execute.return_value.fetchone.return_value = (prior, "60s")
+                if where == "setup":
+                    conn.execute.side_effect = error
+                if where == "cleanup":
+                    from contextlib import contextmanager
+
+                    @contextmanager
+                    def cleanup(**kwargs):
+                        yield
+                        raise error
+                    conn.transaction = cleanup
+                with patch.object(lexical, "statement_timeout", return_value=bool(diagnostic)), \
+                        self.assertRaises(psycopg.errors.QueryCanceled) as caught, \
+                        lexical.statement_deadline(conn, 60, iter([0, 0, now]).__next__):
+                    if where == "body":
+                        raise error
+                self.assertIs(caught.exception, error)
+
+        conn.transaction = lambda **kw: nullcontext()
+        conn.execute.side_effect = None
+        deadline = search.accounting_clock() + 2
+        with self.assertRaises(psycopg.errors.QueryCanceled), search._metadata_window(conn, deadline):
+            raise error
+        with self.assertRaises(psycopg.errors.QueryCanceled):
+            worker._failure_reason(error)
+
+    def test_W56_the_length_of_an_atom_is_that_of_its_normalized_text(self):
+        """D4 §9.1: which atoms the Chinese rule and the fallback are sure to find. The product and the reference
+        each decide it from the normalized text, without outer punctuation and white space (F-GP43-03)."""
+        for text, zh, hant in (("部署", True, False), ("部", False, False), ("後續部署", True, True),
+                               ("\uff76\uff9e部", False, False), ("カ\u3099部", False, False), ("ガ部署", False, True),
+                               ("ß部", False, True), ("ß部。", False, True), ("ﬁ部", False, True), ("İ部", False, True),
+                               ("\x1c部署", False, True), ("部署\x1f", False, True), ("\x1f部", False, False),
+                               ("\x85部署", True, False), ("\u1680部署\u3000", True, False), ("（部署）", True, False),
+                               ("deployment", True, True), ("カ\u3099", True, True)):
+            with self.subTest(text=ascii(text)):
+                found = analyzer.fragments(text)
+                self.assertEqual(("zh" not in found, "Hant" not in found), (zh, hant), "the product")
+                self.assertEqual(tuple(index_reference._surely_absent(text, mode) for mode in ("zh", "corrected-Hant")),
+                                 (zh, hant), "the reference")
+
+    def test_p43r2_one_truth_for_each_formula(self):
+        """D2 §10.5, D4 §§9.1, 10.4 (F-B40-05, -09): the truth and the ranges come from one evaluation. Outside Chinese a
+        part without a form for the span's rule leaves the formula open, unless a disjunction permits partial answers."""
+        part, there, gone = Term("만"), Term("서울에서"), Term("부산에서")
+        korean, chinese = ("서울에서 만나요", "ko", "Hang"), ("完成，然后部署", "zh", "Hans")
+        for (text, language, script), predicate, expected in (
+                (korean, there, (True, ((0, 12),))), (korean, gone, (False, ())), (korean, part, (None, ())),
+                (korean, Not(there), (False, ())), (korean, Not(gone), (True, ())),
+                (korean, Or((there, part)), (True, ((0, 12),))), (korean, Or((gone, part)), (None, ())),
+                (korean, And((gone, part)), (None, ())), (korean, Not(Or((there, part))), (None, ())),
+                (chinese, And((Term("回滚"), Term("部"))), (False, ())),
+                (chinese, Or((And((Term("完成"), Not(Term("部")))), Term("然后部署"))), (True, ((9, 21),)))):
+            with self.subTest(predicate=predicate):
+                span = lexical.Span("r", 0, 1, "", 0, len(text.encode()), language, script)
+                entries = index._canonical_entries(lexical.analyze_span(span, text.encode()), 0)
+                self.assertEqual(index._truth(compile_plan(predicate, "und").root, analyzer.rule(language, script),
+                                              span.kind, entries), expected)
+
+    def test_P22_E1_checks_the_next_prepared_word(self):
+        key = lexical.Lease(bytes(32), 60)
+        span = lexical.Span("revision", 0, 1, "", 0, 7, "en", "Latn")
+        segment = index.Segment("segment", "scope", 1, 1, 1, analyzer.VERSION)
+        clock = iter((0, 61)).__next__
+        with patch.object(analyzer, "keyed_term", wraps=analyzer.keyed_term) as hash_term, \
+                self.assertRaises(lexical.LeaseEnded):
+            index.Builder(segment).add(span, lexical.analyze_span(span, b"one two"), lambda: key.use(clock))
+        self.assertEqual(hash_term.call_count, 1)
+
+    def test_p77_a_run_of_ascii_is_normalized_like_its_graphemes(self):
+        """D4 §9.3: normalization is applied within extended grapheme clusters, and each keeps its byte range."""
+        run = "The Quick\t(brown) FOX, 42 e"
+        for odd in ("\r", "\n", "\r\n", "\u0301", "\u200d", "\u0600", "é", "ＦＯ", "中", "İ", "\U0001F468\u200d\U0001F469", ""):
+            text = run + odd + run + odd
+            expected, at = ([], [], []), 0
+            for cluster in regex.findall(r"\X", text):
+                value, _, _ = analyzer.normalize(cluster)
+                size = len(cluster.encode())
+                for got, more in zip(expected, (value, [at] * len(value), [at + size] * len(value))):
+                    got.extend(more)
+                at += size
+            with self.subTest(odd=ascii(odd)):
+                self.assertEqual(tuple(map(list, analyzer.normalize(text))), expected)
+
+    def test_p55d_a_key_ends_with_the_work_that_took_an_older_copy(self):
+        """D4 §15 (F-B64-03): the key's own time would last until 60. The work took a copy opened at -30, so until 30."""
+        now, key = 0, lexical.Lease(bytes(32), 60)
+        with crypto.KeyCache(lambda: now).attempt() as attempt:
+            attempt.check(-30)
+            now = 29
+            self.assertEqual(key.use(lambda: now), bytes(32))
+            now = 30
+            with self.assertRaises(lexical.LeaseEnded):
+                key.use(lambda: now)
+
     def test_ML1_normalization_and_English_original_offsets(self):
         text = "ＦＯＯ can’t Straße running e\u0301 ｶﾞ ﬃ"
         raw = text.encode()
@@ -55,14 +167,16 @@ class Analyzer(unittest.TestCase):
     def test_T60_Chinese_words_Han_bigrams_and_shared_Latin(self):
         t = "研究生命起源 Running"
         tokens = analyzer.analyze(t, "zh-Hans")
-        self.assertEqual(tokens, analyzer.analyze(t, "zh", "Hans"))
+        for script in ("Hans", "Hani"):
+            self.assertEqual(tokens, analyzer.analyze(t, "zh", script))
         word = {(x.text, x.position) for x in tokens if x.stream == "word"}
         bigrams = [(x.text, x.position) for x in tokens if x.stream == "bigram" and x.start < 18]
         self.assertIn(("研究", 0), word)
         self.assertIn(("生命", 2), word)
         self.assertIn(("run", 6), word)
         self.assertEqual(bigrams, [("研究", 0), ("究生", 1), ("生命", 2), ("命起", 3), ("起源", 4)])
-        self.assertEqual(analyzer.rule("zh-Hant", "Hans"), "fallback")
+        for language, script in (("zh-Hant", "Hans"), ("zh-Hant", "Hani"), ("zh", "Hant"), ("und", "Hani")):
+            self.assertEqual(analyzer.rule(language, script), "fallback")
 
     def test_T60_fallback_and_und_query_union(self):
         text = "한국어 Latin слова λέξεις"
@@ -156,6 +270,7 @@ import time
 from contextlib import nullcontext
 from unittest.mock import patch
 from upms import index, lexical, worker
+from upms.process import elapsed
 
 class Store:
     def get(self, unit, digest):
@@ -168,26 +283,30 @@ class Client:
         if operation != "index_key":
             raise AssertionError(operation)
         life = 0.25 if "unit" in args else 3
-        return {"key": bytes(32).hex(), "deadline": time.monotonic() + life}
+        return {"key": bytes(32).hex(), "deadline": elapsed() + life, "lease": 1}
 
 class Connection:
     timeout_installed = False
 
-    def transaction(self, *, force_rollback):
+    def transaction(self, *, force_rollback=False):
         assert force_rollback
         return nullcontext()
 
     def execute(self, query, args):
         assert "statement_timeout" in query and 0 < args[0] == args[1] <= 3000
         self.timeout_installed = True
+        return self
+
+    def fetchone(self):
+        return (0, "3000")
 
 conn = Connection()
 span = lexical.Span("revision", 0, 1, "revision:digest:run", 0, 1, "en", "Latn")
-def load_spans(connection, *_):
+def load_spans(connection, *_, **__):
     assert connection.timeout_installed, "span read has no statement timeout"
     return [span]
 
-with patch.object(lexical, "spans", side_effect=load_spans):
+with patch.object(lexical, "spans", side_effect=load_spans), patch.object(worker, "STEP_MARGIN", 1):
     worker.Worker("tenant", None, Store(), Client())._stage(
         conn, index.Segment("segment", "scope", 1, 1, 1, "1"))
 """
@@ -211,6 +330,7 @@ from contextlib import nullcontext
 from unittest.mock import patch
 from upms import lexical, worker
 from upms.errors import UpmsError
+from upms.process import elapsed
 from upms.objectstore import ObjectUnavailable
 
 held = []
@@ -232,7 +352,7 @@ class Client:
             return dict(identity="segment", scope="scope", first=1, last=1, key_version=1, version="1")
         if operation == "index_key":
             life = 0.4 if "unit" in args else 3
-            return {"key": bytes(32).hex(), "deadline": time.monotonic() + life}
+            return {"key": bytes(32).hex(), "deadline": elapsed() + life, "lease": 1}
         if operation == "index_publish":
             assert args["failed"] == [["revision", 0, "payload_integrity"]]
             assert all(ref() is None for ref in held)
@@ -241,31 +361,32 @@ class Client:
         assert all(ref() is None for ref in held)
 
 class Connection:
-    def transaction(self, *, force_rollback):
-        assert force_rollback
+    def transaction(self, *, force_rollback=False):
+        self.cleanup_timeout = None
+        self.writing = not force_rollback       # the worker's own write, not a bounded read
         return nullcontext()
 
     def execute(self, sql, params=()):
         if sql.startswith("SELECT pg_try_advisory_lock"):
+            self.row = (True,)
             return self
         if "set_config('statement_timeout'" in sql:
-            return
-        if sql.startswith("SET statement_timeout"):
-            self.cleanup_timeout = sql
-            return
+            self.row = (0, "3000")
+            self.cleanup_timeout = params if self.writing else None
+            return self
         assert sql.startswith("DELETE FROM serving.e1_body")
-        assert self.cleanup_timeout == "SET statement_timeout = '5s'"
+        assert self.cleanup_timeout == ("5s",)
         assert sys.exception().code == "payload_unavailable"
         assert all(ref() is None for ref in held), "cleanup still holds a lease from the failure"
         print("cleanup entered", flush=True)
         assert sys.stdin.readline() == "release\\n"
 
     def fetchone(self):
-        return (True,)
+        return self.row
 
 span = lexical.Span("revision", 0, 1, "revision:digest:run", 0, 1, "en", "Latn")
-with patch.object(worker.psycopg, "connect", return_value=nullcontext(Connection())), \
-        patch.object(worker, "LEASE_RENEWAL_MARGIN", 0.75), \
+with patch.object(worker, "connect", return_value=nullcontext(Connection())), \
+        patch.object(worker, "STEP_MARGIN", 0.75), patch.object(worker, "SEAL_MARGIN", 0.5), \
         patch.object(lexical, "spans", return_value=[span]):
     try:
         CheckedWorker("tenant", None, Store(), Client()).build("scope", "rebuild")
@@ -295,7 +416,7 @@ with patch.object(worker.psycopg, "connect", return_value=nullcontext(Connection
         self._s1_child(self._S1_CHILD)
 
     def test_S1_an_exception_escaping_seal_releases_its_frames_before_blocked_cleanup(self):
-        """W6 (c9_exception_keeps_worker_leases): since per-unit failures are caught inside _seal, the
+        """W6 (c16cm2_w6_exception_keeps_worker_leases): since per-unit failures are caught inside _seal, the
         child above no longer unwinds a lease-holding frame. Here Builder.seal raises after the
         unit failed, so the exception leaves _seal with its index lease on the traceback; the
         watchdog must release those frames before the blocked cleanup runs."""
@@ -305,6 +426,15 @@ with patch.object(worker.psycopg, "connect", return_value=nullcontext(Connection
         child = child.replace(old, 'patch.object(lexical, "spans", return_value=[span]), patch.object(index.Builder, '
                               '"seal", side_effect=UpmsError("payload_unavailable", reason="payload_integrity")):')
         self._s1_child(child)
+
+    def test_S1_an_exception_before_the_analysis_releases_its_frames_before_blocked_cleanup(self):
+        """The index lease is then held by the frame of the failure alone."""
+        child = self._S1_CHILD.replace("from upms import lexical, worker", "from upms import index, lexical, worker")
+        old = 'patch.object(lexical, "spans", return_value=[span]):'
+        self.assertEqual(child.count(old), 1)
+        self._s1_child(child.replace(old, 'patch.object(lexical, "spans", return_value=[span]), patch.object(index, '
+                                     '"coverage", side_effect=UpmsError("payload_unavailable", '
+                                     'reason="payload_integrity")):'))
 
     def test_T60_disjunction_matches_a_representable_branch(self):
         raw = "서울에서 만나요".encode()
@@ -361,7 +491,7 @@ with patch.object(worker.psycopg, "connect", return_value=nullcontext(Connection
 
     def test_keyed_terms_bind_version_representation_and_scope(self):
         key = bytes(32)
-        expected = hmac.digest(key, b"1\0original\0example", hashlib.sha256)[:16]
+        expected = hmac.digest(key, b"3\0original\0example", hashlib.sha256)[:16]
         self.assertEqual(analyzer.keyed_term(key, "example"), expected)
         self.assertNotEqual(analyzer.keyed_term(key, "example", version="2"), expected)
         self.assertNotEqual(analyzer.keyed_term(key, "example", representation="rendering"), expected)
@@ -381,14 +511,25 @@ with patch.object(worker.psycopg, "connect", return_value=nullcontext(Connection
             load.assert_not_called()
 
 
+INDEX_CLIENT = worker.IndexClient       # a test may put a LocalIndexer in its place
+
+
 class LocalIndexer:
-    """Drive the authenticated socket protocol handlers without requiring a Unix socket."""
-    def __init__(self, case):
+    """Drive the authenticated socket protocol handlers without requiring a Unix socket.
+
+    It shares the daemon's process and thread, so it can neither acknowledge a barrier nor exit. Its
+    attempts carry the identity of a process that has exited, unless a test gives a live one."""
+    def __init__(self, case, *, process_id=None):
         from upms.daemon import Connection, Peer
-        self.connection = Connection(case.d, Peer(os.getpid(), os.geteuid(), os.getegid()))
-        self.connection.hello({"op": "indexer_hello", "credential": case.secret["indexer"].hex()})
+        self.connection = Connection(case.d, Peer(os.getpid(), os.geteuid(), os.getegid()),
+                                     _process_id=process_id or f"{os.getpid()}:0:exited")
+        inst = case.d.instance
+        self.connection.hello({**INDEX_CLIENT(inst.cfg.socket, inst.places).greeting(),
+                               "credential": case.secret["indexer"].hex()})
 
     def call(self, operation, **args):
+        if operation == "index_begin":
+            args.setdefault("attempt", new_id())
         response = self.connection.handle({"id": 1, "op": operation, "args": args})
         if "error" in response:
             raise UpmsError(response["error"], **{k: v for k, v in response.items() if k not in ("id", "error")})
@@ -729,6 +870,56 @@ class Exactness(ServingCase):
         self.assertEqual(set(out.matches), {(rev, 0)})
         self.assertEqual(out.segments[seg.identity].reason, "analyzer_version")
 
+    def test_W106_a_part_of_another_version_is_no_second_cause_of_a_gap(self):
+        rev = self.put("both versions hold this")
+        self.build()
+        snap = self.snap({(rev, 0)})
+        current, = snap.segments
+        lost = self.put("a text that is lost")
+        snap = self.snap({(rev, 0), (lost, 0)})
+        snap.segments = [replace(current, identity=new_id(), version="legacy"), *snap.segments]
+        read = self.jobs.read
+
+        def reading(conn, span):
+            if span.revision == lost:
+                raise UpmsError("payload_unavailable", reason="payload_io")
+            return read(conn, span)
+
+        with patch.object(self.jobs, "read", reading):
+            out = self.evaluate(compile_plan(Term("versions"), "en"), snap)
+        self.assertEqual((out.delta.status, set(out.matches)), ("unevaluated", {(rev, 0)}))
+        self.assertEqual(out.segments[snap.segments[0].identity], index.Part("evaluated", 0))
+
+    def test_W106_each_old_part_reports_only_its_own_unread_delta(self):
+        current = self.put("current version text")
+        segment = self.build()
+        readable = self.put("a readable old text")
+        lost = self.put("a lost old text")
+        snap = self.snap({(ref, 0) for ref in (current, readable, lost)})
+        old = [replace(segment, identity=new_id(), version="legacy", span_ranges={ref: [(0, 1)]},
+                       first=span.position, last=span.position)
+               for span in snap.spans if (ref := span.revision) != current]
+        old_by_ref = {next(iter(part.span_ranges)): part.identity for part in old}
+        snap.segments += old
+        read = self.jobs.read
+
+        def reading(conn, span):
+            if span.revision == lost:
+                raise UpmsError("payload_unavailable", reason="payload_io")
+            return read(conn, span)
+
+        plan = compile_plan(Term("readable"), "en")
+        for cause in ("canonical_or_key_unavailable", "work_budget"):
+            with self.subTest(cause=cause), patch.object(self.jobs, "read", reading):
+                stop = None if cause == "canonical_or_key_unavailable" else (
+                    lambda matches: "work_budget" if (readable, 0) in matches else None)
+                out = self.evaluate(plan, snap, stop=stop)
+                self.assertEqual((out.delta.reason, out.delta.pending), (cause, {(lost, 0)}))
+                self.assertEqual(set(out.matches), {(readable, 0)})
+                self.assertEqual(out.segments[old_by_ref[readable]], index.Part("evaluated", 1, "analyzer_version"))
+                self.assertEqual(out.segments[old_by_ref[lost]],
+                                 index.Part("unevaluated", 1, "analyzer_version", frozenset({(lost, 0)})))
+
     def test_T146_authenticated_incompatible_segment_cannot_prune(self):
         rev = self.put("older spans searchable")
         seg = self.build()
@@ -765,8 +956,14 @@ class Exactness(ServingCase):
                 out = self.evaluate(plan, snap)
                 self.assertEqual(set(out.matches), expected)
                 self.assertEqual(out.segments[seg.identity].status, status)
-                self.assertEqual(out.absence, not expected)
-                self.same_as_reference(snap, expr)
+                if expr == Phrase("alpha bravo"):
+                    # D-248 §9.1 marks the two incident spans when the phrase could cross.
+                    self.assertFalse(out.absence)
+                    self.assertEqual(out.border_spans, {(rev, 0), (rev, 1)})
+                    self.assertEqual(self.jobs.verify_against_reference(snap, expr, "en").outcome, "incomplete")
+                else:
+                    self.assertEqual(out.absence, not expected)
+                    self.same_as_reference(snap, expr)
         separated = self.put("alpha middle bravo")
         self.build(REBUILD)
         snap = self.snap({(separated, 0)})
@@ -841,6 +1038,36 @@ class PruningIncident(ServingCase):
         self.assertFalse(next_run.absence)
 
 
+
+class PruningIncidentWithFragment(ServingCase):
+    def test_SUMM1_an_incident_rescans_a_pruned_segment_that_a_fragment_left_open(self):
+        """F-GP43-06 is not there: the prune is noted before the open fragment gives the segment its reason."""
+        chinese = self.put("完成，然后部署", (("完成，然后部署", "zh-Hans", "Hans"),))
+        first = self.build()
+        rev = self.put("raremark")
+        self.build(APPEND)
+        other = self.put("ordinary context")
+        last = self.build(APPEND)
+        from psycopg.types.json import Jsonb
+        self.sql("UPDATE canonical.segment SET span_ranges = %s WHERE segment_id = %s",
+                 (Jsonb(index.span_ranges([(rev, 0), (other, 0)])), last.identity))
+        snap = self.snap()
+        key = self.jobs.index_key(snap.conn, self.scope, last.key_version).use(self.jobs.clock)
+        invalid = index.encode(self.tenant, last, index.SUMMARY, key, [])
+        self.sql("UPDATE serving.e1_body SET summary = %s WHERE segment_id = %s", (invalid, last.identity))
+        self.sql("UPDATE canonical.segment SET summary_ref = %s WHERE segment_id = %s",
+                 (index.digest(invalid), last.identity))
+        snap, read, opened = self.snap(), self.jobs.read, []
+        plan = compile_plan(Or((Term("raremark"), Term("部"))), "und")
+        with patch.object(self.jobs, "read", side_effect=lambda conn, span: opened.append(span.ref) or read(conn, span)):
+            result = self.evaluate(plan, snap)
+        self.assertTrue(result.pruning_incident)
+        self.assertEqual(set(result.matches), {(rev, 0)})
+        self.assertIn((chinese, 0), opened, "the rescan reads the text of the pruned segment")
+        self.assertEqual(result.segments[first.identity].reason, "atom_not_representable")
+        self.assertEqual(set(result.unevaluated_spans), {(chinese, 0)})
+
+
 class ReferenceIncident(ServingCase):
     def test_SUMM1_reference_detects_a_false_prune_with_empty_delta(self):
         rev = self.put("raremark")
@@ -858,6 +1085,19 @@ class ReferenceIncident(ServingCase):
         self.assertEqual(before.delta.spans, 0)
         self.assertEqual(before.segments[segment.identity].status, "pruned")
         self.assertEqual(before.matches, {})
+
+        # D4 §15: a comparison that ended after its time gives no verdict.
+        match, keys = index_reference.match, self.inst.committer.key_cache
+        with keys.attempt() as attempt:
+            def late(*args, **kwargs):
+                out = match(*args, **kwargs)
+                if "raw_truth" in kwargs:
+                    attempt.started = attempt.clock() - crypto.KEY_CACHE_SECONDS
+                return out
+
+            with patch.object(index_reference, "match", late), self.assertRaises(crypto.LeaseEnded):
+                self.jobs.verify_against_reference(snap, predicate, "en")
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.e1_pruning_incident"), [(0,)])
 
         check = self.jobs.verify_against_reference(snap, predicate, "en")
         self.assertEqual(check.outcome, "pruning_omission")
@@ -895,11 +1135,12 @@ class Restore(RestoreCase):
 
             def call(self, op, **args):
                 if op == "index_begin":
+                    args.pop("attempt")  # this fixture calls the job service directly
                     self.job = self.service.begin(**args)
                     return self.job.descriptor()
                 if op == "index_key":
                     lease = self.service.lease(self.job, args.get("unit"))
-                    return {"key": lease.key.hex(), "deadline": lease.deadline}
+                    return {"key": lease.key.hex(), "deadline": lease.deadline, "lease": 1}
                 if op == "index_publish":
                     self.service.publish(self.job)
                     return {}
@@ -941,7 +1182,7 @@ class WorkerRole(ServingCase):
             idx.call("index_key", unit=outside)
         self.assertEqual(error.exception.code, "forbidden")
         key = idx.call("index_key", unit=rev)
-        self.assertLessEqual(key["deadline"] - time.monotonic(), 60)
+        self.assertLessEqual(key["deadline"] - elapsed(), 60)
         idx.call("index_abort")
         for bad in ("SELECT witness_principal FROM canonical.event",
                     "SELECT wrapped_key FROM canonical.key_inventory",
@@ -976,6 +1217,7 @@ from psycopg.conninfo import make_conninfo
 from upms import config, worker
 connect = config.Config.worker_conninfo
 build = worker.Worker.build
+worker.own_cluster = lambda cfg: None
 config.Config.worker_conninfo = lambda self: make_conninfo(
     connect(self), host=sys.argv[2], port=sys.argv[3], dbname=sys.argv[4])
 def paused(self, scope, mode, *, tier="E1", **options):

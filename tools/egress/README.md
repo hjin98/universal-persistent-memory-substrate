@@ -57,11 +57,10 @@ The qualification environment must exclude unguarded proxy services on Unix sock
 untrusted peers transferring descriptors, and credentials permitting cgroup
 migration. Filesystem and other non-network side channels are outside this
 guard. A sandbox filter that denies a syscall earlier than this guard can hide
-the attempt. The workstation used for increment 16b has a read-only cgroup
-mount and no effective capabilities. It can exercise the notifier with a
-synthetic syscall and compile the BPF policy. The outer sandbox can mask
+the attempt. `tests.test_increment16b.EgressDevelopment` compiles the guard, exercises
+the notifier with a synthetic syscall and tests the role decision with
+synthetic credential and cgroup inputs. No test compiles or loads the BPF policy. An outer sandbox can mask
 Internet-socket, compat and netlink notifications and block role socket domain
-inspection and `SO_PASSCRED`. The fixture
-exercises the role decision with synthetic credential and cgroup inputs.
+inspection and `SO_PASSCRED`.
 Kernel BPF attachment, packet enforcement, child role migration and the
 assembled egress trajectory require the qualification host.

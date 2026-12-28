@@ -8,7 +8,8 @@ from unittest import SkipTest, TestCase, mock
 
 import psycopg
 
-from upms import authz, coordination, deletion, delivery, discover, history, mcp, overview, reads, refsize, restore_coverage, search
+from upms import (authz, coordination, deletion, delivery, discover, escalation, history, mcp, overview, reads,
+                  refsize, restore_coverage, search)
 from upms.errors import UpmsError
 from upms.ids import is_id, new_id
 
@@ -88,7 +89,7 @@ class RecoveryFixture(test_deletion.DeletionFixture):
                  (increase, self.tenant, caller.session_id, allowance.task_key))
         self.assertEqual(self.remaining(task), remaining)
 
-    def later_escalation(self, initial, operation, args, token):
+    def later_escalation(self, initial, operation, args, token, *, notice=False):
         remaining = 1100
         self.assertLess(self.envelope(initial)["sizes"]["content_ref"], remaining)
         self.assertIsNotNone(token)
@@ -97,7 +98,12 @@ class RecoveryFixture(test_deletion.DeletionFixture):
         env = self.envelope(later)
         self.assertEqual(env["bounds"]["task_remaining"], remaining)
         self.assertEqual(env["status"], "budget_limited")
-        self.assertIsNone(later["result"])
+        if notice:                      # a row of coordination content: the notice alone (Amendment 16)
+            offer = json.loads(later["result"])["key_offer"]
+            self.assertEqual((offer["similar_open_records"], offer["returned"], offer["continuation_token"]), ([], 0, None))
+            self.assertIn("may also exist", offer["notice"])
+        else:
+            self.assertIsNone(later["result"])
         self.assertNotIn("recovery_unavailable", env)
         self.assertNotIn("next_calls_omitted", env)
         self.assertEqual(len(env["next_calls"]), 1)
@@ -220,7 +226,7 @@ class PreviewRecovery(PreviewFixture):
             self.assertEqual(page["status"], "preview_changed")
             self.assertTrue({item["revision_id"] for item in page["items"]} == {first, *added})
             with mock.patch.object(delivery, "ENVELOPE_LIMIT", 1024):
-                replay = self.confirm(token, self.mcp, request=request, task_ref=task, max_content=580)
+                replay = self.confirm(token, self.mcp, request=request, task_ref=task, max_content=700)
                 self.assertIn("continuation_token", self.page(replay))
                 legacy_call, = self.envelope(replay)["next_calls"]
                 self.assertEqual(legacy_call["tool"], "upms_delete_confirm")
@@ -233,7 +239,7 @@ class PreviewRecovery(PreviewFixture):
     def test_RF1_c_preview_recovery_from_continuation_starts_again(self):
         task = self.escaped_task()
         with mock.patch.object(delivery, "ENVELOPE_LIMIT", 2048):
-            _, args, original = self.initial(24, task, 550)
+            _, args, original = self.initial(24, task, 670)
         first = self.page(original)
         self.assertIn("continuation_token", first)
         continuation, = self.envelope(original)["next_calls"]
@@ -436,9 +442,12 @@ class StatusRecovery(RecoveryFixture):
             self.inst.purge.tick()
             with mock.patch.object(delivery, "ENVELOPE_LIMIT", 1024):
                 limit = self.tool("deletion_status", deletion_id=scheduled, task_ref=task, max_content=750)
-            continued = next(c for c in self.envelope(limit)["next_calls"]
-                             if "continuation_token" in c["args"])
-            exhausted = self.tool("deletion_status", **{**continued["args"], "max_content": 1})
+            cancelled = self.page(limit)
+            self.assertEqual(cancelled["state"], "cancelled")
+            # The body always holds the token. The envelope may leave its call out when it has no room (D4 §10.10).
+            self.assertIsNotNone(cancelled["continuation_token"], self.envelope(limit))
+            exhausted = self.tool("deletion_status", deletion_id=scheduled, task_ref=task, max_content=1,
+                                  continuation_token=cancelled["continuation_token"])
             restart = self.recovery(exhausted, "deletion_status", task, {"deletion_id", "max_content"})
             status = self.follow_same_task(exhausted, restart)
             retrieve, = self.envelope(status)["next_calls"]
@@ -648,7 +657,7 @@ class InspectionRecovery(RecoveryFixture):
         task = self.escaped_task()
         for operation, args, name, maximum in (
             ("get_history", {"logical_id": self.logical(first)}, "revisions", 950),
-            ("get_evidence", {"item": evidence}, "evidence", 620),
+            ("get_evidence", {"item": evidence}, "evidence", 800),
         ):
             with self.subTest(operation=operation):
                 with mock.patch.object(delivery, "ENVELOPE_LIMIT", 1024):
@@ -892,7 +901,7 @@ class OfferRecovery(RecoveryFixture):
             self.assertTrue([item["revision_id"] for item in offer["similar_open_records"]] == [first["revision_id"]])
             self.later_escalation(initial, "record_coordination",
                                   {"offer_ref": offer["offer_id"], "task_ref": args["task_ref"]},
-                                  offer["continuation_token"])
+                                  offer["continuation_token"], notice=True)
 
 
 class ZeroRecovery(RecoveryFixture):
@@ -1059,6 +1068,155 @@ class TerminalRecovery(RecoveryFixture):
                         mock.patch.object(self.inst.delivery, "initial_allowance", 0):
                     out = self.tool(operation, **args, task_ref=task, max_content=0)
                 self.check_terminal(out, "coverage_unavailable")
+
+
+@mock.patch.object(overview, "time", SCAN_CLOCK)
+class LaterViewRecovery(RecoveryFixture):
+    """Q3-9(g), (k), (q) and partial claims C-10.3-22, C-10.10-21, through dispatch and release."""
+
+    def views(self, *, excerpt):
+        refs = [self.own(f"Synthetic pagination source {i}.") for i in range(3)]
+        authors = ("first author " * 85, "pending author " if excerpt else "pending author " * 175,
+                   "third author " * 175)
+        lines = [overview.Line(f"fixture-{i}", "Recent event", self.ids["scope"],
+                               {"revision_id": ref, "kind": "direct_entry", "author": author,
+                                "excerpt": "wide passage " * 185 if i == 1 and excerpt else "short"},
+                               (overview.Source(ref, ("A",), ()),))
+                 for i, (ref, author) in enumerate(zip(refs, authors, strict=True))]
+
+        def assemble(state, scopes, position, detail, task, operation, home, revision, output):
+            output.extend(lines)
+            return 0, None
+
+        def hits(conn, delivery, jobs, caller, query, processing, route, scopes, position,
+                 home, cursor, budget, checkpoint, task, **kwargs):
+            next_window = [1, refs[0], refs[1]] if excerpt and cursor is None else None
+            return [], {"status": "complete"}, next_window
+
+        with mock.patch.object(overview, "assemble", assemble), mock.patch.object(search, "context_hits", hits):
+            for operation in ("get_overview", "get_context"):
+                yield operation, {"task_ref": operation[-1], "detail": "excerpt" if excerpt else "index"}, refs
+
+    def offered(self, out):
+        env = self.envelope(out)
+        self.assertIsNone(env["error"])
+        self.assertNotIn("next_calls_omitted", env)
+        self.assertLessEqual(self.sizer.count(out["envelope"]), 256)
+        self.assertEqual(env["sizes"]["envelope_ref"], self.sizer.count(out["envelope"]))
+        self.assertEqual(len(env["next_calls"]), 1)
+        call, = env["next_calls"]
+        return call
+
+    def continuation(self, out, operation, args):
+        if self.envelope(out).get("next_calls_omitted") == 1:
+            # I-214 offers the same continuation in the result when it cannot ride in the envelope.
+            token = self.page(out)["continuation_token"]
+            self.assertIsNotNone(token)
+            return {"tool": "upms_" + operation, "args": {**args, "continuation_token": token}}
+        return self.offered(out)
+
+    def first_request(self, operation, args, ref):
+        zero = self.tool(operation, max_content=0, **args)
+        quote = self.offered(zero)
+        self.assertEqual(quote["args"]["detail"], "index")
+        self.assertNotIn("continuation_token", quote["args"])
+        request = {**args, "max_content": quote["estimated_content_ref"] + 35}
+        first = self.tool(operation, **request)
+        self.assertEqual([row["revision_id"] for row in self.page(first)["lines"]], [ref])
+        return self.continuation(first, operation, request), quote["estimated_content_ref"]
+
+    def test_p61_Q3_9_g_k_repeat_walks_the_pending_page_and_relaxes_the_bound(self):
+        for operation, args, refs in self.views(excerpt=False):
+            with self.subTest(operation=operation):
+                first, _ = self.first_request(operation, args, refs[0])
+                limited = self.follow(first)
+                repeat = self.offered(limited)
+                self.assertEqual(repeat, {"call": "repeat_without_max_content", "task_ref": args["task_ref"],
+                                          "estimated_content_ref": repeat["estimated_content_ref"]})
+                self.assertEqual(self.envelope(limited)["status"], "budget_limited")
+                self.assertGreater(repeat["estimated_content_ref"], first["args"]["max_content"])
+                request = {k: v for k, v in first["args"].items() if k != "max_content"}
+                zero = self.tool(operation, max_content=0, **request)
+                self.assertIsNone(zero["result"])
+                self.assertEqual(self.offered(zero)["call"], "repeat_without_max_content")
+                with mock.patch.object(restore_coverage, "gap_lines", side_effect=psycopg.OperationalError):
+                    unavailable = self.envelope(self.tool(operation, max_content=0, **request))
+                self.assertEqual((unavailable["next_calls"], unavailable["recovery_unavailable"]),
+                                 ([], {"reason": "coverage_unavailable"}))
+                left = self.remaining(args["task_ref"])
+                out = self.follow({**first, "args": request})
+                self.assertEqual(self.page(out)["lines"][0]["revision_id"], refs[1])
+                self.assertEqual(left - self.remaining(args["task_ref"]), self.envelope(out)["sizes"]["content_ref"])
+                onward = self.continuation(out, operation, args)
+                self.assertNotIn("max_content", onward["args"])
+                self.assertEqual(onward["args"]["task_ref"], args["task_ref"])
+                self.assertEqual([row["revision_id"] for row in self.page(self.follow(onward))["lines"]], refs[2:])
+
+    def test_p61_Q3_9_q_steps_down_or_approves_for_the_pending_page(self):
+        for operation, args, refs in self.views(excerpt=True):
+            with self.subTest(operation=operation):
+                first, first_price = self.first_request(operation, args, refs[0])
+                task = args["task_ref"]
+                self.set_remaining(task, 1)
+                exhausted = self.follow(first)
+                pending = self.offered(exhausted)
+                self.assertEqual(pending["call"], "escalate")
+                price = pending["estimated_content_ref"]
+                self.assertLess(price + 45, first_price)
+
+                # Both index pages fit individually. One may have to pay again for the first page.
+                self.set_remaining(task, first_price + 45)
+                limited = self.follow(first)
+                cost = self.envelope(limited)["sizes"]["content_ref"]
+                self.assertEqual(self.page(limited)["lines"], [])
+                self.set_remaining(task, price + cost - 45)
+                limited = self.follow(first)
+                cost = self.envelope(limited)["sizes"]["content_ref"]
+                self.assertGreater(cost, 0)
+                self.assertEqual(self.release_row(self.envelope(limited)["release_record_ref"])[1], cost)
+                call = self.offered(limited)
+                self.assertEqual(call.get("call"), "escalate", (price, cost, self.envelope(limited)))
+                self.assertAlmostEqual(call["estimated_content_ref"], price, delta=25)
+
+                # Force a bare envelope so the next choice sees exactly the task balance below.
+                request = {**first["args"], "max_content": 0}
+                self.set_remaining(task, (price + first_price) // 2)
+                call = self.offered(self.tool(operation, **request))
+                if operation == "get_overview":
+                    self.assertEqual(call["call"], "escalate")  # the pending index page fits, its known restart does not
+                    self.assertAlmostEqual(call["estimated_content_ref"], price, delta=25)
+                    self.set_remaining(task, first_price + 45)
+                    restart = self.offered(self.tool(operation, **request))
+                    self.assertAlmostEqual(restart["estimated_content_ref"], first_price, delta=25)
+                    self.set_remaining(task, (price + first_price) // 2)
+                else:
+                    restart = call
+                    self.assertIsNone(restart["estimated_content_ref"])
+                self.assertEqual(restart["args"], {"detail": "index", "task_ref": task})
+                if operation == "get_overview":
+                    state, = self.sql("SELECT state FROM canonical.retrieval_escalation WHERE approval_ref = %s",
+                                      (call["approval_ref"],))[0]
+                    replay = {k: v for k, v in request.items() if k not in ("task_ref", "max_content")}
+                    self.assertEqual(state["arguments"], replay)
+                    budget = {**state["budget"], "content_ref": state["budget"]["content_ref"] + 1}
+                    other = escalation.offer(self.inst.delivery, authz.Caller(self.ids["owner"], self.mcp.session_id),
+                                             self.ids["scope"], operation, task, budget, replay)
+                    self.assertNotEqual(call["approval_ref"], other)
+                    approved = self.ok(self.connection("cli"), "approve", approval_ref=call["approval_ref"])
+                    estimate = call["estimated_content_ref"]
+                    self.assertEqual(approved["budget"]["content_ref"], estimate + estimate // 20 + 64)
+                    self.set_remaining(task, 1)
+                    out = self.follow({**approved["next_call"], "args": {**approved["next_call"]["args"], "task_ref": task}})
+                    self.assertEqual(self.page(out)["lines"][0]["revision_id"], refs[1])
+                    self.assertEqual(self.envelope(out)["detail"], "index")
+                else:
+                    self.set_remaining(task, first_price + 45)
+                    out = self.follow(restart)
+                    self.assertEqual([row["revision_id"] for row in self.page(out)["lines"]], refs[:1])
+                    out = self.follow(self.continuation(out, operation, restart["args"]))
+                    call = self.offered(out)
+                    self.assertEqual(call["call"], "escalate")
+                    self.assertAlmostEqual(call["estimated_content_ref"], price, delta=25)
 
 
 class AllowanceRecovery(RecoveryFixture):

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 
 
 def _check(value: object, path: str = "$") -> None:
@@ -39,3 +40,12 @@ def dumps(value: object) -> bytes:
 def argument_digest(operation: str, logical_arguments: dict) -> bytes:
     """SHA-256 over the operation name and its canonical logical arguments."""
     return hashlib.sha256(dumps({"op": operation, "args": logical_arguments})).digest()
+
+
+# D4 §10.5: these characters can end, hide or reorder a displayed line.
+_LINE_CONTROLS = re.compile("[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
+
+
+def escape(text: str, keep: str = "") -> str:
+    """Show controls as JSON escapes. Only terminal layout can keep tabs and newlines."""
+    return _LINE_CONTROLS.sub(lambda found: found[0] if found[0] in keep else f"\\u{ord(found[0]):04x}", text)

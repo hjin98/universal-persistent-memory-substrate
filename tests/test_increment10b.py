@@ -39,9 +39,9 @@ class Contracts(unittest.TestCase):
     def test_CH1_body_rule_rekeys_only_version_two(self):
         current = embedding.VERSIONS[2]
         self.assertEqual(embedding.VERSIONS[1].identity,
-                         "e5-1-b184f6f723b2a0f688e94119f6174cc7abecf6054f3c80c09ab836343db35e2d")
+                         "e5-1-56bf93e543f860f4841fd861a30d7d3b478619f8131077aaa72b7b2695699877")
         self.assertEqual(replace(current, text_basis="source").identity,
-                         "e5-2-38d898cf77d3c2eeab4eda23e340723b74a4feaa771ad8830975b4c4401a0db3")
+                         "e5-2-2cf3695b760df2b48d8093ccad5f3dfda3504579e8b5ce1035c4c4362cd373d2")
         self.assertNotEqual(current.identity, replace(current, text_basis="source").identity)
         self.assertEqual(current.body("\x85 \u00a0\x1ckept\x1f \u3000"), "\x1ckept\x1f")
         self.assertEqual(embedding.SERVED.body("\x85 text\n"), "\x85 text\n")
@@ -103,11 +103,25 @@ class Contracts(unittest.TestCase):
         key = b"K" * 32
         builder = similarity.Builder("tenant", seg)
         builder.add(loc, vector, key)
-        parts = builder.seal(key)
+        lease = lexical.Lease(key, 60)
+        iter_clock = iter([0, 61]).__next__
+        with self.assertRaises(lexical.LeaseEnded):
+            builder.seal(lambda: lease.use(iter_clock))
+        parts = builder.seal(lambda: lease.use(lambda: 0))
+        tick = [0]
+        digest = index.digest
+
+        def finish(data):
+            tick[0] = 60
+            return digest(data)
+
+        with patch.object(index, "digest", finish), patch.object(index, "_seal", wraps=index._seal) as seal:
+            with self.assertRaises(lexical.LeaseEnded):
+                builder.seal(lambda: lease.use(lambda: tick[0]))
+            seal.assert_not_called()
         seg = bind(seg, parts)
         self.assertNotIn(vector.tobytes(), parts[0])
         self.assertNotIn(b"revision", parts[0])
-        lease = lexical.Lease(key, 60)
         decoded = list(similarity.vectors("tenant", seg, parts, lease, lambda: 59.9))[0]
         self.assertEqual(decoded[0], loc)
         np.testing.assert_array_equal(decoded[1], vector)

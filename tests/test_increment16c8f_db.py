@@ -131,7 +131,7 @@ from upms import daemon, delivery, recovery_log
 delivery.Failpoints.NAMES += ('recovery_log.after_operation_part',)
 recovery_log.INLINE_OPERATION_BYTES = 512
 recovery_log.PART_BYTES = 256
-daemon.Daemon._maintenance = lambda self: None
+daemon.Daemon._maintenance = lambda self, observe=False: None
 raise SystemExit(daemon.main(sys.argv[1:]))
 """
         self.proc = subprocess.Popen([sys.executable, "-c", child, "--config", str(self.path)],
@@ -179,6 +179,7 @@ raise SystemExit(daemon.main(sys.argv[1:]))
                      "requires the real worker and daemon Unix socket")
 class WorkerCustodyProcesses(test_restore_assembly.ProcessFixture, unittest.TestCase):
     capture = test_restore_assembly.ArchiveRestoreCommands.capture
+    preview = test_restore_assembly.ArchiveRestoreCommands.preview
 
     def setUp(self):
         if self._testMethodName == "test_ENC_1_i_live_worker_publication_cannot_cross_the_authorization_barrier":
@@ -214,7 +215,7 @@ def guarded(self, *args):
 
 crypto.KeyCache = InjectedCache
 crypto.LocalKeyStore.unwrap = guarded
-daemon.Daemon._maintenance = lambda self: None
+daemon.Daemon._maintenance = lambda self, observe=False: None
 raise SystemExit(daemon.main(['--config', sys.argv[1]]))
 """
         self.proc = subprocess.Popen([sys.executable, "-c", child, str(self.path), str(state)],
@@ -294,12 +295,6 @@ class ProbeWorker(base):
             warmed.use(clock)
             print('fixture worker reused valid lease', file=sys.stderr, flush=True)
             sys.stdin.buffer.read(1)
-            try:
-                warmed.use(clock)
-            except UpmsError:
-                pass
-            else:
-                raise SystemExit(88)
             old_deadline = warmed.deadline
             del warmed
             try:
@@ -311,11 +306,11 @@ class ProbeWorker(base):
                 print('fixture worker refresh admitted through outage', file=sys.stderr, flush=True)
             sys.stdin.buffer.read(1)
             with_key = self._lease()
-            if with_key.deadline <= old_deadline + 60:
+            if with_key.deadline > old_deadline:        # the batch is one attempt (Amendment 15)
                 raise SystemExit(89)
             with_key.use(clock)
             del with_key
-            print('fixture worker used renewed lease', file=sys.stderr, flush=True)
+            print('fixture worker used second lease', file=sys.stderr, flush=True)
         original_lease = self._lease
         def identify(unit, prior):
             kind, subject, version = ('scope_index', segment.scope, segment.key_version)
@@ -377,6 +372,7 @@ raise SystemExit(worker.main(['--config', sys.argv[1], '--once']))
         for index, tier in enumerate(("E1", "E2", "A")):
             with self.subTest(tier=tier):
                 start = index * 61
+                adjust(f"{start} allow")            # past the 60 s of the tier before
                 child = self._probe_worker("barrier", held=True, tier=tier)
                 with child:
                     try:
@@ -384,13 +380,13 @@ raise SystemExit(worker.main(['--config', sys.argv[1], '--once']))
                         adjust(f"{start + 30} allow")
                         child.stdin.write(b"r")
                         self.await_line(child, (b"fixture worker reused valid lease",))
-                        adjust(f"{start + 61} deny")
+                        adjust(f"{start + 31} deny")
                         child.stdin.write(b"r")
                         line = self.await_line(child, (b"fixture worker refresh",))
                         self.assertEqual(line.strip(), b"fixture worker refresh denied", "KMS denial was not reported on refresh")
-                        adjust(f"{start + 61} allow")
+                        adjust(f"{start + 31} allow")
                         child.stdin.write(b"r")
-                        self.await_line(child, (b"fixture worker used renewed lease",))
+                        self.await_line(child, (b"fixture worker used second lease",))
                         self.await_line(child, (b"fixture worker publication held",))
                         with self.client() as client:
                             changed = client.call("set_permissions", request_id=new_id(), scope_id=scope,
@@ -410,6 +406,39 @@ raise SystemExit(worker.main(['--config', sys.argv[1], '--once']))
                     finally:
                         if child.poll() is None:
                             child.kill()
+
+    def test_S7_the_real_worker_that_cannot_let_go_is_ended_at_a_deletion(self):
+        from time import monotonic
+        from upms import worker
+
+        self.stop()
+        self._start_with_key_clock(self._key_clock("0 allow"))
+        with self.client() as client:
+            victim = self.capture(client)
+            self.capture(client, "Synthetic text that stays.")   # else the deletion is a whole scope's, and waits 1 h
+        child = self._probe_worker("barrier", held=True)
+        with child:
+            try:
+                self.await_line(child, (b"fixture worker used first lease",))      # and holds it, blocked
+                with self.client() as client:
+                    token = self.preview(client, victim)
+                    started = monotonic()
+                    receipt = test_restore_assembly.released(client, client.call(
+                        "delete_confirm", request_id=new_id(), confirmation_token=token))
+                    self.assertLess(monotonic() - started, 2)
+                self.assertEqual(receipt["status"], "serving_blocked")
+                self.assertEqual(child.wait(5), worker.REVOKED_EXIT)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+        self.assertEqual(self.sql_target("SELECT state FROM canonical.release_right"
+                                         " WHERE starts_with(send_owner_connection, 'worker:')"), [("aborted",)])
+        self.assertEqual(self.sql_target("SELECT count(*) FROM canonical.segment WHERE state='published'"), [(0,)])
+
+    def _key_clock(self, value):
+        state = self.root / "worker-key-clock"
+        state.write_text(value)
+        return state
 
     def test_ENC_1_i_worker_exits_on_an_expired_live_lease_before_publishing(self):
         with self.client() as client:
@@ -662,7 +691,7 @@ raise SystemExit(daemon.main(['--config', sys.argv[1]]))
         with self.client() as client:
             source = self.backup(client)
         old = self.authorization()["credential"]
-        restored = self.result(self.archive_command(source, "--reason", "fixture", input_text="yes\n" + old + "\n"))
+        restored = self.result(self.archive_command(source, "--reason", "fixture", input_text="yes\n" + old + "\nyes\n"))
         self.assertEqual(restored["state"], "replaying")
         self.stop()
         self.start()
@@ -706,7 +735,7 @@ raise SystemExit(daemon.main(['--config', sys.argv[1]]))
             replacement_cut = self.backup(client)
             self.capture(client, "Synthetic later archive boundary.")
         old = self.authorization()["credential"]
-        staged = self.result(self.archive_command(source, "--reason", "fixture", input_text="yes\n" + old + "\n"))
+        staged = self.result(self.archive_command(source, "--reason", "fixture", input_text="yes\n" + old + "\nyes\n"))
         self.stop()
 
         def replayed_barriers():
@@ -715,9 +744,10 @@ raise SystemExit(daemon.main(['--config', sys.argv[1]]))
                              "replay did not tombstone both the original and derived rendering")
 
         self._start_through_purge(check_replay=replayed_barriers)
-        (missing,), = self.sql_target("SELECT missing_references FROM canonical.restore_record WHERE restore_id=%s",
-                                      (staged["restore_id"],))
-        self.assertTrue(any(item["ref"] == replacement for item in missing), "the old cut did not report the missing replacement")
+        (missing, gaps), = self.sql_target("SELECT missing_references, replacements_not_recovered"
+                                           " FROM canonical.restore_record WHERE restore_id=%s", (staged["restore_id"],))
+        self.assertNotIn(replacement, [item["ref"] for item in missing])
+        self.assertEqual([item["ref"] for item in gaps], [replacement])
         self._index(companion)
         ranges = self.sql_target("SELECT s.span_ranges FROM canonical.segment s JOIN serving.a_body b USING (segment_id)"
                                  " WHERE s.tier='A' AND s.state='published'")
@@ -734,7 +764,7 @@ raise SystemExit(daemon.main(['--config', sys.argv[1]]))
         # Log replay carries restrictions, not the replacement's bytes.
         # Use the retained later cut to witness A rebuilding the saved replacement.
         old = self.authorization()["credential"]
-        self.result(self.archive_command(replacement_cut, "--reason", "fixture", input_text="yes\n" + old + "\n"))
+        self.result(self.archive_command(replacement_cut, "--reason", "fixture", input_text="yes\n" + old + "\nyes\n"))
         self.stop()
         self._start_through_purge()
         self._index(replacement)
@@ -833,7 +863,7 @@ class OldestArchiveProcesses(test_restore_assembly.ProcessFixture, unittest.Test
         with self.client() as client:
             applied = client.call("config_apply", request_id=new_id(), digest=self.product_cfg.digest)
             self.assertEqual(applied["outcome"], "committed")
-        staged = self.result(self.archive_command(source, "--reason", "fixture", input_text="yes\n" + proof + "\n"))
+        staged = self.result(self.archive_command(source, "--reason", "fixture", input_text="yes\n" + proof + "\nyes\n"))
         self.assertEqual(staged["state"], "replaying")
         self.stop()
         self.proc = self._launch_restore_fixture("restore.before_log_apply,restore.after_purge", manual_archive=True)
@@ -1016,7 +1046,7 @@ if sys.argv[2] == 'manual':
     archive_ops.ArchiveOperations.tick = observed_tick
     Thread(target=drive, daemon=True).start()
 else:
-    daemon.Daemon._maintenance = lambda self: None
+    daemon.Daemon._maintenance = lambda self, observe=False: None
 raise SystemExit(daemon.main(['--config', sys.argv[1]]))
 """
         self.proc = subprocess.Popen([sys.executable, "-c", child, str(self.path), mode], stdin=subprocess.PIPE,
@@ -1201,14 +1231,15 @@ class CredentialLoadProcesses(test_restore_assembly.ProcessFixture, unittest.Tes
             prior = set(restore_command._staging_dirs(data))
             job = self._launch_restore_fixture("restore.after_load", *args)
             try:
-                job.stdin.write(("yes\n" + (proof + "\n" if live else "")).encode())
+                job.stdin.write(("yes\n" + (proof + "\nyes\n" if live else "")).encode())
                 self.await_line(job, (b"name=restore.after_load",))
                 new_clusters = [path for path in restore_command._staging_dirs(data)
                                 if path not in prior and (path / "pg" / "postmaster.pid").is_file()]
                 self.assertEqual(len(new_clusters), 1, "a single new staging cluster must be active")
                 stage, = new_clusters
                 pg_socket = (stage / "pg" / "postmaster.pid").read_text().splitlines()[4]
-                conninfo = make_conninfo(host=pg_socket, dbname=self.product_cfg.database, user="upms_core")
+                conninfo = make_conninfo(host=pg_socket, dbname=self.product_cfg.database, user="upms_core",
+                                         options="-c timezone=UTC")      # as sql_target's, for the texts of times
                 with psycopg.connect(conninfo, autocommit=True) as conn:
                     self.assertEqual(conn.execute("SELECT state FROM upms_meta.restore_state").fetchone(), ("loading",))
                     self.assertEqual(conn.execute("SELECT count(*) FROM canonical.restore_record").fetchone(), (0,))
@@ -1279,7 +1310,7 @@ class BehindLogCommand(test_restore_assembly.ProcessFixture, unittest.TestCase):
         self.await_line(self.proc, (b"upmsd: serving",))
         with ThreadPoolExecutor(max_workers=1) as pool:
             job = pool.submit(self.front, "restore", "--archive", str(source), "--kit", str(self.kit_file),
-                              "--replica-log", service.endpoint, "--reason", "fixture", input_text="yes\n" + proof + "\n")
+                              "--replica-log", service.endpoint, "--reason", "fixture", input_text="yes\n" + proof + "\nyes\n")
             try:
                 self.await_line(self.proc, (b"name=restore.after_live_archive",))
                 # Simulate corruption truncating the configured writer's file after the
@@ -1489,7 +1520,9 @@ class EnvelopeArchive(test_restore.RestoreCase):
         def restore_and_check(path, **kwargs):
             # The reuse above checks the intact source and signed cut before
             # simulating loss. The restore reads the sealed target again.
-            first_read = verified.pop(path)
+            # Only what verifies the owner of the surviving log is read before.
+            first_read, owner = verified.pop(path), self.live_owner()
+            self.live_owner = lambda: owner
             shutil.rmtree(first_read.root)
             self.store.close()
             shutil.rmtree(self.store.root)

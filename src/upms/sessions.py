@@ -25,7 +25,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 
-import psycopg
+from .db.serving import connect
 
 from .committer import CommitResult, Committer, Txn
 from .errors import UpmsError
@@ -97,7 +97,7 @@ def session_open(committer: Committer, *, owner: str, transmitter: str, request_
                                              "group_id": group})
         return {"session_id": sid, "resumed": False, "group_id": group}
 
-    with psycopg.connect(committer.conninfo, autocommit=True) as c:
+    with connect(committer.conninfo, autocommit=True) as c:
         scope = committer.result_scope_for(c, owner, None)      # this tenant's user's personal scope
     return committer.commit(principal=transmitter, request_id=request_id, operation="session_open",
                             logical_args=logical, result_scope=scope, authorize=authorize, apply=apply)

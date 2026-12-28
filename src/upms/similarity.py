@@ -23,17 +23,17 @@ class DamagedBody(UpmsError):
 
 
 def unbacked_parts(conn, tenant, parts):
-    """Parts with no complete body or no live segment key in this snapshot."""
-    ids = {part.identity for part in parts}
+    """Parts of one tier with no complete body or, for A, no live segment key in this snapshot."""
+    ids = {part.identity: part.tier for part in parts}
     if not ids:
         return set()
-    backed = {ref for ref, in conn.execute(
-        "SELECT b.segment_id FROM serving.a_body b WHERE b.tenant_id=%s AND b.segment_id=ANY(%s)"
-        " AND b.summary IS NOT NULL AND b.statistics IS NOT NULL"
-        " AND EXISTS (SELECT 1 FROM canonical.key_inventory k WHERE k.tenant_id=b.tenant_id"
-        " AND k.key_kind='segment' AND k.subject_ref=b.segment_id AND k.state='live'"
-        " AND k.wrapped_key IS NOT NULL)", (tenant, list(ids)))}
-    return ids - backed
+    tier, = set(ids.values())
+    return ids.keys() - {ref for ref, in conn.execute(
+        f"SELECT b.segment_id FROM serving.{tier.lower()}_body b WHERE b.tenant_id=%s AND b.segment_id=ANY(%s)"
+        " AND b.summary IS NOT NULL AND b.statistics IS NOT NULL" + (
+            " AND EXISTS (SELECT 1 FROM canonical.key_inventory k WHERE k.tenant_id=b.tenant_id"
+            " AND k.key_kind='segment' AND k.subject_ref=b.segment_id AND k.state='live'"
+            " AND k.wrapped_key IS NOT NULL)" if tier == "A" else ""), (tenant, list(ids)))}
 
 
 def stream_closure(parts, seeds, *, prefixes=False):
@@ -107,9 +107,11 @@ def render_chunk(raw, start, end, edits):
     return b"".join((*parts, raw[start:end]))
 
 
-def vector_inputs(model, raw, revision, spans, channel, version, *, rendering=None, rendering_span=None, edits=()):
+def vector_inputs(model, raw, revision, spans, channel, version, *, checkpoint=False,
+                  rendering=None, rendering_span=None, edits=()):
     """Yield locators and exact model inputs, with rendering bytes inserted into original chunks."""
-    for chunk in chunks.split(model, raw, spans, version):
+    split = chunks.checkpoint_chunks if checkpoint else chunks.split
+    for chunk in split(model, raw, spans, version):
         text = raw[chunk.start:chunk.end]
         if rendering is not None:
             if not any(number == rendering_span for number, _, _ in chunk.spans):
@@ -132,8 +134,9 @@ def _seal_vector(tenant, segment, key, locator, vector, number):
     raw = vector.tobytes()
     if len(raw) != embedding.DIMENSIONS * 4:
         raise ValueError("invalid vector length")
-    return crypto.seal(key, tenant, segment.identity, segment.associated_data(f"vector/{number}"),
-                       raw + canonical.dumps(locator.data()))
+    data = raw + canonical.dumps(locator.data())
+    return crypto.seal(key() if callable(key) else key, tenant, segment.identity,
+                       segment.associated_data(f"vector/{number}"), data)
 
 
 class Builder:
@@ -153,6 +156,7 @@ class Builder:
         self.count += 1
 
     def seal(self, key):
+        """Check a live key after preparing each body, including the vector digest."""
         summary = index.encode(self.tenant, self.segment, index.SUMMARY, key,
                                {"body_digest": index.digest(self.body)})
         stats = index.encode(self.tenant, self.segment, index.STATISTICS, key, {"vectors": self.count})
@@ -279,7 +283,7 @@ def decrypt_copy(conn, jobs, segment, stamp, stop=None):
     parts = segment_body(conn, jobs.tenant, segment)
     if parts is None:
         raise UpmsError("payload_unavailable", reason="body_missing")
-    lease = jobs.segment_key(conn, segment, fresh=True)
+    lease = jobs.segment_key(conn, segment, cache=False)
     rows = []
     size = 0
     for locator, vector in vectors(jobs.tenant, segment, parts, lease, jobs.clock):
@@ -301,26 +305,39 @@ def current_rendering(segment, locator):
 
 
 def _eligible_vectors(conn, jobs, segment, stamp, epoch, eligible, surviving, timing, stop, query):
-    cache = jobs.segment_cache
+    cache, keys = jobs.segment_cache, jobs.committer.key_cache
+    crypto.uses(segment.identity)           # also a copy that is there already
     entry = cache.get(segment.identity, stamp, epoch, segment.scope)
-    if entry is None:
+    if entry is None or not keys.takes(entry.unwrapped_at):
         start = time.monotonic()
         try:
-            entry = decrypt_copy(conn, jobs, segment, stamp, stop)
-            cache.put(segment.identity, entry, epoch)
+            anew = decrypt_copy(conn, jobs, segment, stamp, stop)
+            cache.put(segment.identity, anew, epoch)
+            entry = anew
+        except crypto.KmsUnavailable:
+            if entry is None:
+                raise
+            timing = None                   # nothing was decrypted: the copy near its end serves until then (KMS-1)
         finally:
             if timing is not None:
                 timing["segments_decrypted_on_demand"] += 1
                 timing["segment_decryption_ms"] += (time.monotonic() - start) * 1000
-    for number, (locator, vector) in enumerate(entry.rows, 1):
-        if number % 256 == 0 and stop is not None and stop():
+    entry, _ = keys.timed(lambda: entry, entry.unwrapped_at)
+
+    def alive():
+        crypto.check()                      # a younger copy does not outlast the work that took it
+        entry.check(jobs.clock)
+
+    for done, (locator, vector) in enumerate(entry.rows, 1):
+        if done % 256 == 0 and stop is not None and stop():
             raise UpmsError("payload_unavailable", reason="work_budget")
         if not cache.current(segment.scope, epoch):
             raise UpmsError("payload_unavailable", reason="key")
-        entry.check(jobs.clock)
+        alive()
         if current_rendering(segment, locator) and locator.survives(surviving) and eligible(locator):
+            alive()                         # the look for the caller's rights can wait
             value = vector if query is None else float(query @ vector)
-            entry.check(jobs.clock)
+            alive()
             yield locator, value
 
 
@@ -334,8 +351,8 @@ def rewrite(jobs, txn, previous, parts):
         surviving = eligible_spans(conn, tenant, previous.scope, previous.last)
         for locator, vector in vectors(tenant, previous, parts, old_key, jobs.clock):
             if current_rendering(previous, locator) and locator.survives(surviving):
-                builder.add(locator, vector, new_key.use(jobs.clock))
-        parts = builder.seal(new_key.use(jobs.clock))
+                builder.add(locator, vector, lambda: new_key.use(jobs.clock))
+        parts = builder.seal(lambda: new_key.use(jobs.clock))
         new_key.use(jobs.clock)
         return replacement, parts
 
@@ -365,14 +382,14 @@ def ready_scopes(conn, tenant, version=None, *, allow_damaged=False):
 
 def queue_rewrite(txn, scope, target):
     """A correction retains old fidelity but schedules erasure of affected A representations."""
-    txn.conn.execute("INSERT INTO serving.a_cleanup (tenant_id, scope_id) VALUES (%s,%s)"
-                     " ON CONFLICT DO NOTHING", (txn.tenant_id, scope))
-    txn.conn.execute(
-        "INSERT INTO serving.a_rewrite (tenant_id, scope_id, segment_id)"
-        " SELECT DISTINCT s.tenant_id, s.scope_id, s.segment_id FROM canonical.segment s"
-        f" JOIN canonical.record r ON {index.SEGMENT_REVISION_JOIN}"
-        " WHERE s.tenant_id = %s AND s.scope_id = %s AND s.tier = 'A' AND s.state IN ('published','building')"
-        " AND (r.revision_id = %s OR EXISTS (SELECT 1 FROM canonical.rendering ren"
-        " WHERE ren.tenant_id = r.tenant_id AND ren.revision_id = r.revision_id"
-        " AND (ren.of_revision = %s OR ren.edit_link_refs ? %s))) ON CONFLICT DO NOTHING",
-        (txn.tenant_id, scope, target, target, target))
+    from .deletion import _affected
+
+    # Start from the few revisions concerned: a join from the segments reads every record of the scope (F-P40-01).
+    # A rendering in another scope can name the target.
+    affected = _affected(txn.conn, txn.tenant_id, [target], tier="A")
+    txn.conn.execute("INSERT INTO serving.a_cleanup (tenant_id, scope_id) SELECT %s, unnest(%s::text[])"
+                     " ON CONFLICT DO NOTHING", (txn.tenant_id, sorted({scope, *(home for home, *_ in affected)})))
+    parts = {part: home for home, _, part, _, listed in affected if listed}
+    txn.conn.execute("INSERT INTO serving.a_rewrite (tenant_id, scope_id, segment_id)"
+                     " SELECT %s, * FROM unnest(%s::text[], %s::text[]) ON CONFLICT DO NOTHING",
+                     (txn.tenant_id, list(parts.values()), list(parts)))

@@ -1,6 +1,7 @@
 """Increment 16c-8a cases through the canonical and send owners."""
 from contextlib import contextmanager, redirect_stderr
 import ctypes
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import io
@@ -11,7 +12,7 @@ import re
 import signal
 import subprocess
 import sys
-from time import perf_counter_ns
+from time import monotonic, perf_counter_ns, sleep
 from pathlib import Path
 import unittest
 from types import SimpleNamespace
@@ -20,11 +21,11 @@ from unittest.mock import patch
 import psycopg
 from psycopg import sql
 
-from upms import archive, authz, capture, config, coordination, crypto, deletion, e2, embedding, eq, lang, lexical, mcp
-from upms import overview, release, search, sessions, tokens
+from upms import analyzer, archive, authz, borders, capture, config, coordination, crypto, deletion, e2, embedding, eq, index
+from upms import index_jobs, index_reference, lang, lexical, mcp, overview, release, search, sessions, tokens
 from upms.errors import UpmsError
 from upms.ids import new_id
-from upms.index_jobs import APPEND
+from upms.index_jobs import APPEND, REBUILD
 from upms.segment_cache import SegmentCache
 
 from . import write_tap
@@ -34,6 +35,7 @@ from .base import cluster
 from . import test_coordination
 from .test_coordination import CoordinationCase
 from .test_increment11a_db import SearchCase, word
+from .test_overview import SCAN_CLOCK
 from .test_increment16c_db import BatchFixture
 from .test_increment10b import MODEL_DIR
 from .test_lifecycle import LifecycleCase
@@ -161,7 +163,9 @@ class CaptureTime(LifecycleCase):
                 self.inst.projection.drain_ready(128)
             return made
 
+        # SCAN_CLOCK: on a busy host the 0.2 s scan limit would cut the answer, whatever the cutoff.
         with (patch.object(self.inst.committer, "_begin", side_effect=allocate),
+              patch.object(overview, "time", SCAN_CLOCK),
               patch.object(overview, "datetime", wraps=datetime) as read_clock):
             read_clock.now.side_effect = lambda zone: clock
             cutoff = cut - timedelta(hours=168)
@@ -186,6 +190,23 @@ class CaptureTime(LifecycleCase):
                                      "the overview does not show the observed time and its precision")
                 self.assertLessEqual(recent.keys(), stored, "the projection dropped an event at the cutoff")
                 self.assertFalse(before.keys() & stored, "the projection kept an event from before the cutoff")
+
+    def test_V3_a_clock_change_in_the_database_zone_leaves_168_hours(self):
+        (database,), = self.sql("SELECT current_database()")
+        zone = sql.SQL("ALTER DATABASE {} SET timezone TO 'America/New_York'").format(sql.Identifier(database))
+        reset = sql.SQL("ALTER DATABASE {} RESET timezone").format(sql.Identifier(database))
+        self.sql(zone)
+        self.addCleanup(self.sql, reset)
+        # New York's week before each November cut has 169 hours, the one before each March cut 167.
+        for late, cut in ((False, datetime(2026, 11, 4, 12, tzinfo=timezone.utc)),
+                          (False, datetime(2027, 3, 17, 12, tzinfo=timezone.utc)),
+                          (True, datetime(2027, 11, 10, 12, tzinfo=timezone.utc)),
+                          (True, datetime(2028, 3, 15, 12, tzinfo=timezone.utc))):
+            with self.subTest(late=late, cut=cut.isoformat()):
+                before, recent, lines, stored = self.at_the_cutoff(cut, late=late)
+                self.assertEqual((recent.keys() - lines.keys(), before.keys() & lines.keys()), (set(), set()),
+                                 "served overview")
+                self.assertEqual((recent.keys() - stored, before.keys() & stored), (set(), set()), "stored projection")
 
     def test_S8_r2_overview_has_no_user_visible_late_objection_history(self):
         self.turn(role="user", text="A line for the orientation projection.")
@@ -458,6 +479,557 @@ class MixedQuery(SearchCase):
                 self.assertEqual(ask(query_text=query, alternatives=[alternative])[0], everything)
         self.assertEqual(ask(query_text="部署")[0], {chinese, mixed, sentence})
         self.assertEqual(ask(query_text="deployment")[0], {english, mixed})
+
+
+class UntoldScriptCase(SearchCase):
+    """W-46 with Amendment 10, question 3 (D-221): D4 §§9.1, 9.5; D2 §3 item 1. The tags are those of the real
+    splitter; the explicit ones are the owner's corrections. Each test is alone in its class, as in ``MixedQuery``."""
+
+    def notes(self):
+        self.shared = self.capture_text("工作部署已完成")
+        self.simplified, self.traditional = self.capture_text("部署"), self.capture_text("部署")
+        self.run = self.capture_text("環境變數設定於中文字典")
+        self.issue = self.capture_text("The deployment waits for BUG-4242.")
+        for revision, tag in ((self.simplified, "zh-Hans"), (self.traditional, "zh-Hant"), (self.run, "zh-Hant")):
+            self.assertIsNone(self.mutate("correct", revision, conn=self.owner, request_id=new_id(),
+                                          language_tag={"span": 0, "tag": tag})["error"])
+        self.refs = {(r, 0) for r in (self.shared, self.simplified, self.traditional, self.run, self.issue)}
+
+    def ask(self, text, language=None, script=None):
+        """The answer of the exact route for ``text``, with the splitter's tag unless one is given."""
+        if language is None:
+            tag, = lang.tag(text)
+            self.assertEqual((tag.language, tag.script), ("zh", "Hani"))
+            language, script = tag.language, tag.script
+        snap = self.snap(self.refs)
+        return self.jobs.evaluate(snap, snap.compile(lexical.Term(text), language, script))
+
+    def lanes(self, term, version=None):
+        """The postings of ``term`` in E1: the streams for each span."""
+        found = {}
+        snap = self.snap()
+        for segment in snap.segments:
+            key = self.jobs.index_key(snap.conn, self.scope, segment.key_version).use(self.jobs.clock)
+            body, = snap.conn.execute("SELECT postings FROM serving.e1_body WHERE segment_id = %s",
+                                      (segment.identity,)).fetchone()
+            keyed = analyzer.keyed_term(key, term, version=version or segment.version).hex()
+            for revision, number, lanes in index.decode(self.tenant, segment, index.POSTINGS, key, body).get(keyed, ()):
+                found[revision, number] = {lane[0] for lane in lanes}
+        return found
+
+    def versions(self, state="published"):
+        return set(self.sql("SELECT tier, coalesce(analyzer_version, extractor_version) FROM canonical.segment"
+                            " WHERE tenant_id = %s AND scope_id = %s AND state = %s AND tier <> 'A'",
+                            (self.tenant, self.scope, state)))
+
+
+class UntoldScript(UntoldScriptCase):
+    def test_W46_shared_characters_use_the_Chinese_rule_and_the_fallback(self):
+        self.notes()
+        self.build()
+        tags = self.sql("SELECT revision_id, span_no, language, script FROM canonical.span WHERE revision_id = ANY(%s)",
+                        ([ref for ref, _ in self.refs],))
+        self.assertEqual({row[0]: row[2:] for row in tags}, {
+            self.shared: ("zh", "Hani"), self.simplified: ("zh-Hans", "Hani"), self.traditional: ("zh-Hant", "Hani"),
+            self.run: ("zh-Hant", "Hant"), self.issue: ("en", "Latn")})
+        shared, simplified, traditional, run = (
+            (r, 0) for r in (self.shared, self.simplified, self.traditional, self.run))
+        self.assertEqual(self.lanes("部署"), {shared: {"word", "bigram"}, simplified: {"word", "bigram"}})
+        self.assertEqual(self.lanes("中文字"), {run: {"trigram"}})
+
+        # Two characters: postings of words and pairs alone, at the exact bytes of the original.
+        out = self.ask("部署")
+        self.assertEqual(out.matches, {shared: ((6, 12),), simplified: ((0, 6),)})
+        self.assertEqual({ref: out.unevaluated_spans.get(ref) for ref in (traditional, run)},
+                         dict.fromkeys((traditional, run), "atom_not_representable"))
+        self.assertFalse(out.absence)
+        self.assertEqual(set(out.degraded), {traditional, run})
+        checked = self.jobs.verify_against_reference(self.snap(self.refs), lexical.Term("部署"), "zh", "Hani")
+        self.assertEqual({ref: set(hits) for ref, hits in checked.expected.items()},
+                         {shared: {(6, 12)}, simplified: {(0, 6)}})
+
+        # Three characters reach the traditional note too, by the fallback alone.
+        self.assertEqual(self.ask("中文字").matches, {run: ((21, 30),)})
+        checked = self.jobs.verify_against_reference(self.snap(self.refs), lexical.Term("中文字"), "zh", "Hani")
+        self.assertEqual((checked.outcome, set(checked.expected)), ("agreement", {run}))
+        self.assertEqual(self.ask("中文字", "zh-Hans").matches, {})
+
+        # The search says the same: it analyzes each query under every rule.
+        _, result, _ = self.search(query_text="部署", detail="full")
+        self.assertEqual(set(result["groups"]["exact"]), {self.shared, self.simplified})
+        self.assertEqual([(part["part"], part["reason"], part["spans"])
+                          for part in result["coverage"]["execution"]["skipped"] if part["route"] == "query_text"],
+                         [(part, "atom_not_representable", 2) for part in ("E1 segment", "spans")])
+        _, result, _ = self.search(query_text="中文字", detail="full")
+        self.assertEqual(set(result["groups"]["exact"]), {self.run})
+
+
+class RulesOfASearch(UntoldScriptCase):
+    """W-57 (Amendment 12, D-224; D4 §9.1): a search uses every rule, not only that of its own tag."""
+
+    def notes(self):
+        self.english, self.simplified, self.korean = map(self.capture_text, ("部署", "部署", "部署完成"))
+        for revision, tag in ((self.english, "en"), (self.simplified, "zh-Hans"), (self.korean, "ko")):
+            self.assertIsNone(self.mutate("correct", revision, conn=self.owner, request_id=new_id(),
+                                          language_tag={"span": 0, "tag": tag})["error"])
+        self.refs = {(r, 0) for r in (self.english, self.simplified, self.korean)}
+
+    def test_W57_a_search_finds_what_only_the_rule_of_another_tag_matches(self):
+        self.notes()
+        self.build()
+        self.assertEqual(dict(self.sql("SELECT revision_id, language FROM canonical.span WHERE revision_id = ANY(%s)",
+                                       ([ref for ref, _ in self.refs],))),
+                         {self.english: "en", self.simplified: "zh-Hans", self.korean: "ko"})
+        # (query, what it finds at which bytes, what the rule of the query's own tag finds)
+        for query, found, own in (
+                ("部署", {self.english: ((0, 6),), self.simplified: ((0, 6),)}, {self.simplified}),
+                ("部署完成", {self.korean: ((0, 12),)}, {self.korean})):     # by the fallback of W-46
+            with self.subTest(query=query):
+                self.assertEqual({ref for ref, _ in self.ask(query).matches}, own)      # the splitter's own tag: zh, Hani
+                self.assertEqual({ref: hits for (ref, _), hits in self.ask(query, "und").matches.items()}, found)
+                _, result, _ = self.search(query_text=query, detail="full")
+                self.assertEqual(set(result["groups"]["exact"]), set(found))
+                # F-B61-10: what the search itself says of each note, and where. Each note is its match, whole.
+                told = {item["revision_ref"]: (item["selected_span"], [
+                    {k: fact[k] for k in ("route", "representation", "match", "span")}
+                    for fact in item["exact_facts"]["route_matches"] if fact["route"] != "similarity"])
+                        for item in result["items"] if item["revision_ref"] in result["groups"]["exact"]}
+                self.assertEqual(told, {ref: ({"span": [ref, 0], "bytes": list(hit)}, [
+                    {"route": "lexical", "representation": "original", "match": "matched", "span": [ref, 0]}])
+                                        for ref, (hit,) in found.items()})
+
+
+FRAGMENT_NOTE = ("Some Chinese fragments can be missed. Try two or more consecutive Chinese characters within one "
+                 "passage, or three or more for text marked as traditional Chinese.")
+
+
+class FragmentCase(SearchCase):
+    """W-56 and the search part of W-58 (Amendments 12 and 13; D-224, D-225). A query names the notes that are its
+    population, so that each fixture stands alone."""
+
+    def corrected(self, revision, tag="zh", span=0):
+        self.assertIsNone(self.mutate("correct", revision, conn=self.owner, request_id=new_id(),
+                                      language_tag={"span": span, "tag": tag})["error"])
+        return revision
+
+    def only(self, *revisions):
+        population = search._population
+        return patch.object(search, "_population", lambda *args: tuple(
+            span for span in population(*args) if span.revision in revisions))
+
+    def ask(self, formula, *revisions):
+        """(hits, whether absence is stated, reasons, total) of the served answer."""
+        with self.only(*revisions):
+            envelope, result, text = self.search(self.session(), query_text="synthetic", routes={"lexical": formula})
+        self.assertIsNotNone(result, envelope)
+        coverage = result["coverage"]
+        noted = coverage["processing"].get("fragment_note")
+        self.assertIn(noted, (None, FRAGMENT_NOTE))
+        self.assertEqual(text.count(FRAGMENT_NOTE), int(noted is not None))
+        self.assertEqual("Some Chinese fragments can be missed." in text, noted is not None)
+        self.assertEqual(result["absence"] is not None, search.ABSENCE in text)
+        rows = [row for row in coverage["execution"]["skipped"] if row["route"] == "formula"]
+        fragments = [row for row in rows if row["reason"] != borders.REASON]
+        self.assertEqual("atom_not_representable" in text, bool(fragments))
+        reasons = {(row["reason"], row["spans"]) for row in rows}
+        self.assertEqual(noted is not None, bool(fragments), "the hint and the reason belong together")
+        return set(result["groups"]["exact"]), result["absence"] is not None, reasons, coverage["execution"]["total"]["status"]
+
+    def assert_open(self, formula, revision):
+        self.assertEqual(self.ask(formula, revision), (set(), False, {("atom_not_representable", 1)}, "unknown"), formula)
+
+    def assert_absent(self, formula, revision):
+        self.assertEqual(self.ask(formula, revision), (set(), True, set(), "exact"), formula)
+
+    def assert_hit(self, formula, revision, *ranges):
+        self.assertEqual(self.ask(formula, revision), ({revision}, False, set(), "exact"), formula)
+        self.assertEqual(self.agree(formula, {(revision, 0)}).matches, {(revision, 0): ranges})
+
+    def agree(self, formula, refs):
+        """The exact route and the reference agree on the hits and on what stays open."""
+        predicate, unknown = search.parse_formula(formula), set()
+        snap = self.snap(refs)
+        out = self.jobs.evaluate(snap, snap.compile(predicate, "und"))
+        expected = index_reference.match(predicate, "und", snap.spans, lambda span: self.jobs.read(snap.conn, span),
+                                         unknown=unknown)
+        self.assertEqual((out.matches, set(out.unevaluated_spans)), (expected, unknown), formula)
+        self.assertEqual(out.evaluated, refs - unknown, formula)
+        self.assertFalse(out.pruning_incident)
+        return out
+
+
+class ChineseFragments(FragmentCase):
+    def test_p46_context_shows_the_fragment_hint_with_the_skipped_reason(self):
+        from .test_session_capture import NONE, fields
+
+        revision = self.corrected(self.capture_text("完成，然后部署"), "zh-Hans")
+        self.build()
+        conn = self.session()
+        for objective, missing in (("部", True), ("部署", False)):
+            task = new_id()
+            self.assertIsNone(self.checkpoint({**fields(task), "objective": objective}, conn,
+                                              declarations=NONE)["error"])
+            with self.only(revision), patch.object(overview, "time", SCAN_CLOCK):
+                out = self.send(conn, "get_context", task_ref=task, detail="index")
+            self.assertIsNone(self.envelope(out)["error"])
+            coverage = json.loads(out["result"])["retrieval"]["coverage"]
+            reasons = {row["reason"] for row in coverage["skipped"]}
+            self.assertEqual("atom_not_representable" in reasons, missing)
+            self.assertEqual("atom_not_representable" in out["content"], missing)
+            self.assertEqual(coverage.get("fragment_note"), FRAGMENT_NOTE if missing else None)
+            self.assertEqual(FRAGMENT_NOTE in out["content"], missing)
+
+    def test_W56_a_fragment_that_the_Chinese_rule_can_miss_is_not_reported_as_absent(self):
+        text = "完成，然后部署"
+        self.capture_text("The deployment is complete.")
+        self.build()                                               # what follows is in the delta
+        told, untold = self.corrected(self.capture_text(text), "zh-Hans"), self.capture_text(text)
+        other = self.capture_text("回滚已完成")
+        self.assertEqual(self.sql("SELECT revision_id, language, byte_start, byte_end FROM canonical.span"
+                                  " WHERE revision_id = ANY(%s) ORDER BY language", ([told, untold],)),
+                         [(untold, "zh", 0, 21), (told, "zh-Hans", 0, 21)])
+        everything = {(told, 0), (untold, 0), (other, 0)}
+        formulas = [negation + atom for atom in ("然后部署", '"部署。"', "成，然后", "成，", "部", "回滚", "部abc", "2026部署")
+                    for negation in ("", "NOT ")]
+        formulas += ["回滚 AND 部", "回滚 OR 部", "NOT (回滚 AND 部)", "NOT (回滚 OR 部)", "(回滚 OR 部) AND 然后", "完成 AND NOT 部",
+                     "abc AND 部", "abc OR 部", "(完成 AND NOT 部) OR 然后部署", "(完成 OR NOT 部) AND 然后部署"]
+        for formula in formulas:
+            self.assertEqual(self.agree(formula, everything).delta.spans, 3)
+        self.build()
+        self.build(tier="A")
+        for formula in formulas:
+            self.agree(formula, everything)
+        late = self.capture_text(text)
+        for formula in formulas:
+            self.agree(formula, everything | {(late, 0)})          # one span in the delta
+        skipped = self.agree("部", everything)
+        self.assertEqual((len(skipped.pruned_segments), set(skipped.unevaluated_spans)), (1, everything))
+        self.assertEqual({(part.status, part.reason) for part in skipped.segments.values()},
+                         {("unevaluated", "atom_not_representable")})
+        self.build()
+        self.build(tier="E2")
+
+        for revision in (told, untold):
+            with self.subTest(revision=revision, told=revision == told):
+                self.assert_hit("然后部署", revision, (9, 21))
+                self.assert_hit('"部署。"', revision, (15, 21))
+                for atom in ("成，然后", "成，", "部"):
+                    self.assert_open(atom, revision)
+                    self.assert_open("NOT " + atom, revision)
+                self.assert_absent("回滚", revision)
+                self.assert_hit("NOT 回滚", revision, (0, 21))
+                # The other part of the formula decides: the fragment cannot change the answer.
+                self.assert_absent("回滚 AND 部", revision)
+                self.assert_absent("issue:#4242 AND 部", revision)
+                # Only the part that is certain confirms its bytes (D2 §10.5; F-B40-05).
+                self.assert_hit("(完成 AND NOT 部) OR 然后部署", revision, (9, 21))
+                hits, absent, reasons, total = self.ask("回滚 OR 部", revision, other)
+                self.assertEqual((hits, absent, reasons, total),
+                                 ({other}, False, {("atom_not_representable", 1)}, "unknown"))
+
+
+class OuterUnderscore(FragmentCase):
+    def test_W56_an_underscore_at_the_end_of_a_Chinese_fragment_hides_no_text(self):
+        """The underscore is punctuation (D4 §9.1) that the analyzer keeps as a word."""
+        cases = {"变量_数据库 已改名": '"_数据"', "把用户名_id改成空": '"户名_"', "请检查 变量__名 的值": '"变量_"',
+                 "请检查 id_用户 的值": '"_用户"', "请检查 id＿用户 的值": '"_用户"'}
+        self.capture_text("The deployment is complete.")
+        for tier in ("E1", "E2", "A"):
+            self.build(tier=tier)                       # what follows is in the delta
+        notes = {text: self.corrected(self.capture_text(text), "zh-Hans") for text in cases}
+        plain = self.corrected(self.capture_text("用户名称 2026 已经改名"), "zh-Hans")
+        self.assertEqual(self.sql("SELECT language FROM canonical.span WHERE revision_id = %s", (plain,)), [("zh-Hans",)])
+        whole = set()
+        for place in ("delta", "segment"):
+            for text, atom in cases.items():
+                with self.subTest(place, text=text):
+                    self.assertIn(atom.strip('"'), text.replace("＿", "_"))
+                    (spans,), = self.sql("SELECT count(*) FROM canonical.span WHERE revision_id = %s", (notes[text],))
+                    # In the delta a border stays possible, and leaves the span without a hit unknown (D4 §9.1, W-110).
+                    self.assertEqual(self.ask(atom, notes[text]), ({notes[text]}, False, set(), "exact")
+                                     if spans == 1 or place == "segment" else
+                                     ({notes[text]}, False, {(borders.REASON, spans - 1)}, "unknown"))
+                    if spans == 1:
+                        whole.add(text)                 # in a text of two spans the other one lacks the fragment
+                        self.assert_absent("NOT " + atom, notes[text])
+                    self.agree(atom, {(notes[text], 0), (plain, 0)})
+            self.assert_absent('"_回滚"', plain)
+            self.assertGreaterEqual(whole, {"变量_数据库 已改名", "请检查 变量__名 的值"})
+            self.assert_absent('"2026_"', plain)        # an atom without Han is asked as it is written
+            for tier in ("E1", "E2", "A"):
+                self.build(tier=tier)
+
+
+class HiddenFragments(FragmentCase):
+    def test_W56_W58_a_hidden_note_adds_no_reason_count_or_hint(self):
+        def answer(formula):
+            _, result, text = self.search(query_text="synthetic", routes={"lexical": formula}, detail="full")
+            execution = result["coverage"]["execution"]
+            self.assertNotIn("fragment_note", result["coverage"]["processing"])
+            self.assertNotIn(FRAGMENT_NOTE, text)
+            lines = [line for line in text.splitlines() if not line.startswith("[search plan ")]
+            return execution, result["groups"], result["absence"], lines
+
+        def hidden(text, script="Zyyy"):
+            revision = self.corrected(self.put(text, ((text, "und", script),)))
+            self.embargo(revision)
+            return revision
+
+        self.capture_text("The deployment is complete.")
+        self.build()
+        self.build(tier="A")
+        formulas = ("部", "NOT 部", "部署", "NOT 部署", "回滚 OR 部")
+        before = {formula: answer(formula) for formula in formulas}
+        self.assertEqual(before["部"][2], search.ABSENCE)
+        notes = [hidden("完成，然后部署"), hidden("後續部署")]
+        self.assertEqual(self.sql("SELECT script FROM canonical.span WHERE revision_id = ANY(%s) ORDER BY script", (notes,)),
+                         [("Hani",), ("Hant",)])
+        self.build()
+        self.build(tier="A")
+        for formula in formulas:
+            self.assertEqual(answer(formula), before[formula], formula)
+        # For the owner, who may read them, both are there.
+        snap = self.snap({(revision, 0) for revision in notes})
+        out = self.jobs.evaluate(snap, snap.compile(lexical.Term("部"), "und"))
+        self.assertEqual(set(out.unevaluated_spans), {(revision, 0) for revision in notes})
+
+
+class FragmentsAfterCorrection(FragmentCase):
+    def test_W58_a_search_follows_the_script_of_the_correction(self):
+        def note(text, script="Zyyy"):
+            return self.corrected(self.put(text, ((text, "und", script),)))
+
+        shared, simplified, traditional, kept = note("部署"), note("网络部署"), note("後續部署"), note("部署", "Hant")
+        mixed = {"Hani": note("完成，然后部署"), "Hans": note("完成，这样部署")}
+        rolled = note("回滾計劃")
+        uncorrected = self.put("後續部署", (("後續部署", "zh", "Hant"),))
+        everything = {(revision, 0) for revision in (shared, simplified, traditional, kept, rolled, *mixed.values())}
+        scripts = dict(self.sql("SELECT revision_id, script FROM canonical.span WHERE language = 'zh'"))
+        self.assertEqual([scripts[r] for r in (shared, simplified, traditional, kept, rolled, *mixed.values())],
+                         ["Hani", "Hans", "Hant", "Hant", "Hant", "Hani", "Hans"])
+        segment = self.build().identity
+        self.build(tier="A")
+        self.assert_hit("部署", shared, (0, 6))
+        self.assert_hit("部署", simplified, (6, 12))
+        self.assertEqual([lang.chinese_script(text) for text in ("络部署", "續部署", "络續部署")], ["Hans", "Hant", "Hani"])
+        for script, revision in mixed.items():
+            for atom in ("成，", "部", {"Hani": "成，然后", "Hans": "成，这样"}[script]):
+                with self.subTest(script=script, atom=atom):
+                    self.assert_open(atom, revision)
+                    self.assert_open("NOT " + atom, revision)
+        for revision in (traditional, kept):
+            for atom in ("部署", '" 部署 "', '"。部署，"', '"部署。"'):
+                with self.subTest(script="Hant", atom=atom):
+                    self.assert_open(atom, revision)
+                    self.assert_open("NOT " + atom, revision)
+        self.assert_hit("續部署", traditional, (3, 12))
+        self.assert_absent("回滾計", traditional)
+        self.assert_hit("NOT 回滾計", traditional, (0, 12))
+        self.assert_absent("回滾計 AND 部署", traditional)
+        self.assertEqual(self.ask("回滾計 OR 部署", traditional, rolled),
+                         ({rolled}, False, {("atom_not_representable", 1)}, "unknown"))
+        for formula in ("部署", "NOT 部署", '"部署。"', "回滾計", "NOT 回滾計", "回滾計 AND 部署", "回滾計 OR 部署", "部", "成，",
+                        "NOT 部", "續部署 AND NOT 部署"):
+            self.agree(formula, everything)
+        # The postings alone skip them: no text is read, only that of the confirmed hit.
+        read, hidden = self.jobs.read, {(traditional, 0), (kept, 0)}
+
+        def only_the_hit(conn, span):
+            self.assertEqual(span.ref, (rolled, 0), "a skipped span was read")
+            return read(conn, span)
+
+        for formula, refs in (('"部署。"', hidden), ("部署", hidden), ("部署 OR 回滾計", hidden | {(rolled, 0)})):
+            snap = self.snap(refs)
+            with self.subTest(skipped=formula), patch.object(self.jobs, "read", side_effect=only_the_hit):
+                skipped = self.jobs.evaluate(snap, snap.compile(search.parse_formula(formula), "und"))
+            self.assertEqual(set(skipped.unevaluated_spans), hidden)
+            self.assertEqual(set(skipped.matches), refs - hidden)
+            self.assertEqual(skipped.segments[segment].reason, "atom_not_representable")
+            self.assertEqual(skipped.pruned_segments, set())        # "部署" is in the dictionary: the postings decide
+        snap = self.snap(hidden)                                                # NOT reads the text: still open
+        negated = self.jobs.evaluate(snap, snap.compile(search.parse_formula("NOT 部署"), "und"))
+        self.assertEqual((negated.matches, set(negated.unevaluated_spans)), ({}, hidden))
+        self.assertEqual(self.ask("部署"), (set(), True, set(), "exact"))       # nothing to search: absence stands
+        # D4 §12.3 gives this rule to corrected spans. The note as captured keeps the rule it had.
+        snap = self.snap({(uncorrected, 0)})
+        out = self.jobs.evaluate(snap, snap.compile(lexical.Term("部署"), "und"))
+        self.assertEqual((out.matches, out.unevaluated_spans, out.fragment_spans),
+                         ({}, {(uncorrected, 0): "atom_not_representable"}, frozenset()))
+
+    def test_W58_an_atom_between_outer_marks_gets_the_same_answer(self):
+        """Amendment 13, Text 4 (F-B40-06): the fallback finds the atom without its outer punctuation and spaces."""
+        text = "新的回滾計畫，ABC，カタカナ"
+        self.capture_text("The deployment is complete.")
+        self.build()                                               # what follows is in the delta first
+        revision = self.corrected(self.put(text, ((text, "zh", "Hant"),)))
+        detected = self.put(text, ((text, "zh", "Hant"),))
+        asked = {"回滾計": ((6, 15),), "回滾計畫": ((6, 18),), "後續部": (), "回滾": None, "ABC": ((21, 24),),
+                 "カタカ": ((27, 36),), "カ": None, "ナイフ": ()}
+        for built in (False, True):
+            if built:
+                self.build()
+            snap, whole = self.snap({(revision, 0), (detected, 0)}), ((0, len(text.encode())),)
+            read = {span.ref: self.jobs.read(snap.conn, span) for span in snap.spans}
+
+            def answer(predicate):
+                out, unknown = self.jobs.evaluate(snap, snap.compile(predicate, "und")), set()
+                expected = index_reference.match(predicate, "und", snap.spans, lambda span: read[span.ref], unknown=unknown)
+                self.assertEqual((out.matches, set(out.unevaluated_spans)), (expected, unknown))
+                return out.matches, unknown
+
+            for atom, hits in asked.items():
+                for form in ("{}", "。{}。", " {} ", "（{}），"):
+                    with self.subTest(built=built, asked=form.format(atom)):
+                        term = lexical.Phrase(form.format(atom))
+                        matches, unknown = answer(term)
+                        self.assertEqual(matches.get((revision, 0)), hits or None)
+                        self.assertEqual((revision, 0) in unknown, hits is None)
+                        matches, unknown = answer(lexical.Not(term))
+                        self.assertEqual(matches.get((revision, 0)), whole if hits == () else None)
+                        self.assertEqual((revision, 0) in unknown, hits is None)
+            matches, _ = answer(lexical.Phrase("。回滾計。"))
+            self.assertNotIn((detected, 0), matches)                # nobody corrected it: it keeps the rule it had
+            answer(lexical.Phrase("。。。"))                          # nothing but marks: they stay
+        self.assert_hit('"。回滾計。"', revision, (6, 15))
+        self.assert_absent('NOT "。回滾計。"', revision)
+
+    def test_W58_a_job_from_before_the_correction_leaves_no_old_postings(self):
+        self.put("synthetic")
+        self.build()
+        revision = self.put("後續部署", (("後續部署", "und", "Zyyy"),))
+        with self.assertRaises(UpmsError) as refused:               # the job has the old label and generation
+            self.build(APPEND, before_publish=lambda segment: self.corrected(revision))
+        self.assertEqual(refused.exception.to_dict(), {"error": "revision_conflict", "reason": "e1_barrier"})
+        self.assertEqual(self.sql("SELECT language, script, analysis_generation FROM canonical.span WHERE revision_id = %s",
+                                  (revision,)), [("zh", "Hant", 1)])
+        for waiting in (1, 0):
+            found = self.agree("續部署", {(revision, 0)})
+            self.assertEqual((found.matches, found.delta.spans if found.delta else 0), ({(revision, 0): ((3, 12),)}, waiting))
+            self.assertEqual(set(self.agree("部署", {(revision, 0)}).unevaluated_spans), {(revision, 0)})
+            if waiting:
+                self.build(APPEND)
+
+    def test_W58_a_copy_without_the_mark_follows_the_correction_of_its_origin(self):
+        """D4 §12.3 (F-B40-04): redactions of an older version, also in an archive, kept no mark. What survives of the
+        origins tells it, whether or not their spans are still there."""
+        text = "後續部署；內部網址；其他內容"
+        cut = lambda source, start, end: self.applied("redact", source, conn=self.owner, remove_spans=[
+            {"byte_start": start, "byte_end": end}])["revision_id"]
+        corrected = self.corrected(self.put(text, ((text, "und", "Zyyy"),)))
+        detected = self.corrected(self.put("synthetic" + text, (("synthetic", "en", "Latn"), (text, "zh", "Hant"))), "fr")
+        copy = cut(corrected, 30, 42)
+        again, untouched = cut(copy, 15, 30), cut(detected, 24, 39)    # there, only another span was corrected
+        self.sql("UPDATE canonical.span SET language_corrected = false WHERE revision_id = ANY(%s)",
+                 ([copy, again, untouched],))
+        self.build()
+        self.build(tier="A")
+        for gone in (None, copy, corrected):
+            if gone is not None:                    # as after its deletion
+                self.sql("DELETE FROM canonical.span WHERE revision_id = %s", (gone,))
+            with self.subTest(gone=gone):
+                self.assert_open("部署", again)
+                self.assert_open("NOT 部署", again)
+                self.assert_hit("續部署", again, (3, 12))
+                kept = [span.corrected for span in self.snap().spans if span.revision == untouched and span.script == "Hant"]
+                self.assertEqual(set(kept), {False})
+
+    def test_W58_a_rendering_of_a_corrected_text_is_compared_by_its_rule(self):
+        """The rendering adds the marks of the query. The words are its source's, which was corrected: no new hit."""
+        text = "新的回滾計畫"
+        revision = self.corrected(self.put(text, ((text, "zh", "Hant"),)))
+        rendered = self.envelope(self.ok(self.mcp, "add_rendering", request_id=new_id(), of_revision=revision, of_span=0,
+                                         declarations=[{"kind": "none"}], edits=[
+                                             {"insert_at": at, "text": "。", "basis": "punctuation", "link_ref": revision}
+                                             for at in (6, 15)]))["result"]["revision_id"]
+        self.build()
+        found = self.jobs.verify_against_reference(self.snap({(revision, 0), (rendered, 0)}), lexical.Phrase("。回滾計。"), "und")
+        self.assertEqual((found.outcome, found.execution.matches), ("agreement", {(revision, 0): ((6, 15),)}))
+        self.assertEqual(found.execution.satisfied, {(revision, 0), (rendered, 0)})
+
+    def test_W58_a_redacted_copy_keeps_the_rule_of_the_correction(self):
+        """F-GP43-04: the copy keeps the owner's tag and script, so also what the search may say about it."""
+        text = "後續部署；內部網址"
+        self.capture_text("The deployment is complete.")
+        self.build()                                               # what follows is in the delta first
+        corrected = self.corrected(self.put(text, ((text, "und", "Zyyy"),)))
+        detected = self.put(text, ((text, "zh", "Hant"),))
+        copies = [self.applied("redact", source, conn=self.owner, remove_spans=[{"byte_start": 12, "byte_end": 27}])
+                  ["revision_id"] for source in (corrected, detected)]
+        self.assertEqual([self.sql("SELECT language, script, language_corrected FROM canonical.span WHERE revision_id = %s",
+                                   (copy,)) for copy in copies], [[("zh", "Hant", True)], [("zh", "Hant", False)]])
+        copy = copies[0]
+        for built in (False, True):
+            if built:
+                self.build()
+                self.build(tier="A")
+            for atom in ("部署", '"部署。"', '" 部署 "'):
+                with self.subTest(built=built, atom=atom):
+                    self.assert_open(atom, copy)
+                    self.assert_open("NOT " + atom, copy)
+            self.assert_hit("續部署", copy, (3, 12))
+        self.assert_absent("內部網", copy)
+
+    def test_W58_lost_bytes_are_reported_beside_an_open_fragment(self):
+        lost, there = (self.corrected(self.put("後續部署", (("後續部署", "und", "Zyyy"),))) for _ in range(2))
+        self.build()
+        self.build(tier="A")
+        self.assertTrue(self.inst.store.remove(lost))
+        self.inst.committer.key_cache.drop_subject(lost)
+        with self.only(lost, there):
+            _, result, text = self.search(query_text="synthetic", routes={"lexical": "NOT 部署"}, detail="full")
+        rows = {(row["part"], row["reason"], row["spans"]) for row in result["coverage"]["execution"]["skipped"]
+                if row["route"] == "formula"}
+        self.assertEqual(rows, {("E1 segment", "canonical_or_key_unavailable", 2), ("spans", "atom_not_representable", 1)})
+        self.assertGreaterEqual(result["coverage"]["availability"]["unavailable_parts"]["value"], 1)
+        self.assertIn(FRAGMENT_NOTE, text)
+
+
+class IndexOfAnotherAnalyzer(UntoldScriptCase):
+    def test_W46_an_index_of_another_analyzer_is_never_read(self):
+        self.notes()
+        new, rule = analyzer.VERSION, analyzer.rule
+
+        def old_rule(language, script=None):
+            return "fallback" if (language, script) == ("zh", "Hani") else rule(language, script)
+
+        def structural():
+            return e2.lookup(self.snap(self.refs), eq.Structural("issue", "BUG-4242"), self.jobs)
+
+        def unread():
+            return patch.object(index, "decode", side_effect=AssertionError("an index of another analyzer was read"))
+
+        with patch.dict(index_jobs.VERSIONS, {"E1": "1", "E2": "1"}), patch.object(analyzer, "rule", old_rule):
+            self.build()
+            self.build(tier="E2")
+        self.assertEqual(self.versions(), {("E1", "1"), ("E2", "1")})
+        self.assertNotIn((self.shared, 0), self.lanes("部署"))
+        found = {(self.shared, 0), (self.simplified, 0)}
+        with unread():
+            out, values = self.ask("部署"), structural()
+        self.assertEqual(set(out.matches), found)
+        self.assertEqual({part.reason for part in out.segments.values()}, {"atom_not_representable"})
+        # Structural values are not read from the text at a query: the note is reported, never as absent.
+        self.assertEqual((values.routes, values.evaluated), ({}, set()))
+        # Both tiers are due without a request, as a rebuild and nothing else, since an append would add to a set
+        # that no plan of the new version uses (D4 §§9.3, 9.5). The very jobs that are due replace the old sets.
+        for tier in ("E1", "E2"):
+            due = [job for job in self.jobs.schedule(tier=tier) if job["scope"] == self.scope]
+            self.assertEqual([job["mode"] for job in due], [REBUILD], tier)
+            self.assertIsNotNone(self.builder().run_scheduled(**due[0]), tier)
+        self.assertEqual(self.versions(), {("E1", new), ("E2", eq.VERSION)})
+        self.assertNotIn("1", {version for _, version in self.versions()})
+        self.assertEqual(self.lanes("部署"), dict.fromkeys(found, {"word", "bigram"}))
+        self.assertEqual(self.lanes("部署", "1"), {})
+        self.assertEqual((set(self.ask("部署").matches), set(structural().routes)), (found, {(self.issue, 0)}))
+
+        # The reverse: a program of the old identity reads the text, not the new index.
+        with patch.object(analyzer, "VERSION", "1"), patch.object(analyzer, "rule", old_rule), unread():
+            snap = self.snap(self.refs)
+            plan = replace(snap.compile(lexical.Term("部署"), "zh-Hans"), version="1")
+            self.assertEqual(set(self.jobs.evaluate(snap, plan).matches), {(self.simplified, 0)})
+        with patch.object(eq, "VERSION", "1"), unread():
+            values = structural()
+        self.assertEqual((values.routes, values.evaluated), ({}, set()))
 
 
 class DerivedCustody(SearchCase):
@@ -803,12 +1375,12 @@ class MatchedWorlds(SearchCase):
         them can carry anything else. Returns the balance that the task has left."""
         sizes, texts, count = answer[0]["sizes"], answer[3], self.inst.delivery.sizer.count
         self.assertEqual(sizes["envelope_ref"], count(texts[0]))
-        # D4 10.10: the memory text is each excerpt, once as it is in the JSON and once as it is in the text;
-        # the structure is the rest of the two.
+        # D4 10.10: the memory text is each excerpt, once as it is in the JSON and once as it is in the text,
+        # quoted in both; the structure is the rest of the two.
         excerpts = [item[part] for item in answer[1]["items"] for part in ("excerpt", "original_excerpt") if item.get(part)]
         for excerpt in excerpts:
-            self.assertIn(excerpt, answer[2])
-        memory = sum(count(excerpt) + count(json.dumps(excerpt, ensure_ascii=False)) for excerpt in excerpts)
+            self.assertIn(json.dumps(excerpt, ensure_ascii=False), answer[2])
+        memory = sum(2 * count(json.dumps(excerpt, ensure_ascii=False)) for excerpt in excerpts)
         self.assertEqual((sizes["content_ref"], sizes["structure_ref"]), (memory, sum(map(count, texts[1:])) - memory))
         self.assertEqual(answer[0]["bounds"]["task_remaining"], balance)
         return balance - sizes["content_ref"] - sizes["structure_ref"]
@@ -840,7 +1412,7 @@ class MatchedWorlds(SearchCase):
             elif isinstance(value, str) and words in value:
                 yield path
 
-        self.assertEqual(list(places(answer[1])), [("plan", "resolved", 0, "mention")])
+        self.assertEqual(list(places(answer[1])), [("plan", "unresolved", 0)])
         self.assertNotIn(words, answer[3][0])
         self.assertNotIn(words, answer[2])
 
@@ -953,18 +1525,18 @@ class DeliveryAndCoverage(MatchedWorlds):
         for envelope in (clean, ordinary):
             self.assertEqual(envelope["scope_note"], "results cover only records you may read")
         now = [0.0]
-        readable = authz.readable
+        readable = authz.readable_revisions
 
-        def cost(conn, caller, revision, *args, **kwargs):
-            allowed = readable(conn, caller, revision, *args, **kwargs)
-            if revision == private:
-                self.assertFalse(allowed)
+        def cost(conn, caller, revisions, *args, **kwargs):
+            allowed = readable(conn, caller, revisions, *args, **kwargs)
+            if private in revisions:
+                self.assertNotIn(private, allowed)
                 now[0] = 2 * search.WORK_BUDGET
             return allowed
 
         with (patch.object(search, "_query_vector", return_value=none),
               patch.object(search, "time", SimpleNamespace(monotonic=lambda: now[0])),
-              patch.object(authz, "readable", side_effect=cost)):
+              patch.object(authz, "readable_revisions", side_effect=cost)):
             observed_start = perf_counter_ns()
             limited, report, text = self.search(**prefix)
             cut_ns = perf_counter_ns() - observed_start
@@ -1010,16 +1582,16 @@ class DeliveryAndCoverage(MatchedWorlds):
         for tier in ("E1", "E2", "A"):
             self.build(tier=tier)
         now, stop_after = [0.0], [None]
-        readable, opened = authz.readable, search.coordination._open
+        readable, opened = authz.readable_revisions, search.coordination._open
 
         def spend(revision):
             if revision == stop_after[0]:
                 now[0] += 2 * search.WORK_BUDGET
 
-        def check(conn, caller, revision, *args, **kwargs):
-            allowed = readable(conn, caller, revision, *args, **kwargs)
-            self.assertEqual(allowed, revision not in hidden)
-            if not allowed:
+        def check(conn, caller, revisions, *args, **kwargs):
+            allowed = readable(conn, caller, revisions, *args, **kwargs)
+            self.assertEqual(set(revisions) - allowed, set(revisions) & set(hidden))
+            for revision in set(revisions) - allowed:
                 spend(revision)
             return allowed
 
@@ -1056,7 +1628,8 @@ class DeliveryAndCoverage(MatchedWorlds):
               patch.object(search, "_query_vector", return_value=(None, "embedding_model", 0)),
               patch.object(search, "_waiting_scope", same_time),
               patch.object(search, "time", SimpleNamespace(monotonic=lambda: now[0])),
-              patch.object(authz, "readable", side_effect=check),
+              patch.object(coordination, "CHECKED_ROWS", len(visible)),      # the hidden records are judged after these
+              patch.object(authz, "readable_revisions", side_effect=check),
               patch.object(search.coordination, "_open", side_effect=read)):
             clean = world("clean")
             stopped, stopped_followed = world("clean, stopped", visible[-1])
@@ -1148,7 +1721,7 @@ class DeliveryAndCoverage(MatchedWorlds):
 
     def record_residual(self, elapsed, complete, limited):
         """Case B: the status difference is recorded as the measured timing-and-resource residual."""
-        residual = {"case": "T148/T167 case B, matched worlds", "spec": "evidence 1.89",
+        residual = {"case": "T148/T167 case B, matched worlds", "spec": "evidence 1.90",
                     "written_at": datetime.now(timezone.utc).isoformat(), "elapsed_ns": elapsed,
                     "status_difference": [complete, limited],
                     "note": "development machine timing, injected resource stop; no constant-time claim (C-7.2-2)"}
@@ -1224,40 +1797,7 @@ def scan_files(case, root, needles):
 
 @unittest.skipUnless(test_restore_assembly.UNIX and test_restore.PG_BIN and MODEL_DIR,
                      "requires local daemon processes and pinned embedding model")
-class CrashStorage(test_restore_assembly.ProcessFixture, unittest.TestCase):
-    def setUp(self):
-        test_restore_assembly.ArchiveRestoreCommands.setUp(self)
-        self.stop()
-        path = Path(self.path)
-        path.write_text(f"embedding_model_dir = {json.dumps(MODEL_DIR)}\n" + path.read_text())
-        self.product_cfg = config.load(self.path)
-        self.start()
-        with self.client() as owner:
-            applied = owner.call("config_apply", request_id=new_id(), digest=self.product_cfg.digest)
-            self.assertEqual(applied["outcome"], "committed")
-            (scope, version, quota, grant), = self.sql_target(
-                "SELECT scope_id,revision_no,quota_bytes,default_session_grant FROM canonical.scope_config"
-                " ORDER BY revision_no DESC LIMIT 1")
-            update = owner.call("set_scope_config", request_id=new_id(), scope_id=scope,
-                                expected_revision=version, quota_bytes=quota, default_session_grant=grant,
-                                eligible_processors=["upms.lang", embedding.PROCESSOR])
-            self.assertEqual(update["outcome"], "committed")
-
-    capture = test_restore_assembly.ArchiveRestoreCommands.capture
-    preview = test_restore_assembly.ArchiveRestoreCommands.preview
-    armed = None
-
-    def child_env(self):
-        env = super().child_env()
-        if self.armed is not None:
-            env["UPMS_TEST_FAILPOINTS"] = f"{self.armed}=hold"
-        return env
-
-    def restart(self, armed):
-        self.stop()
-        self.armed = armed
-        self.start()
-
+class CrashStorage(test_restore_assembly.ServedProcess, unittest.TestCase):
     def assert_held_then_kill(self, needles):
         self.await_line(self.proc, (f"failpoint name={self.armed}".encode(),))
         try:
@@ -1270,30 +1810,6 @@ class CrashStorage(test_restore_assembly.ProcessFixture, unittest.TestCase):
         self.assertFalse(any(needle in stderr for needle in needles))
         scan_files(self, self.root, needles)
 
-    def worker(self, scope, tier="A"):
-        program = """
-import sys
-from upms import config, credentials, embedding, objectstore
-from upms.client import IndexClient
-from upms.process import disable_dumps
-from upms.worker import Worker
-disable_dumps()
-settings = config.load(sys.argv[1])
-places = credentials.CredentialPlaces(settings.owner_dir, settings.service_dir)
-store = objectstore.ObjectStore(settings.objects)
-try:
-    with IndexClient(settings.socket, places) as client:
-        segment = Worker(settings.tenant, settings.worker_conninfo(), store, client,
-                         admit_staging=True, model=embedding.LocalModel(settings.embedding_model_dir)
-                         ).build(sys.argv[2], "append", tier=sys.argv[3])
-        if segment is None:
-            raise SystemExit(1)
-finally:
-    store.close()
-"""
-        return subprocess.Popen([sys.executable, "-c", program, str(self.path), scope, tier],
-                                env=self.child_env(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-
     def test_S9_daemon_killed_at_segment_publication_and_purge_rewrite(self):
         marker = "SyntheticCobaltCommitProbe"
         needles = (marker.encode(), marker.lower().encode(), b"SyntheticCobaltMcpCustody",
@@ -1301,7 +1817,7 @@ finally:
         self.restart("segment.mid_publish")
         with self.client() as client:
             revision = self.capture(client, marker)
-            self.capture(client, "SyntheticCobaltMcpCustody")
+            survivor = self.capture(client, "SyntheticCobaltMcpCustody")
         (scope,), = self.sql_target("SELECT home_scope FROM canonical.record WHERE revision_id=%s", (revision,))
         with self.worker(scope) as process:
             try:
@@ -1342,28 +1858,64 @@ finally:
         self.restart("purge.mid_rewrite")
         with self.client() as client:
             confirmation = self.preview(client, revision)
-            out = client.call("delete_confirm", confirmation_token=confirmation, request_id=new_id())
-            self.assertIsNone(json.loads(out["envelope"])["error"])
+            out = json.loads(client.call("delete_confirm", confirmation_token=confirmation, request_id=new_id())["envelope"])
+            self.assertIsNone(out["error"])
+            deletion = out["result"]["deletion_id"]
         self.assert_held_then_kill(needles)
         self.restart(None)
-        with self.client() as client:
+
+        def nothing_served(client):
             out = client.call("expand", revision=revision, detail="full")
             self.assertEqual(json.loads(out["envelope"])["error"], {"error": "not_found_or_unauthorized"})
+            for text, ref, served in ((marker, revision, False), ("SyntheticCobaltMcpCustody", survivor, True)):
+                found = test_restore_assembly.released(client, client.call("search", query_text=text, task_ref=new_id()))
+                self.assertEqual(ref in json.dumps(found), served, text)
+
+        with self.client() as client:
+            nothing_served(client)
+            # The restarted daemon takes the interrupted rewrite up again by itself and finishes it.
+            deadline, state = monotonic() + 60, None
+            while state not in ("purged_live", "managed_complete", "complete"):
+                self.assertLess(monotonic(), deadline, state)
+                (state,), = self.sql_target("SELECT state FROM canonical.deletion WHERE deletion_id=%s", (deletion,))
+                sleep(0.2)
+            nothing_served(client)
 
     def test_X3_a_killed_daemon_leaves_the_embedding_attempt_uncertain_and_the_retry_is_its_own(self):
         """The daemon process dies between the attempt's input and its outcome, and is started again."""
         self.restart("processing.after_input_before_outcome")
         with self.client() as client:
-            revision = self.capture(client, "Synthetic text for an interrupted embedding.")
-        (scope,), = self.sql_target("SELECT home_scope FROM canonical.record WHERE revision_id=%s", (revision,))
+            notes = [self.capture(client, f"Synthetic text {n} for an interrupted embedding.") for n in range(2)]
+            tagged = self.capture(client, "Synthetic text that no processor may receive.")
+            yes = client.call("restriction_tag_question", target=tagged, tag="fixture")["confirmation_token"]
+            self.assertEqual(client.call("add_restriction_tag", request_id=new_id(), target=tagged,
+                                         tag="fixture", confirmation_token=yes)["outcome"], "committed")
+        (scope,), = self.sql_target("SELECT home_scope FROM canonical.record WHERE revision_id=%s", (tagged,))
 
         def rows():
             return {identity: fields for identity, *fields in self.sql_target(
                 "SELECT revision_id,input_manifest_ref,outcome,completed_at,output_ref FROM canonical.processing"
                 " WHERE processing_kind='embedding' ORDER BY commit_position")}
 
+        # A direct capture is R (the raw source). Pin the marks before either job starts.
+        inputs = {ref: (["R"], []) for ref in notes}
+        self.assertEqual(self.sql_target("SELECT revision_id,source_classes,restriction_tags FROM canonical.record"
+                                         " WHERE revision_id=ANY(%s) ORDER BY revision_id", (notes,)),
+                         sorted((ref, *marks) for ref, marks in inputs.items()))
+        trace = Path(self.root, "attempt-inputs")
+        observe = """
+import hashlib
+original = embedding.Model.passage
+def checked(model, text, *args, **kwargs):
+    with open(sys.argv[4], "a") as stream:
+        print(hashlib.sha256(text.encode()).hexdigest(), file=stream, flush=True)
+    return original(model, text, *args, **kwargs)
+embedding.Model.passage = checked
+"""
+        expected_texts = [hashlib.sha256(f"Synthetic text {n} for an interrupted embedding.".encode()).hexdigest()
+                          for n in range(2)]
         self.assertEqual(rows(), {})
-        with self.worker(scope) as process:
+        with self.worker(scope, observe=observe, trace=trace) as process:
             try:
                 # The failpoint fires in the daemon itself, which is then killed.
                 self.await_line(self.proc, (b"failpoint name=processing.after_input_before_outcome",))
@@ -1371,13 +1923,16 @@ finally:
                 self.proc.kill()
                 self.assertEqual(self.proc.wait(20), -9)
             self.assertNotEqual(process.wait(20), 0)
+        self.assertCountEqual(trace.read_text().splitlines(), expected_texts)
+        trace.unlink()
         (first, (manifest, *open_fields)), = rows().items()
         self.assertEqual(open_fields, ["uncertain", None, None])
         self.restart(None)
         # The restart decides nothing about the dead attempt.
         self.assertEqual(rows(), {first: [manifest, "uncertain", None, None]})
-        with self.worker(scope) as process:
+        with self.worker(scope, observe=observe, trace=trace) as process:
             self.assertEqual(process.wait(30), 0)
+        self.assertCountEqual(trace.read_text().splitlines(), expected_texts)
         after = rows()
         self.assertEqual(after.pop(first), [manifest, "uncertain", None, None])
         # The retry: its own attempt, with its own manifest over the same input, and its own outcome.
@@ -1388,10 +1943,41 @@ finally:
         self.assertIsNotNone(completed_at)
         self.assertNotIn(first, (output, completion))
         self.assertNotEqual(own_manifest, manifest)
-        for reference in (manifest, own_manifest):
-            self.assertEqual(self.sql_target(
-                "SELECT count(*) FROM canonical.input_manifest WHERE manifest_id=%s AND input_revisions"
-                " @> jsonb_build_array(jsonb_build_object('revision_id', %s::text))", (reference, revision)), [(1,)])
+        # Each manifest names exactly what its attempt was given: both notes with their classes and tags, and
+        # the tagged record as excluded, not as input (D4 5.2, 9.2).
+        pinned = {name: hashlib.sha256((Path(MODEL_DIR) / file).read_bytes()).hexdigest()
+                  for name, file in (("model", "model.onnx"), ("tokenizer", "tokenizer.json"))}
+        for attempt, reference in (("killed", manifest), ("retry", own_manifest)):
+            with self.subTest(attempt=attempt):
+                (processor, named, coverage, position, snapshot, versions, policy), = self.sql_target(
+                    "SELECT processor_identity,input_revisions,input_coverage,commit_position,snapshot_position,versions,"
+                    "policy_refs FROM canonical.input_manifest WHERE manifest_id=%s", (reference,))
+                self.assertEqual(processor, "upms.e5@" + pinned["model"])
+                (program,), = self.sql_target("SELECT program_version FROM canonical.processing"
+                                              " WHERE input_manifest_ref=%s ORDER BY commit_position LIMIT 1", (reference,))
+                # D4 §9.7, pilot E5 v1. Construct the version independently of the processing rows.
+                settings = dict(number=1, chunker="span_windows", target=256, maximum=256, overlap=32,
+                                passage_prefix="query: ", header="none", header_maximum=0, renderings=False,
+                                model_revision="614241f622f53c4eeff9890bdc4f31cfecc418b3",
+                                model_hash=pinned["model"], tokenizer_hash=pinned["tokenizer"],
+                                numeric="float32", query_prefix="query: ", pooling="p7_masked_mean_l2",
+                                checkpoint_reference_lists="omitted")
+                expected = "e5-1-" + hashlib.sha256(json.dumps(settings, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+                self.assertEqual(program, expected)
+                self.assertEqual(versions, {"embedding": expected, **pinned})
+                self.assertEqual(self.sql_target("SELECT config_revision::text FROM canonical.scope WHERE scope_id=%s",
+                                                 (scope,)), [tuple(policy)])
+                self.assertEqual(sorted((item["revision_id"], item["source_classes"], item["restriction_tags"])
+                                        for item in named), sorted((ref, *marks) for ref, marks in inputs.items()))
+                self.assertEqual(coverage["excluded"], [{"revision_id": tagged, "reason": "processor_ineligible"}])
+                self.assertEqual(coverage["excluded_count"], 1)
+                self.assertEqual(coverage["spans"], 2)
+                self.assertEqual([item["fields"] for item in named], [["payload"], ["payload"]])
+                self.assertLess(snapshot, position)
+                self.assertEqual(self.sql_target("SELECT count(*) FROM canonical.record WHERE revision_id=ANY(%s)"
+                                                 " AND commit_position<=%s", ([*notes, tagged], snapshot)), [(3,)])
+        self.assertLess(*(self.sql_target("SELECT snapshot_position FROM canonical.input_manifest WHERE manifest_id=%s",
+                                          (reference,))[0][0] for reference in (manifest, own_manifest)))
         self.assertEqual(self.sql_target("SELECT segment_id FROM canonical.segment WHERE tier='A' AND state='published'"),
                          [(output,)])
 

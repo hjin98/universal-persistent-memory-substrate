@@ -42,8 +42,9 @@ _PREFIX = "v1."
 COMPACT_PREFIX = "v2."
 _COMPACT_HEADER = struct.Struct(">QQH")
 _INFO = b"upms/token/v1"
-_KINDS = ("snapshot", "watermark", "epoch", "continuation", "deletion_confirmation")
-LIFETIMES = {"continuation": 3600, "deletion_confirmation": None}
+_KINDS = ("snapshot", "watermark", "epoch", "continuation", "deletion_confirmation", "outside_confirmation",
+          "restriction_tag_confirmation", "history_expansion")
+LIFETIMES = {"continuation": 3600, "history_expansion": 3600, "deletion_confirmation": None, "outside_confirmation": None}
 
 
 def _key(server_key: bytes) -> bytes:
@@ -87,6 +88,11 @@ def _open_compact(body, tenant, principal, kind):
     if fingerprint and isinstance(extra, dict):
         extra["f"] = fingerprint.hex()
     return {"t": tenant, "p": principal, "s": scopes, "pos": position, "at_us": issued, "x": extra}
+
+
+# The form of a page of retrieval, its claim ``r``. From this one on a page says why its window had no vector.
+# An older page cannot, so nobody can give its window's reason again.
+RETRIEVAL_FORM = 2
 
 
 @dataclass(frozen=True)

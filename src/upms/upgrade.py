@@ -1,31 +1,32 @@
-"""``upms --config PATH upgrade`` (D4 §5.4; the migration and serving contract, proposal 0.4, M1 to M3,
-M7 to M9): migrate an instance's database on an isolated server that is this process's own child.
+"""``upms --config PATH upgrade`` (D4 §5.4, Amendment 8, D-219): the pending migrations of an existing
+instance, in one transaction on a private server that is this process's own child.
 
-With ``upmsd`` and every ``upms-worker`` stopped and the cluster stopped:
+With ``upmsd``, every worker and ``upms-backup`` stopped and the cluster stopped:
 
-1. Take the runtime lock without waiting, then refuse at once, before opening a database session,
-   starting a server or writing anything but the lease file: ``instance_busy`` (the lock is held),
-   ``cluster_status_unknown`` (``pg_ctl status`` gives no run state), ``cluster_running`` (any server;
-   with the lock held it cannot be an upgrade's), ``synchronous_replica`` (M9),
-   ``configuration_unreadable`` or ``socket_path``.
-2. Remove the private files of an attempt that ended before it published.
-3. Write the launch record, create a private socket directory, and start ``postgres`` there as a child
-   (``Server``). The child inherits the lock, so the lock is held while any process of that server
-   lives, and the kernel tells it to shut down when this process ends, however it ends.
-4. Check the registry on read-only sessions verified to belong to the child. This candidate has
-   no qualified recovery profile. A pending migration refuses before any migration write. A
-   previously started migration is refused before launch and its intent remains in custody.
-5. Stop the child, verify the stop, remove the private files and the record, and report. A failure after
-   step 1 does the same and reports its ``stage`` with ``maintenance`` ``stopped`` or ``unverified``; an
-   unverified stop, or a removal that fails, keeps the record. A subsequent run can retire an
-   interrupted preparation after verifying exclusion.
+1. Take the runtime locks without waiting (``instance_busy``), pin the stopped cluster, and refuse a
+   synchronous standby, a routed or foreign configuration, and any custody of Gate B. Nothing is started
+   or written before this.
+2. Start ``postgres`` as a child (``Server``) on a private socket that admits only the bootstrap
+   superuser. The child inherits the locks, so they are held while any process of that server lives, and
+   the kernel tells it to shut down when this process ends, however it ends.
+3. Decide an earlier attempt's mark, check the plan, look at the fallback with the owner's recovery key,
+   and let the owner confirm. Then write the mark, make every step, compare, commit and remove the mark
+   (``upgrade_in_place.py``, ``upgrade_fallback.py``, ``upgrade_mark.py``).
+4. Stop the child, verify the stop, remove the private directory, and report.
 
-This process signals its own child and nothing else: no other server is ever stopped.
+Every refusal is ``schema_unsupported`` with a ``reason``; one after step 1 also names its ``stage`` and
+``maintenance``, ``stopped`` or ``unverified``. Only the mark keeps an instance closed: an attempt that
+ended without one leaves nothing that a start would mind. The private directory's name is made from the
+instance's endpoint, so the next attempt removes what a crash left there and nobody else's.
+
+This process signals its own child and nothing else: no other server is ever stopped. An instance
+that is enrolled for Gate B is refused before all this (``gate_b``).
 """
 from __future__ import annotations
 
 import ctypes
 import getpass
+import hashlib
 import os
 import re
 import secrets
@@ -36,12 +37,13 @@ import stat
 import struct
 import subprocess
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import replace
 
 import psycopg
 
 from . import config, daemon, gateb_entry, gateb_first_write, gateb_lock, gateb_protocol, restore, upgrade_custody
+from . import upgrade_in_place
 from .db import migrate
 from .errors import UpmsError
 from .gateb_adapter import Reconciliation, Target, Transaction
@@ -238,7 +240,7 @@ class Server:
         self.require_target(self.cfg.pg_data)
         self.require_target(config_value(self.cfg, self.target, "data_directory", data_fd=self._data))
         if self._cluster_status() == "running":
-            raise _refuse("cluster_running")
+            raise _refuse("instance_busy")
         self.system_identifier = self._control_field("Database system identifier")
         if re.fullmatch(r"[0-9]+", self.system_identifier) is None:
             raise _refuse("cluster_target_unverified")
@@ -288,7 +290,7 @@ class Server:
         self.require_maintenance_profile(settings)
         self.port = config_value(self.cfg, self.target, "port", data_fd=self._data)
         runtime = os.path.dirname(self.cfg.socket)
-        self.directory = os.path.join(runtime, PRIVATE + secrets.token_hex(4))
+        self.directory = os.path.join(runtime, PRIVATE + hashlib.sha256(os.fsencode(self.cfg.socket)).hexdigest()[:8])
         if len(os.fsencode(os.path.join(self.directory, f".s.PGSQL.{self.port}"))) > UNIX_PATH_MAX:
             raise _refuse("socket_path")
 
@@ -313,6 +315,20 @@ class Server:
         if "logical" in (wal_level, last_settings.get("wal_level")):
             raise _refuse("maintenance_profile")
 
+    def _listen(self) -> tuple[dict[str, str], str]:
+        """Where the private server listens, and its one ``pg_hba.conf`` line."""
+        return ({"listen_addresses": "", "unix_socket_directories": self.directory, "port": self.port},
+                f'local all "{self.user}" peer')
+
+    def _open(self, options: str) -> psycopg.Connection:
+        return psycopg.connect(host=self.directory, hostaddr="", port=self.port, dbname=self.cfg.database,
+                               user=self.user, connect_timeout=10, autocommit=True, options=options)
+
+    def _peer(self, conn: psycopg.Connection) -> int:
+        """The process at the other end of the session's socket."""
+        with socket.socket(fileno=os.dup(conn.pgconn.socket)) as peer:
+            return struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+
     def launch(self, *, source_capture=False) -> None:
         """Start ``postgres`` in the private directory: the child is the postmaster itself (F10)."""
         require_legacy_programs()
@@ -320,13 +336,13 @@ class Server:
             raise UpmsError("forbidden", reason="superuser_name")
         os.mkdir(self.directory, 0o700)
         hba = os.path.join(self.directory, "pg_hba.conf")
+        listen, rule = self._listen()
         with os.fdopen(os.open(hba, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "w") as f:
-            f.write(f'# upms upgrade: the bootstrap superuser only (contract 0.4, M1)\nlocal all "{self.user}" peer\n')
+            f.write(f"# upms upgrade: the bootstrap superuser only (D4 5.4)\n{rule}\n")
         # On the command line, so no file, ALTER SYSTEM or reload changes them while it runs (F13).
-        fixed = {"data_directory": self.target, "listen_addresses": "", "unix_socket_directories": self.directory,
-                 "port": self.port,
-                 "hba_file": hba, "wal_level": "replica", "synchronous_commit": "local", "fsync": "on", _SYNC: "",
-                 "max_logical_replication_workers": "0", **_MAINTENANCE_SETTINGS}
+        fixed = {"data_directory": self.target, **listen, "hba_file": hba, "wal_level": "replica",
+                 "synchronous_commit": "local", "fsync": "on", _SYNC: "",
+                 "max_logical_replication_workers": "0", **daemon.PG_LOG_SETTINGS, **_MAINTENANCE_SETTINGS}
         if source_capture:
             fixed.update(SOURCE_SETTINGS)
         argv = [os.path.join(self.cfg.pg_bin, "postgres"), "-D", self.target]
@@ -380,12 +396,9 @@ class Server:
         if source_capture:
             conn = psycopg.connect(self.capture_conninfo(), connect_timeout=10, autocommit=True)
         else:
-            conn = psycopg.connect(host=self.directory, hostaddr="", port=self.port, dbname=self.cfg.database,
-                                   user=self.user, connect_timeout=10, autocommit=True, options=options)
+            conn = self._open(options)
         try:
-            with socket.socket(fileno=os.dup(conn.pgconn.socket)) as peer:
-                pid, _uid, _gid = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-            if pid != self.child.pid:
+            if self._peer(conn) != self.child.pid:
                 raise _interrupted("connect")
             if source_capture:
                 check_source_settings(conn)
@@ -468,24 +481,10 @@ def checked_intent(cfg: config.Config, cluster: dict, *, registration=None, sour
     return previous
 
 
-def require_current_source(conn: psycopg.Connection) -> None:
-    """Check the pinned database without permitting an unqualified migration."""
-    with conn.transaction():
-        conn.execute("SET TRANSACTION READ ONLY")
-        enabled, = conn.execute("SELECT EXISTS (SELECT FROM pg_catalog.pg_subscription WHERE subenabled)").fetchone()
-        if enabled:
-            raise _refuse("maintenance_profile")
-        exists, = conn.execute("SELECT to_regclass('upms_migration.record') IS NOT NULL").fetchone()
-        if not exists:
-            raise UpmsError("schema_unsupported", reason="registry_missing")
-        try:
-            migrate.require_current(conn)
-        except UpmsError as error:
-            if error.fields.get("reason") != "migration_pending":
-                raise
-            raise UpmsError("schema_unsupported", reason="recovery_profile_unavailable",
-                            schema_version=error.fields["schema_version"],
-                            code_version=error.fields["code_version"]) from None
+def require_no_subscription(conn: psycopg.Connection) -> None:
+    enabled, = conn.execute("SELECT EXISTS (SELECT FROM pg_catalog.pg_subscription WHERE subenabled)").fetchone()
+    if enabled:
+        raise _refuse("maintenance_profile")
 
 
 def take_upgrade_lease(cfg: config.Config, stack: ExitStack) -> int:
@@ -544,6 +543,15 @@ def _upgrade_observer(entry):
         return entry._prepare_attestation(stopped, acquisition, preparing=preparing)
 
     return replace(target, live=observe(target, entry.lock).directories[0]), observe
+
+
+def prepare_gate_b(cfg, *, hook=None):
+    """Gate B's PREPARE, and what follows it, on an enrolled target. No command reaches it (§5.4 point 1)."""
+    with ExitStack() as stack:
+        entry = _gate_b_upgrade(cfg, stack)
+        if entry is None:
+            raise gateb_entry.refusal("no_owner_authorization")
+        _run_gate_b_upgrade(entry, hook or (lambda _: None))
 
 
 def reconcile_gate_b(cfg, *, hook=None):
@@ -735,53 +743,89 @@ def abandon_prepared(cfg: config.Config) -> None:
                             stage="abandon", maintenance="stopped") from None
 
 
-def upgrade(cfg: config.Config, *, hook=None) -> migrate.Report:
-    """Validate an existing instance under maintenance custody; see the module text."""
+# Codes that say no more than their reason does.
+_GENERAL = frozenset({"schema_unsupported", "unsupported_in_slice", "restore_incomplete", "forbidden"})
+
+
+def _as_refusal(error: UpmsError) -> UpmsError:
+    """§5.4 point 1: every refusal of an upgrade is ``schema_unsupported`` with a reason."""
+    if error.code in _GENERAL and "reason" in error.fields or error.fields.get("reason") == "key_deadline":
+        return UpmsError("schema_unsupported", **error.fields)
+    fields = {("detail" if name == "reason" else name): value for name, value in error.fields.items()}
+    return UpmsError("schema_unsupported", **{**fields, "reason": error.code})
+
+
+def _retire_record(cfg: config.Config, record: dict) -> None:
+    """Remove what a read-only attempt of an earlier build left, its launch record last."""
+    remove_attempt_files(cfg, record["directory"])
+    os.unlink(os.path.join(cfg.data_dir, daemon.LAUNCH_RECORD))
+    daemon._sync_directory(cfg.data_dir)
+
+
+def _in_place(cfg, server, *, look, confirm, give_up, hit) -> tuple[str, migrate.Report]:
+    """§5.4 points 2 to 5 on the private server: what this run did, and its report."""
+    nothing = migrate.Report(version=migrate.CODE_VERSION)
+    with server.connect(read_only=True) as conn:
+        settled = upgrade_in_place.settle_mark(conn, cfg, server.system_identifier, give_up=give_up, hook=hit)
+        if settled == "given_up":
+            return settled, migrate.Report(version=migrate.current_version(conn))
+        registry = upgrade_in_place.plan(conn, cfg)
+        require_no_subscription(conn)
+        if registry is None:
+            return settled or "current", nothing
+        if look is None:
+            raise _refuse("recovery_key_required")
+        request = {"dsn": conn.info.dsn, "system_identifier": server.system_identifier}
+        selected = look({**request, "again": False})
+        offer = upgrade_in_place.offer(conn, cfg, {"archive": selected})
+        hit("upgrade.before_confirmation")
+        if not confirm(offer):
+            raise _refuse("not_confirmed")
+    server.require_target(cfg.pg_data)
+    with server.connect() as conn:
+        look({**request, "again": True, "selected": selected})
+        return "upgraded", upgrade_in_place.apply(conn, cfg, registry, server.system_identifier, hit)
+
+
+def upgrade(cfg: config.Config, *, look=None, confirm=lambda offer: False, give_up=False, hook=None) -> migrate.Report:
+    """Upgrade, finish or give up; see the module text.
+
+    ``look`` selects and checks the fallback (``upgrade_fallback.spawn`` with the owner's kit), and
+    checks it again at its target after confirmation. A pending plan requires this check.
+    ``confirm`` is shown the archive and returns True to go on."""
     hit = hook or (lambda name: None)
     with ExitStack() as stack:
-        entry = _gate_b_upgrade(cfg, stack)
-        if entry is not None:
-            _run_gate_b_upgrade(entry, hit)
-            return migrate.Report()
-        stack.enter_context(child_reaping())
-        lease = take_upgrade_lease(cfg, stack)
-        stack.enter_context(libpq_defaults_cleared())
-        server = Server(cfg, lease)
-        stack.callback(server.close)
-        server.admit()
-        cluster = server.cluster_identity()
-        previous = checked_intent(cfg, cluster)
-        _require_no_capture_retry(previous)
-        if previous is not None and previous["phase"] == "migration_started":
-            raise UpmsError("schema_unsupported", reason="recovery_profile_unavailable")
-        intent = {"version": 1, "cluster": cluster, "directory": os.path.basename(server.directory),
-                  "phase": "prepared"}
-        intent_written = False
-        stage = "recover"
+        enrolled, _ = stack.enter_context(gateb_entry.endpoint_route(cfg))
+        if enrolled is not None:
+            raise upgrade_in_place.refuse("gate_b")     # §5.4 point 1; its own route is ``prepare_gate_b``
+        stage = done = None
+        server = None
         try:
+            stack.enter_context(child_reaping())
+            lease = take_upgrade_lease(cfg, stack)
+            stack.enter_context(libpq_defaults_cleared())
+            server = Server(cfg, lease)
+            stack.callback(server.close)
+            server.admit()
+            previous = checked_intent(cfg, server.cluster_identity())
+            _require_no_capture_retry(previous)
+            if previous is not None and previous["phase"] == "migration_started":
+                raise UpmsError("schema_unsupported", reason="recovery_profile_unavailable")
+            stage = "recover"
             if previous is not None:
-                remove_attempt_files(cfg, previous["directory"])
-            try:
+                _retire_record(cfg, previous)
+            with suppress(FileNotFoundError):
                 os.unlink(os.path.join(cfg.data_dir, daemon.LAUNCH_RECORD + ".tmp"))
-            except FileNotFoundError:
-                pass
+            remove_attempt_files(cfg, os.path.basename(server.directory))
             stage = "start"
-            if os.path.lexists(server.directory):
-                raise _interrupted(stage)
-            daemon.write_launch_record(cfg, intent)
-            intent_written = True
-            hit("upgrade.after_launch_record")
+            hit("upgrade.before_launch")
             server.launch()
             hit("upgrade.after_launch")
             server.await_ready()
             hit("upgrade.after_maintenance_start")
             stage = "migrate"
             server.require_target(cfg.pg_data)
-            with server.connect(read_only=True) as conn:
-                require_current_source(conn)
-            stage = "validate"
-            with server.connect(read_only=True) as conn:
-                migrate.require_current(conn)               # publication only on this code's registry
+            done, report = _in_place(cfg, server, look=look, confirm=confirm, give_up=give_up, hit=hit)
             hit("upgrade.after_validation")
             stage = "stop"
             if not server.stop():
@@ -789,37 +833,25 @@ def upgrade(cfg: config.Config, *, hook=None) -> migrate.Report:
             hit("upgrade.after_stop")
             stage = "cleanup"
             server.require_target(cfg.pg_data)
-            remove_attempt_files(cfg, intent["directory"])
-            stage = "publish"
-            os.unlink(os.path.join(cfg.data_dir, daemon.LAUNCH_RECORD))
-            try:
-                daemon._sync_directory(cfg.data_dir)
-            except OSError:
-                raise UpmsError("schema_unsupported", reason="publication_uncertain") from None
+            remove_attempt_files(cfg, os.path.basename(server.directory))
         except BaseException as error:
-            stopped = server.stop()
-            target_unverified = isinstance(error, UpmsError) and error.fields.get("reason") == "cluster_target_unverified"
-            retirement_uncertain = False
-            if (stopped and not target_unverified and intent_written
-                    and stage not in ("recover", "cleanup", "publish")):
+            stopped = server is None or server.stop()
+            if stopped and stage not in (None, "recover", "cleanup"):
                 try:
                     server.require_target(cfg.pg_data)
-                    remove_attempt_files(cfg, intent["directory"])
-                    os.unlink(os.path.join(cfg.data_dir, daemon.LAUNCH_RECORD))
+                    remove_attempt_files(cfg, os.path.basename(server.directory))
                 except (OSError, UpmsError):
-                    pass  # Preserve pending custody; the command reports the original failure.
-                else:
-                    try:
-                        daemon._sync_directory(cfg.data_dir)
-                    except OSError:
-                        retirement_uncertain = True
+                    pass                                # the next attempt removes it; report the original failure
             if isinstance(error, (OSError, subprocess.SubprocessError, psycopg.Error)):
                 # Typed and content-free: the failure's class only.
-                error = _interrupted(stage, cause=type(error).__name__)
+                error = _interrupted(stage or "admission", cause=type(error).__name__)
             if isinstance(error, UpmsError):
-                error.fields.update(stage=stage, maintenance="stopped" if stopped else "unverified")
-                if retirement_uncertain:
-                    error.fields["coordination"] = "retirement_uncertain"
+                error = _as_refusal(error)
+                if stage is not None:
+                    error.fields.update(stage=stage, maintenance="stopped" if stopped else "unverified")
+                if done is not None:
+                    error.fields["done"] = done         # the store is settled; only the end of this run failed
                 raise error from None
             raise
-    return migrate.Report(version=migrate.CODE_VERSION)
+    report.state = done
+    return report

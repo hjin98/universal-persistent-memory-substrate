@@ -2,18 +2,25 @@
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import contextmanager
 from fractions import Fraction
 import hashlib
 import json
-from math import floor, fsum, isfinite
+from math import floor, fsum, isfinite, log
 from pathlib import Path
 import re
 import secrets
 
 import numpy as np
 
-from .analysis import METHOD, clopper_pearson, error_sample_size
-from .records import CLASSES, LANGUAGES, canonical, digest, read, write
+from .analysis import (BENCH_QUERY_KINDS, METHOD, check_answer_seeds,
+                       clopper_pearson, error_sample_size)
+from .records import CLASSES, LANGUAGES, canonical, digest, parse_packet, read, unique_index, write, write_bytes
+
+PROFILE_AUTHORITY = {
+    "D-243": "8036b95f20c842ccba42a077ddf1d82751d4fc232ca1737e30828fd0da374971",
+    "D-244": "19d63eaaef4010f7a0850829980285dc62224fe6bb905f587cb7fb3be0e85c43",
+}
 
 FREEZE_SCHEMA = {
     "d4_revision": str, "evidence_revision": str, "profile_revision": str,
@@ -128,9 +135,7 @@ def freeze(record):
         if (type(spec.get("size")) is not int or spec["size"] <= 0
                 or type(spec.get("seed")) is not int or spec["seed"] < 0):
             raise ValueError("sample size and seed must be frozen")
-    seeds = record["answer_seeds"]
-    if len(seeds) != 3 or any(type(seed) is not int for seed in seeds) or len(set(seeds)) != 3:
-        raise ValueError("freeze exactly three distinct answer seeds")
+    check_answer_seeds(record["answer_seeds"])
     baselines = record["baseline_versions"]
     if set(baselines) != {"B0", "B1", "B2"} or any(not _text(v) for v in baselines.values()):
         raise ValueError("freeze each baseline identity")
@@ -231,18 +236,61 @@ def _comparison_use(record):
     return use
 
 
+def _development_identities(development):
+    if not isinstance(development, dict) or set(development) != {"episodes", "origins"}:
+        raise ValueError("record earlier development episodes and origins")
+    episodes, origins = development["episodes"], development["origins"]
+    if (not isinstance(episodes, list) or any(not _text(episode) for episode in episodes)
+            or not isinstance(origins, list) or any(
+                not isinstance(origin, (tuple, list)) or len(origin) != 2
+                or origin[0] not in ("seed", "fact", "session") or not _text(origin[1]) for origin in origins)):
+        raise ValueError("invalid development episode or origin identity")
+    unique_index(episodes, lambda episode: episode, "development episode")
+    unique_index(origins, tuple, "development origin")
+
+
+class RefusedSubmission(ValueError):
+    pass
+
+
+@contextmanager
+def _submission(root, operation, packet):
+    """Keep submitted measurements separately from the single accepted slot."""
+    archive = Path(root) / "submissions"
+    archive.mkdir(mode=0o700, exist_ok=True)
+    try:
+        raw = json.dumps(packet, ensure_ascii=True, separators=(",", ":"), allow_nan=True).encode()
+    except (TypeError, ValueError):
+        raw = repr(packet).encode("utf-8", errors="backslashreplace")
+    name = f"{operation}-{hashlib.sha256(raw).hexdigest()}"
+    try:
+        write_bytes(archive / f"{name}.input.json", raw)
+    except FileExistsError:
+        pass  # The same bytes already have a private receipt.
+    try:
+        yield raw
+        canonical(packet)
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        detail = f"missing field {error.args[0]!r}" if isinstance(error, KeyError) else str(error)
+        try:
+            write(archive / f"{name}.refusal.json", {"operation": operation, "reason": detail})
+        except FileExistsError:
+            pass
+        raise RefusedSubmission(f"{operation}: {detail}") from error
+
+
 def initialize_paired_lineage(root, *, study_lineage, kind, attempt_schedule, development):
     if not _text(study_lineage) or kind not in {"comparative", "bench"}:
         raise ValueError("name the comparative or bench lineage")
     _schedule(attempt_schedule)
-    if set(development) != {"episodes", "origins"}:
-        raise ValueError("record earlier development identities")
+    _development_identities(development)
     root = Path(root)
-    root.mkdir(mode=0o700)
     state = {"study_lineage": study_lineage, "kind": kind, "attempt_schedule": attempt_schedule,
              "development": development}
+    identity = digest(state)
+    root.mkdir(mode=0o700)
     write(root / "lineage.json", state)
-    return {"lineage_digest": digest(state)}
+    return {"lineage_digest": identity}
 
 
 def _paired_history(root, record, kind, identities):
@@ -285,12 +333,94 @@ class IneligibleGenerator(ValueError):
 
 
 def require_eligible_generators(versions):
-    if "f-plant/4" in versions:
-        raise IneligibleGenerator("f-plant/4 is development only under F-16C1-R4-02")
+    # None has the reviewed phrasings of evidence 1.90 §6.6 for each kind of statement (F-16C1-R4-02).
+    if any(version in ("f-plant/3", "f-plant/4", "f-plant/5") for version in versions):
+        raise IneligibleGenerator("no f-plant version up to 5 meets every text rule of evidence §6.6")
+
+
+def _validation_conditions():
+    from .plant import CATEGORIES
+
+    return {"improvement": Fraction(0),
+            **{f"overall/{baseline}": Fraction(1, 20) for baseline in ("B0", "B1", "B2")},
+            **{f"{category}/{baseline}": Fraction(1, 5)
+               for category in CATEGORIES for baseline in ("B0", "B1", "B2")}}
+
+
+def _check_boundary_result(result, *, condition, margin, alpha, n, generator):
+    from .analysis import LOG_GUARD, _boundary_draws, _boundary_populations, _exact
+
+    if (result.get("passes") is not True or result.get("method") != METHOD
+            or result.get("generator") != generator or result.get("alpha") != _exact(alpha)
+            or result.get("condition") != condition or result.get("margin") != _exact(margin)
+            or type(result.get("unit_count")) is not int or result["unit_count"] != n
+            or type(result.get("seed")) is not int):
+        raise ValueError("validation result differs from the planned condition, size, level or generator")
+    populations, panels = result["populations"], result["reports"]
+    if set(panels) != set(populations) or result.get("population_digest") != digest(populations):
+        raise ValueError("validation results must cover the exact three boundary populations")
+    threshold = log(alpha.denominator) - log(alpha.numerator) + LOG_GUARD
+    for name, values, weights in _boundary_populations(populations, margin):
+        panel = panels[name]
+        items = panel["items"]
+        if (len(items) < 20000 or panel["n"] != len(items)
+                or any(type(row["rejected"]) is not bool or len(row["indices"]) != n
+                       or not _number(row["max_log_k"]) or row["rejected"] != (row["max_log_k"] >= threshold)
+                       or any(type(i) is not int or not 0 <= i < len(values) for i in row["indices"])
+                       for row in items)):
+            raise ValueError("boundary validation needs at least 20,000 complete draws per population")
+        draws = _boundary_draws(weights, n, result["seed"], name, len(items))
+        if any(row["indices"] != draw for row, draw in zip(items, draws, strict=True)):
+            raise ValueError("boundary draw identities or order differ from the recorded seed")
+        count = sum(row["rejected"] for row in items)
+        upper = clopper_pearson(count, len(items), 0.01, "upper")
+        if (panel["rejections"] != count or panel["upper_99"] != upper
+                or upper > float(alpha) or panel["passes"] is not True):
+            raise ValueError("boundary validation exceeds the planned level or has inconsistent counts")
+
+
+def _check_analysis_validation(record, result, alpha):
+    conditions = _validation_conditions()
+    plan, observed = record.get("validation_plan", {}), result.get("conditions", {})
+    if conditions.keys() != plan.keys() or plan.keys() != observed.keys():
+        raise ValueError("bind validation for every planned comparison condition")
+    if result.get("controls") != {"improvement": "pass", "decrease": "fail", "null": "inconclusive"}:
+        raise ValueError("report the three fixed analysis control dispositions")
+    gate = result.get("whole_gate", {})
+    if (type(gate.get("samples")) is not int or type(gate.get("passes")) is not int
+            or not 0 <= gate["passes"] <= gate["samples"] or gate["samples"] < 1):
+        raise ValueError("report the descriptive whole-gate counts")
+    generator = record["generator_versions"]["f-plant"]
+    for name, reports in observed.items():
+        sizes, margin = plan[name], conditions[name]
+        if (type(sizes) is not list or not sizes or any(type(n) is not int or not 30 <= n <= 200 for n in sizes)
+                or len(set(sizes)) != len(sizes) or (margin != Fraction(1, 5) and sizes != [200])
+                or sorted(row["unit_count"] for row in reports) != sorted(sizes)):
+            raise ValueError(f"validation sizes differ from the planned sizes: {name}")
+        for report in reports:
+            _check_boundary_result(report, condition=name, margin=margin, alpha=alpha,
+                                   n=report["unit_count"], generator=generator)
+
+
+def _check_prerequisite_disposition(name, result, generator):
+    expected = {"planning_shown_to_owner": "shown", "generator_human_audit": "approved",
+                "invariant_suite": "pass", "independence": "established"}
+    if (result.get("kind") != name or result.get("disposition") != expected[name]
+            or not _text(result.get("recorded_by")) or not _hash(result.get("evidence_digest"))):
+        raise ValueError(f"missing typed pre-freeze disposition: {name}")
+    if name == "generator_human_audit":
+        from .plant import audit_result
+
+        audit = result.get("audit", {})
+        if (audit.get("version") != generator or audit.get("void_version") is not False
+                or audit.get("failures") != [] or audit.get("sheet_digest") != result["evidence_digest"]
+                or not isinstance(result.get("sheet"), dict)
+                or canonical(audit) != canonical(audit_result(result["sheet"]))):
+            raise ValueError("the human audit must approve this generator with reviewed items")
 
 
 def _freeze_prerequisites(record):
-    from .diagnostics import SHORTCUT_VERSION
+    from .diagnostics import SHORTCUT_VERSION, verify_shortcut_report
 
     evidence = record.get("freeze_prerequisites", {})
     required = {"analysis_validation", "planning_shown_to_owner", "generator_human_audit",
@@ -308,18 +438,30 @@ def _freeze_prerequisites(record):
             raise ValueError("pre-freeze record is unavailable") from error
         if hashlib.sha256(raw).hexdigest() != entry["sha256"].lower():
             raise ValueError("pre-freeze record digest mismatch")
-        if name in {"analysis_validation", "shortcut_check"}:
-            result = json.loads(raw)
-            if (not isinstance(result, dict) or result.get("passes") is not True
+        if name not in required:
+            continue
+        result = parse_packet(raw)
+        if not isinstance(result, dict):
+            raise ValueError("pre-freeze records must be JSON objects")
+        if name == "analysis_validation":
+            _check_analysis_validation(record, result, alpha)
+        elif name == "shortcut_check":
+            if (result.get("passes") is not True
                     or result.get("method") != METHOD
                     or result.get("generator") != record["generator_versions"]["f-plant"]
                     or result.get("alpha") != [alpha.numerator, alpha.denominator]):
                 raise ValueError("prerequisite did not pass for the frozen method, generator and level")
-            if name == "shortcut_check" and (
+            if (
                     result.get("shortcuts") != SHORTCUT_VERSION
                     or result.get("context_budget") != record["context_budget"]["reference_tokens"]
                     or result.get("tokenizer") != record["reference_tokenizer"]):
                 raise ValueError("shortcut check differs from the frozen scorer, tokenizer or budget")
+            if not result.get("seeds") or set(result["seeds"]) & set(record["generator_seeds"].values()):
+                raise ValueError("the shortcut check needs seeds of its own")
+            verify_shortcut_report(result, Path(entry["path"]).parent / "draws",
+                                   tokenizer_path=record["reference_tokenizer_path"])
+        else:
+            _check_prerequisite_disposition(name, result, record["generator_versions"]["f-plant"])
 
 
 def _qualifying_comparison_freeze(record):
@@ -328,8 +470,9 @@ def _qualifying_comparison_freeze(record):
 
     versions = record["generator_versions"]
     require_eligible_generators(versions.values())
-    if (record["d4_revision"], record["evidence_revision"], record["profile_revision"]) != ("0.77", "1.79", "0.60"):
-        raise ValueError("qualifying comparison must bind the ratified D-208 revisions")
+    if ((record["d4_revision"], record["evidence_revision"], record["profile_revision"]) != ("0.86", "1.90", "0.61")
+            or record.get("profile_authority") != PROFILE_AUTHORITY):
+        raise ValueError("qualifying comparison must bind D-242 and profile 0.61 with D-243/D-244")
     if (versions.get("f-plant") != GENERATOR
             or not _text(record.get("reference_tokenizer_path"))
             or ReferenceTokens(record["reference_tokenizer_path"]).identity != record["reference_tokenizer"]):
@@ -405,7 +548,7 @@ def register_comparison(root, *, settings, generator_record, b2_applicable):
         if _read_comparison_draw_plan(root) != settings:
             raise ValueError("qualifying settings differ from the pre-draw plan")
     raw = Path(generator_record).read_bytes()
-    source = json.loads(raw)
+    source = parse_packet(raw)
     configuration = source["configuration"]
     all_generated = source["roster_source"]
     generated = [row for row in all_generated if row["split"] == split]
@@ -430,10 +573,11 @@ def register_comparison(root, *, settings, generator_record, b2_applicable):
         _verify_held_out_roster(settings, generated)
         identities = _identities([{**row, "class": "recall"} for row in generated])
         registration.update(identities=identities, earlier_attempts=_paired_history(root, record, "comparative", identities))
+    identity = digest(registration)
     if not qualifying:
         root.mkdir(mode=0o700)
     write(root / "registration.json", registration)
-    return {"registration_digest": digest(registration), "generator_digest": registration["generator_digest"],
+    return {"registration_digest": identity, "generator_digest": registration["generator_digest"],
             "result_kind": use, "qualification_allowed": qualifying}
 
 
@@ -458,15 +602,28 @@ def comparison_registration(root):
     return seal
 
 
-def submit_comparison(root, *, registration_digest, episodes):
+def submit_comparison(root, *, registration_digest, episodes, final_incomplete_reason=None):
     """Deposit an immutable packet produced under the preregistration."""
+    from .analysis import _comparison_rows, comparison_gaps, incomplete_fields
+
     record = comparison_registration(root)
-    if digest(record) != registration_digest:
-        raise ValueError("results do not identify the preregistration")
-    write(Path(root) / "results.json", {"registration_digest": registration_digest, "episodes": episodes})
     use = record["settings"]["analysis_use"]
+    packet = {"registration_digest": registration_digest, "episodes": episodes}
+    closure = {}
+    if final_incomplete_reason is not None:
+        packet["final_incomplete_reason"] = final_incomplete_reason
+    with _submission(root, "comparison", packet):
+        if digest(record) != registration_digest:
+            raise ValueError("results do not identify the preregistration")
+        if final_incomplete_reason is None:
+            _comparison_rows(episodes, record["settings"], qualifying=use == "qualification", require_complete=True)
+        else:
+            rows, missing = _comparison_rows(episodes, record["settings"], qualifying=use == "qualification")
+            closure = incomplete_fields(final_incomplete_reason, comparison_gaps(rows, missing))
+            packet.update(closure)
+    write(Path(root) / "results.json", packet)
     return {"registration_digest": registration_digest, "rows_digest": digest(episodes),
-            "result_kind": use, "qualification_allowed": use == "qualification"}
+            "result_kind": use, "qualification_allowed": use == "qualification" and not closure, **closure}
 
 
 def _indicators(row, x_max):
@@ -477,7 +634,7 @@ def _indicators(row, x_max):
     def indicator(name):
         value = row[name]
         if type(value) is not bool:
-            raise ValueError("an established indicator must be boolean")
+            raise ValueError(f"indicator {name} must be boolean")
         return value
 
     result = {"budget_limited_stops": indicator("budget_limited")}
@@ -521,7 +678,15 @@ def _matching(row, claim):
 
 
 def _measure(rows, claim, alpha, x_max):
-    values = [(row["request"], _indicators(row, x_max)[claim["rate"]]) for row in rows if _matching(row, claim)]
+    values = []
+    for row in rows:
+        if _matching(row, claim):
+            request = row["request"]
+            try:
+                value = _indicators(row, x_max)[claim["rate"]]
+            except (KeyError, TypeError, ValueError) as error:
+                raise ValueError(f"request {request}: {error}") from error
+            values.append((request, value))
     included = [(name, value) for name, value in values if value is not None]
     exclusions = [{"request": name, "reason": {
         "a_u": "kstar_unknown", "refusal": "reachability_unknown_or_not_reachable",
@@ -542,10 +707,12 @@ def _measure(rows, claim, alpha, x_max):
             "included": included, "exclusions": exclusions}
 
 
-def _structural(rows):
+def _structural(rows, counted):
     failures, groups = [], {}
     for row in rows:
-        checks = row["structural_checks"]
+        checks = row.get("structural_checks")
+        if not isinstance(checks, dict):
+            raise ValueError(f"request {row['request']}: structural_checks must be an object")
         required = {"no_false_negative_prune", "exact_route_agreement", "no_hidden_coverage",
                     "no_limitation_as_finding", "grounded_statements"}
         if row["class"] == "mutating_command":
@@ -557,13 +724,13 @@ def _structural(rows):
                 failures.append({"request": row["request"], "check": check})
         metrics = row["metrics"]
         for name in ("context", "engine", "internal_tokens"):
-            if not _number(metrics[name]) or not _number(metrics[name + "_limit"]):
-                raise ValueError("measured resource and effective limit required")
+            if not _number(metrics.get(name)) or not _number(metrics.get(name + "_limit")):
+                raise ValueError(f"request {row['request']}: measured {name} and effective limit required")
         if metrics["context"] > metrics["context_limit"]:
             failures.append({"request": row["request"], "check": "returned_context_limit"})
-        groups.setdefault((row["class"], row["family"]), []).append(metrics)
-    resource = []
-    for (cls, family), group in sorted(groups.items()):
+        groups.setdefault((row["request"] in counted, row["class"], row["family"]), []).append(metrics)
+    resource, supplementary = [], []
+    for (in_roster, cls, family), group in sorted(groups.items()):
         for name in ("engine", "internal_tokens"):
             # Effective limits can vary with a request. Normalize each measurement
             # to its own cap before taking the p95. Zero cap plus positive use fails.
@@ -572,10 +739,11 @@ def _structural(rows):
             ratios.extend(0 for value in zero_limits if value == 0)
             impossible = any(zero_limits)
             p95 = float(np.quantile(ratios, 0.95)) if ratios else None
-            resource.append({"class": cls, "family": family, "measure": name,
-                             "denominator": len(group), "p95_relative_to_cap": p95,
-                             "passes": not impossible and p95 is not None and p95 <= 1})
-    return failures, resource
+            panel = resource if in_roster else supplementary
+            panel.append({"class": cls, "family": family, "measure": name,
+                          "denominator": len(group), "p95_relative_to_cap": p95,
+                          "passes": not impossible and p95 is not None and p95 <= 1})
+    return failures, resource, supplementary
 
 
 def _verify_plan(plan, alpha):
@@ -598,6 +766,7 @@ def _verify_plan(plan, alpha):
             raise ValueError("invalid claim scope")
         seen.add((cls, lang, family))
     roster = plan["roster"]
+    unique_index(roster, lambda row: row.get("request"), "planned request")
     if not required <= seen or len(seen) != len(scopes) or not roster:
         raise ValueError("missing class-wide claim, duplicate scope or missing roster")
     if {row["class"] for row in roster} != set(declared):
@@ -672,7 +841,7 @@ def calibration_rates(rows, *, x_max):
     if any(row["split"] != "development" for row in rows):
         raise ValueError("calibration rate estimates use development requests only")
     groups = {}
-    for row in rows:
+    for row in unique_index(rows, lambda row: row.get("request"), "development request").values():
         counts = groups.setdefault((row["class"], row["family"], row["language"]), {})
         for rate, observed in _indicators(row, x_max).items():
             counts.setdefault(rate, Counter())[str(observed)] += 1
@@ -687,10 +856,10 @@ class Lineage:
 
     def initialize(self, *, schedule, development):
         _schedule(schedule)
+        _development_identities(development)
+        state = {"schedule": schedule, "development": development, "development_digest": digest(development)}
         self.root.mkdir(mode=0o700)
-        write(self.root / "lineage.json", {"schedule": schedule,
-                                          "development": development,
-                                          "development_digest": digest(development)})
+        write(self.root / "lineage.json", state)
 
     def _prior(self):
         base = read(self.root / "lineage.json")
@@ -747,68 +916,70 @@ class Lineage:
         write(self.root / f"{number:08}.plan.json", record)
         return record
 
-    def assess(self, number, rows):
+    def assess(self, number, rows, *, final_incomplete_reason=None):
         base, history = self._prior()
         if number != len(history) or number < 1 or history[-1][1] is not None:
             raise ValueError("only the latest open attempt may be evaluated, once")
         plan, _ = history[-1]
         require_eligible_generators(plan["plan"]["freeze"]["generator_versions"].values())
         out_path = self.root / f"{number:08}.result.json"
-        # Preserve wrong/nonfinite JSON as private input. Claim the attempt before
-        # validation or evaluation, and refuse any retry if interrupted thereafter.
-        serialization_error = None
-        try:
-            raw = json.dumps(rows, ensure_ascii=True, separators=(",", ":"), allow_nan=True).encode()
-        except Exception as error:
-            serialization_error = type(error).__name__
-            raw = canonical({"input_serialization_error": serialization_error})
-        try:
-            with (self.root / f"{number:08}.input.json").open("xb") as stream:
-                stream.write(raw)
-        except FileExistsError:
-            raise ValueError("attempt already received an input")
+        input_path = self.root / f"{number:08}.input.json"
+        packet = rows if final_incomplete_reason is None else {
+            "rows": rows, "final_incomplete_reason": final_incomplete_reason}
+        with _submission(self.root, f"rate-{number:08}", packet) as raw:
+            if input_path.exists():
+                raise ValueError("attempt already received an input")
+            if final_incomplete_reason is None:
+                assessment = self._evaluate(plan, rows)
+                canonical(assessment)
+            else:
+                assessment = self._evaluate(plan, rows, final_incomplete_reason=final_incomplete_reason)
+                raw = canonical({**packet, "missing_results": assessment["missing_results"]})
+        write_bytes(input_path, raw)
         receipt = {"attempt": number, "plan_digest": digest(plan),
                    "input_digest": hashlib.sha256(raw).hexdigest(),
-                   "input_representation": "serialization_error" if serialization_error else "rows_json"}
+                   "input_representation": "rows_json" if final_incomplete_reason is None else "final_incomplete_json"}
         write(self.root / f"{number:08}.receipt.json", receipt)
         report = {**receipt, "alpha": plan["alpha"], "accepted_classes": [],
                   "schedule": base["schedule"], "earlier_attempts": [{"attempt": earlier["attempt"], "alpha": earlier["alpha"],
                                         "status": earlier["status"], "result_digest": digest(earlier),
                                         "accepted_classes": earlier["accepted_classes"]}
                                        for _, earlier in history[:-1]]}
-        try:
-            if serialization_error:
-                raise ValueError("rows could not be serialized")
-            canonical(rows)
-            evaluated = {**report, "items": rows}
-            try:
-                evaluated.update(self._evaluate(plan, rows))
-            except Exception as error:
-                evaluated.update(status="invalid_attempt", error_type=type(error).__name__)
-            canonical(evaluated)
-        except Exception as error:
-            evaluated = {**report, "status": "invalid_attempt", "error_type": type(error).__name__}
+        evaluated = {**report, "items": rows, **assessment}
         write(out_path, evaluated)
         return evaluated
 
     @staticmethod
-    def _evaluate(plan, rows):
-        roster = {row["request"]: row for row in plan["plan"]["roster"]}
-        if len(roster) != len(plan["plan"]["roster"]) or len({row["request"] for row in rows}) != len(rows):
-            raise ValueError("duplicate request identity")
-        if not roster.keys() <= {row["request"] for row in rows}:
-            raise ValueError("missing counted request")
+    def _evaluate(plan, rows, *, final_incomplete_reason=None):
+        if not isinstance(rows, (list, tuple)):
+            raise ValueError("provide rate requests as a sequence")
+        roster = unique_index(plan["plan"]["roster"], lambda row: row.get("request"), "planned request")
+        observed = unique_index(rows, lambda row: row.get("request"), "evaluated request")
+        if final_incomplete_reason is None:
+            if not roster.keys() <= observed.keys():
+                raise ValueError(f"missing counted requests: {sorted(roster.keys() - observed.keys())}")
+        else:
+            from .analysis import incomplete_fields
+
+            missing = [{"request": key, "reason": "missing_request"} for key in roster if key not in observed]
+            incomplete = incomplete_fields(final_incomplete_reason, missing)
         counted, excluded = [], []
         for row in rows:
             if row["split"] != "held_out":
-                raise ValueError("qualification evaluates held-out requests only")
+                raise ValueError(f"request {row['request']}: qualification evaluates held-out requests only")
             if row["request"] in roster:
-                if any(row[field] != value for field, value in roster[row["request"]].items()):
-                    raise ValueError("counted request differs from the preregistered roster")
+                if any(row.get(field) != value for field, value in roster[row["request"]].items()):
+                    raise ValueError(f"counted request {row['request']} differs from the preregistered roster")
                 counted.append(row)
             else:
                 excluded.append({"request": row["request"], "reason": "not_preregistered_for_count"})
         x_max = plan["plan"]["freeze"]["owner_values"]["x_max"]
+        if final_incomplete_reason is not None:
+            for row in counted:
+                _indicators(row, x_max)
+            failures, _, _ = _structural(rows, roster)
+            return {**incomplete, "status": "inconclusive", "complete": False, "accepted_classes": [],
+                    "structural_failures": failures, "count_exclusions": excluded}
         alpha = plan["alpha"]
         rates = [_measure(counted, claim, alpha, x_max) for claim in plan["requirements"]]
         languages = [_measure(counted, {**claim, "language": lang, "size": 0}, alpha, x_max)
@@ -816,12 +987,12 @@ class Lineage:
         for result in languages:
             result.pop("passes")
             result.pop("result")
-        failures, resource = _structural(rows)
+        failures, resource, supplementary = _structural(rows, roster)
         passes = all(rate["passes"] for rate in rates) and not failures and all(
             item["passes"] for item in resource)
         return {"status": "pass" if passes else "fail", "bounds": rates,
                 "per_language_descriptive": languages, "structural_failures": failures,
-                "resources": resource, "count_exclusions": excluded,
+                "resources": resource, "supplementary_resources": supplementary, "count_exclusions": excluded,
                 "accepted_classes": plan["plan"]["class_set"] if passes else []}
 
 
@@ -872,8 +1043,9 @@ def _bench_freeze(settings):
             raise ValueError("invalid or duplicated bench unit")
         episodes.add(unit["episode"])
         for query in unit["queries"]:
-            if query["id"] in queries or query["language"] not in LANGUAGES:
-                raise ValueError("invalid or duplicated bench query")
+            if (query["id"] in queries or query["language"] not in LANGUAGES
+                    or query.get("kind") not in BENCH_QUERY_KINDS):
+                raise ValueError("invalid or duplicated bench query, language or kind")
             queries.add(query["id"])
     return use
 
@@ -885,9 +1057,10 @@ def register_bench(root, *, settings):
     if use == "qualification":
         identities = _identities([{**unit, "class": "recall"} for unit in settings["roster"]])
         registration.update(identities=identities, earlier_attempts=_paired_history(root, settings, "bench", identities))
+    identity = digest(registration)
     root.mkdir(mode=0o700)
     write(root / "registration.json", registration)
-    return {"registration_digest": digest(registration), "result_kind": use}
+    return {"registration_digest": identity, "result_kind": use}
 
 
 def bench_registration(root):
@@ -904,10 +1077,22 @@ def bench_registration(root):
     return record
 
 
-def submit_bench(root, *, registration_digest, units, latency):
+def submit_bench(root, *, registration_digest, units, latency, final_incomplete_reason=None):
+    from .analysis import _bench_packet, bench_gaps, incomplete_fields
+
     record = bench_registration(root)
-    if digest(record) != registration_digest:
-        raise ValueError("results do not identify the bench preregistration")
-    write(Path(root) / "results.json", {"registration_digest": registration_digest, "units": units,
-                                      "latency": latency})
-    return {"registration_digest": registration_digest, "result_kind": record["settings"]["analysis_use"]}
+    packet = {"registration_digest": registration_digest, "units": units, "latency": latency}
+    closure = {}
+    if final_incomplete_reason is not None:
+        packet["final_incomplete_reason"] = final_incomplete_reason
+    with _submission(root, "bench", packet):
+        if digest(record) != registration_digest:
+            raise ValueError("results do not identify the bench preregistration")
+        if final_incomplete_reason is None:
+            _bench_packet(record["settings"], packet, require_complete=True)
+        else:
+            indexed = _bench_packet(record["settings"], packet, require_complete=False)
+            closure = incomplete_fields(final_incomplete_reason, bench_gaps(record["settings"], indexed))
+            packet.update(closure)
+    write(Path(root) / "results.json", packet)
+    return {"registration_digest": registration_digest, "result_kind": record["settings"]["analysis_use"], **closure}

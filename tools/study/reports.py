@@ -6,7 +6,7 @@ from collections import Counter
 import numpy as np
 
 from .analysis import RUBRIC, clopper_pearson
-from .records import LANGUAGES, digest, stratified
+from .records import LANGUAGES, digest, stratified, unique_index
 
 
 def adjudication(row, *, values):
@@ -33,7 +33,15 @@ def _languages(rows):
     return [("all", rows), *((lang, [row for row in rows if row["language"] == lang]) for lang in LANGUAGES)]
 
 
+def _check_declaration_identities(writes):
+    unique_index(writes, lambda row: row.get("write"), "declaration write")
+    for row in writes:
+        mentions = row["mentions"]
+        unique_index(mentions, lambda row: row.get("id"), "mention within declaration write")
+
+
 def declaration_sample(writes, *, size, seed):
+    _check_declaration_identities(writes)
     eligible = [row for row in writes if row["split"] == "qualification" and row["mentions"]]
     sample = stratified(eligible, ("language",), size=size, seed=seed)
     # The reference makers see locations/context, never the declared target.
@@ -50,9 +58,10 @@ def declaration_sample(writes, *, size, seed):
 
 
 def declaration_report(sample, judgments, *, versions):
-    judgment_by_item = {(row["write"], row["mention"]): row for row in judgments}
+    _check_declaration_identities(sample["items"])
+    judgment_by_item = unique_index(judgments, lambda row: (row["write"], row["mention"]), "declaration judgment")
     expected = {(row["write"], mention["id"]) for row in sample["items"] for mention in row["mentions"]}
-    if expected != judgment_by_item.keys() or len(judgment_by_item) != len(judgments):
+    if expected != judgment_by_item.keys():
         raise ValueError("declaration review differs from sampled mentions")
     items = []
     for row in sample["items"]:
@@ -77,6 +86,7 @@ def declaration_report(sample, judgments, *, versions):
 
 
 def judge_sample(questions, *, seed):
+    unique_index(questions, lambda row: row.get("item"), "judge item")
     held = [row for row in questions if row["split"] == "held_out"]
     forced = [row for row in held if row["consequential_authorization_or_attribution"]]
     other = [row for row in held if not row["consequential_authorization_or_attribution"]]
@@ -92,17 +102,19 @@ def judge_sample(questions, *, seed):
 def judge_report(sample, judgments, *, owner_limit, versions):
     if not 0 <= owner_limit <= 1:
         raise ValueError("invalid frozen agreement limit")
-    refs = {(row["item"], row["part"]): adjudication(row, values=RUBRIC) for row in judgments}
+    sampled = [*sample["forced"], *sample["items"]]
+    unique_index(sampled, lambda row: row.get("item"), "sampled judge item")
+    refs = unique_index(judgments, lambda row: (row["item"], row["part"]), "judge reference")
+    if refs.keys() != {(row["item"], part) for row in sampled for part in row["model_scores"]}:
+        raise ValueError("judge review differs from sampled parts")
     items = []
-    for row in [*sample["forced"], *sample["items"]]:
+    for row in sampled:
         if not row["model_scores"] or not set(row["model_scores"].values()) <= RUBRIC:
             raise ValueError("invalid model rubric scores")
         for part, model in row["model_scores"].items():
-            reference = refs[(row["item"], part)]
+            reference = adjudication(refs[(row["item"], part)], values=RUBRIC)
             items.append({**reference, "model": model, "language": row["language"],
                           "agreement": reference["resolved"] == model})
-    if len(items) != len(refs) or len(refs) != len(judgments):
-        raise ValueError("judge review differs from sampled parts")
     results = {}
     for language, group in _languages(items):
         numerator = sum(row["agreement"] for row in group)
@@ -116,7 +128,14 @@ def judge_report(sample, judgments, *, owner_limit, versions):
             "sample_digest": digest(sample), "judgments_digest": digest(judgments)}
 
 
+def _retrieval_identities(episodes):
+    unique_index(episodes, lambda row: row.get("episode"), "retrieval episode")
+    unique_index((question for row in episodes for question in row["questions"]),
+                 lambda row: row.get("id"), "retrieval question")
+
+
 def retrieval_sample(episodes, *, size, seed):
+    _retrieval_identities(episodes)
     eligible = [row for row in episodes if row["split"] == "held_out" and 0 < len(row["spans"]) <= 2000]
     sample = stratified(eligible, ("language",), size=size, seed=seed)
     sample["blind_sheet"] = [{key: row[key] for key in
@@ -131,10 +150,9 @@ def retrieval_sample(episodes, *, size, seed):
 
 def retrieval_report(sample, judgments, executions, *, reference_matcher, versions):
     """Exhaustive relevance by question. Reference matcher executes the saved exact plan."""
-    judged = {(row["question"], row["span"]): row for row in judgments}
-    observed = {row["question"]: row for row in executions}
-    if len(judged) != len(judgments) or len(observed) != len(executions):
-        raise ValueError("duplicate retrieval evidence")
+    _retrieval_identities(sample["items"])
+    judged = unique_index(judgments, lambda row: (row["question"], row["span"]), "relevance judgment")
+    observed = unique_index(executions, lambda row: row.get("question"), "retrieval execution")
     items, statements = [], []
     for episode in sample["items"]:
         spans = episode["spans"]
@@ -160,7 +178,12 @@ def retrieval_report(sample, judgments, executions, *, reference_matcher, versio
                           "R_pass_with_similarity": len(relevant & (exact | proposals)),
                           "disagreements": sum(row["disagreed"] for row in reference),
                           "judged_spans": len(reference), "reference_exact": sorted(matched)})
-            for statement in answer["statements"]:
+            statements_by_id = unique_index(answer["statements"], lambda row: row.get("id"), "retrieval statement")
+            statement_ids = unique_index(answer["statement_ids"], lambda identity: identity, "released statement")
+            if statement_ids.keys() != statements_by_id.keys():
+                raise ValueError("support judgments differ from the released statements")
+            for identity in statement_ids:
+                statement = statements_by_id[identity]
                 if not statement["adjudicator"] or type(statement["supported"]) is not bool:
                     raise ValueError("a statement needs a support judgment")
                 if not set(statement["citations"]) <= spans.keys():
@@ -198,23 +221,34 @@ def retrieval_report(sample, judgments, executions, *, reference_matcher, versio
             "executions_digest": digest(executions)}
 
 
+def _coordination_episodes(episodes):
+    for episode in unique_index(episodes, lambda row: row.get("episode"), "coordination episode").values():
+        yield (episode, unique_index(episode["reference"], lambda row: row.get("id"), "reference act"),
+               unique_index(episode["observed"], lambda row: row.get("id"), "coordination record"))
+
+
 def coordination_sample(episodes, *, size, seed):
     """Sample an independently checked subset of acts. Capture counts use the census."""
     rows = [{"episode": episode["episode"], "language": episode["language"], "kind": act["kind"],
              "reference": act, "observed": episode["observed"]}
-            for episode in episodes for act in episode["reference"]]
+            for episode, acts, _ in _coordination_episodes(episodes) for act in acts.values()]
     return stratified(rows, ("language", "kind"), size=size, seed=seed)
 
 
-def coordination_report(episodes, *, versions):
+def coordination_report(episodes, *, roster, versions):
     """Judge links are one-to-one and retain the full confusion counts."""
+    planned = unique_index(roster, lambda identity: identity, "planned coordination episode")
+    if not planned:
+        raise ValueError("supply the planned coordination episode roster")
+    observed = {episode["episode"] for episode in episodes}
+    missing, extra = sorted(planned.keys() - observed), sorted(observed - planned.keys())
+    complete = not (missing or extra)
     results = []
     allowed = {"decision", "commitment", "blocker", "ownership_claim", "interface_agreement"}
-    for episode in episodes:
-        acts = {row["id"]: row for row in episode["reference"]}
-        records = {row["id"]: row for row in episode["observed"]}
-        if (len(acts) != len(episode["reference"]) or len(records) != len(episode["observed"])
-                or any(row["kind"] not in allowed for row in acts.values())):
+    for episode, acts, records in _coordination_episodes(episodes):
+        if episode["episode"] not in planned:
+            continue
+        if any(row["kind"] not in allowed for row in acts.values()):
             raise ValueError("invalid coordination reference or observations")
         links, reviews, used = {}, {}, set()
         for pair in episode["matches"]:
@@ -224,7 +258,7 @@ def coordination_report(episodes, *, versions):
                 raise ValueError("invalid coordination link")
             used.add(observed)
             links[act] = pair
-        for item in episode["second_review"]:
+        for item in episode.get("second_review", []):
             act = item["act"]
             if act not in acts or act in reviews:
                 raise ValueError("second review is outside the reference act inventory")
@@ -277,17 +311,18 @@ def coordination_report(episodes, *, versions):
             disagreements = sum(row["disagreed"] for row in reviewed)
             kinds[kind] = {"counts": {name: counts[name] for name in (
                 "right_key", "different_or_new_key", "wrong_value_or_kind", "not_captured", "spurious")},
-                           "captured": captured, "denominator": n, "capture_rate": captured / n if n else None,
+                           "captured": captured, "denominator": n, "capture_rate": captured / n if n and complete else None,
                            "second_review_denominator": len(reviewed), "disagreements": disagreements,
-                           "disagreement_rate": disagreements / len(reviewed) if reviewed else None}
+                           "disagreement_rate": disagreements / len(reviewed) if reviewed and complete else None}
         breakdown[lang] = kinds
     return {"versions": versions, "items": results, "breakdown": breakdown,
-            "episodes": episodes, "input_digest": digest(episodes)}
+            "episodes": episodes, "input_digest": digest(episodes), "roster_digest": digest(roster),
+            "complete": complete, "missing_episodes": missing, "unplanned_episodes": extra}
 
 
-def _summary(values):
+def _summary(values, planned):
     known = [value for value in values if value != "unknown"]
-    return {"known": len(known), "unknown": len(values) - len(known),
+    return {"known": len(known), "unknown": len(values) - len(known), "planned": planned,
             "median": float(np.median(known)) if known else "unknown",
             "p95": float(np.quantile(known, 0.95)) if known else "unknown"}
 
@@ -298,21 +333,24 @@ def _count(value):
     return value
 
 
-def context_report(tasks, sessions, *, versions):
+def context_report(tasks, sessions, *, roster, versions):
     """Count each release once, plus one first-task push. Account for setup separately."""
-    session_map = {(row["condition"], row["session"]): row for row in sessions}
-    if len(session_map) != len(sessions):
-        raise ValueError("duplicate session setup record")
+    conditions, expected = roster["conditions"], roster["tasks"]
+    if not conditions or len(set(conditions)) != len(conditions) or not expected:
+        raise ValueError("freeze a nonempty context task and condition roster")
+    observed = {condition: set() for condition in conditions}
+    session_map = unique_index(sessions, lambda row: (row["condition"], row["session"]), "session setup")
+    task_index = unique_index(tasks, lambda row: (row["condition"], row["task"]), "context task")
     for session in sessions:
         _count(session["S"])
-    seen_tasks, seen_first, seen_releases, comparisons = set(), set(), set(), {}
+        observed.setdefault(session["condition"], set())
+    seen_first, seen_releases = set(), set()
     units, groups = [], {}
-    for row in tasks:
+    for row in task_index.values():
         session_key = (row["condition"], row["session"])
-        task_key = row["condition"], row["task"]
-        if task_key in seen_tasks or session_key not in session_map:
-            raise ValueError("duplicate task or missing session setup")
-        seen_tasks.add(task_key)
+        if session_key not in session_map:
+            raise ValueError("missing session setup")
+        observed[row["condition"]].add(row["task"])
         session = session_map[session_key]
         release = row["releases"]
         session_first = row["task"] == session["first_task"]
@@ -321,6 +359,8 @@ def context_report(tasks, sessions, *, versions):
         if release == "unknown":
             total, model_total = "unknown", "unknown"
         else:
+            if session["push"] is not None and any(item["release"] == session["push"]["release"] for item in release):
+                raise ValueError("session push appears in a task release stream")
             stream = list(release)
             if session_first and session["push"] is not None:
                 stream.append(session["push"])
@@ -338,18 +378,26 @@ def context_report(tasks, sessions, *, versions):
             if row[name] != "unknown":
                 _count(row[name])
         matching = {key: row[key] for key in ("class", "family", "language", "budget")}
-        if row["task"] in comparisons and comparisons[row["task"]] != matching:
+        if (row["condition"] in conditions and row["task"] in expected
+                and expected[row["task"]] != matching):
             raise ValueError("comparison conditions must use the same task and budget")
-        comparisons[row["task"]] = matching
         unit = {"source": row, "X": total, "X_mod": model_total}
         units.append(unit)
         key = tuple(row[name] for name in ("condition", "class", "family", "language", "mode", "runtime"))
         groups.setdefault(key, []).append(unit)
-    if seen_first != session_map.keys():
+    coverage = {}
+    for condition, ids in sorted(observed.items()):
+        planned = expected.keys() if condition in conditions else set()
+        missing, extra = sorted(planned - ids), sorted(ids - planned)
+        coverage[condition] = {"missing": missing, "extra": extra,
+                               "eligible": condition in conditions and not (missing or extra)}
+    if any(coverage[key[0]]["eligible"] for key in session_map.keys() - seen_first):
         raise ValueError("missing session first task")
-    breakdown = [{"group": key, "X": _summary([row["X"] for row in group]),
-                  "n_call": _summary([row["source"]["n_call"] for row in group]),
-                  "n_comp": _summary([row["source"]["n_comp"] for row in group])}
-                 for key, group in sorted(groups.items())]
+    strata = Counter((meta["class"], meta["family"], meta["language"]) for meta in expected.values())
+    breakdown = [{"group": key, "X": _summary([row["X"] for row in group], strata[key[1:4]]),
+                  "n_call": _summary([row["source"]["n_call"] for row in group], strata[key[1:4]]),
+                  "n_comp": _summary([row["source"]["n_comp"] for row in group], strata[key[1:4]])}
+                 for key, group in sorted(groups.items()) if coverage[key[0]]["eligible"]]
     return {"versions": versions, "tasks": units, "setup_by_session": sessions, "breakdown": breakdown,
-            "inputs": {"tasks": digest(tasks), "sessions": digest(sessions)}}
+            "coverage": coverage, "roster": roster,
+            "inputs": {"tasks": digest(tasks), "sessions": digest(sessions), "roster": digest(roster)}}

@@ -1,20 +1,23 @@
 """Durable deletion work, independent of indexing and segment merging."""
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
+from functools import partial
 from time import monotonic
 
 import psycopg
+from .db.serving import connect
 from cryptography.exceptions import InvalidTag
 from psycopg.types.json import Jsonb
 
-from . import archive, crypto, deletion, e2, gateb_entry, index, keys, lexical, similarity
-from . import mirror
+from . import (archive, backup_work, barrier_times, borders, crypto, deletion, e2, gateb_entry, index, index_jobs, keys,
+               lexical, release, similarity)
+from . import mirror, secondary_custody
 from .errors import UpmsError
 from .ids import new_id
-from .index_jobs import VERSION_FIELD, table, worker_lock
+from .index_jobs import VERSION_FIELD, drop_bodies, retire_segment_keys, table, worker_lock
 from .objectstore import ObjectUnavailable
 from .outbox import Consumer, Unfinished
 
@@ -24,12 +27,14 @@ CUSTODY_BATCH = 16
 SCHEDULE_BATCH = 16
 TICK_INTERVAL = 0.25
 RETRY_DELAY = 1 + TICK_INTERVAL
+CUSTODY_INTERVAL = 60
+CUSTODY_BUDGET = 5
 # Leave a full hour for maintenance before the oldest pending barrier's deadline.
 ADMISSION_MARGIN = timedelta(hours=1)
 _DEFERRED = object()
 _LOG_REASONS = frozenset({
-    "body_missing", "copy_pending", "decision_missing", "embedding_segment", "key", "key_deadline",
-    "key_statement_timeout", "kms", "payload_integrity", "payload_io",
+    "body_missing", "embedding_segment", "key", "key_deadline",
+    "kms", "payload_integrity", "payload_io",
     "maintenance", "migration_pending", "registry_unreadable", "migration_definition_changed",
     "upgrade_interrupted", "gate_b_observation_unproved", "mirror", "work_budget",
 })
@@ -122,7 +127,7 @@ def _remove_deleted_referents(conn, tenant, segment, key, postings):
         " AND t.logical_or_revision_id = d.referent_ref)",
         (tenant, segment.scope, segment.first, segment.last))
     for revision, declaration, ref in deleted:
-        term = e2.term_hash(key, "referent", ref, segment.version)
+        term = e2.term_hash(key(), "referent", ref, segment.version)
         entries = postings.get(term, ())
         if entries:
             kept = [entry for entry in entries if not (len(entry) == 3 and entry[0] == revision
@@ -191,7 +196,7 @@ def _rewrite(txn, jobs, identity):
                            "continuation": Jsonb(previous.continuation if any(
                                list(s.ref) == previous.continuation[:2] for s in spans if previous.continuation) else None)})
     conn.execute(f"DELETE FROM {relation} WHERE tenant_id = %s AND segment_id = %s", (tenant, identity))
-    jobs.retire_segment_keys(txn, [identity])
+    retire_segment_keys(txn, [identity])
 
 
 def _read_postings(tenant, previous, lease, clock, sealed, surviving):
@@ -214,22 +219,62 @@ def _read_postings(tenant, previous, lease, clock, sealed, surviving):
         raise DamagedPostings() from None
 
 
+def _surviving_borders(conn, tenant, previous, replacement, key, sealed, spans):
+    """Rebind intact entries for complete surviving runs to the replacement."""
+    if not sealed or index.digest(sealed) != previous.stats_ref:
+        return {}
+    try:
+        stats = index.decode(tenant, previous, index.STATISTICS, key(), sealed)
+        if stats.get("border_comparison") != borders.IDENTITY:
+            return {}
+    except (InvalidTag, AttributeError, ValueError, RecursionError):
+        return {}
+    by_revision = {}
+    for span in spans:
+        by_revision.setdefault(span.revision, []).append(span)
+    maps = borders.gap_maps(conn, tenant, [revision for revision, rows in by_revision.items() if len(rows) > 1])
+    key()
+    kept = {}
+    for revision, (gaps, complete) in maps.items():
+        if not complete:
+            continue
+        for run in borders.runs(by_revision[revision], gaps):
+            first, last = run[0].number, run[-1].number
+            purpose = index._border_purpose(revision, first, last)
+            try:
+                key()
+                end, encrypted = stats["borders"][revision][str(first)]
+                if end != last:
+                    continue
+                signs = index.decode(tenant, previous, purpose, key(), bytes.fromhex(encrypted))
+                if not isinstance(signs, list) or len(signs) != len(run) - 1 or not all(map(borders.valid, signs)):
+                    continue
+                kept.setdefault(revision, {})[str(first)] = [end, index.encode(
+                    tenant, replacement, purpose, key, signs).hex()]
+            except (InvalidTag, KeyError, TypeError, ValueError, RecursionError):
+                continue  # A damaged entry cannot exclude any crossing.
+    return {"border_comparison": borders.IDENTITY, "borders": kept} if kept else {}
+
+
 def _rewrite_exact(txn, jobs, previous, old):
     conn, tenant = txn.conn, txn.tenant_id
-    lease = jobs.index_key(conn, previous.scope, previous.key_version, fresh=True)
+    lease = jobs.index_key(conn, previous.scope, previous.key_version, cache=False)
     with lexical.statement_deadline(conn, lease.deadline, jobs.clock):
         spans = lexical.spans(conn, tenant, previous.scope, previous.first, previous.last)
-        surviving = {span.ref for span in index.coverage(spans, (previous,))[0][previous.identity]}
-        key = lease.use(jobs.clock)
+        covered = index.coverage(spans, (previous,))[0][previous.identity]
+        surviving = {span.ref for span in covered}
         postings = _read_postings(tenant, previous, lease, jobs.clock, old[0], surviving)
+        key = partial(lease.use, jobs.clock)
         if previous.tier == "E2":
             _remove_deleted_referents(conn, tenant, previous, key, postings)
         stats = {"spans": len(surviving)}
+        replacement = replace(previous, identity=new_id())
         if previous.tier == "E1":
             stats["document_frequencies"] = {term: len(entries) for term, entries in postings.items()}
+            if len(covered) > 1:
+                stats.update(_surviving_borders(conn, tenant, previous, replacement, key, old[2], covered))
         else:
             stats["identifiers"] = sum(map(len, postings.values()))
-        replacement = replace(previous, identity=new_id())
         bodies = [index.encode(tenant, replacement, part, key, value) for part, value in
                   ((index.POSTINGS, postings), (index.SUMMARY, sorted(postings)), (index.STATISTICS, stats))]
         lease.use(jobs.clock)
@@ -245,7 +290,7 @@ def _clean_fields(txn, refs):
         conn.execute(f"DELETE FROM serving.{name} WHERE tenant_id = %s AND revision_id = ANY(%s)",
                      (tenant, refs))
     # Renderings reference spans, and context frames reference events.
-    for table_name in ("rendering", "declaration", "context_frame", "span", "event", "coordination"):
+    for table_name in ("rendering", "declaration", "context_frame", "opening", "span", "event", "coordination"):
         conn.execute(f"DELETE FROM canonical.{table_name} WHERE tenant_id = %s AND revision_id = ANY(%s)",
                      (tenant, refs))
     conn.execute("UPDATE canonical.key_registry_entry SET identifier_hmac = NULL, sealed = NULL,"
@@ -253,8 +298,11 @@ def _clean_fields(txn, refs):
                  (tenant, refs))
     conn.execute("DELETE FROM upms_meta.lifecycle_stage WHERE tenant_id = %s AND revision_id = ANY(%s)",
                  (tenant, refs))
-    for ref in results:
+    for ref in refs + results:      # also a copy that a read cached again after the barrier (F-B32-02)
         txn._committer.key_cache.drop_subject(ref)
+    cached_plan = getattr(txn._committer, "opening_plan", None)
+    if cached_plan is not None and cached_plan[0] in refs:
+        txn._committer.opening_plan = None
     conn.execute(
         "UPDATE canonical.key_inventory SET state = 'destroy_pending', unused_position = %s,"
         " wrapped_key = ''::bytea, wrapped_removed_position = %s"
@@ -262,7 +310,95 @@ def _clean_fields(txn, refs):
         " AND subject_ref = ANY(%s)", (txn.position, txn.position, tenant, refs + results))
 
 
-def _step(txn, jobs, store, row, hook):
+def _replica_surface(name, state, position, at, bound):
+    entry = bound.get("mirror" if name == "mirror_staging" else name)
+    result = {"surface": name, "state": state, "position": position}
+    if state == "complete":
+        result["committed_at"] = deletion._utc(at)
+    if entry is not None:
+        result.update(target_id=entry.target, target_epoch=entry.epoch)
+    return result
+
+
+def _record_surfaces(prior, evidence):
+    # Keep earlier proofs for other targets. Replace progress for the same target.
+    replace = {(s["surface"], s.get("target_id")) for s in evidence}
+    return [s for s in prior if (s["surface"], s.get("target_id")) not in replace
+            and (s["surface"] not in deletion.REPLICA_SURFACES or s["state"] == "complete")] + evidence
+
+
+def _mirror_reset(conn, tenant, row, entry):
+    from .replica import custody_window
+
+    disabled_at, _, _ = custody_window(conn, tenant)
+    epoch = entry.epoch if entry is not None else None
+    previous = next(((s.get("after_disable"), s.get("target_epoch")) for s in row["surfaces"]
+                     if s["surface"] == "mirror" and s["state"] == "pending"), (None, None))
+    return (disabled_at, epoch) != previous, disabled_at
+
+
+def _batch(conn, tenant, identity, *, reset=False, lock=False):
+    return conn.execute(
+        "SELECT u.revision_id, u.ctid::text FROM canonical.deletion_unit u"
+        " WHERE u.tenant_id = %s AND u.deletion_id = %s"
+        " AND (%s OR u.pending) AND NOT EXISTS (SELECT 1 FROM canonical.rendering r"
+        " WHERE r.tenant_id = u.tenant_id AND r.of_revision = u.revision_id)"
+        " ORDER BY u.revision_id LIMIT %s" + (" FOR UPDATE OF u" if lock else ""),
+        (tenant, identity, reset, CLEANUP_BATCH)).fetchall()
+
+
+def _mirror_units(conn, tenant, identity):
+    return {ref for ref, in conn.execute(
+        "SELECT revision_id FROM canonical.deletion_unit WHERE tenant_id = %s AND deletion_id = %s",
+        (tenant, identity))}
+
+
+def _prepare_mirror(committer, row, hook):
+    binding = mirror.generation(committer)
+    if binding is None or row["rewrite_segments"]:
+        return
+    tenant, identity = committer.tenant_id, row["deletion_id"]
+    verifying = row["purged_position"] is not None
+    with connect(committer.conninfo, autocommit=True) as conn:
+        if archive.pinned(conn, tenant):
+            return
+        _, bound = secondary_custody.tenures(conn, tenant)
+        if any(bound[role].target != binding.replica.targets().get(role)
+               for role in ("standby", "mirror") if role in bound):
+            return
+        entry = bound.get("mirror")
+        if verifying:
+            if entry is None or any(s["surface"] == "mirror" and s["state"] == "complete"
+                                    and s.get("target_epoch") == entry.epoch for s in row["surfaces"]):
+                return
+            refs = _mirror_units(conn, tenant, identity)
+        else:
+            reset, _ = _mirror_reset(conn, tenant, row, entry)
+            refs = {ref for ref, _ in _batch(conn, tenant, identity, reset=reset)}
+    try:
+        if verifying:
+            if mirror.disk(binding.store, binding.store.has_copy, refs, durable=True):
+                return
+        elif refs:
+            hook("purge.before_mirror")
+
+            @contextmanager
+            def admit():
+                with committer._commit_lock:
+                    mirror.require_generation(committer, binding)
+                    if archive.pinned(committer._connection(), tenant):
+                        raise mirror.SwitchedOff
+                    yield
+
+            mirror.purge(binding.store, refs, admit=admit)
+    except mirror.SwitchedOff:
+        return
+    except (OSError, ObjectUnavailable) as error:
+        raise UpmsError("payload_unavailable", reason="mirror") from error
+    return binding, entry, verifying, refs
+
+
+def _step(txn, jobs, store, row, hook, proof=None):
     conn, tenant = txn.conn, txn.tenant_id
     identity = row["deletion_id"]
     if archive.pinned(conn, tenant):
@@ -273,16 +409,14 @@ def _step(txn, jobs, store, row, hook):
     secondary = mirror.pending_copy(txn._committer)
     if config == (True,) and secondary is None:
         return _DEFERRED
-    if row["purged_position"] is not None:
-        # The committer's transaction admission has checked replay of the
-        # earlier purge commit. Publish that evidence in a separate commit.
-        surfaces = [s for s in row["surfaces"] if s["surface"] != "standby"]
-        if secondary is not None:
-            surfaces.append({"surface": "standby", "state": "complete",
-                             "position": row["purged_position"], "committed_at": deletion._utc(txn.committed_at)})
-        conn.execute("UPDATE canonical.deletion SET state = 'purged_live', surfaces = %s"
-                     " WHERE tenant_id = %s AND deletion_id = %s", (Jsonb(surfaces), tenant, identity))
-        return
+    bound = {}
+    if secondary is not None:
+        _, bound = secondary_custody.tenures(conn, tenant)
+        if any(bound[role].target != txn._committer.replica.targets().get(role)
+               for role in ("standby", "mirror") if role in bound):
+            return _DEFERRED
+    binding = mirror.generation(txn._committer)
+    entry = bound.get("mirror")
     scopes = set(row["barrier_cutoff"])
     for scope in sorted(scopes):
         for tier in VERSION_FIELD:
@@ -296,32 +430,53 @@ def _step(txn, jobs, store, row, hook):
         conn.execute("UPDATE canonical.deletion SET rewrite_segments = %s WHERE tenant_id = %s AND deletion_id = %s",
                      (Jsonb(rest), tenant, identity))
         return discarded
-    batch = conn.execute(
-        "SELECT u.revision_id, u.ctid::text FROM canonical.deletion_unit u"
-        " WHERE u.tenant_id = %s AND u.deletion_id = %s"
-        " AND u.pending AND NOT EXISTS (SELECT 1 FROM canonical.rendering r"
-        " WHERE r.tenant_id = u.tenant_id AND r.of_revision = u.revision_id)"
-        " ORDER BY u.revision_id LIMIT %s FOR UPDATE OF u", (tenant, identity, CLEANUP_BATCH)).fetchall()
+    # Bodies that a rebuild or a failed attempt left can hold what this deletion takes, or its keyed name. With the worker
+    # excluded they go first, while the rows that lead to these scopes are still there.
+    dropped = [drop_bodies(conn, tenant, tier, scopes) for tier in VERSION_FIELD]
+    if row["purged_position"] is not None:
+        # The committer's transaction admission has checked replay of the earlier purge commit. Publish that evidence in a
+        # separate commit. If bodies were retired since then, their removal here is the purge commit to be replayed.
+        more = any(dropped)
+        state, position = (row["state"], txn.position) if more else ("purged_live", row["purged_position"])
+        surfaces = row["surfaces"]
+        if secondary is not None:
+            evidence = [_replica_surface("standby", "pending" if more else "complete", position,
+                                         txn.committed_at, bound)]
+            if entry is not None and not any(s["surface"] == "mirror" and s["state"] == "complete"
+                                            and s.get("target_epoch") == entry.epoch for s in surfaces):
+                if proof != (binding, entry, True, _mirror_units(conn, tenant, identity)):
+                    return _DEFERRED
+                evidence.extend(_replica_surface(name, "complete", position, txn.committed_at, bound)
+                                for name in ("mirror", "mirror_staging"))
+            surfaces = _record_surfaces(surfaces, evidence)
+        conn.execute("UPDATE canonical.deletion SET state = %s, purged_position = %s, surfaces = %s,"
+                     " reason_class = %s WHERE tenant_id = %s AND deletion_id = %s",
+                     (state, position, Jsonb(surfaces), row["reason_class"] if more else None, tenant, identity))
+        return
+    if index_jobs.BODY_BATCH in dropped:
+        return
+    if secondary is not None:
+        reset, disabled_at = _mirror_reset(conn, tenant, row, entry)
+        if reset:
+            # Earlier batches may have cleared their work entries under a different binding.
+            conn.execute("UPDATE canonical.deletion_unit SET pending = true"
+                         " WHERE tenant_id = %s AND deletion_id = %s AND NOT pending", (tenant, identity))
+            progress = _replica_surface("mirror", "pending", txn.position, txn.committed_at, bound)
+            progress["after_disable"] = disabled_at
+            row = {**row, "surfaces": _record_surfaces(row["surfaces"], [progress])}
+            conn.execute("UPDATE canonical.deletion SET surfaces = %s WHERE tenant_id = %s AND deletion_id = %s",
+                         (Jsonb(row["surfaces"]), tenant, identity))
+    batch = _batch(conn, tenant, identity, lock=True)
     refs = [ref for ref, _ in batch]
+    if secondary is not None and proof != (binding, entry, False, set(refs)):
+        return _DEFERRED
     wrappers = conn.execute(
         "SELECT DISTINCT scope_key_ref FROM canonical.key_inventory WHERE tenant_id = %s"
         " AND key_kind = 'unit_data' AND subject_ref = ANY(%s) AND state <> 'destroyed'", (tenant, refs))
     for wrapper, in wrappers:
         txn._committer.kms.has_scope_key(wrapper)
-    # With the worker excluded, every unpublished body in the affected scopes is
-    # either a failed attempt or an obsolete output. Rebuild selects fresh inputs.
-    for tier in VERSION_FIELD:
-        conn.execute(f"DELETE FROM {table(tier, 'body')} b WHERE b.tenant_id = %s AND b.scope_id = ANY(%s)"
-                     " AND NOT EXISTS (SELECT 1 FROM canonical.segment s WHERE s.tenant_id = b.tenant_id"
-                     " AND s.segment_id = b.segment_id AND s.state IN ('published','building'))", (tenant, sorted(scopes)))
     for scope in scopes:
         jobs.retire_abandoned_a(txn, scope)
-    if secondary is not None:
-        try:
-            hook("purge.before_mirror")
-            mirror.purge(secondary, set(refs))
-        except (OSError, ObjectUnavailable) as error:
-            raise UpmsError("payload_unavailable", reason="mirror") from error
     store.purge(set(refs))
     _clean_fields(txn, refs)
     # A large array of revisions can make the generic UPDATE plan rescan the
@@ -334,7 +489,7 @@ def _step(txn, jobs, store, row, hook):
             " AND pending LIMIT 1", (tenant, identity)).fetchone():
         return _CleanedBatch(refs[0]) if refs else None
     surfaces = [{"surface": s["surface"], "state": "complete", "committed_at": deletion._utc(txn.committed_at)}
-                for s in row["surfaces"] if s["surface"] != "keys"]
+                for s in row["surfaces"] if s["surface"] != "keys" and s["surface"] not in deletion.REPLICA_SURFACES]
     if not any(s["surface"] == "result_records" for s in surfaces):
         surfaces.append({"surface": "result_records", "state": "complete",
                          "committed_at": deletion._utc(txn.committed_at)})
@@ -342,58 +497,57 @@ def _step(txn, jobs, store, row, hook):
                  {"surface": "logs", "state": "content_free"}]
     state = "purged_live"
     if secondary is not None:
-        at = deletion._utc(txn.committed_at)
-        surfaces = [s for s in surfaces if s["surface"] not in deletion.REPLICA_SURFACES]
-        surfaces.extend({"surface": name, "state": "complete", "committed_at": at}
-                        for name in ("mirror", "mirror_staging"))
-        surfaces.append({"surface": "standby", "state": "pending", "position": txn.position})
+        evidence = [_replica_surface(name, "complete", txn.position, txn.committed_at, bound)
+                    for name in ("mirror", "mirror_staging")]
+        evidence.append(_replica_surface("standby", "pending", txn.position, txn.committed_at, bound))
+        surfaces.extend(_record_surfaces([s for s in row["surfaces"] if s["surface"] in deletion.REPLICA_SURFACES],
+                                         evidence))
         state = "purging"
-    conn.execute("UPDATE canonical.deletion SET state = %s, purged_position = %s, surfaces = %s"
-                 " WHERE tenant_id = %s AND deletion_id = %s", (state, txn.position, Jsonb(surfaces), tenant, identity))
+    else:
+        surfaces.extend(s for s in row["surfaces"] if s["surface"] in deletion.REPLICA_SURFACES)
+    conn.execute("UPDATE canonical.deletion SET state = %s, purged_position = %s, surfaces = %s,"
+                 " reason_class = %s WHERE tenant_id = %s AND deletion_id = %s",
+                 (state, txn.position, Jsonb(surfaces), row["reason_class"] if secondary is not None else None,
+                  tenant, identity))
 
 
-def resynchronized(committer, *, verify):
+def resynchronized(committer, *, secondary, window, through, verify):
     """Record exits for disabled copies after mirror purge and standby replay."""
-    secondary = mirror.pending_copy(committer)
-    if secondary is None:
-        return
-    from .replica import custody_window
-
     tenant = committer.tenant_id
-    with psycopg.connect(committer.conninfo, autocommit=True) as conn:
-        window = custody_window(conn, tenant)
-        disabled_at, verified_at, _ = window
-        if disabled_at is None:
-            return
+    disabled_at, verified_at, _ = window
+    with connect(committer.conninfo, autocommit=True) as conn:
+        ended, bound = secondary_custody.tenures(conn, tenant)
+        if disabled_at is None and not any(bound.get(t.role) and bound[t.role].target == t.target for t in ended):
+            return True
         ids = [ref for ref, in conn.execute(
             "SELECT deletion_id FROM canonical.deletion WHERE tenant_id = %s"
-            " AND purged_position IS NOT NULL AND state IN ('purged_live', 'managed_complete', 'complete')",
-            (tenant,))]
-        pending = [identity for identity in ids if any(
-            item["may_exist"] for item in deletion.secondary_copies(
-                conn, tenant, deletion._row(conn, tenant, identity), window=window))]
+            " AND purged_position <= %s AND state IN ('purged_live', 'managed_complete', 'complete')",
+            (tenant, through))]
+        pending = {}
+        for identity in ids:
+            row = deletion._row(conn, tenant, identity)
+            names = set()
+            for copy in deletion.secondary_copies(conn, tenant, row, window=window):
+                name = copy["target"]
+                entry = bound.get("mirror" if name == "mirror_staging" else name)
+                if (copy["kind"] == "secondary" and copy["may_exist"] and name in deletion.REPLICA_SURFACES
+                        and copy.get("target_id") == (entry.target if entry else None)):
+                    names.add(name)
+            if names.intersection(("mirror", "mirror_staging")) and mirror.disk(
+                    secondary, secondary.has_copy, {unit["ref"] for unit in row["units"]}, durable=True):
+                return False
+            if names:
+                pending[identity] = names
     mark_verified = disabled_at is not None and verified_at is None
     if not pending and not mark_verified:
-        return
-    if not verify():
-        return
+        return True
 
     def record(txn):
-        active = mirror.pending_copy(committer)
-        if active is None:
-            return
-        for identity in pending:
+        for identity, names in pending.items():
             row = deletion._row(txn.conn, tenant, identity)
-            names = {copy["target"] for copy in deletion.secondary_copies(txn.conn, tenant, row, window=window)
-                     if copy["may_exist"]}
-            units = {unit["ref"] for unit in row["units"]}
-            if names.intersection(("mirror", "mirror_staging")) and active.has_copy(units):
-                names.difference_update(("mirror", "mirror_staging"))
-            if not names:
-                continue
-            surfaces = [s for s in row["surfaces"] if s["surface"] not in names]
-            surfaces.extend({"surface": name, "state": "complete", "position": row["purged_position"],
-                             "committed_at": deletion._utc(txn.committed_at)} for name in sorted(names))
+            evidence = [_replica_surface(name, "complete", row["purged_position"], txn.committed_at, bound)
+                        for name in sorted(names)]
+            surfaces = _record_surfaces(row["surfaces"], evidence)
             txn.conn.execute("UPDATE canonical.deletion SET surfaces = %s WHERE tenant_id = %s AND deletion_id = %s",
                              (Jsonb(surfaces), tenant, identity))
         if mark_verified:
@@ -402,9 +556,14 @@ def resynchronized(committer, *, verify):
                 " VALUES (%s, %s, %s) ON CONFLICT (tenant_id) DO UPDATE SET"
                 " disable_position = EXCLUDED.disable_position, verified_position = EXCLUDED.verified_position"
                 " WHERE replica_resync.disable_position < EXCLUDED.disable_position",
-                (tenant, disabled_at, txn.position))
+                (tenant, disabled_at, through + 1))  # custody_window uses the first position beyond the verified cut
 
-    committer.internal(record)
+    mirror.disk(secondary, secondary.check_available)
+    with committer._commit_lock:
+        if verify():
+            committer.internal(record)
+            return True
+    return False
 
 
 class Controller:
@@ -417,7 +576,10 @@ class Controller:
         self._work_cursors = {}
         self._retry_after = {}
         self._failures = {}
+        self._times = {}        # scheduled deletion: the times of its barrier, until it is acknowledged
         self._custody_cursor = ""
+        self._waiting = [("key_retirement_retry", []), ("custody_completion_retry", [])]    # read, not yet written
+        self._work_after = 0
         self._due_cursor = (None, "")
         self.outbox = Consumer(self.committer.conninfo, self.committer.tenant_id,
                                "purge", self._delivery_result)
@@ -448,7 +610,9 @@ class Controller:
         with read_snapshot(self.committer.conninfo) as conn:
             due = conn.execute(
                 "SELECT execute_at, deletion_id FROM canonical.deletion WHERE tenant_id = %s AND state = 'scheduled'"
-                " AND execute_at <= clock_timestamp()"
+                " AND (execute_at <= clock_timestamp() OR (selection ? 'shown_restricted' AND 1 < ("
+                " SELECT count(*) FROM canonical.principal p WHERE p.tenant_id = canonical.deletion.tenant_id"
+                " AND p.principal_kind = 'human')))"
                 " AND deletion_id <> ALL(%s)"
                 " AND (execute_at, deletion_id) > (coalesce(%s::timestamptz, '-infinity'), %s)"
                 " ORDER BY execute_at, deletion_id LIMIT %s",
@@ -457,9 +621,13 @@ class Controller:
             failed = self._next_deletion(conn, "retry", ("purge_failed",))
         self._due_cursor = due[-1] if len(due) == SCHEDULE_BATCH else (None, "")
         retry = False
-        for _, ref in due:
+        for at, ref in due:
+            late = max(0.0, (datetime.now(timezone.utc) - at).total_seconds())
+            times = self._times.setdefault(ref, barrier_times.Times("scheduled_deletion", self.log, late))
+            times.waited = monotonic() - times.began        # an attempt before this one is waiting too
             try:
-                self._execute(ref)
+                with self.committer.barrier_request(), times.measured():
+                    self._execute(ref)
             except Exception as error:
                 reason = error.code if isinstance(error, UpmsError) else "controller_error"
                 self._report_failure("scheduled_deletion_retry", ref, error, deletion=ref)
@@ -471,6 +639,8 @@ class Controller:
                     (reason, tenant, ref)))
             else:
                 self._failures.pop(("scheduled_deletion_retry", ref), None)
+                if times.committed is None:          # cancelled: there is no barrier
+                    del self._times[ref]
         if fresh is not None or failed is not None:
             self.committer.internal(self._mark_missed)
         for pending in (fresh, failed):
@@ -485,12 +655,30 @@ class Controller:
                     self._work_cursors.pop("deletion", None)
         if self._corrected_vectors(retry_delay):
             retry = True
-        replica = self.committer.replica
-        backups = replica.backups if replica is not None else None
-        with backups.spool_custody(self.committer) if backups is not None else nullcontext():
-            self._retire()
+        self._retired_bodies()
+        self._retire(interval=CUSTODY_INTERVAL if retry_delay else 0)
+        self._seal_deferred_result()
         self.outbox.drain_ready(128)
         return retry
+
+    def _seal_deferred_result(self):
+        from .reads import read_snapshot
+
+        cursor = self._work_cursors.get("deferred_result", "")
+        with read_snapshot(self.committer.conninfo) as conn:
+            row = conn.execute(
+                "SELECT result_id FROM canonical.result_record WHERE tenant_id = %s"
+                " AND deletion_receipt = 'true'::jsonb AND result_id > %s ORDER BY result_id LIMIT 1",
+                (self.committer.tenant_id, cursor)).fetchone()
+        if row is None:
+            self._work_cursors.pop("deferred_result", None)
+            return
+        self._work_cursors["deferred_result"] = row[0]
+        try:
+            deletion.seal_pending_receipt(self.ops, row[0])
+        except UpmsError as error:
+            if error.code not in ("payload_unavailable", "recovery_log_unavailable", "replica_unavailable"):
+                raise
 
     def _delay_retry(self, queue, identity, delay):
         if delay:
@@ -539,6 +727,17 @@ class Controller:
             for part in parts:
                 self.log("segment_discarded", kind=kind, scope=part.scope, tier=part.tier, segment=part.identity)
 
+    def _retired_bodies(self):
+        """The bodies that a switch of the index left, one batch at each tick, after every removal that waits."""
+        from .reads import read_snapshot
+
+        with read_snapshot(self.committer.conninfo) as conn:
+            tiers = [tier for tier in VERSION_FIELD if conn.execute(
+                f"SELECT 1 FROM {table(tier, 'body')} JOIN canonical.segment USING (tenant_id, segment_id)"
+                " WHERE tenant_id = %s AND state = 'retired' LIMIT 1", (self.committer.tenant_id,)).fetchone()]
+        if tiers and not self.committer.barrier_pending():
+            self.committer.internal(lambda txn: [drop_bodies(txn.conn, txn.tenant_id, tier) for tier in tiers])
+
     def _corrected_vectors(self, retry_delay):
         tenant = self.committer.tenant_id
         from .reads import read_snapshot
@@ -568,10 +767,8 @@ class Controller:
             if not txn.conn.execute("SELECT pg_try_advisory_xact_lock(%s)",
                                     (worker_lock(tenant, scope, "A"),)).fetchone()[0]:
                 return _DEFERRED
-            txn.conn.execute("DELETE FROM serving.a_body b WHERE b.tenant_id = %s AND b.scope_id = %s"
-                             " AND NOT EXISTS (SELECT 1 FROM canonical.segment s"
-                             " WHERE s.tenant_id = b.tenant_id AND s.segment_id = b.segment_id"
-                             " AND s.state IN ('published','building'))", (tenant, scope))
+            if drop_bodies(txn.conn, tenant, "A", [scope]) == index_jobs.BODY_BATCH:
+                return
             self.jobs.retire_abandoned_a(txn, scope)
             txn.conn.execute("DELETE FROM serving.a_cleanup WHERE tenant_id = %s AND scope_id = %s", (tenant, scope))
             if identity is not None:
@@ -593,27 +790,109 @@ class Controller:
             self._failures.pop(("correction_rewrite_retry", item), None)
             self._log_discarded(result)
 
-    def _retire(self):
+    def _retire(self, *, interval=0):
+        """Settle retired keys and finished deletions, one write or one page read at a time. A page that waits is
+        written before another is read, and the queue that had a step goes behind the other one, in the next sweep too.
+        So before its next read a queue waits for at most one page of the other. The sweep holds producers out: no page
+        begins after its time, except the first one. A page once begun may end later, with its few queries. The walk of
+        ``custody`` has no bound, and where it always takes all the time, one step after each walk still ends the work."""
         from .reads import read_snapshot
 
-        with read_snapshot(self.committer.conninfo) as conn:
-            ready, cursor = keys.retirement_plan(conn, self.committer.tenant_id, self._key_cursor)
-        self._key_cursor = cursor
-        if ready:
+        now = monotonic()
+        if interval and now < self._work_after:
+            return
+        tenant, until = self.committer.tenant_id, now + CUSTODY_BUDGET
+        self._work_after = now + interval
+        with backup_work.custody(self.committer, clear=True) as (problem, generation):
+            work = {
+                "key_retirement_retry": (self._key_page, lambda batch: self.committer.internal(
+                    lambda txn: keys.destroy_retired(txn, planned=batch, work_clear=not problem and (
+                        generation is None or generation == backup_work.generation(txn.conn, tenant))))),
+                "custody_completion_retry": (lambda conn: self._completion_page(conn, problem, generation, until),
+                                             lambda batch: self._completion(batch, problem, generation))}
+            listed, first = set(), True         # the queues whose last page this sweep has read
+            while first or monotonic() < until:
+                turns = [queue for queue in self._waiting if queue[0] in work and (queue[1] or queue[0] not in listed)]
+                if not turns:
+                    break
+                turn = event, batches = min(turns, key=lambda queue: not queue[1])
+                read, write = work[event]
+                if not batches:
+                    with read_snapshot(self.committer.conninfo) as conn:
+                        if not first and monotonic() >= until:
+                            break               # the opening took the rest: this queue stays in front
+                        first = False
+                        self._waiting.sort(key=lambda queue: queue is turn)
+                        rows, more = read(conn)
+                    if rows:
+                        batches.append(rows)
+                    if not more:
+                        listed.add(event)
+                    continue
+                first = False
+                self._waiting.sort(key=lambda queue: queue is turn)
+                try:
+                    if not self._settle(event, batches, write):
+                        break
+                except crypto.KmsUnavailable:
+                    del work[event]             # the other queue may do without the key service
+
+    def _key_page(self, conn):
+        rows, after = keys.retirement_plan(conn, self.committer.tenant_id, self._key_cursor)
+        self._key_cursor = after or ("", 0)
+        return rows, after
+
+    def _completion_page(self, conn, problem, generation, until):
+        """The next finished deletions, less those seen in time to stay as they are. The write judges them again."""
+        ids = [ref for ref, in conn.execute(
+            "SELECT deletion_id FROM canonical.deletion WHERE tenant_id = %s"
+            " AND state IN ('purged_live', 'managed_complete') AND deletion_id > %s"
+            " ORDER BY deletion_id LIMIT %s", (self.committer.tenant_id, self._custody_cursor, CUSTODY_BATCH))]
+        due = []
+        for ref in ids:
             try:
-                self.committer.internal(lambda txn: keys.destroy_retired(txn, planned=ready))
-            except crypto.KmsUnavailable:
-                pass
-        self._completion()
+                if monotonic() < until and not any(self._changes(conn, [ref], problem, generation)):
+                    continue
+            except Exception as error:
+                if self._ends_sweep(error):
+                    raise
+            due.append(ref)                     # after another fault too: its write meets it again and reports it
+        self._custody_cursor = ids[-1] if len(ids) == CUSTODY_BATCH else ""
+        return due, self._custody_cursor
+
+    @staticmethod
+    def _ends_sweep(error):
+        return (isinstance(error, (psycopg.OperationalError, psycopg.InterfaceError))
+                or getattr(error, "code", None) in ("replica_unavailable", "fenced"))
+
+    def _settle(self, event, batches, write):
+        """Write the first batch that waits. Whether the sweep can go on: a lost database or replica and a fence end it.
+        Unreached batches stay queued. The next scan can pick up a failed batch again."""
+        rows = batches.pop(0)
+        try:
+            write(rows)
+        except crypto.KmsUnavailable:
+            raise
+        except Exception as error:
+            if (outage := self._ends_sweep(error)) or len(rows) == 1:
+                self._report_failure(event, rows[0], error,
+                                     **({"deletion": rows[0]} if event == "custody_completion_retry" else {}))
+                return not outage
+            batches[:0] = [[row] for row in rows]       # a rolled-back batch must not hold its good neighbors
+        else:
+            for row in rows:
+                self._failures.pop((event, row), None)
+        return True
 
     def _execute(self, identity):
         from .reads import read_snapshot
 
-        with read_snapshot(self.committer.conninfo) as conn:
+        with self.committer.reading(), read_snapshot(self.committer.conninfo) as conn:       # the reader before its snapshot
             row = deletion._row(conn, self.committer.tenant_id, identity)
             caller = deletion._caller(row["principal"], row["actor_session"])
             fresh = deletion._fresh(conn, self.committer, caller, row)
-        changed = fresh is None or fresh["digest"] != row["effect_digest"]
+            changed = fresh is None or fresh["effect_digest"] != row["effect_digest"]
+            del fresh
         args = {"deletion_id": identity, "actor_session": caller.session_id}
         if changed:
             args["reason_class"] = "preview_changed"
@@ -621,7 +900,13 @@ class Controller:
         # One identity while the attempt or its decision is unsent, so a retry reuses its log parts.
         # A terminal result ends the attempt; if it was no commit, the deletion is still due.
         attempt = self._attempts.setdefault((identity, operation), f"{identity}:{operation}:{new_id()}")
-        result = self.ops.run(principal=caller.principal, request_id=attempt, operation=operation, args=args)
+        try:
+            result = self.ops.run(principal=caller.principal, request_id=attempt, operation=operation, args=args)
+        except UpmsError as error:
+            if error.code != "revision_conflict":
+                raise
+            del self._attempts[identity, operation]
+            return
         del self._attempts[identity, operation]
         if result.outcome == "void" and result.result.get("error") not in ("preview_changed", "revision_conflict"):
             raise UpmsError(result.result["error"])
@@ -635,12 +920,18 @@ class Controller:
 
     def _live_step(self, identity, state, acknowledged, step):
         if acknowledged is None:
+            times = self._times.get(identity)
             try:
                 deletion.finish(self.ops, identity, timeout=0)
             except UpmsError as error:
                 if error.code not in ("barrier_deadline_failed", "recovery_log_unavailable"):
                     raise
+                if times and times.committed and monotonic() - times.committed >= release.BARRIER_DEADLINE_SECONDS:
+                    times.report(error.code)
                 return _DEFERRED
+            if times:
+                times.cleared = monotonic()
+                self._times.pop(identity).report("acknowledged")
             return
         if state == "serving_blocked":
             self.committer.internal(lambda txn: txn.conn.execute(
@@ -651,19 +942,24 @@ class Controller:
         return self.committer.internal(step)
 
     def _live(self, identity, state, acknowledged):
-        before = batch = None
+        before = batch = proof = None
 
         def step(txn):
             nonlocal before, batch
             before = deletion.work_row(txn.conn, txn.tenant_id, identity)
-            result = _step(txn, self.jobs, self.store, before, self.hook)
+            result = _step(txn, self.jobs, self.store, before, self.hook, proof)
             if isinstance(result, _CleanedBatch):
                 batch = result
                 return
             return result
 
         try:
-            result = self._live_step(identity, state, acknowledged, step)
+            if acknowledged is not None and state != "serving_blocked" and mirror.generation(self.committer):
+                with connect(self.committer.conninfo, autocommit=True) as conn:
+                    before = deletion.work_row(conn, self.committer.tenant_id, identity)
+                proof = _prepare_mirror(self.committer, before, self.hook)
+            with self.committer.barrier_request():
+                result = self._live_step(identity, state, acknowledged, step)
         except (crypto.KmsUnavailable, InvalidTag, ObjectUnavailable, OSError, ValueError, psycopg.Error, UpmsError) as error:
             if isinstance(error, UpmsError) and error.code != "payload_unavailable":
                 raise
@@ -718,31 +1014,29 @@ class Controller:
         self._failures.pop(("deletion_failure_record_retry", identity), None)
         self._log_discarded(result)
 
-    def _completion(self):
-        from .reads import read_snapshot
-        from .restore_command import restore_custody
-
+    def _changes(self, conn, ids, problem, generation):
         tenant = self.committer.tenant_id
-        data_dir = self.committer.data_dir
-        with read_snapshot(self.committer.conninfo) as conn:
-            ids = [ref for ref, in conn.execute(
-                "SELECT deletion_id FROM canonical.deletion WHERE tenant_id = %s"
-                " AND state IN ('purged_live', 'managed_complete') AND deletion_id > %s"
-                " ORDER BY deletion_id LIMIT %s", (tenant, self._custody_cursor, CUSTODY_BATCH))]
-            self._custody_cursor = ids[-1] if len(ids) == CUSTODY_BATCH else ""
-            custody = bool(ids and data_dir and restore_custody(data_dir))
-            ready = {}
-            for ref in ids:
-                row = deletion.work_row(conn, tenant, ref)
-                state = deletion.copy_state(conn, tenant, row, restore_staging=custody)
-                if state != row["state"]:
-                    ready[ref] = state
-        if ready:
-            def publish(txn):
-                for ref in ready:
-                    row = deletion.work_row(txn.conn, txn.tenant_id, ref)
-                    state = deletion.copy_state(txn.conn, txn.tenant_id, row,
-                                                restore_staging=bool(data_dir and restore_custody(data_dir)))
-                    txn.conn.execute("UPDATE canonical.deletion SET state = %s WHERE tenant_id = %s AND deletion_id = %s",
-                                     (state, txn.tenant_id, ref))
-            self.committer.internal(publish)
+        pending = problem[0] if problem else None
+        evidence = " ".join(problem) if problem else None
+        if generation is not None and generation != backup_work.generation(conn, tenant):
+            pending, evidence = "backup_work_configuration_changed", None
+        for ref in ids:
+            row = deletion.work_row(conn, tenant, ref)
+            if row["state"] == "complete":
+                continue
+            previous = row["reason_class"]
+            detail = pending
+            surfaces = [item for item in row["surfaces"] if item["surface"] != "backup_work"]
+            if pending:
+                surfaces.append({"surface": "backup_work", "state": "unknown_custody", "reason": evidence or pending})
+            state = row["state"] if pending else deletion.copy_state(conn, tenant, row)
+            if (state, detail, surfaces) != (row["state"], previous, row["surfaces"]):
+                yield state, detail, Jsonb(surfaces), tenant, ref
+
+    def _completion(self, ids, problem, generation):
+        def publish(txn):
+            for change in self._changes(txn.conn, ids, problem, generation):
+                txn.conn.execute("UPDATE canonical.deletion SET state = %s, reason_class = %s, surfaces = %s"
+                                 " WHERE tenant_id = %s AND deletion_id = %s", change)
+
+        self.committer.internal(publish)

@@ -40,6 +40,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 import psycopg
+from .db.serving import connect
 
 from . import authz, bootstrap, crypto
 from .errors import UpmsError
@@ -102,7 +103,7 @@ def read_credential(path: str) -> bytes:
 def server_key(kms) -> bytes:
     key = kms.get_secret(SERVER_KEY_SECRET)
     if key is None:
-        raise UpmsError("unauthenticated")
+        raise UpmsError("unauthenticated", cause="key")     # for the owner; the gates below pass on no cause (F-GP42-02)
     return key
 
 
@@ -193,9 +194,10 @@ def complete_renames(places: CredentialPlaces, restore_id: str, *, after_owner: 
 
 
 def load_completed_restore(conn: psycopg.Connection) -> tuple[str, str] | None:
-    """The instance's restore, if any: ``(restore_id, state)`` of its newest restore state row."""
+    """The instance's restore, if any: ``(restore_id, state)`` of the last; one without a record yet comes first."""
     return conn.execute("SELECT restore_id, state FROM upms_meta.restore_state"
-                        " ORDER BY started_at DESC LIMIT 1").fetchone()
+                        " LEFT JOIN canonical.restore_record r USING (restore_id, tenant_id)"
+                        " ORDER BY r.commit_position DESC LIMIT 1").fetchone()
 
 
 # ==================================================================== start-up's gate
@@ -236,7 +238,7 @@ class Authenticator:
         self._ready = threading.Event()
 
     def start(self, places: CredentialPlaces, *, hook: Callable[[str], None] = lambda p: None) -> None:
-        with psycopg.connect(self._conninfo, autocommit=True) as c:
+        with connect(self._conninfo, autocommit=True) as c:
             restore = load_completed_restore(c)
         if restore is not None and restore[1] == "loading":
             return                      # never ready: the load did not complete
@@ -265,7 +267,7 @@ class Authenticator:
             key = server_key(self._kms)
         except (UpmsError, crypto.KmsUnavailable):
             raise UpmsError("unauthenticated") from None   # the KMS's unavailability denies (core §13)
-        with psycopg.connect(self._conninfo, autocommit=True) as c:
+        with connect(self._conninfo, autocommit=True) as c:
             principal = authz.authenticate(c, key, credential)
         if self.trace is not None:
             self.trace.record("auth_success", principal)

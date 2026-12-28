@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import io
+import itertools
 import json
 import os
 import select
@@ -12,14 +13,20 @@ import sys
 import threading
 import time
 import unittest
+from contextlib import ExitStack
+from types import SimpleNamespace
 from unittest import mock
 
-from upms import cli, daemon, delivery, history, lifecycle, mcp, recovery_log, refsize
+from upms import authz, capture, cli, crypto, daemon, deletion, delivery, history, lifecycle, mcp, overview, reads, recovery_log, refsize, release
+from upms.authz import Caller
+from upms.committer import request_ref
 from upms.errors import UpmsError
 from upms.ids import new_id
+from upms.objectstore import ObjectStore
 
 from . import test_skeleton as skeleton
 from .test_coordination import CoordinationCase
+from .test_overview import SCAN_CLOCK
 from .test_recovery_log import Unavailable
 from .test_session_capture import NONE, fields
 
@@ -116,7 +123,63 @@ class LifecycleCase(CoordinationCase):
         self.fail("overview did not finish paging")
 
 
+class RenderingAfterRemoval(LifecycleCase):
+    def test_p94_sealed_rendering_yields_and_rechecks_current_source(self):
+        for change in ("unrelated_correction", "source_correction", "source_tag", "source_read_grant"):
+            with self.subTest(change=change):
+                source = self.direct("Rendering source fixture")
+                other = self.direct("Separate live record")
+                opened, resume = threading.Event(), threading.Event()
+                stage = ObjectStore.stage
+                owner, request = self.connection("cli"), new_id()
+
+                def pause(store, *args):
+                    if threading.current_thread().name.startswith("p94-render"):
+                        opened.set()
+                        if not resume.wait(15):
+                            raise AssertionError("rendering stage was not released")
+                    return stage(store, *args)
+
+                def render_source():
+                    return self.call(self.mcp, "add_rendering", request_id=new_id(), of_revision=source, of_span=0,
+                                     edits=[{"insert_at": 0, "text": "Topic ", "link_ref": source, "basis": "fixture"}],
+                                     declarations=NONE)
+
+                with (mock.patch.object(ObjectStore, "stage", pause),
+                      concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="p94-render") as executor):
+                    future = executor.submit(render_source)
+                    try:
+                        self.assertTrue(opened.wait(15))
+                        if change == "source_tag":
+                            removal = self.call(owner, "add_restriction_tag", request_id=request,
+                                                target=source, tag="health")
+                        elif change == "source_read_grant":
+                            removal = self.revise(conn=owner, read=False)
+                        else:
+                            target = other if change == "unrelated_correction" else source
+                            removal = self.call(owner, "correct", request_id=request, target_revision=target,
+                                                replacement="Replacement text")
+                        self.assertNotIn("error", removal, "the removal must acknowledge while sealed staging waits")
+                        if change in ("source_tag", "source_read_grant"):
+                            self.assertEqual(removal["result"]["outcome"], "committed")
+                        else:
+                            self.assertIsNone(self.envelope(removal["result"])["error"])
+                    finally:
+                        resume.set()
+                    answer = future.result(timeout=15)
+                committed = change == "unrelated_correction"
+                error = answer.get("error") or self.envelope(answer["result"])["error"]
+                self.assertEqual(error, None if committed else {"error": "not_found_or_unauthorized"})
+                self.assertEqual(self.sql("SELECT count(*) FROM canonical.rendering WHERE of_revision = %s", (source,)),
+                                 [(int(committed),)])
+
+
 class HistoryAndVisibility(LifecycleCase):
+    def setUp(self):
+        super().setUp()
+        # An overview stops collecting after 0.2 s of real time. These cases are about what it shows (F-P37R2-06).
+        self.enterContext(mock.patch.object(overview, "time", SCAN_CLOCK))
+
     @staticmethod
     def recent_event_revisions(lines):
         return {source["revision_id"] for line in lines if line["title"] == "Recent event"
@@ -152,6 +215,8 @@ class HistoryAndVisibility(LifecycleCase):
         self.assertNotIn(first, json.dumps(hidden))
 
     def test_SUPP1_context_overview_history_expand_lift_and_retry(self):
+        # Seven walks of the hub on one task; its allowance is not this case's subject.
+        self.enterContext(mock.patch.object(self.inst.delivery, "initial_allowance", 400_000))
         task = new_id()
         values = {**fields(task), "objective": "unique checkpoint objective"}
         rev = self.checkpoint(values, declarations=NONE)["result"]["revision_id"]
@@ -183,6 +248,63 @@ class HistoryAndVisibility(LifecycleCase):
         line = self.line(coord)
         self.assertEqual((line["status"], line["coordination_status"], line["value"]),
                          ("suppressed", "open", "retained coordination value"))
+
+    def test_p81_a_suppression_holds_for_every_later_revision_until_it_is_lifted(self):
+        """Core §6.6, D4 §12.4 (F-CC-02): only a lift ends it. A correction and a redaction are none."""
+        self.enterContext(mock.patch.object(self.inst.delivery, "initial_allowance", 4_000_000))
+        task, coordination_key = new_id(), "put away " + new_id()
+
+        def proactive(revision):
+            overview_ = {source["revision_id"] for line in self.hub(level="L1") for source in line.get("sources", ())
+                         if line.get("kind") not in overview.CONTROL_KINDS}
+            context = {line.get("revision_id") for line in self.hub("get_context", task_ref=task)}
+            caller = Caller(self.ids["owner"], route="proactive")
+            with reads.read_snapshot(self.core_dsn) as conn:
+                one, many = authz.readable(conn, caller, revision), authz.readable_revisions(conn, caller, [revision])
+            self.assertEqual({revision} if one else set(), many)
+            self.assertEqual(one, revision in overview_ | context)
+            return one
+
+        def shown(revision):
+            if self.sql("SELECT 1 FROM canonical.coordination WHERE revision_id = %s", (revision,)):
+                return self.line(revision)["status"]
+            return json.loads(self.expand(revision=revision, detail="full")["result"])["items"][0].get("status")
+
+        checkpoint = {**fields(task), "objective": "objective put away"}
+        cases = (("note, corrected", lambda: self.own("a note"), "correct", {"replacement": "a mended note"}),
+                 ("note, redacted", lambda: self.own("SECRET a note"), "redact",
+                  {"remove_spans": [{"byte_start": 0, "byte_end": 7}]}),
+                 ("checkpoint", lambda: self.checkpoint(checkpoint, declarations=NONE)["result"]["revision_id"],
+                  "correct", {"replacement": {**checkpoint, "objective": "mended objective"}}),
+                 ("coordination", lambda: self.create(key=coordination_key)["revision_id"], "correct",
+                  {"replacement": "mended words"}))
+        for name, make, change, args in cases:
+            with self.subTest(name):
+                first = make()
+                self.assertTrue(proactive(first))
+                self.applied("suppress", first)
+                self.assertFalse(proactive(first))
+                second = self.applied(change, first, **args)["revision_id"]
+                self.assertFalse(proactive(second))
+                self.assertEqual(shown(second), "suppressed")
+                third = second
+                if name != "checkpoint":                    # and through a second change
+                    third = self.applied("correct", second, replacement="mended again")["revision_id"]
+                    self.assertFalse(proactive(third))
+                rows = {row["revision_id"]: row for row in self.revisions(third)}
+                self.assertEqual(rows[third]["status"], "suppressed")
+                self.assertEqual(rows[third]["controls"], [])
+                self.assertEqual([c["state"] for c in rows[first]["controls"] if c["kind"] == "suppression"]
+                                 if change == "correct" else ["active"], ["active"])
+                self.applied("lift_suppression", third)
+                self.assertTrue(proactive(third))
+                self.assertNotEqual(shown(third), "suppressed")
+                rows = {row["revision_id"]: row["status"] for row in self.revisions(third)}
+                self.assertEqual((rows[third], rows[first]), ("active", "corrected" if change == "correct" else "redacted"))
+                self.applied("suppress", third)             # deliberately, after the change
+                self.assertFalse(proactive(third))
+                self.applied("lift_suppression", third)
+                self.assertTrue(proactive(third))
 
     def test_SUPP1_explicit_committed_release_keeps_its_send_right(self):
         target = self.own("checkpoint reading remains explicit")
@@ -277,6 +399,159 @@ class HistoryAndVisibility(LifecycleCase):
         self.assertIn("superseding objective", self.expand(revision=new, detail="full")["content"])
 
 
+class CorrectedCoordination(LifecycleCase):
+    """`correct` on a coordination record obeys the rules of its status (core §6.9; D4 §12.1 item 4)."""
+
+    def record(self, revision):
+        return self.sql("SELECT status, (SELECT count(*) FROM canonical.control c WHERE c.target_refs ? co.revision_id)"
+                        " FROM canonical.coordination co WHERE revision_id = %s", (revision,))[0]
+
+    def attempts(self, revision):
+        return self.sql("SELECT a.requested_status, a.applied, a.session_id, r.restriction_tags"
+                        " FROM canonical.coordination_action a JOIN canonical.record r USING (revision_id)"
+                        " WHERE a.target_ref = %s ORDER BY a.commit_position", (revision,))
+
+    def test_p81_a_new_text_does_not_reopen_a_closed_record(self):
+        owner = self.connection("cli")
+        for status in ("fulfilled", "released", "withdrawn", "superseded"):
+            with self.subTest(status):
+                first = self.create(value="done thing")["revision_id"]
+                if status == "superseded":
+                    args, offer = self.offer(key=self.line(first)["key"]["labels"]["en"], value="next thing")
+                    closing = self.write(args, offer, {"supersede": first})["result"]["revision_id"]
+                else:
+                    closing = self.close_record(first, status)["result"]["revision_id"]
+                head = self.inst.logged.log.head
+                for conn in (self.mcp, owner):
+                    self.assertEqual(self.mutate("correct", first, conn=conn, replacement="reopened words")["error"],
+                                     {"error": "revision_conflict", "current_revision": closing})
+                self.assertEqual(self.record(first), (status, 0))
+                self.assertEqual(self.inst.logged.log.head, head)           # nothing was admitted
+                self.applied("correct", first, retraction=True)             # core §6.3: it changes no status
+                self.assertEqual(self.record(first)[0], status)
+
+    def test_gb77_the_right_and_the_status_come_before_the_old_text(self):
+        """D4 §12.3 (D-245 vote 8b): a closed record is `revision_conflict`, and an attempt without the right is a
+        recorded conflict, also when the old text no longer opens."""
+        self.assertEqual(self.revise(write_others=True)["result"]["outcome"], "committed")
+        closed, foreign = (self.create(self.connection("cli") if n else None)["revision_id"] for n in range(2))
+        closing = self.close_record(closed)["result"]["revision_id"]
+        self.sql("UPDATE canonical.coordination SET sealed = %s WHERE revision_id = ANY(%s)",
+                 (b"damaged", [closed, foreign]))
+        self.assertEqual(self.mutate("correct", closed, replacement="new words")["error"],
+                         {"error": "revision_conflict", "current_revision": closing})
+        answer = self.mutate("correct", foreign, replacement="new words")
+        self.assertEqual((answer["error"], answer["result"]["status"]), (None, "conflict"))
+        self.assertEqual([row[:2] for row in self.attempts(foreign)], [("superseded", False)])
+
+    def test_b79_a_correction_of_no_valid_form_records_no_conflict(self):
+        """D4 §12.3: a conflict is an attempt to replace or to withdraw. A request with two forms, or none, is neither."""
+        self.assertEqual(self.revise(write_others=True)["result"]["outcome"], "committed")
+        foreign = self.create(self.connection("cli"))["revision_id"]
+        tag = {"span": 0, "tag": "fr"}
+        for args in ({"replacement": "words", "retraction": False}, {"replacement": "words", "retraction": True},
+                     {"replacement": "words", "language_tag": tag}, {"retraction": True, "language_tag": tag},
+                     {"retraction": True, "replacement": "words", "language_tag": tag}, {"retraction": False},
+                     {"retraction": None}, {"retraction": 1}, {"replacement": None}, {"replacement": 7}, {}):
+            with self.subTest(args=args):
+                request = new_id()
+                for _ in range(2):
+                    self.assertEqual(self.mutate("correct", foreign, request_id=request, **args)["error"]["error"],
+                                     "capture_rejected")
+        self.assertEqual((self.attempts(foreign), self.record(foreign)[0]), ([], "open"))
+
+    def test_b81_the_form_of_a_new_text_is_judged_before_its_author_and_the_old_text(self):
+        """D4 §§8.2, 12.3 (F-B81-05): the author and another session get the same answer, and no attempt is recorded."""
+        self.assertEqual(self.revise(write_others=True)["result"]["outcome"], "committed")
+        owner = self.connection("cli")
+        records = [self.create(owner)["revision_id"], self.own("words of a note"), self.applied_rendering(self.own("a source"))]
+        self.sql("UPDATE canonical.coordination SET sealed = %s WHERE revision_id = %s", (b"damaged", records[0]))
+        secret = "AKIA" + "IOSFODNN7EXAMPLE"
+        cases = (("", {"error": "capture_rejected", "reason": "empty"}),
+                 ("PK\x03\x04synthetic", {"error": "capture_rejected", "reason": "file_type"}),
+                 ("half \ud800 of a pair", {"error": "capture_rejected", "reason": "invalid_utf8"}),
+                 ("x" * (capture.MAX_INLINE_BYTES + 1), {"error": "capture_rejected", "reason": "too_large"}),
+                 (secret, {"error": "never_store_match", "category": "aws_access_key_id"}))
+        handler = self.inst.logged.handlers["correction"]
+        with mock.patch.object(reads, "_text", side_effect=AssertionError("the old text was opened")):
+            for (text, refusal), target, caller in itertools.product(cases, records, (owner, self.mcp)):
+                rendering = target == records[2]
+                if rendering and not (text == secret or "\ud800" in text):
+                    continue                    # an insertion has no form of its own to break: it joins its source
+                new = {"edits": [{"insert_at": 0, "text": text, "link_ref": target, "basis": "context"}]} if rendering else text
+                with self.subTest(refusal=refusal, target=records.index(target), caller=caller.transmitter_name):
+                    with reads.read_snapshot(self.inst.core_conninfo) as conn, self.assertRaises(UpmsError) as refused:
+                        handler.prepare(conn, self.ids["owner"], {"target": target, "actor_session": caller.session_id,
+                                                                  "replacement": new})
+                    self.assertEqual(refused.exception.to_dict(), refusal)
+                    if "\ud800" not in text and len(text) < 100:             # what a frame can carry
+                        self.assertEqual(self.mutate("correct", target, conn=caller, replacement=new)["error"], refusal)
+        self.assertEqual((self.attempts(records[0]), self.record(records[0])[0]), ([], "open"))
+
+    def test_p81_a_closing_between_the_check_and_the_commit_wins(self):
+        first = self.create(value="done meanwhile")["revision_id"]
+        handler, closing, owner = self.inst.logged.handlers["correction"], [], self.connection("cli")
+        stage = handler.stage
+
+        def closes(prepared):
+            stage(prepared)
+            # A closing that had its turn before the correction waited for one.
+            with mock.patch.object(self.inst.committer, "barrier_pending", return_value=False):
+                closing.append(self.close_record(first, conn=owner)["result"]["revision_id"])
+
+        request = new_id()
+        with mock.patch.object(handler, "stage", closes):
+            answers = [self.mutate("correct", first, request_id=request, replacement="reopened words")]
+        answers.append(self.mutate("correct", first, request_id=request, replacement="reopened words"))
+        for answer in answers:
+            self.assertEqual(answer["error"], {"error": "revision_conflict", "current_revision": closing[0]})
+        self.assertEqual(self.record(first), ("fulfilled", 0))
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.coordination WHERE supersedes = %s", (first,)), [(0,)])
+        self.assertEqual(self.inst.logged.log.entries()[-1].body["reason_class"], "revision_changed")
+
+    def test_p81_a_change_of_another_authors_record_without_curate_is_a_conflict(self):
+        other = self.session()
+        self.assertEqual(self.revise(write_others=True)["result"]["outcome"], "committed")
+        for asked, args in (("superseded", {"replacement": "another session's words"}), ("withdrawn", {"retraction": True})):
+            with self.subTest(asked):
+                first = self.create(conn=other, value="author's own words")["revision_id"]
+                self.sql("UPDATE canonical.record SET restriction_tags = ARRAY['project'] WHERE revision_id = %s", (first,))
+                self.enterContext(mock.patch.dict(authz.TAG_SEMANTICS, {"project": lambda caller: True}))
+                head, request = self.inst.logged.log.head, new_id()
+                answer = self.applied("correct", first, request_id=request, **args)
+                self.assertEqual((answer["status"], answer["target_ref"], answer["replayed"]), ("conflict", first, False))
+                again = self.applied("correct", first, request_id=request, **args)
+                self.assertEqual((again["revision_id"], again["replayed"]), (answer["revision_id"], True))
+                self.assertEqual(self.record(first), ("open", 0))
+                self.assertEqual(self.attempts(first), [(asked, False, self.mcp.session_id, ["project"])])
+                self.assertEqual(self.inst.logged.log.head, head)
+                line = self.line(first)
+                self.assertEqual((line["status"], line["value"]), ("open", "author's own words"))
+                self.assertIn("unauthorized_" + asked, [c["reason"] for c in line["conflicts"]])
+                # A closed record tells such a caller nothing more (D4 §12.1, Offers and changes).
+                self.close_record(first, conn=other)
+                self.assertEqual(self.applied("correct", first, **args)["status"], "conflict")
+                self.assertEqual(self.record(first)[0], "fulfilled")
+
+    def test_p81_a_holder_of_curate_corrects_another_authors_record_while_the_right_lasts(self):
+        other = self.session()
+        self.assertEqual(self.revise(write_others=True, curate=True)["result"]["outcome"], "committed")
+        first, second = (self.create(conn=other, value="author's own words")["revision_id"] for _ in range(2))
+        new = self.applied("correct", first, replacement="curated words")["revision_id"]
+        self.assertEqual((self.record(first)[0], self.record(new)[0]), ("superseded", "open"))
+        handler = self.inst.logged.handlers["correction"]
+        stage = handler.stage
+
+        def narrowed(prepared):
+            stage(prepared)
+            self.sql("UPDATE canonical.session_grant SET grant_rights = grant_rights || '{\"curate\": false}'"
+                     " WHERE session_id = %s", (self.mcp.session_id,))
+
+        with mock.patch.object(handler, "stage", narrowed):
+            self.assertEqual(self.mutate("correct", second, replacement="late words")["error"], {"error": "forbidden"})
+        self.assertEqual(self.record(second), ("open", 0))
+
+
 class HistoryReview(LifecycleCase):
     def test_A01_history_qualifies_both_sides_and_accounts_for_decision_support(self):
         rendered = self.applied_rendering(self.own("source of interpretation"))
@@ -294,8 +569,9 @@ class HistoryReview(LifecycleCase):
                 logical = self.logical(first)
 
                 def check_decision(fields):
-                    for key in ("status", "decider", "authority_basis_ref", "purpose"):
+                    for key in ("status", "decider", "purpose"):
                         self.assertEqual(fields[key], decision[key])
+                    self.assertEqual(fields["authority_basis_ref"], "authority basis unavailable")
                     self.assertIn(label, fields["labels"])
                     self.assertIn("evidential routes: none recorded in Slice 1", fields["labels"])
 
@@ -355,8 +631,9 @@ class HistoryReview(LifecycleCase):
         self.assertEqual(row["refs"], "not_served_in_slice")
         document = json.loads(row["text"])
         self.assertEqual(document["objective"], values["objective"])
-        for field in ("decision_refs", "obligation_refs", "artifact_refs"):
-            self.assertNotIn(field, document)
+        self.assertNotIn("artifact_refs", document)
+        for field in ("decision_refs", "obligation_refs"):          # no records, but the author's own words
+            self.assertEqual(document[field], values[field])
         self.assertNotIn("evidence_refs", document["confirmed_work"][0])
 
         self.applied("correct", checkpoint, replacement={**values, "objective": "changed objective"})
@@ -486,7 +763,8 @@ class Grants(LifecycleCase):
                 self.assertNotIn("w", self.explain(record)["rights"])
                 self.assertEqual(self.explain(record)["session_grant"]["source"], "default_session_grant")
                 denied.append((operation, record, args))
-        self.assertEqual(self.call(self.mcp, "set_session_grant")["error"], "forbidden")
+        self.assertEqual(json.loads(self.call(self.mcp, "set_session_grant")["result"]["envelope"])["error"],
+                         {"error": "forbidden", "reason": "transmitter"})   # an agent's refusal has its entry (§13.1, Amendment 28)
         self.assertEqual(self.revise(write_others=True)["result"]["outcome"], "committed")
         for operation, record, args in denied:
             self.assertIn("w", self.explain(record)["rights"])
@@ -553,6 +831,88 @@ class Redaction(LifecycleCase):
         self.assertEqual(self.sql("SELECT declaration_no FROM canonical.declaration WHERE revision_id = %s",
                                   (revision,)), [])
 
+    def test_T180_U1_a_redaction_is_refused_after_each_wait_that_took_its_time(self):
+        """§15 (Amendment 15): the 60 s begin just before the first use of a key and are asked after each wait. A refusal
+        before the entry binds nothing, so the same request goes on later. The sealed bytes are fetched before any key."""
+        late = {"error": "payload_unavailable", "reason": "key_deadline"}
+        for name, owner, wait_at in (("payload store", self.inst.store, "get"), ("key store", self.inst.kms, "unwrap"),
+                                     ("database", deletion, "units"), ("key store again", self.inst.kms, "wrap")):
+            for wait in (50, 61):
+                with self.subTest(wait_at=name, seconds=wait):
+                    target, request = self.own("keep redacted tail"), new_id()
+                    args = {"request_id": request, "remove_spans": [{"byte_start": 5, "byte_end": 14}]}
+                    before = self.epochs(), self.revisions(target), len(self.inst.logged.log.entries())
+                    self.inst.committer.key_cache.drop_subject(target)
+                    clock, slow = self.late(owner, wait_at, wait=wait)
+                    with clock, slow:
+                        out = self.mutate("redact", target, **args)
+                    if wait == 61 and name != "payload store":
+                        self.assertEqual({k: (out["error"] or {}).get(k) for k in late}, late, out)
+                        self.assertEqual((self.epochs(), self.revisions(target), len(self.inst.logged.log.entries())), before)
+                        self.assertEqual(self.sql("SELECT count(*) FROM canonical.idempotency WHERE request_ref = %s", (
+                            request_ref(self.inst.committer.request_key, self.tenant, self.ids["owner"], request),)), [(0,)])
+                        out = self.mutate("redact", target, **args)
+                    self.assertIsNone(out["error"], out)
+                    self.assertEqual(len(self.revisions(target)), 2)
+
+    def test_T180_U1_the_bound_of_a_redaction_is_exact_for_its_own_time_and_for_that_of_a_key_it_takes(self):
+        """§15: refused at 60 s, not before it. The clock stands still but for the waits, and each wait is shown to be hit."""
+        cache, kms = self.inst.committer.key_cache, self.inst.kms
+        places = {"payload": (self.inst.store, "get"), "unwrap": (kms, "unwrap"), "database": (deletion, "units"),
+                  "wrap": (kms, "wrap")}
+        now, waits, hits = [cache.clock()], {}, []
+
+        def waiting(name, call):
+            def slow(*args, **options):
+                if name not in hits:
+                    now[0] += waits.get(name, 0)
+                hits.append(name)
+                return call(*args, **options)
+            return slow
+
+        def held(target):
+            return [entry for entry, (subject, _) in cache._entries.items() if subject == target]
+
+        for title, age, waits, refused in (
+                ("before any key", None, {"payload": 60}, False),
+                ("its first key", None, {"unwrap": 59.9}, False), ("its first key", None, {"unwrap": 60}, True),
+                ("database", None, {"database": 59.9}, False), ("database", None, {"database": 60}, True),
+                ("a new key", None, {"wrap": 59.9}, False), ("a new key", None, {"wrap": 60}, True),
+                # Two waits, each short enough alone, add up.
+                ("two waits", None, {"unwrap": 30, "wrap": 29.9}, False),
+                ("two waits", None, {"unwrap": 30, "wrap": 30}, True),
+                # The key that it takes is 30 s older than the work.
+                ("the key's time", 30, {"database": 29.9}, False), ("the key's time", 30, {"database": 30}, True)):
+            with self.subTest(title, waits=waits):
+                target, request = self.own("keep redacted tail"), new_id()
+                args = {"request_id": request, "remove_spans": [{"byte_start": 5, "byte_end": 14}]}
+                cache._entries.clear()
+                now[0] += 1000
+                with mock.patch.object(cache, "clock", lambda: now[0]), ExitStack() as stack:
+                    if age is not None:
+                        with reads.read_snapshot(self.core_dsn) as conn, cache.attempt():
+                            reads._text(self.inst.committer, self.inst.store, reads.target(
+                                conn, Caller(self.ids["owner"]), self.tenant, target))
+                        now[0] += age
+                    for name, (owner, call) in places.items():
+                        stack.enter_context(mock.patch.object(owner, call, waiting(name, getattr(owner, call))))
+                    hits.clear()
+                    out = self.mutate("redact", target, **args)
+                    self.assertLessEqual(waits.keys(), set(hits), "a wait was not reached")
+                    if refused:
+                        self.assertEqual("unwrap" in hits, age is None, "whether it took the older key")
+                        self.assertEqual({k: (out["error"] or {}).get(k) for k in ("error", "reason")},
+                                         {"error": "payload_unavailable", "reason": "key_deadline"}, out)
+                        self.assertEqual(len(self.revisions(target)), 1)
+                        if "unwrap" in waits and len(waits) == 1:
+                            self.assertEqual(held(target), [], "a late key was kept")
+                        hits.clear()
+                        waits = {}
+                        out = self.mutate("redact", target, **args)
+                        self.assertIn("unwrap", hits, "the next request did not ask for the key itself")
+                    self.assertIsNone(out["error"], out)
+                    self.assertEqual(len(self.revisions(target)), 2)
+
     def test_T04_V12_staging_and_atomic_interruption(self):
         for point in ("redact.after_stage", "commit.mid_canonical_transaction"):
             with self.subTest(point=point):
@@ -595,14 +955,26 @@ class BarrierFixture(LifecycleCase):
     def change(self, operation, target, request=None, token=None):
         direct = self.connection("cli")
         if operation == "delete":
-            return self.envelope(self.send(direct, "delete_confirm", confirmation_token=token,
-                                           request_id=request or new_id()))
-        if operation == "correct":
-            args = {"replacement": "replacement value"}
+            operation, args = "delete_confirm", {"confirmation_token": token}
+        elif operation == "correct":
+            args = {"target_revision": target, "replacement": "replacement value"}
         else:
-            args = {"remove_spans": [{"byte_start": 0, "byte_end": 6}]}
-        return self.mutate(operation, target, conn=direct,
-                           request_id=request or new_id(), **args)
+            args = {"event_revision": target, "remove_spans": [{"byte_start": 0, "byte_end": 6}]}
+        reply = self.call(direct, operation, request_id=request or new_id(), **args)
+        if "result" in reply:
+            return self.envelope(reply["result"])
+        self.assertEqual(set(reply), {"id", "error"})
+        return {"error": {"error": reply["error"]}}
+
+    def barriers(self):
+        return self.sql("SELECT count(*) FROM (SELECT revision_id FROM canonical.control WHERE control_kind"
+                        " IN ('correction', 'redaction') UNION SELECT deletion_id FROM canonical.deletion) b")[0][0]
+
+    def result_of(self, request):
+        """The result record of a request: its identity, outcome, error code and binding."""
+        ref = request_ref(self.inst.committer.request_key, self.tenant, self.ids["owner"], request)
+        return self.sql("SELECT r.result_id, r.outcome, r.error_code, i.request_digest FROM canonical.idempotency i"
+                        " JOIN canonical.result_record r ON r.result_id = i.result_ref WHERE i.request_ref = %s", (ref,))
 
     def scripted(self, out):
         client = skeleton.FakeClient(self, self.connection("mcp"))
@@ -616,6 +988,183 @@ class BarrierFixture(LifecycleCase):
             if time.monotonic() > end:
                 self.fail("timed out waiting for fixture state")
             time.sleep(0.01)
+
+
+class RemovalCache(BarrierFixture):
+    def test_p67_correction_fences_an_older_right_over_a_surviving_source(self):
+        from .test_increment16c6a_db import CrossScope
+
+        scope, peer = CrossScope.second_scope(self)
+        committer = self.inst.committer
+        committer.internal(lambda txn: txn.insert("permission_revision", {
+            "scope_id": self.ids["scope"], "revision_no": 2,
+            "entries": [{"who": "owner", "rights": "rwcm"}, {"who": "other", "rights": "r---"}]}))
+        target = self.direct("fixture correction target")
+        captured = capture.capture_direct(
+            committer, self.inst.store, principal=peer, request_id=new_id(), scope=scope,
+            text=b"still readable peer note", declarations=[{"kind": "referent", "referent_ref": target}])
+        self.assertEqual(captured.outcome, "committed", captured.result)
+        survivor = captured.result["revision_id"]
+        segment = new_id()
+
+        def publish_descriptor(txn):
+            position, = txn.conn.execute("SELECT commit_position FROM canonical.record WHERE revision_id=%s",
+                                         (survivor,)).fetchone()
+            txn.insert("segment", {"segment_id": segment, "scope_id": scope, "tier": "E2",
+                                   "extractor_version": "fixture", "state": "published", "index_key_version": 1,
+                                   "first_position": position, "covered_watermark": position})
+
+        committer.internal(publish_descriptor)
+        caller = Caller(peer)
+        held = release.hold(committer, scopes=[scope], connection_id=new_id(), process_id=new_id(), caller=caller)
+        committed = release.hold(committer, scopes=[scope], connection_id=new_id(), process_id=new_id(), caller=caller)
+        release.commit(committer, committed, caller=caller, operation="expand", items=[survivor])
+        cache = committer.key_cache
+        unwrap = mock.Mock(return_value=b"k" * 32)
+        for key in ("fixture-index", "fixture-hub"):
+            self.assertEqual(cache.get(key, 1, scope, unwrap), b"k" * 32)
+            self.assertEqual(cache.get(key, 1, scope, unwrap), b"k" * 32)
+        self.assertEqual(unwrap.call_count, 2)
+
+        ack = self.change("correct", target)
+        self.assertIsNone(ack["error"])
+        self.assertEqual((self.state(held.right_id), self.state(committed.right_id)), ("fenced", "fenced"),
+                         "both old peer-scope rights must be fenced")
+        for right in (held, committed):
+            with self.assertRaises(UpmsError) as refused:
+                release.begin_send(committer, right.right_id)
+            self.assertEqual(refused.exception.code, "release_revoked")
+        for key in ("fixture-index", "fixture-hub"):
+            self.assertFalse(cache.holds(key, 1))
+            self.assertEqual(cache.get(key, 1, scope, unwrap), b"k" * 32)
+        self.assertEqual(unwrap.call_count, 4)
+        fresh = release.hold(committer, scopes=[scope], connection_id=new_id(), process_id=new_id(), caller=caller)
+        release.commit(committer, fresh, caller=caller, operation="expand", items=[survivor])
+        release.begin_send(committer, fresh.right_id)
+        release.end_send(committer, fresh.right_id)
+        self.assertEqual(self.state(fresh.right_id), "sent")
+
+
+class ReaderRemoval(BarrierFixture):
+    def test_p72_snapshot_registered_and_never_opened_after_removal(self):
+        target = self.direct("removed source of a paused expand")
+        self.direct("independent retained note")
+        token = self.prepare_delete(target)
+        request = new_id()
+        paused, resume = threading.Event(), threading.Event()
+        original, unwrap = reads._text, self.inst.kms.unwrap
+        opened = []
+
+        def wait(*args, **kwargs):
+            if reads.parse_payload_ref(args[2].payload_ref)[0] == target:
+                paused.set()
+                self.assertTrue(resume.wait(10), "fixture did not release the reader")
+            return original(*args, **kwargs)
+
+        def observe(wrapper, wrapped, context):
+            if context.endswith(b"|" + target.encode()):
+                opened.append(target)
+            return unwrap(wrapper, wrapped, context)
+
+        cache = self.inst.committer.key_cache
+        cache.drop_subject(target)
+        with (mock.patch.object(reads, "_text", side_effect=wait),
+              mock.patch.object(self.inst.kms, "unwrap", side_effect=observe),
+              concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool):
+            reader = pool.submit(self.call, self.mcp, "expand", revision=target, detail="full")
+            try:
+                self.assertTrue(paused.wait(5))
+                first = pool.submit(self.change, "delete", target, request, token)
+                self.wait_until(lambda: self.sql("SELECT 1 FROM canonical.tombstone"
+                                                " WHERE logical_or_revision_id=%s", (target,)))
+                self.assertEqual(first.result(6)["error"], {"error": "barrier_deadline_failed"},
+                                 "durable removal cannot acknowledge while the reading holder is paused")
+                retry = self.change("delete", target, request, token)
+                self.assertEqual(retry["error"], {"error": "barrier_deadline_failed"})
+            finally:
+                resume.set()
+            reply = reader.result(8)
+        self.assertEqual(opened, [], "the old authorizing snapshot must never unwrap the withdrawn key")
+        self.assertNotIn("removed source of a paused expand", json.dumps(reply))
+        self.assertIsNone(self.change("delete", target, request, token)["error"])
+
+    def test_p72_holder_only_fence_answers_while_the_decision_is_held(self):
+        target = self.direct("source read before the decision")
+        self.direct("independent page")
+        token = self.prepare_delete(target)
+        reading, deciding, resume = threading.Event(), threading.Event(), threading.Event()
+        original = reads._text
+        hook = self.inst.logged.hook
+
+        def hold_read(*args, **kwargs):
+            if reads.parse_payload_ref(args[2].payload_ref)[0] == target:
+                reading.set()
+                self.assertTrue(resume.wait(12))
+            return original(*args, **kwargs)
+
+        def hold_decision(point):
+            if point == "commit.before_decision":
+                deciding.set()
+                self.assertTrue(resume.wait(12))
+            hook(point)
+
+        with (mock.patch.object(reads, "_text", side_effect=hold_read),
+              mock.patch.object(self.inst.logged, "hook", side_effect=hold_decision),
+              concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool):
+            reader = pool.submit(self.call, self.mcp, "expand", revision=target, detail="full")
+            try:
+                self.assertTrue(reading.wait(5))
+                confirmation = pool.submit(self.change, "delete", target, new_id(), token)
+                self.assertTrue(deciding.wait(5))
+                self.wait_until(lambda: self.sql("SELECT 1 FROM canonical.tombstone"
+                                                " WHERE logical_or_revision_id=%s", (target,)))
+                try:
+                    reply = confirmation.result(5)
+                except concurrent.futures.TimeoutError:
+                    self.fail("the holder deadline must answer before the decision append resumes")
+                self.assertEqual(reply["error"], {"error": "barrier_deadline_failed"})
+            finally:
+                resume.set()
+            reader.result(8)
+
+    def test_p72_rendering_and_revision_preparation_check_the_old_snapshot(self):
+        for operation in ("add_rendering", "redact"):
+            with self.subTest(operation=operation):
+                target = self.direct("sample source of protected preparation")
+                original = reads._text
+                unwraps = []
+
+                def cut(*args, **kwargs):
+                    def fence(txn):
+                        txn.insert("tombstone", {"logical_or_revision_id": target, "unit_kind": "event",
+                                                 "deleted_at": txn.committed_at, "request_id": new_id()})
+                        txn._committer.key_cache.drop_subject(target)
+                        release.fence(txn, [self.ids["scope"]])
+                    self.inst.committer.internal(fence)
+                    return original(*args, **kwargs)
+
+                native = self.inst.kms.unwrap
+
+                def observe(wrapper, wrapped, context):
+                    if context.endswith(b"|" + target.encode()):
+                        unwraps.append(target)
+                    return native(wrapper, wrapped, context)
+
+                self.inst.committer.key_cache.drop_subject(target)
+                with (mock.patch.object(reads, "_text", side_effect=cut) as opened,
+                      mock.patch.object(self.inst.kms, "unwrap", side_effect=observe)):
+                    if operation == "redact":
+                        args = {"event_revision": target, "remove_spans": [{"byte_start": 0, "byte_end": 6}]}
+                    else:
+                        args = {"of_revision": target, "of_span": 0, "declarations": NONE,
+                                "edits": [{"insert_at": 0, "text": "Topic ", "link_ref": target,
+                                           "basis": "fixture context"}]}
+                    conn = self.connection("cli") if operation == "redact" else self.mcp
+                    reply = self.call(conn, operation, request_id=new_id(), **args)
+                self.assertEqual(opened.call_count, 1, reply)
+                self.assertEqual(unwraps, [], "preparation must keep the snapshot's removal check")
+                failure = self.envelope(reply["result"])["error"] if "result" in reply else reply["error"]
+                self.assertTrue(failure)
 
 
 class ReleaseBarrier(BarrierFixture):
@@ -678,7 +1227,7 @@ class ReleaseBarrier(BarrierFixture):
                 marker = "secret while sending"
                 target = self.direct(marker)
                 token = self.prepare_delete(target) if operation == "delete" else None
-                request = new_id()
+                request, before = new_id(), self.barriers()
                 params = {"name": "upms_expand", "arguments": {"revision": target}}
                 with concurrent.futures.ThreadPoolExecutor() as pool:
                     future = pool.submit(server.tool_call, 1, params)
@@ -687,6 +1236,12 @@ class ReleaseBarrier(BarrierFixture):
                         result = self.change(operation, target, request, token)
                         self.assertEqual(result["error"], {"error": "barrier_deadline_failed"})
                         self.assertEqual(stream.getvalue(), b"")
+                        # The barrier stands while its fence waits, and its own result is stored, not the failed reply.
+                        stored = self.result_of(request)
+                        self.assertEqual([row[1:3] for row in stored], [("committed", None)])
+                        self.assertEqual(self.barriers(), before + 1)
+                        refused = self.envelope(self.send(self.connection("cli"), "expand", revision=target))
+                        self.assertIsNotNone(refused["error"])
                     finally:
                         stream.resume.set()
                     future.result(5)
@@ -696,6 +1251,8 @@ class ReleaseBarrier(BarrierFixture):
                 status = "serving_blocked" if operation == "delete" else "applied"
                 self.assertEqual((retry["error"], retry["result"]["status"]), (None, status))
                 self.assertTrue(retry["result"]["replayed"])
+                self.assertEqual(self.result_of(request), stored)
+                self.assertEqual(self.barriers(), before + 1)
                 self.assertEqual(stream.getvalue(), prior)
 
     def test_T02_V59_sent_and_X15_cancelled_rights_do_not_block(self):

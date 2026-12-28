@@ -19,6 +19,9 @@ connection: the reader cannot tell which request it answered.
 from __future__ import annotations
 
 import json
+import select
+import socket
+import time
 from typing import BinaryIO
 
 # An inline capture is at most 1 MiB of text (§8.2); JSON escapes a control character as six
@@ -49,7 +52,7 @@ def read_frame(rfile: BinaryIO, *, declared_files: bool = False) -> dict | None:
         raise ProtocolError("frame too long or unterminated")
     try:
         frame = json.loads(line)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, RecursionError):
         raise ProtocolError("not JSON") from None
     if not isinstance(frame, dict):
         raise ProtocolError("not an object")
@@ -58,11 +61,15 @@ def read_frame(rfile: BinaryIO, *, declared_files: bool = False) -> dict | None:
     return frame
 
 
-def write_frame(wfile: BinaryIO, frame: dict, *, declared_files: bool = False) -> None:
+def encode_frame(frame: dict, *, declared_files: bool = False) -> bytes:
     data = json.dumps(frame, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
     if len(data) + 1 > (_frame_limit(frame) if declared_files else MAX_FRAME):
         raise ProtocolError("frame too long")
-    wfile.write(data + b"\n")
+    return data + b"\n"
+
+
+def write_frame(wfile: BinaryIO, frame: dict, *, declared_files: bool = False) -> None:
+    wfile.write(encode_frame(frame, declared_files=declared_files))
     wfile.flush()
 
 
@@ -71,3 +78,31 @@ def request_id(frame: dict) -> int:
     if isinstance(rid, bool) or not isinstance(rid, int) or not 0 <= rid < MAX_ID:
         raise ProtocolError("request without a well-formed id")
     return rid
+
+
+PIECE_SECONDS = 5.0
+
+
+def send_frame(sock, data, admit, *, timeout=None):
+    """Admit each nonblocking handoff. A failed partial frame is never resumed. ``timeout`` is for the
+    whole frame. Without one, the peer has five seconds from each piece it took to the next."""
+    left = memoryview(data)
+    deadline = time.monotonic() + (timeout or PIECE_SECONDS)
+    room = None
+    while left:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("frame deadline")
+        try:
+            with admit():
+                sent = sock.send(left, socket.MSG_DONTWAIT)
+        except BlockingIOError:
+            if room is None:
+                room = select.poll()
+                room.register(sock, select.POLLOUT)
+            room.poll(50)
+            continue
+        if not sent:
+            raise ConnectionError("closed during frame")
+        left = left[sent:]
+        if timeout is None:
+            deadline = time.monotonic() + PIECE_SECONDS

@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 from upms import archive, canonical, cli, daemon, deletion, graph, hostcheck, protocol, worker
 from upms.errors import UpmsError
-from upms.ids import new_id
+from upms.ids import is_id, new_id
 from upms.index_jobs import REBUILD
 from upms.recovery_log import MAX_ENTRY_BYTES
 
@@ -73,6 +73,40 @@ class DaemonBranches(test_lifecycle.LifecycleCase):
         out, _ = self.direct_cli(["set-permissions"], json.dumps(self.permission_change("r---")),
                                  operation="set_permissions")
         self.assertEqual(json.loads(out)["outcome"], "committed")
+
+    def test_W66_set_permissions_shows_its_request_identity_before_it_connects(self):
+        """Amendment 26 (D-237): after a lost reply the owner repeats this request, and can read nothing about it."""
+        class Terminal(io.StringIO):
+            shown = ""
+
+            def flush(self):
+                self.shown = self.getvalue()
+
+        with tempfile.TemporaryDirectory(dir=self.root) as root:
+            settings = self.inst.cfg.settings()
+            settings.pop("schema")
+            path = Path(root) / "config.toml"
+            sessions = settings.pop("sessions")
+            path.write_bytes(cli.config.render(**settings, **sessions))
+            given = new_id()
+            for command, fields in (("set-permissions", {}), ("set-permissions", {"request_id": given}), ("set-scope-config", {})):
+                out, err, before = io.StringIO(), Terminal(), []
+
+                def connect(_, err=err, before=before):
+                    before.append(err.shown)
+                    raise ConnectionRefusedError
+
+                with self.subTest(command, **fields), patch.object(cli, "_client", side_effect=connect), \
+                        patch.object(cli, "disable_dumps"), patch("sys.stdin", io.StringIO(json.dumps(fields))), \
+                        redirect_stdout(out), redirect_stderr(err):
+                    self.assertEqual(cli.main(["--config", str(path), command]), 1)
+                    name, _, identity = before[0].strip().partition("request_id=")
+                    if command == "set-permissions":
+                        self.assertEqual((name, is_id(identity)), ("upms: ", True))
+                        self.assertEqual(identity, fields.get("request_id", identity))
+                    else:
+                        self.assertEqual(before, [""])
+                    self.assertEqual(out.getvalue(), "")
 
     def permission_change(self, other):
         scope = self.ids["scope"]
@@ -241,7 +275,9 @@ class DaemonBranches(test_lifecycle.LifecycleCase):
                                       (segment.identity,)), [(1,)])
             space.f_bavail = 0
 
-        with patch.object(archive.os, "statvfs", return_value=space):
+        # One batch holds the scope, also after the file of over 1 MiB that another test of this class stores.
+        with (patch.object(archive.os, "statvfs", return_value=space),
+              patch.object(self.inst.index_jobs, "batch_bytes", 1 << 30)):
             with self.assertRaisesRegex(UpmsError, "disk_reserve"):
                 build.build(self.ids["scope"], REBUILD, before_publish=staged_then_full)
             self.assertEqual(len(staged), 1)
@@ -289,8 +325,9 @@ class DaemonBranches(test_lifecycle.LifecycleCase):
         owner = self.connection("cli")
         self.d.host_checks._publish(report)
         with patch.object(self.d.host_checks, "check", return_value=report) as check:
-            self.assertEqual(self.call(self.mcp, "hostcheck")["error"], "forbidden")
-            self.assertEqual(self.call(self.mcp, "status")["error"], "forbidden")
+            for operation in ("hostcheck", "status"):
+                refused = json.loads(self.call(self.mcp, operation)["result"]["envelope"])
+                self.assertEqual((refused["error"]["error"], refused.get("result")), ("forbidden", None))
             check.assert_not_called()
             self.assertEqual(self.ok(owner, "hostcheck"), report)
             check.assert_called_once()
@@ -355,7 +392,7 @@ class DaemonBranches(test_lifecycle.LifecycleCase):
             self.fail("authored descendant evidence did not finish paging")
         self.assertIn({"kind": "declaration", "declaration_kind": "referent", "referent": "input deleted"}, evidence)
 
-    def test_BULK1_X5_T84_manifest_above_one_mib_refuses_without_acknowledgement(self):
+    def test_BULK1_X5_T84_manifest_above_one_mib_is_accepted_in_several_entries(self):
         victim = self.direct("whole-scope manifest fixture")
         scope = self.ids["scope"]
         owner = self.connection("cli")

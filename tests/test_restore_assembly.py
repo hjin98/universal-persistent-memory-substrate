@@ -1,9 +1,11 @@
 """Increment 16a restore trajectories. Case names describe the branch exercised."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
-from contextlib import contextmanager, nullcontext
-from datetime import datetime, timezone
+from contextlib import closing, contextmanager, nullcontext
+from datetime import datetime, timedelta, timezone
 import getpass
 import os
 from pathlib import Path
@@ -11,33 +13,98 @@ import re
 import selectors
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
-from time import monotonic
+from time import monotonic, sleep
 import unittest
 from unittest.mock import Mock, patch
 from dataclasses import replace
+from types import SimpleNamespace
 
 import psycopg
+from psycopg.types.range import Range
 import upms
 
-from upms import archive, backup, bootstrap, config, credentials, daemon, delivery, disable_marker
-from upms import authz, deletion, physical_restore, recovery_log, refsize, restore, restore_command, upgrade_custody
+from upms import archive, backup, backup_work, bootstrap, config, credentials, daemon, delivery, disable_marker
+from upms import deletion, embedding, physical_restore, recovery_log, refsize, restore, restore_command
+from upms import replica, upgrade_custody
+from upms.capture import parse_payload_ref
 from upms.cli import init
 from upms.client import Client
+from upms.crypto import KeyCache, KmsUnavailable, LocalKeyStore, ScopeKeyAbsent
 from upms.errors import UpmsError, restore_diagnostic
 from upms.ids import new_id
+from upms.objectstore import ObjectStore
 
+from .base import database_outage
 from .test_daemon import PG_BIN, UNIX, make_config
+from .test_increment10b import MODEL_DIR
 from .test_replica import ReplicaDeletionFixture, Service
+from . import test_restore
 
 
 SOURCE = str(Path(upms.__file__).resolve().parents[1])
 
+P64_WARNING = ("This backup may leave out cleaned notes. This check cannot tell whether any are kept elsewhere or "
+               "whether all removals are known. No other backup was searched for cleaned notes or removals. "
+               "You can cancel and start a separate "
+               "restore with a file you choose. That restore checks its own history and may ask you to accept a gap. "
+               "If a safety backup of the present instance is made, it reflects what that instance held and may "
+               "contain the fault you are trying to escape.")
+
 
 class RestoreLogic(unittest.TestCase):
+    def test_p64_W42a_changed_archive_refusal_and_eof_precede_live_work(self):
+        with tempfile.TemporaryDirectory() as root:
+            cfg = make_config(root, "fixture")
+            selected, another = Path(root, "chosen.upmsarc"), Path(root, "other.upmsarc")
+            selected.write_text("A")
+            another.write_text("B")
+            cuts = {
+                "A": {"archive_id": new_id(), "cut": 7, "cut_at": "2026-12-25T01:00:00+00:00",
+                      "created_at": "2026-12-25T01:01:00+00:00"},
+                "B": {"archive_id": new_id(), "cut": 12, "cut_at": "2026-12-25T02:00:00+00:00",
+                      "created_at": "2026-12-25T02:01:00+00:00"},
+            }
+            seen = []
+
+            def validate(name, kit, work, **_):
+                self.assertEqual(Path(name), selected, "read of an archive other than the selection")
+                pick = Path(name).read_text()
+                seen.append(pick)
+                return SimpleNamespace(manifest={**cuts[pick], "tenant_id": cfg.tenant})
+
+            def switched(prompt):
+                self.assertEqual(prompt, P64_WARNING + " Type yes to continue: ")
+                if len(seen) == 1:
+                    os.replace(another, selected)
+                    return "yes"
+                return "no"
+
+            from contextlib import redirect_stdout
+
+            args = ["--archive", str(selected), "--kit", str(Path(root, "kit"))]
+            with (patch.object(restore_command, "_read_kit"),
+                  patch.object(restore_command.archive, "validate", side_effect=validate),
+                  patch.object(restore, "_archive_registry"),
+                  patch.object(restore_command, "_restore_work") as live,
+                  patch.object(restore_command, "_stage_archive") as load,
+                  patch.object(restore_command, "_provision_pending") as replace_credentials,
+                  patch.object(restore_command, "guard_archive") as safety):
+                for answer, expected in ((switched, ["A", "B"]), (EOFError(), ["B"])):
+                    with (patch("builtins.input", side_effect=answer), redirect_stdout(io.StringIO()) as output):
+                        self.assertEqual(restore_command.main(cfg, args), 0)
+                    self.assertEqual(seen, expected)
+                    self.assertEqual([json.loads(line) for line in output.getvalue().splitlines()],
+                                     [*(cuts[choice] for choice in expected), {"state": "not_confirmed"}])
+                    seen.clear()
+                for guarded in (live, load, replace_credentials, safety):
+                    guarded.assert_not_called()
+                self.assertEqual(restore_command._test_jobs(restore_command._test_root(Path(cfg.data_dir))), [])
+
     def test_BK3_v_viii_head_selection_checks_length_and_local_provenance(self):
         key = b"K" * 32
         with tempfile.TemporaryDirectory() as root:
@@ -49,20 +116,57 @@ class RestoreLogic(unittest.TestCase):
             early = copy.raw()
             log.append(op())
             latest = copy.raw()
-        candidate, basis = restore.select_head(key, archive_log=early, surviving=early, in_place=True,
+        said = {raw: test_restore.owner_answer(key, raw) for raw in (early, latest)}
+        candidate, basis = restore._select_head(key, archive_log=early, surviving=early, witness=said[early],
                                                replica_log=latest)
         self.assertFalse(candidate.proven)
         self.assertEqual(candidate.heads, {"archive": 1, "surviving": 1, "replica": 2})
         self.assertTrue(basis["eligible"])
         self.assertEqual(len(candidate.frames), 2)
-        copy_only, _ = restore.select_head(key, archive_log=early, surviving=latest, in_place=False)
+        copy_only, _ = restore._select_head(key, archive_log=early, surviving=latest)
         self.assertFalse(copy_only.proven)
-        live, _ = restore.select_head(key, archive_log=early, surviving=latest, in_place=True, replica_log=early)
+        live, _ = restore._select_head(key, archive_log=early, surviving=latest, witness=said[latest], replica_log=early)
         self.assertTrue(live.proven)
-        replica_behind, basis = restore.select_head(key, archive_log=latest, replica_log=early)
+        replica_behind, basis = restore._select_head(key, archive_log=latest, replica_log=early)
         self.assertFalse(replica_behind.proven)
         self.assertFalse(basis["eligible"])
         self.assertEqual(len(replica_behind.frames), 2)
+
+    def test_BK3_viii_only_the_authenticated_owners_yes_for_this_very_log_proves(self):
+        from .test_recovery_log import op
+
+        key = b"K" * 32
+        with tempfile.TemporaryDirectory() as root:
+            logs = []
+            for name in ("mine", "other"):
+                copy = recovery_log.FileLogCopy(os.path.join(root, name))
+                log = recovery_log.RecoveryLog(key, copy, None)
+                log.append(op(allocated_ids=[name]))
+                early = copy.raw()
+                log.append(op(allocated_ids=[name]))
+                logs.append((early, copy.raw()))
+        (early, latest), (_, other) = logs
+        self.assertNotEqual(latest, other)
+        answer = test_restore.owner_answer
+        head = restore.log_head(restore._chain(key, latest, torn_tail_allowed=True))
+        cases = {"no answer": None,
+                 "nobody re-authenticated": answer(key, latest, owner=None),
+                 **{f"the answer {said}": answer(key, latest, said) for said in ("no", "unknown", "invalid", "none")},
+                 "a yes for an earlier head": answer(key, early),
+                 "a yes for another log of that length": answer(key, other),
+                 "a yes that names no head": restore._Answer("fixture-owner", {}, "yes"),
+                 "an upgrade's evidence for an earlier head": restore._SourceHead(1, head["head_digest"]),
+                 "an upgrade's evidence for another log": restore._SourceHead(2, "0" * 64)}
+        for name, witness in cases.items():
+            with self.subTest(name):
+                proof, _ = restore._select_head(key, archive_log=early, surviving=latest, witness=witness)
+                self.assertFalse(proof.proven)
+                self.assertEqual((len(proof.frames), proof.source), (2, "surviving_copy"))
+        for name, witness in {"owner": answer(key, latest),
+                              "upgrade": restore._SourceHead(2, head["head_digest"])}.items():
+            with self.subTest(proven=name):
+                proof, _ = restore._select_head(key, archive_log=early, surviving=latest, witness=witness)
+                self.assertTrue(proof.proven)
 
     def test_T13d_physical_metadata_rejects_bad_names_identity_and_naive_time(self):
         identity = new_id()
@@ -102,6 +206,10 @@ class RestoreLogic(unittest.TestCase):
              "upms: recovery_log_unavailable copy=archive reason=invalid_chain"),
             (recovery_log.CopyUnavailable("fixture private endpoint"),
              "upms: recovery_log_unavailable copy=offsite reason=unreachable"),
+            (KmsUnavailable(), "upms: restore_incomplete step=replay reason=backup_inventory cause=kms"),
+            (OSError(5, "fixture private path"), "upms: restore_incomplete step=replay reason=backup_inventory cause=io_error"),
+            (FileNotFoundError(2, "fixture private path"), "upms: restore_incomplete step=replay reason=backup_inventory"),
+            (ScopeKeyAbsent("fixture private key"), "upms: payload_unavailable reason=key"),
         ]
 
         def fail(*_):
@@ -117,6 +225,73 @@ class RestoreLogic(unittest.TestCase):
             self.assertEqual(stderr.getvalue().strip(), expected)
         untrusted = UpmsError("recovery_log_unavailable", copy="fixture private endpoint", reason="unreachable")
         self.assertEqual(restore_diagnostic(untrusted), "recovery_log_unavailable")
+        for fields, expected in (({"cause": "fixture private cause"}, "restore_incomplete step=replay reason=backup_inventory"),
+                                 ({"cause": "kms"}, "restore_incomplete step=replay reason=backup_inventory cause=kms")):
+            self.assertEqual(restore_diagnostic(UpmsError(
+                "restore_incomplete", step="replay", reason="backup_inventory", **fields)), expected)
+        for fields, expected in (({"cause": "key_store"}, " cause=key_store"), ({}, ""),
+                                 ({"cause": "fixture private cause"}, "")):      # a restore that waits (W-68)
+            self.assertEqual(restore_diagnostic(UpmsError("restore_incomplete", restore_id="a" * 26, **fields)),
+                             "restore_incomplete restore_id=" + "a" * 26 + expected)
+        self.assertEqual(restore_diagnostic(UpmsError("restore_incomplete", restore_id="fixture private id")),
+                         "restore_incomplete")
+        # What a refused start prints (F-B29-09).
+        self.assertEqual(restore_diagnostic(KmsUnavailable()), "payload_unavailable reason=kms")
+        for code, reasons in (("payload_unavailable", ("embedding_digest", "embedding_model")),
+                              ("schema_unsupported", ("another_instance", "step_recorded_twice")),
+                              ("plan_invalid", ("replica_unconfigured",))):
+            for reason in reasons:
+                self.assertEqual(restore_diagnostic(UpmsError(code, reason=reason)), f"{code} reason={reason}")
+            self.assertEqual(restore_diagnostic(UpmsError(code, reason="fixture")), code)
+        self.assertEqual(restore_diagnostic(UpmsError("payload_unavailable", reason="database")),
+                         "payload_unavailable reason=database")
+        for code in ("unauthenticated", "forbidden"):
+            self.assertEqual(restore_diagnostic(UpmsError(code, cause="key")), code + " cause=key")
+            self.assertEqual(restore_diagnostic(UpmsError(code, cause="fixture private cause")), code)
+
+    def test_p42_the_owner_learns_why_an_instance_cannot_be_read_and_the_gate_tells_nobody(self):
+        """D4 §§14.7, 15 (F-B33-08): a start without its log key, the load of a stopped instance, the owner's
+        verification there and before a surviving log, and a physical cut without its secret. A key store that
+        answers and has no server key is named too (F-GP42-02)."""
+        away, none = Mock(side_effect=KmsUnavailable()), Mock(return_value=None)
+        with tempfile.TemporaryDirectory() as root:
+            cfg = make_config(root, "fixture")
+            with self.assertRaises(UpmsError) as refused:
+                daemon.Instance(cfg, core_conninfo="", kms=Mock(get_secret=none))
+            self.assertEqual(refused.exception.to_dict(), {"error": "unauthenticated", "cause": "key"})
+            loaded = Mock(kms=Mock(get_secret=away))
+            answers = {"restore_incomplete": "live_instance_unreadable", "forbidden": "reauthentication_required"}
+            for name, instance, proof, code, cause in (
+                    ("key store away at the load", KmsUnavailable(), "00", "restore_incomplete", "kms"),
+                    ("log key missing", UpmsError("unauthenticated", cause="key"), "00", "restore_incomplete", "key"),
+                    ("another refusal", UpmsError("fenced"), "00", "restore_incomplete", None),
+                    ("key store away at the owner", [loaded], "00", "forbidden", "kms"),
+                    ("server key missing", [Mock(kms=Mock(get_secret=none))], "00", "forbidden", "key"),
+                    ("no credential", [Mock(kms=Mock(get_secret=Mock(return_value=b"k")))], "no hex", "forbidden", None)):
+                with self.subTest(name), patch.object(daemon, "Instance", side_effect=instance), \
+                        patch.object(daemon, "pg_running", return_value=True), self.assertRaises(UpmsError) as refused:
+                    restore_command._guard_stopped(cfg, None, proof, None)
+                self.assertEqual(refused.exception.to_dict(), {"error": code, "reason": answers[code],
+                                                               **({"cause": cause} if cause else {})})
+
+        for secret, cause in ((away, "kms"), (none, "key")):
+            @contextmanager
+            def replaced():
+                yield None, credentials.server_key(Mock(get_secret=secret))
+
+            with self.subTest(cause), patch.object(restore, "_chain"), patch.object(restore, "log_head"), \
+                    self.assertRaises(UpmsError) as refused:
+                restore._ask(b"", b"", None, restore.LiveOwner(b"", "fixture", replaced))
+            self.assertEqual(refused.exception.fields, {"reason": "reauthentication_required", "cause": cause})
+        with self.assertRaises(UpmsError) as refused:
+            physical_restore._physical_cut(None, "", new_id(), Mock(get_secret=none), "")
+        self.assertEqual(refused.exception.to_dict(), {"error": "payload_unavailable", "reason": "key"})
+        for secret in (away, none):
+            gate = credentials.Authenticator("", Mock(get_secret=secret))
+            gate._ready.set()
+            with self.assertRaises(UpmsError) as refused:
+                gate.authenticate(b"credential")
+            self.assertEqual(refused.exception.to_dict(), {"error": "unauthenticated"})
 
     def test_BK5_restore_start_sweeps_staging_and_keeps_retired_custody(self):
         with tempfile.TemporaryDirectory() as root:
@@ -124,21 +299,24 @@ class RestoreLogic(unittest.TestCase):
             data = Path(cfg.data_dir)
             data.mkdir()
             stale = restore_command._published_name(cfg, new_id())
-            (stale / "pg").mkdir(parents=True)
+            stale.mkdir(mode=0o700)
+            restore_command.backup_work.mark_directory(stale, "restore_stage")
+            (stale / "pg").mkdir()
             retired_id = new_id()
             retired = restore_command._published_name(cfg, retired_id)
             retired.mkdir()
             (data / ".restore-retired").write_text("retain:" + retired_id)
             custody = restore_command.restore_custody(data)
             self.assertCountEqual([row["kind"] for row in custody], ["retained_instance", "restore_staging"])
-            with (patch.object(daemon, "pg_running", side_effect=[True, False]) as running,
-                  patch.object(daemon, "pg_stop") as stop):
-                with restore_command._restore_work(cfg, False):
-                    self.assertFalse(stale.exists())
-                    self.assertTrue(retired.is_dir())
-                self.assertEqual(running.call_count, 2)
-                stop.assert_called_once()
-                self.assertEqual(stop.call_args.args[0].data_dir, str(stale))
+            active = stale / "pg" / "postmaster.pid"
+            active.write_text("unproved postmaster")
+            with self.assertRaises(UpmsError), restore_command._restore_work(cfg, False):
+                self.fail("restore interrupted a cluster lacking stop evidence")
+            self.assertTrue(stale.exists())
+            active.unlink()
+            with restore_command._restore_work(cfg, False):
+                self.assertFalse(stale.exists())
+                self.assertTrue(retired.is_dir())
             self.assertEqual(restore_command.restore_custody(data),
                              [{"kind": "retained_instance", "state": "unknown_custody"}])
 
@@ -182,7 +360,8 @@ class RestoreLogic(unittest.TestCase):
                     record.unlink()
             test_root.mkdir(mode=0o700)
             abandoned = test_root / "job-abandoned"
-            abandoned.mkdir()
+            abandoned.mkdir(mode=0o700)
+            restore_command.backup_work.mark_directory(abandoned, "restore")
             journal.write_text("pending")
             with self.assertRaises(UpmsError), restore_command._restore_work(cfg, True):
                 self.fail("test restore swept before admission")
@@ -314,8 +493,9 @@ class RestoreLogic(unittest.TestCase):
             self.assertEqual(list(root.iterdir()), [root / "lock"])
 
             abandoned = root / "job-abandoned"
-            abandoned.mkdir()
-            with patch.object(restore_command.shutil, "rmtree"):
+            abandoned.mkdir(mode=0o700)
+            restore_command.backup_work.mark_directory(abandoned, "restore")
+            with patch.object(restore_command.backup_work, "_unlink_tree"):
                 with self.assertRaises(UpmsError) as error:
                     restore_command.sweep_test_jobs(cfg)
             self.assertEqual(error.exception.fields["reason"], "restore_staging_cleanup")
@@ -489,44 +669,731 @@ class RestoreLogic(unittest.TestCase):
             restore_command.pg(cfg, "pg_verifybackup", "--no-parse-wal", "/fixture/private/path")
         self.assertEqual(restore_diagnostic(failed.exception), "restore_incomplete step=load reason=pg_verify_file_set")
 
-    def test_restored_replica_distinguishes_the_log_endpoint_from_the_standby(self):
+    def restored_server(self, replica, *, pending=None):
         from types import SimpleNamespace
-        from upms.replica import Core
 
-        replica = Core(None, None, None)
-        replica.active = replica.startup_replay = replica.startup_pending = True
+        replica.active, replica.gate = True, "fixture"
         # A logic test without a database: the per-operation serving check (F-S16CM2-06, F-S16CM3-01,
         # covered by test_serving_exclusion_db) is stubbed and must run.
         serving = Mock()
         self.addCleanup(lambda: self.assertTrue(serving.called))
-        server = daemon.Daemon(SimpleNamespace(restored=True, restore_pending=None, replica=replica,
-                                              core_conninfo="fixture", cfg=SimpleNamespace(data_dir="/fixture"),
-                                              require_serving=serving, fenced=threading.Event()))
+        server = daemon.Daemon(SimpleNamespace(restore_pending=pending, replica=replica,
+                                              core_conninfo="fixture", cfg=SimpleNamespace(data_dir="/fixture", tenant="t"),
+                                              delivery=None,
+                                              start_block=UpmsError("recovery_log_unavailable"),
+                                              require_serving=serving, fenced=threading.Event(),
+                                              committer=SimpleNamespace(
+                                                  barrier_request=contextlib.nullcontext, key_cache=KeyCache())))
         server._configured = True
         conn = daemon.Connection(server, None, transmitter_name="cli")
+        conn._backup_owner = Mock(return_value=server.instance)
+        conn._backup_reauthenticate = Mock(return_value=server.instance)
+        return conn
+
+    @staticmethod
+    def answered(conn, op, **args):
+        conn._home = "fixture"
+        conn.daemon.instance.delivery = Mock()              # an acknowledgement has its entry (§13.1)
+        with patch.dict(daemon.OPERATIONS, {op: (("cli",), lambda *_: "answered")}):
+            return conn.handle({"id": 1, "op": op, "args": args})
+
+    def test_W39_a_restored_instance_names_the_first_missing_part_of_its_secondary(self):
+        """D4 §18 (Amendment 9 A9). A refusal reads the last observation and calls nobody."""
+        from upms.replica import Core, SEEN_SECONDS, Seen
+
+        log, there, secondary = "log_copy_unavailable", "replacement_standby_required", "secondary_kms_unavailable"
+        core, now = Core(None, None, None), monotonic()
+        mine, old = core.binding(), now - SEEN_SECONDS - 1
+        for name, seen, reason in (
+                ("everything out", (mine, now, False, False, False, False), log),
+                ("no log copy", (mine, now, False, True, True, False), log),
+                ("no standby", (mine, now, True, False, True, False), there),
+                ("neither standby nor key service", (mine, now, True, False, False, False), there),
+                ("no key service", (mine, now, True, True, False, False), secondary),
+                ("no payload mirror", (mine, now, True, True, True, False), there),
+                ("not looked yet", None, None),
+                ("of another replacement", ("other", now, True, False, True, False), None),
+                ("too old", (mine, old, True, False, True, False), None)):
+            core.seen = seen and Seen(*seen)
+            conn = self.restored_server(core)
+            answer = {"id": 1, "error": "replica_unavailable", **({"reason": reason} if reason else {})}
+            for op in ("search", "expand", "capture_direct", "correct", "delete_confirm", "backup_run"):
+                with self.subTest(name, op=op):
+                    self.assertEqual(self.answered(conn, op), answer)
+
+    def test_W39_a_silent_or_behind_standby_is_unproved(self):
+        from types import SimpleNamespace
+        from upms.replica import Core
+
+        head = (8, datetime(2026, 12, 27, tzinfo=timezone.utc))
+        core = Core(SimpleNamespace(conninfo="host=fixture"), SimpleNamespace(path="fixture-log"), None)
+        core.kms_ready = True
+        log = Mock(frontier=(4, "fixture"))
+        for replayed, log_ready, keys, mirror_ready, expected in (
+                (None, True, True, False, "replacement_standby_required"),
+                ((7, head[1]), True, False, False, "replacement_standby_required"),
+                (head, True, False, False, "secondary_kms_unavailable"),
+                ((7, head[1]), False, True, False, "log_copy_unavailable"),
+                (head, False, False, False, "log_copy_unavailable"),
+                (head, True, True, False, "replacement_standby_required"),
+                (head, True, True, True, "replacement_standby_required")):
+            conn = self.restored_server(core)
+            with (self.subTest(replayed=replayed, log=log_ready, keys=keys, mirror=mirror_ready),
+                  patch.object(core, "_replays", return_value=replayed) as standby,
+                  patch.object(core, "_log_proved", return_value=log_ready)):
+                core.observe(Mock(), "fixture", log, Mock(secondary_current=Mock(return_value=keys)),
+                             head, mirror=mirror_ready)
+                standby.assert_called_once()
+                for op in ("expand", "capture_direct", "correct"):
+                    self.assertEqual(self.answered(conn, op),
+                                     {"id": 1, "error": "replica_unavailable", "reason": expected})
+
+    def test_W39_an_agent_that_connects_behind_the_gate_is_told_the_reason(self):
+        from upms import mcp
+
+        for fields, told in (({"reason": "log_copy_unavailable"}, {"data": {"reason": "log_copy_unavailable"}}),
+                             ({"request_id": "fixture"}, {}), ({}, {})):
+            out = io.BytesIO()
+            server = mcp.Server(None, out)
+            with patch.object(server, "initialize", side_effect=UpmsError("replica_unavailable", **fields)):
+                server.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+            self.assertEqual(json.loads(out.getvalue())["error"],
+                             {"code": -32000, "message": "replica_unavailable", **told})
+
+    def test_W39_diagnostics_answer_and_an_unproven_restore_admits_no_switch(self):
+        from upms.replica import Core
+
+        core = Core(None, None, None)
+        core.startup_pending = core.startup_replay = True
+        conn = self.restored_server(core)
+        for op in ("status", "hostcheck", "backup_status", "backup_inventory"):
+            with self.subTest(op=op):
+                self.assertEqual(self.answered(conn, op), {"id": 1, "result": "answered"})
+        self.assertEqual(self.answered(conn, "backup_inventory", rescan=True),
+                         {"id": 1, "error": "replica_unavailable"})
+        self.assertEqual(self.answered(conn, "backup_config_set"), {"id": 1, "error": "release_unavailable"})
+        conn = self.restored_server(core, pending="fixture")
+        since, until = (datetime(2026, 1, day, tzinfo=timezone.utc) for day in (1, 2))
+        with patch.object(daemon.reads, "read_snapshot") as snapshot:
+            row = snapshot.return_value.__enter__.return_value.execute.return_value.fetchone
+            row.return_value = "closed_unproven", Range(since, until)
+            self.assertEqual(self.answered(conn, "backup_config_set"),
+                             {"id": 1, "error": "restore_unproven", "restore_id": "fixture",
+                              "interval": [since.isoformat(), until.isoformat()]})
+
+    def test_p54l_an_ordinary_start_names_the_step_that_holds_it(self):
+        """D4 §14.2 with Amendment 14 (D-226): the first required step that is blocked (F-B48-05). Only a gate that still
+        stands after a restore answers for itself (Amendment 9 A9, F-B55-04)."""
+        from upms.replica import Core
+
+        log, kms = {"error": "recovery_log_unavailable"}, {"error": "payload_unavailable", "reason": "kms"}
+        damaged = {**log, "reason": "invalid_chain"}        # what is proved keeps its reason (F-B59-03)
+        away = {"error": "replica_unavailable"}
+        payload, held = {"error": "payload_unavailable", "reason": "payload_io"}, "retry_replica"
+        database = {"error": "payload_unavailable", "reason": "database"}       # Amendment 26 (D-237)
+        gates = ((None, True), (None, False), ("fixture", True))
+        for name, step, fault, expected in (
+                ("the off-site copy", held, recovery_log.CopyUnavailable(), log),
+                ("the local copy", held, recovery_log.CopyUnavailable(copy="local", reason="io_error"), log),
+                ("a damaged log", held, recovery_log.LogError(reason="invalid_chain"), damaged),
+                ("the key service of the replica", held, KmsUnavailable("replica"), kms),
+                ("the standby", held, UpmsError("replica_unavailable"), away),
+                ("the payload mirror of the replica", held, OSError(5, "fixture private path"), away),
+                ("a payload", "recover_publishes", OSError(5, "fixture private path"), payload),
+                ("the primary database", held, database_outage("fixture private SQL"), database),
+                # No text names this refusal (F-B59-08): only that nothing is served, and that a later round goes on.
+                ("an error of the program", held, psycopg.OperationalError("fixture private SQL"), None)):
+            replica = Core(None, None, None)
+            conn = self.restored_server(replica)
+            replica.startup_replay = True
+            inst = object.__new__(daemon.Instance)
+            inst.__dict__.update(vars(conn.daemon.instance), _recover_payloads=True, repairs=daemon.capture.RepairList(),
+                                 _replica_retry_lock=threading.Lock(), _record_mirror=Mock(), logged=Mock(),
+                                 complete_key_destructions=Mock(), store=None)
+            conn.daemon.instance = inst
+            for replica.gate, replica.active in gates:
+                # Behind a gate each round also looks at the parts. "fixture" names no database, so that this fails, too.
+                with self.subTest(name, gate=replica.gate, active=replica.active), \
+                        patch.object(daemon.lifecycle, "expire_stages"), \
+                        patch.object(daemon.capture, "recover_publishes") as publishes:
+                    (inst.logged.retry_replica if step == held else publishes).side_effect = fault
+                    with self.assertRaises(UpmsError if expected is payload else type(fault)):
+                        inst.retry_replica()
+                    self.assertTrue(replica.startup_replay)
+                    answer = self.answered(conn, "expand")
+                    if replica.gated or expected is not None:
+                        self.assertEqual(answer, {"id": 1, **(away if replica.gated else expected)})
+                    else:
+                        self.assertNotIn(answer["error"], (database["error"], log["error"]))
+                    self.assertNotIn("result", answer)
+            replica.gate, replica.startup_replay = None, False      # a copy that fails later gets no field either
+            for later, told in ((recovery_log.CopyUnavailable(copy="local", reason="io_error"), log),
+                                (recovery_log.LogError("fixture chain"), damaged),      # and the connection stays
+                                (recovery_log.PositionConflict("fixture"), {**log, "reason": "log_conflict"})):
+                with self.subTest(name, later=type(later).__name__), \
+                        patch.dict(daemon.OPERATIONS, {"expand": (("cli",), Mock(side_effect=later))}):
+                    self.assertEqual(conn.handle({"id": 1, "op": "expand", "args": {}}), {"id": 1, **told})
+        for fault, rounds in ((recovery_log.LogError("fixture chain"), 2),
+                              (recovery_log.PositionConflict("fixture"), 1)):
+            with self.subTest(retry=type(fault).__name__):
+                replica.startup_replay = False
+                inst.retry_replica = Mock(side_effect=[fault, None])
+                conn.daemon._stop = Mock(wait=Mock(side_effect=[False, False, True]))
+                with patch.object(daemon.gateb_entry, "admit", contextlib.nullcontext):
+                    conn.daemon._retry_replica()
+                self.assertEqual(inst.retry_replica.call_count, rounds)
+                self.assertTrue(replica.startup_replay)
+
+    def test_p54x_the_fence_of_a_reissued_request_is_found_under_its_own_principal(self):
+        """D4 §14.4: the reissued request is the old one's principal's, and the owner's for a deletion. The row of the
+        old request says which it is while the log cannot be read (F-B59-05)."""
+        committer = Mock(tenant_id="t", request_key=b"k" * 32)
+        committer.open_result.return_value = {"old_position": 1, "reissue_request": "n"}
+        for operation, asker in (("correction", "agent"), ("deletion_barrier", "owner")):
+            ops = Mock(committer=committer)
+            ops._reply_entry.return_value = None, (b"", "committed", "result", 1, 2)
+            with self.subTest(operation), patch.object(restore, "connect") as connect:
+                execute, child = connect.return_value.__enter__.return_value.execute, (b"", "committed", "result", 1, 2)
+                execute.return_value.fetchone.side_effect = [("agent", operation), (*child, operation)]
+                restore._reissued_fence(ops, 1, {"principal": "owner", "request_ref": "00"})
+                self.assertEqual(execute.call_args_list[1].args[1][1], asker)       # the old request, then the reissued one
+                call, = ops._reply_fence.call_args_list
+                self.assertEqual(call.args[2], child)
+
+    def test_restored_replica_distinguishes_the_log_endpoint_from_the_standby(self):
+        """An outage that a handler meets later names no copy of its own accord (D4 §14.2, Amendment 14)."""
+        from upms.replica import Core
+
+        replica = Core(None, None, None)
+        conn = self.restored_server(replica)
         frame = {"id": 1, "op": "delete_confirm"}
-        self.assertEqual(conn.handle(frame), {"id": 1, "error": "recovery_log_unavailable", "pending": True,
-                                              "copy": "offsite", "reason": "not_configured"})
-        replica.log_copy = object()
-        self.assertEqual(conn.handle(frame), {"id": 1, "error": "recovery_log_unavailable", "pending": True,
-                                              "copy": "offsite", "reason": "unreachable"})
-        replica.startup_pending = False
-        self.assertEqual(conn.handle(frame), {"id": 1, "error": "replica_unavailable",
-                                              "reason": "replacement_standby_required"})
+        self.assertEqual(conn.handle(frame)["error"], "replica_unavailable")
+        replica.gate, replica.startup_replay = None, True   # refused before admission: nothing is pending
+        self.assertEqual(conn.handle(frame), {"id": 1, "error": "recovery_log_unavailable"})
+        replica.startup_replay = False
+        conn.daemon.instance.delivery = Mock()
+        allowed, _ = daemon.OPERATIONS["delete_confirm"]
+        local_refusal = Mock(side_effect=UpmsError("recovery_log_unavailable"))
+        with patch.dict(daemon.OPERATIONS, {"delete_confirm": (allowed, local_refusal)}):
+            self.assertEqual(conn.handle(frame), {"id": 1, "error": "recovery_log_unavailable"})
+
+
+class FileLogService:
+    """The log copy as a file in this process, so that no Unix socket is needed. ``hold`` makes it answer nobody."""
+    def __init__(self, root):
+        self.path = os.path.join(root, "log", "secondary.log")
+        os.makedirs(os.path.dirname(self.path))
+        self.up, self.hold, self.calls = False, None, 0
+
+    def start(self):
+        self.up = True
+
+    def stop(self):
+        self.up = False
+        if self.hold is not None:
+            self.hold.set()
+
+    def client(self):
+        service = self
+
+        class Copy(recovery_log.FileLogCopy):
+            def asked(self):
+                service.calls += 1
+                if service.hold is not None:
+                    service.hold.wait(recovery_log.COPY_DEADLINE)
+                if not service.up:
+                    raise recovery_log.CopyUnavailable
+
+            def frames(self):
+                self.asked()
+                return super().frames()
+
+            def sync(self):
+                self.asked()
+                super().sync()
+
+            def append(self, position, framed):
+                self.asked()
+                super().append(position, framed)
+
+        return Copy(self.path)
+
+
+class RestoredGate(ReplicaDeletionFixture):
+    """W-39 on a real primary, standby, mirror and key store. The restore itself is only recorded: its record and
+    its row of the restore's state are what a restore leaves behind."""
+    service_class = FileLogService
+    LOG, STANDBY, KEYS = "log_copy_unavailable", "replacement_standby_required", "secondary_kms_unavailable"
+
+    def setUp(self):
+        super().setUp()
+        self.enable()
+        self.revision = self.capture()["result"]["result"]["revision_id"]
+        self.restore = self.record_restore()
+        self.wait_standby()
+
+    def record_restore(self):
+        rid = new_id()
+        self.inst.committer.internal(lambda txn: txn.insert("restore_record", {
+            "restore_id": rid, "fault_class": "node_loss", "log_position_applied": self.inst.logged.log.head,
+            "missing_references": [], "proof": "proven"}))
+        self.sql("INSERT INTO upms_meta.restore_state (restore_id, tenant_id, state, proof, fault_class)"
+                 " VALUES (%s, %s, 'open', 'proven', 'node_loss') RETURNING 1", (rid, self.tenant))
+        return rid
+
+    def sql(self, query, args=()):
+        with psycopg.connect(self.super_dsn, autocommit=True) as conn:
+            return conn.execute(query, args).fetchall()
+
+    def proved(self):
+        return self.sql("SELECT proved_secondary FROM upms_meta.restore_state WHERE restore_id = %s",
+                        (self.restore,))[0][0]
+
+    def retry(self):
+        """One round of the retry thread, which goes on after a dependency that is out."""
+        with contextlib.suppress(recovery_log.CopyUnavailable, UpmsError, OSError, psycopg.Error):
+            self.inst.retry_replica()
+
+    def operations(self):
+        return {"expand": {"revision": self.revision, "detail": "full"},
+                "capture_direct": {"request_id": new_id(), "text": "Synthetic durability fixture."},
+                "correct": {"request_id": new_id(), "target_revision": self.revision, "replacement": "Synthetic edit."}}
+
+    def assert_refused(self, reason):
+        for op, args in self.operations().items():
+            with self.subTest(op, reason=reason):
+                self.assertEqual(self.call(op, **args), {"id": 1, "error": "replica_unavailable", "reason": reason})
+        self.assertIsNone(self.proved())
+
+    def assert_served(self):
+        for op, args in self.operations().items():
+            with self.subTest(op):
+                frame = self.call(op, **args)
+                self.assertIsNone(self.error_of(frame))
+                if op == "correct":
+                    self.revision = json.loads(frame["result"]["envelope"])["result"]["revision_id"]
+
+    @staticmethod
+    def error_of(frame):
+        """The error of an answer, which a change gives in its envelope."""
+        if "error" in frame:
+            return frame
+        envelope = frame["result"].get("envelope")
+        return json.loads(envelope).get("error") if envelope else None
+
+    def test_W39_the_whole_secondary_is_proved_before_anything_is_served_and_a_restart_keeps_the_proof(self):
+        """D4 §18 (A9), §14.2, §14.3."""
+        self.halt_standby()
+        self.start_instance()
+        self.assert_refused(self.STANDBY)
+        self.service.stop()                                 # the copy goes while the standby is still behind
+        self.resume_standby()
+        self.retry()
+        self.assert_refused(self.LOG)
+        self.start_instance()                               # a restart before the proof, with only the copy out
+        self.assert_refused(self.LOG)
+        for op in ("status", "hostcheck", "backup_status", "backup_inventory"):
+            with self.subTest(op=op):
+                self.assertIn("result", self.call(op))
+        self.assertEqual(self.call("backup_inventory", rescan=True),
+                         {"id": 1, "error": "replica_unavailable", "reason": self.LOG})
+        self.assertIsNone(self.proved())
+        with patch.object(self.kms, "secondary_current", return_value=False):
+            self.retry()
+            self.assert_refused(self.LOG)
+            self.service.start()                            # only the copy comes back
+            self.retry()
+            self.assert_refused(self.KEYS)
+        self.retry()
+        self.assertEqual(self.proved(), self.inst.replica.binding())
+        self.assert_served()
+
+        self.service.stop()                                 # only the copy, after the proof (§14.2)
+        self.assertIsNone(self.error_of(self.call("expand", revision=self.revision, detail="full")))
+        self.assertIsNone(self.error_of(self.capture()))
+        change = {"request_id": new_id(), "target_revision": self.revision, "replacement": "Another edit."}
+        refused = self.error_of(self.call("correct", **change)) or {}
+        self.assertEqual({key: refused.get(key) for key in ("error", "pending", "request_id")},
+                         {"error": "recovery_log_unavailable", "pending": True, "request_id": change["request_id"]})
+        log = self.inst.logged.log
+        head, held = log.head, [entry.framed for entry in log.entries()]
+        # The parts of a long correction wait for the copy, so nothing of this one is logged (W-39, Amendment 14).
+        with patch.object(recovery_log, "INLINE_OPERATION_BYTES", 1):
+            refused = self.error_of(self.call("correct", **{**change, "request_id": new_id()})) or {}
+        self.assertEqual((refused.get("error"), refused.keys() & {"pending", "request_id"}),
+                         ("recovery_log_unavailable", set()))
+        self.assertEqual((log.head, [entry.framed for entry in log.entries()]), (head, held))
+        for lost, held in ((None, {"error": "recovery_log_unavailable"}),
+                           (self.second_kms, {"error": "payload_unavailable", "reason": "kms"})):
+            with patch.object(lost, "available", False) if lost else nullcontext():
+                self.start_instance()                       # §14.2's start waits for this part, not for a new secondary
+                self.assertFalse(self.inst.replica.gated)   # F-B55-04
+                self.assertEqual(self.inst.start_block.to_dict(), held)
+                self.assertEqual(self.call("expand", revision=self.revision), {"id": 1, **held})
+            self.service.start()
+        self.retry()
+        self.assertIn("result", self.call("expand", revision=self.revision, detail="full"))
+
+    def test_W39_a_proof_is_void_when_anything_changes_before_the_refusals_end(self):
+        self.halt_standby()
+        self.start_instance()
+        self.resume_standby()
+        core = self.inst.replica
+        observe, conninfo, copied = core.observe, core.standby.conninfo, core.log_copy.path
+
+        def outage():
+            self.inst.logged.log.on_copy_failure()
+
+        def outage_before_the_clock_went_back():
+            outage()
+            when, seen = self.inst._mirror_history.pop()
+            self.inst._mirror_history.append((when + timedelta(hours=1), seen))
+
+        def outage_that_a_status_call_reports_late():
+            """It saw the outage while this check ran, and before the last entry of the history."""
+            now = datetime.now(timezone.utc)
+            self.inst._mirror_history.append((now, None))
+            self.inst._record_mirror(failed_check=(daemon.mirror.generation(self.inst.committer),
+                                                   now - timedelta(seconds=1)))
+
+        def another_mirror():
+            core.mirror_epoch += 1
+
+        def another_standby():
+            core.standby.conninfo = conninfo + " port=1"
+
+        def another_log_copy():
+            core.log_copy.path = copied + "-2"
+
+        def later_commit():
+            self.sql("UPDATE upms_meta.tenant SET last_position = last_position + 1, last_committed_at ="
+                     " clock_timestamp() WHERE tenant_id = %s RETURNING 1", (self.tenant,))
+
+        for change in (outage, outage_before_the_clock_went_back, outage_that_a_status_call_reports_late,
+                       another_mirror, another_standby, another_log_copy, later_commit):
+            def then(*args, mirror=False):
+                seen = observe(*args, mirror=mirror)
+                if mirror:
+                    self.assertTrue(all(seen[2:]), seen)    # the control: this round proved every part
+                    change()
+                return seen
+
+            with self.subTest(change.__name__), patch.object(core, "observe", side_effect=then) as looked:
+                self.wait_for_head()
+                self.retry()
+                self.assertEqual(looked.call_count, 2)
+                core.standby.conninfo, core.log_copy.path = conninfo, copied
+                self.assertTrue(core.gated)
+                self.assertIsNone(self.proved())
+                self.assertEqual(self.call("expand", revision=self.revision)["error"], "replica_unavailable")
+        self.wait_for_head()
+        self.retry()
+        self.assert_served()
+
+    def test_W39_an_outage_after_the_last_look_is_noted_only_when_the_refusals_have_ended(self):
+        """D4 §18 (A9): "from then on an outage of the log copy follows §14.2". No outage is noted between the two."""
+        self.halt_standby()
+        self.start_instance()
+        self.resume_standby()
+        self.wait_for_head()
+        record, noted = self.inst._record_mirror, []
+
+        def note():
+            record()
+            noted.append((self.inst.replica.gated, self.proved()))
+
+        def looked(seen=None, **options):
+            accepted = record(seen, **options)
+            if seen and seen[-1]:
+                self.assertTrue(accepted)                   # the control: this look would end the refusals
+                threads.append(threading.Thread(target=note))
+                threads[-1].start()
+                threads[-1].join(1)
+            return accepted
+
+        threads = []
+        with patch.object(self.inst, "_record_mirror", side_effect=looked):
+            self.inst.retry_replica()
+        threads[0].join(30)
+        self.assertEqual(noted, [(False, self.inst.replica.binding())])
+
+    def test_W39_the_newest_restore_is_the_last_one_committed_whatever_the_clock_said(self):
+        self.start_instance()
+        self.assertIsNotNone(self.proved())
+        self.restore = self.record_restore()
+        self.sql("UPDATE upms_meta.restore_state SET started_at = started_at - interval '1 hour'"
+                 " WHERE restore_id = %s RETURNING 1", (self.restore,))
+        self.halt_standby()
+        self.start_instance()
+        self.assert_refused(self.STANDBY)
+        self.sql("DELETE FROM upms_meta.restore_state WHERE tenant_id <> %s RETURNING 1", (self.tenant,))   # other tests'
+        with psycopg.connect(self.core_dsn, autocommit=True) as conn:
+            self.assertEqual(tuple(credentials.load_completed_restore(conn)), (self.restore, "open"))
+        # Without a configured replacement, the start takes the log copy that the newest restore names.
+        bare = daemon.Instance(self.cfg, core_conninfo=self.core_dsn, kms=self.kms, sizer=refsize.StandInTokens())
+        self.close_instance()
+        with patch.object(daemon.recovery, "restore_remote", side_effect=UpmsError("unsupported_in_slice")) as asked:
+            with self.assertRaises(UpmsError):
+                bare.start()
+        bare.close()
+        self.assertEqual(asked.call_args.args[2], self.restore)
+        # A restore that is not complete has no record yet, and is the newest.
+        waiting = new_id()
+        self.addCleanup(self.sql, "DELETE FROM upms_meta.restore_state WHERE restore_id = %s RETURNING 1", (waiting,))
+        self.sql("INSERT INTO upms_meta.restore_state (restore_id, tenant_id, state, started_at)"
+                 " VALUES (%s, %s, 'loading', now() - interval '2 hours') RETURNING 1", (waiting, self.tenant))
+        with psycopg.connect(self.core_dsn, autocommit=True) as conn:
+            self.assertEqual(tuple(credentials.load_completed_restore(conn)), (waiting, "loading"))
+            self.assertEqual(restore.status(conn, self.tenant).get("restore_incomplete"),
+                             {"restore_id": waiting, "state": "loading"})
+
+    def test_W39_a_send_of_an_ended_process_does_not_end_the_start_while_the_mirror_fails(self):
+        """D4 §18 (A9): the instance starts, and refuses until its secondary is ready."""
+        right = self.call("expand", revision=self.revision, detail="full")["result"]["right_id"]
+        self.assertIn("result", self.call("begin_send", right_id=right))
+        state = "SELECT state FROM canonical.release_right WHERE right_id = %s"
+        with patch.object(daemon.release.process, "exited", return_value=True):
+            with patch.object(self.mirror, "check_available", side_effect=OSError("fixture mirror")):
+                try:
+                    self.start_instance()
+                except UpmsError as error:
+                    self.fail(f"a send that could not be settled ended the start: {error.code}")
+                self.assert_refused(self.STANDBY)
+                self.assertEqual(self.sql(state, (right,)), [("sending",)])     # it still holds up a barrier
+            self.start_instance()
+        self.assertEqual(self.sql(state, (right,)), [("aborted",)])
+        self.assert_served()
+
+    def test_W39_a_mirror_that_fails_during_the_start_leaves_the_refusals_in_place(self):
+        """D4 §18 (A9), §14.3: the round that the start makes can fail in the mirror, as any later one."""
+        look, check, gone = daemon.mirror.current, self.mirror.check_available, []
+
+        def then_gone(*args):
+            seen = look(*args)
+            self.assertTrue(seen)                           # the control: only what follows the look fails
+            gone.append(1)
+            return seen
+
+        def available(*unit):
+            if gone:
+                raise OSError("fixture mirror")
+            check(*unit)
+
+        with patch.object(daemon.mirror, "current", then_gone), \
+                patch.object(self.mirror, "check_available", available):
+            try:
+                self.start_instance()
+            except OSError:
+                self.fail("a mirror that failed ended the start")
+            self.assertTrue(gone)
+            self.assert_refused(self.STANDBY)
+            self.assertIn("result", self.call("status"))
+        self.retry()
+        self.assertEqual(self.proved(), self.inst.replica.binding())
+        self.assert_served()
+
+    def test_p54x_a_payload_that_fails_in_the_first_step_leaves_the_start_to_a_later_round(self):
+        """D4 §18 (A9), F-B59-01: before the proof the refusals stay in place, after it the step has its own name."""
+        for gated in (True, False):
+            with self.subTest(gated=gated):
+                with patch.object(daemon.capture, "recover_publishes", side_effect=OSError(5, "fixture payload")) as step:
+                    self.start_instance()
+                    step.assert_called()
+                    self.assertEqual(self.inst.replica.gated, gated)
+                    for op, args in (("status", {}), ("hostcheck", {}), ("backup_status", {}), ("backup_inventory", {})):
+                        self.assertIn("result", self.call(op, **args))
+                    entries = ("SELECT entry_kind FROM canonical.release WHERE tenant_id = %s"
+                               " AND operation = 'expand' ORDER BY commit_position")
+                    accounted = self.sql(entries, (self.tenant,))
+                    answer = self.call("expand", **self.operations()["expand"])
+                    self.assertEqual(answer["id"], 1)
+                    if gated:
+                        self.assertEqual(answer["error"], "replica_unavailable")
+                    else:
+                        self.assertEqual(answer, {"id": 1, "error": "payload_unavailable", "reason": "payload_io"})
+                    self.assertEqual(self.sql(entries, (self.tenant,)), accounted)
+                    with self.assertRaises(UpmsError):      # the step is still due, and every round begins with it
+                        self.inst.retry_replica()
+                    self.assertEqual(self.proved() is None, gated)
+                self.retry()
+                self.assertEqual(self.proved(), self.inst.replica.binding())
+                self.assert_served()
+        with patch.object(recovery_log.RecoveryLog, "flush_pending", side_effect=recovery_log.LogError("fixture chain")), \
+                self.assertRaises(UpmsError) as damaged:        # damage stops the start, with its name (F-B59-03)
+            self.start_instance()
+        self.assertEqual(damaged.exception.to_dict(), {"error": "recovery_log_unavailable", "reason": "invalid_chain"})
+
+    def wait_for_head(self):
+        with psycopg.connect(self.core_dsn, autocommit=True) as primary, self.inst.replica.standby.connect() as second:
+            self.inst.replica.standby.confirm(second, primary, self.tenant)
+
+    def test_W39_a_disable_or_another_replacement_decides_whether_the_refusals_return(self):
+        self.start_instance()                               # everything is there: proved at the start
+        self.assertIsNotNone(self.proved())
+        kept = self.second_kms
+        self.second_kms = LocalKeyStore(kept._path + ".other")
+        self.addCleanup(Path(self.second_kms._path).unlink, missing_ok=True)
+        self.halt_standby()
+        self.start_instance()                               # another replacement needs its own proof
+        self.assertTrue(self.inst.replica.gated)
+        self.assertEqual(self.call("expand", revision=self.revision),
+                         {"id": 1, "error": "replica_unavailable", "reason": self.STANDBY})
+        self.assertIn("result", self.set_replica(False))    # the switch is its own evidence (§14.5)
+        self.assert_served()
+        self.start_instance()
+        self.assert_served()
+        self.resume_standby()
+        self.enable()
+        self.halt_standby()
+        self.start_instance()
+        self.assertFalse(self.inst.replica.gated)
+        self.resume_standby()
+        self.restore = self.record_restore()                # a later restore starts again
+        self.halt_standby()
+        self.start_instance()
+        self.assert_refused(self.STANDBY)
+
+    def test_W39_a_refusal_waits_for_no_remote_part(self):
+        self.halt_standby()
+        self.start_instance()
+        with closing(socket.create_server(("127.0.0.1", 0))) as silent:       # accepts, and never answers
+            self.inst.replica.standby.conninfo = "host=127.0.0.1 port=%d dbname=fixture user=fixture" % (
+                silent.getsockname()[1])
+            self.service.hold = threading.Event()
+            round_ = threading.Thread(target=self.retry)
+            round_.start()
+            try:
+                self.assertTrue(round_.is_alive())
+                # Nothing is known of this new replacement yet, so no part is named.
+                self.assert_quick({"id": 1, "error": "replica_unavailable"})
+                self.assertTrue(round_.is_alive())
+            finally:
+                self.service.stop()
+                round_.join(30)
+            self.assertFalse(round_.is_alive())
+            calls = self.service.calls
+            self.assert_quick({"id": 1, "error": "replica_unavailable", "reason": self.LOG})
+            self.assertEqual(self.service.calls, calls)
+            with patch.object(replica, "SEEN_SECONDS", 0):
+                self.assert_quick({"id": 1, "error": "replica_unavailable"})
+
+    def assert_quick(self, answer):
+        for op, args in self.operations().items():
+            began = monotonic()
+            self.assertEqual(self.call(op, **args), answer)
+            self.assertLess(monotonic() - began, 1)
+
+    def test_W39_the_agent_and_the_capture_adapter_get_the_reason_with_its_entry_or_a_bare_failure(self):
+        """D4 §13.1, §18 (A9)."""
+        session = self.mcp_session().session_id
+        self.halt_standby()
+        self.start_instance()
+        self.inst.cfg = replace(self.inst.cfg, capture_adapter_principal=self.ids["services"]["capture"])
+        self.secrets["capture"] = credentials.read_credential(self.inst.places.path("capture")).hex()
+        self.service.stop()
+        self.resume_standby()
+        self.wait_for_head()
+        self.retry()
+        agent, adapter = self.connection("mcp"), self.connection("capture")
+        opened = self.call("session_open", conn=agent, request_id=new_id(), integration={"name": "codex", "build": "x"})
+        self.assertEqual(opened, {"id": 1, "error": "replica_unavailable", "reason": self.LOG})
+        self.assertIsNone(agent.session_id)
+        agent.session_id = session                          # as if it had been opened before
+        refusal = {"error": "replica_unavailable", "reason": self.LOG}
+        text = "Synthetic durability fixture."
+        calls = {"search": {"query_text": "durability"}, "save_note": {"request_id": new_id(), "text": text},
+                 "save_checkpoint": {"request_id": new_id(), "objective": text},
+                 "add_rendering": {"request_id": new_id(), "of_revision": self.revision}}
+        turn = {"request_id": new_id(), "session_id": session, "role": "user", "text": text}
+        effects = ("SELECT (SELECT count(*) FROM canonical.record WHERE tenant_id = %(t)s"
+                   "  AND revision_id NOT IN (SELECT release_id FROM canonical.release)),"
+                   " (SELECT count(*) FROM canonical.idempotency WHERE tenant_id = %(t)s),"
+                   " (SELECT count(*) FROM canonical.session WHERE tenant_id = %(t)s)")
+        entries = "SELECT operation, entry_kind FROM canonical.release WHERE tenant_id = %(t)s ORDER BY commit_position"
+        before, accounted = (self.sql(query, {"t": self.tenant}) for query in (effects, entries))
+        head = self.inst.logged.log.head
+        for op, args in calls.items():
+            with self.subTest(op):
+                envelope = json.loads(self.call(op, conn=agent, **args)["result"]["envelope"])
+                self.assertEqual(envelope["error"], refusal)
+        self.assertEqual(self.call("capture_turn", conn=adapter, **turn), {"id": 1, **refusal})
+        self.assertEqual(self.sql(entries, {"t": self.tenant})[len(accounted):],
+                         [(op, "size_only") for op in (*calls, "capture_turn")])
+        wrong = [({"text": 1}, "text"), ({"role": "nobody"}, "turn_role"), ({"marks": [[0, 1, "R"]]}, "turn_role"),
+                 ({"declarations": []}, "declaration_speaker"), ({"source_message_id": ""}, "source_message_id"),
+                 ({"frame": {"other": "x"}}, "context_frame"), ({"role": "agent", "marks": 1}, "input_mode_marks")]
+
+        def assert_checked_first(accounting):
+            """An attributable input refusal can be disclosed only once the entry stands."""
+            for fields, reason in wrong:
+                with self.subTest(accounting=accounting, fields=fields):
+                    expected = ({"error": "capture_rejected", "reason": reason} if accounting else
+                                {"error": "release_unavailable"})
+                    self.assertEqual(self.call("capture_turn", conn=adapter, **{**turn, **fields}), {"id": 1, **expected})
+            for fields, error in (({"session_id": "x"}, {"error": "not_found_or_unauthorized"}),
+                                  ({"other": 1}, {"error": "plan_invalid", "reason": "argument"})):
+                with self.subTest(accounting=accounting, fields=fields):
+                    if "other" in fields and not accounting:
+                        error = {"error": "release_unavailable"}
+                    self.assertEqual(self.call("capture_turn", conn=adapter, **{**turn, **fields}), {"id": 1, **error})
+            with patch.object(self.inst, "cfg", replace(self.inst.cfg, capture_adapter_principal=new_id())):
+                self.assertEqual(self.call("capture_turn", conn=adapter, **turn),
+                                 {"id": 1, "error": "forbidden", "reason": "capture_adapter"})
+
+        assert_checked_first(True)
+        input_refusals = len(wrong) + 1
+        # §18 (A9) names every read and every capture. One for a session that the restore ended has its entry
+        # there; an agent without a session has none to account to, as with `initialize` (I-78).
+        self.sql("UPDATE canonical.session SET ended_by_restore = %s WHERE session_id = %s RETURNING 1",
+                 (self.restore, session))
+        self.assertEqual(self.call("capture_turn", conn=adapter, **{**turn, "request_id": new_id()}), {"id": 1, **refusal})
+        self.sql("UPDATE canonical.session SET ended_by_restore = NULL WHERE session_id = %s RETURNING 1", (session,))
+        self.assertEqual(self.call("search", conn=self.connection("mcp"), query_text="durability"), {"id": 1, **refusal})
+        self.assertEqual(len(self.sql(entries, {"t": self.tenant})), len(accounted) + len(calls) + 2 + input_refusals)
+
+        self.halt_standby()                                 # now the entry itself cannot commit
+        seen = self.inst.replica.current()                  # first as long as no round has seen it
+        self.assertTrue(seen.standby and seen.keys)
+        self.assertEqual(self.call("capture_turn", conn=adapter, **turn), {"id": 1, "error": "release_unavailable"})
+        self.retry()
+        assert_checked_first(False)
+        for op, args in calls.items():
+            with self.subTest(op, accounting="blocked"):
+                self.assertEqual(self.call(op, conn=agent, **args), {"id": 1, "error": "release_unavailable"})
+        self.assertEqual(self.call("capture_turn", conn=adapter, **turn), {"id": 1, "error": "release_unavailable"})
+        self.assertEqual(len(self.sql(entries, {"t": self.tenant})), len(accounted) + len(calls) + 2 + input_refusals)
+        self.assertEqual((self.sql(effects, {"t": self.tenant}), self.inst.logged.log.head), (before, head))
 
 
 class ProcessFixture:
     """The process is started once per phase. Readiness comes from upmsd's own notification."""
+    daemon_program = "-m", "upms.daemon"
 
     def child_env(self):
         # The fixture site also runs the S-9 write tap when armed.
         path = os.pathsep.join((os.environ["UPMS_FIXTURE_SITE"], SOURCE))
         return {**os.environ, "PYTHONPATH": path, "UPMS_TEST_SIZER": "stand-in", "PYTHONDONTWRITEBYTECODE": "1"}
 
-    def start(self):
-        self.proc = subprocess.Popen([sys.executable, "-m", "upms.daemon", "--config", str(self.path)],
+    @contextmanager
+    def index_worker(self, *options, failpoint=None, stderr=subprocess.PIPE):
+        """`upms-worker`, held at the failpoint when one is named. It is killed at the end if it still runs."""
+        env = {**self.child_env(), **({"UPMS_TEST_FAILPOINTS": failpoint + "=hold"} if failpoint else {})}
+        process = subprocess.Popen([sys.executable, "-m", "upms.worker", "--config", str(self.path), *options],
+                                   stdout=subprocess.DEVNULL, stderr=stderr, env=env, bufsize=0)
+        try:
+            yield process
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait(20)
+            if process.stderr is not None:
+                process.stderr.close()
+
+    def start(self, *, serving=False):
+        """``upmsd``, until it serves. A restore that still waits is as good, unless ``serving``."""
+        self.proc = subprocess.Popen([sys.executable, *self.daemon_program, "--config", str(self.path)],
                                      stderr=subprocess.PIPE, env=self.child_env(), bufsize=0, start_new_session=True)
-        self.await_line(self.proc, (b"upmsd: serving", b"upmsd: restore_waiting"))
+        self.await_line(self.proc, (b"upmsd: serving",) if serving else (b"upmsd: serving", b"upmsd: restore_waiting"))
 
     @staticmethod
     def safe_diagnostic(line):
@@ -536,7 +1403,8 @@ class ProcessFixture:
         return None
 
     def await_line(self, process, expected):
-        deadline = monotonic() + 30
+        # Patience, not a requirement: a restore needs 25 to 28 s to its last checkpoint on a busy host.
+        deadline = monotonic() + 120
         diagnostic = None
         with selectors.DefaultSelector() as ready:
             ready.register(process.stderr, selectors.EVENT_READ)
@@ -572,6 +1440,56 @@ class ProcessFixture:
         return subprocess.run([sys.executable, "-m", "upms.cli", "--config", str(self.path), *args],
                               input=input_text, capture_output=True, text=True, env=env,
                               timeout=240, start_new_session=True)
+
+    def owner_at_a_terminal(self, *args, question, answer, before_answer, confirmation_first=False):
+        """The command with a terminal for its input and its errors. The owner types the credential when asked, and
+        the answer after `before_answer` was called with everything that stood on the screen before the question.
+        Returns the exit status, and what the command wrote to its error stream after the credential."""
+        master, terminal = os.openpty()
+        process = None
+        try:
+            process = subprocess.Popen([sys.executable, "-m", "upms.cli", "--config", str(self.path), *args],
+                                       stdin=terminal, stdout=subprocess.PIPE, stderr=terminal, env=self.child_env(),
+                                       bufsize=0, start_new_session=True)
+
+            def read_until(fd, expected):
+                seen, deadline = b"", monotonic() + 60
+                with selectors.DefaultSelector() as ready:
+                    ready.register(fd, selectors.EVENT_READ)
+                    while expected not in seen:
+                        if not ready.select(max(0, deadline - monotonic())):
+                            self.fail(f"the command did not ask for {expected!r} (exit={process.poll()})")
+                        piece = os.read(fd, 4096)
+                        if not piece:
+                            self.fail("the command ended before it asked")
+                        seen += piece
+                return seen.decode()
+
+            def confirm():
+                before_answer(read_until(process.stdout.fileno(), question.encode()).partition(question)[0])
+                os.write(master, answer.encode() + b"\n")
+
+            if confirmation_first:
+                confirm()
+            read_until(master, b"Owner credential: ")
+            os.write(master, credentials.read_credential(self.places().path("owner")).hex().encode() + b"\n")
+            if not confirmation_first:
+                confirm()
+            process.stdout.read()
+            status, errors = process.wait(60), b""
+            with selectors.DefaultSelector() as ready:
+                ready.register(master, selectors.EVENT_READ)
+                while ready.select(0):
+                    errors += os.read(master, 4096)
+            return status, errors.decode()
+        finally:
+            if process is not None:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(10)
+                process.stdout.close()
+            os.close(terminal)
+            os.close(master)
 
     def places(self):
         return credentials.CredentialPlaces(self.product_cfg.owner_dir, self.product_cfg.service_dir)
@@ -624,6 +1542,28 @@ def released(client, reply):
     return json.loads(reply["result"])
 
 
+def loss_is_named(case, client, revision, identity, start):
+    """BK-3 with Amendment 1 of D4 0.86: §14.4 step 4's sentence for the unproven interval on a coverage-producing
+    read and on a separate "as held then" read, first and after another request, and not on a record made later."""
+    sentence = (f"records committed after {datetime.fromisoformat(start).astimezone(timezone.utc).isoformat()} may be"
+                f" missing, including deletions, restrictive controls and objections (restore {identity})")
+
+    def lines(target):
+        logical, = case.sql_target("SELECT logical_id FROM canonical.record WHERE revision_id = %s", (target,))[0]
+        for op, args in (("expand", {"revision": target}), ("get_history", {"logical_id": logical})):
+            reply = client.call(op, **args)
+            body = released(client, reply)
+            found = body["coverage"].get("restore", []) if op == "expand" else body.get("restore_coverage", [])
+            case.assertEqual([line for line in reply["content"].split("\n") if "may be missing" in line], found, op)
+            yield found
+
+    case.assertEqual(list(lines(revision)), [[sentence]] * 2)
+    later = client.call("capture_direct", request_id=new_id(), text="Synthetic capture after the restore.")
+    case.assertEqual(list(lines(revision)), [[sentence]] * 2)
+    case.assertEqual(list(lines(later["result"]["revision_id"])), [[], []])
+    return sentence
+
+
 @unittest.skipUnless(UNIX and PG_BIN, "needs the real daemon and local PostgreSQL sockets")
 class ArchiveRestoreCommands(ProcessFixture, unittest.TestCase):
     def setUp(self):
@@ -656,6 +1596,27 @@ class ArchiveRestoreCommands(ProcessFixture, unittest.TestCase):
         result = client.call("backup_run")["outcomes"]
         self.assertEqual([row["state"] for row in result], ["current"])
         return self.target / result[0]["name"]
+
+    def undecided_archive(self, positions):
+        """An archive of the running instance whose cut leaves these entries of the log without a decision."""
+        cfg = self.product_cfg
+        kms = LocalKeyStore(cfg.key_store, create=False)
+        key = kms.get_secret(restore.LOG_KEY_SECRET)
+        staging = Path(cfg.data_dir) / "archive-staging"
+        staging.mkdir(mode=0o700, exist_ok=True)
+        # The running instance removes work folders that no producer holds.
+        with backup_work.producer(cfg.data_dir), closing(ObjectStore(cfg.objects)) as store:
+            built = archive.build(
+                conninfo=cfg.core_conninfo(), tenant_id=cfg.tenant, instance=cfg.tenant, store=store, kms=kms,
+                log_key=key,
+                log=recovery_log.RecoveryLog(key, recovery_log.FileLogCopy.open_local(cfg.local_log), None),
+                recovery_public_key=archive.Kit.parse(self.kit_file.read_text()).recovery_recipient,
+                staging_root=str(staging), pg_bin=cfg.pg_bin,
+                admission=archive.Admission(cfg.data_dir, cfg.allocation_bytes), prefix_deadline_s=0)
+            self.assertEqual(built.closure, {"closure": "undecided", "positions": positions})
+            source = self.root / built.name
+            shutil.copyfile(built.path, source)
+        return source
 
     def preview(self, client, revision):
         fields = {"request_id": new_id(), "targets": [revision]}
@@ -699,7 +1660,7 @@ class ArchiveRestoreCommands(ProcessFixture, unittest.TestCase):
             self.assertIn("configured", client.call("ping"))
         self.assertFalse((Path(self.product_cfg.owner_dir) / "restore-archives").exists())
         restored = self.result(self.archive_command(source, "--reason", "fixture",
-                                                    input_text="yes\n" + old["owner"].hex() + "\n"))
+                                                    input_text="yes\n" + old["owner"].hex() + "\nyes\n"))
         self.assertEqual(restored["state"], "replaying")
         local_archive = Path(self.product_cfg.owner_dir) / "restore-archives" / restored["local_archive"]["name"]
         self.assertTrue(local_archive.is_file())
@@ -728,6 +1689,23 @@ class ArchiveRestoreCommands(ProcessFixture, unittest.TestCase):
         self.assertEqual(self.sql_target("SELECT fault_class, proof FROM canonical.restore_record"),
                          [("corruption", "proven")])
 
+    def test_p81_a_restore_from_a_folder_goes_on_with_its_newest_archive(self):
+        """D4 §14.5, Discovery (F-CC-04): one confirmation, and then the ordinary restore of the archive found."""
+        with self.client() as client:
+            self.capture(client)
+            self.backup(client)
+            late = self.capture(client, "Only the newer archive has this.")
+            newest = self.backup(client)
+        old = credentials.read_credential(self.places().path("owner")).hex()
+        output = self.archive_command(self.target, "--reason", "fixture", input_text="yes\n" + old + "\nyes\n")
+        self.assertEqual(self.result(output)["state"], "replaying")
+        found, offered = (json.loads(line) for line in output.stdout.splitlines()[:2])
+        self.assertEqual(found, {"archive": str(newest), "rejected": {}})
+        self.assertIn("cut", offered)
+        self.stop()
+        self.start()
+        self.assertEqual(self.sql_target("SELECT count(*) FROM canonical.event WHERE revision_id = %s", (late,)), [(1,)])
+
     def test_BK1_BK11e_stopped_instance_requires_live_owner_and_verified_archive(self):
         with self.client() as client:
             self.capture(client)
@@ -750,14 +1728,14 @@ class ArchiveRestoreCommands(ProcessFixture, unittest.TestCase):
         held = self.root / "held-pg"
         pg_data.rename(held)
         try:
-            corrupt = self.archive_command(source, *args, input_text="yes\n" + old + "\n")
+            corrupt = self.archive_command(source, *args, input_text="yes\n" + old + "\nyes\n")
             self.assertNotEqual(corrupt.returncode, 0)
             self.assertIn("reason=live_instance_unreadable", corrupt.stderr)
             self.assertFalse(guard_root.exists())
             self.assertTrue(Path(self.product_cfg.key_store).is_file())
         finally:
             held.rename(pg_data)
-        restored = self.result(self.archive_command(source, *args, input_text="yes\n" + old + "\n"))
+        restored = self.result(self.archive_command(source, *args, input_text="yes\n" + old + "\nyes\n"))
         guarded = guard_root / restored["local_archive"]["name"]
         self.assertGreaterEqual(restored["local_archive"]["cut"], post_position)
         self.assertTrue(guarded.is_file())
@@ -771,7 +1749,7 @@ class ArchiveRestoreCommands(ProcessFixture, unittest.TestCase):
             source = self.backup(client)
             receipt = released(client, client.call("delete_confirm", request_id=new_id(),
                                                   confirmation_token=self.preview(client, revision)))
-        owner, = self.sql_target("SELECT owner FROM canonical.record WHERE revision_id = %s", (revision,))
+        self.assertIn("deletion_id", receipt)
         proof = self.authorization()["credential"]
         self.stop()
         command = [sys.executable, "-m", "upms.daemon", "--config", str(self.path), "--restore-job",
@@ -780,7 +1758,7 @@ class ArchiveRestoreCommands(ProcessFixture, unittest.TestCase):
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                               stderr=subprocess.PIPE, env=env, bufsize=0, start_new_session=True) as job:
             try:
-                job.stdin.write(("yes\n" + proof + "\n").encode())
+                job.stdin.write(("yes\n" + proof + "\nyes\n").encode())
                 job.stdin.close()
                 self.await_line(job, (b"failpoint name=restore.before_exchange",))
             finally:
@@ -789,19 +1767,13 @@ class ArchiveRestoreCommands(ProcessFixture, unittest.TestCase):
                 job.wait(10)
         data = Path(self.product_cfg.data_dir)
         self.assertTrue(restore_command._staging_dirs(data))
+        offer_root = restore_command._test_root(data)
+        self.assertTrue(restore_command._test_jobs(offer_root))
         self.addCleanup(restore_command.sweep_staging, self.product_cfg)
-        daemon.pg_start(self.product_cfg)
-        try:
-            with psycopg.connect(self.product_cfg.core_conninfo(), autocommit=True) as conn:
-                row = deletion._row(conn, self.product_cfg.tenant, receipt["deletion_id"])
-                summary, details = deletion._status(conn, self.product_cfg.tenant, authz.Caller(owner[0]), row,
-                                                     restore_staging=restore_command.restore_custody(data))
-            self.assertTrue(summary["copies_may_exist"])
-            self.assertIn({"surface": "restore_staging", "state": "unknown_custody"}, details["surfaces"])
-        finally:
-            daemon.pg_stop(self.product_cfg)
+        self.assertTrue(restore_command.restore_custody(data))
         self.start()
         self.assertEqual(restore_command._staging_dirs(data), [])
+        self.assertEqual(restore_command._test_jobs(offer_root), [])
         with self.client() as client:
             self.assertNotIn("restore_custody", client.call("status")["protection"])
 
@@ -818,7 +1790,6 @@ class ArchiveRestoreCommands(ProcessFixture, unittest.TestCase):
         instance = daemon.Instance(self.product_cfg, sizer=StandInTokens())
         server = daemon.Daemon(instance)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
-        fields = {}
         try:
             instance.start()
             instance.committer.disk.refresh()
@@ -833,8 +1804,21 @@ class ArchiveRestoreCommands(ProcessFixture, unittest.TestCase):
                                                   (revision,))
                     source = self.backup(client)
                     env = {**self.child_env(), "UPMS_TEST_FAILPOINTS": "restore.after_load=hold"}
-                    command = [sys.executable, "-m", "upms.cli", "--config", str(self.path), "restore", "test",
-                               "--archive", str(source), "--kit", str(self.kit_file)]
+                    # Use the launcher’s short spelling of the same fixture path for the PG socket.
+                    program = """\
+from pathlib import Path
+import os, runpy, tempfile
+original = tempfile.TemporaryDirectory
+def temporary_directory(*args, **kwargs):
+    if kwargs.get("prefix") == "ur-" and kwargs.get("dir"):
+        temp = Path(os.environ["TMPDIR"])
+        kwargs["dir"] = temp / Path(kwargs["dir"]).relative_to(temp.resolve())
+    return original(*args, **kwargs)
+tempfile.TemporaryDirectory = temporary_directory
+runpy.run_module("upms.daemon", run_name="__main__")
+"""
+                    command = [sys.executable, "-c", program, "--config", str(self.path),
+                               "--restore-job", "--test", "--archive", str(source), "--kit", str(self.kit_file)]
                     with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                           stderr=subprocess.PIPE, env=env, bufsize=0, start_new_session=True) as job:
                         try:
@@ -842,60 +1826,44 @@ class ArchiveRestoreCommands(ProcessFixture, unittest.TestCase):
                             root = restore_command._test_root(Path(self.product_cfg.data_dir))
                             scratch, = root.glob("job-*/data")
                             self.assertTrue((scratch / "keys" / "kms.json").is_file())
-                            objects = ObjectStore(str(scratch / "objects"))
-                            try:
+                            with closing(ObjectStore(str(scratch / "objects"))) as objects:
                                 self.assertTrue(objects.exists(parse_payload_ref(payload)[0]))
-                            finally:
-                                objects.close()
+
+                            receipt = released(client, client.call("delete_confirm", request_id=new_id(),
+                                                                  confirmation_token=self.preview(client, revision)))
+                            self.assertEqual(receipt["status"], "serving_blocked")
+                            identity = receipt["deletion_id"]
+                            # Remove verified ordinary archives to isolate the scratch hold.
+                            writer = instance.archives.writer()
+                            target = backup.LocalTarget(self.tid, str(self.target))
+                            for copy in writer.copies(self.tid):
+                                target.delete(copy["name"])
+                                self.assertNotIn(copy["name"], target.names())
+                                writer._transition(copy, "removed", may_exist=False, claimed=[],
+                                                   exit_basis="verified_removal")
+                            for _ in range(8):
+                                instance.purge.tick()
+                            page = released(client, client.call("deletion_status", deletion_id=identity))
+                            self.assertEqual(page["recorded_state"], "purged_live")
+                            self.assertEqual(page["reason"], "backup_work_busy")
+                            self.assertTrue(page["copies_may_exist"])
+                            self.assertTrue(scratch.is_dir())
                         finally:
                             if job.poll() is None:
                                 os.killpg(job.pid, signal.SIGKILL)
                             job.wait(15)
+
                     self.assertTrue(scratch.is_dir())
-
-                    receipt = released(client, client.call("delete_confirm", request_id=new_id(),
-                                                          confirmation_token=self.preview(client, revision)))
-                    self.assertEqual(receipt["status"], "serving_blocked")
-                    fields = {"deletion_id": receipt["deletion_id"]}
-                    identity = (fields["deletion_id"],)
-                    # Inject the verified exit of the ordinary archives. This
-                    # isolates scratch custody from continuous archive/key retention.
-                    writer = instance.archives.writer()
-                    target = backup.LocalTarget(self.tid, str(self.target))
-                    for copy in writer.copies(self.tid):
-                        target.delete(copy["name"])
-                        self.assertNotIn(copy["name"], target.names())
-                        writer._transition(copy, "removed", may_exist=False, claimed=[], exit_basis="verified_removal")
-                    copies = client.call("backup_inventory")["copies"]
-                    self.assertTrue(copies)
-                    self.assertFalse(any(copy["may_exist"] for copy in copies))
-
-                    self.assertEqual(self.sql_target(
-                        "SELECT state, bulk, execute_at IS NULL, barrier_ack_at IS NOT NULL,"
-                        " jsonb_array_length(rewrite_segments) FROM canonical.deletion WHERE deletion_id = %s",
-                        identity), [("serving_blocked", False, True, True, 0)])
-                    instance.purge.tick()
-                    self.assertEqual(self.sql_target(
-                        "SELECT state FROM canonical.deletion WHERE deletion_id = %s", identity), [("purging",)])
-                    instance.purge.tick()
-                    self.assertEqual(self.sql_target(
-                        "SELECT purged_position IS NOT NULL FROM canonical.deletion WHERE deletion_id = %s",
-                        identity), [(True,)])
-                    # Run completion again after the live purge and ordinary
-                    # archive exits. Observe both durable and public states.
-                    instance.purge.tick()
-                    surfaces = []
-                    for _ in range(32):
-                        page = released(client, client.call("deletion_status", **fields))
-                        self.assertEqual(page["recorded_state"], "purged_live")
-                        self.assertTrue(page["copies_may_exist"])
-                        surfaces.extend(page["surfaces"])
-                        if page["continuation_token"] is None:
+                    deadline = monotonic() + 10
+                    while True:
+                        instance.purge.tick()
+                        page = released(client, client.call("deletion_status", deletion_id=identity))
+                        if page["recorded_state"] != "purged_live" or monotonic() >= deadline:
                             break
-                        fields["continuation_token"] = page["continuation_token"]
-                    else:
-                        self.fail("deletion status did not finish paging")
-                    self.assertIn({"surface": "test_restore", "state": "unknown_custody"}, surfaces)
+                        sleep(0.05)
+                    self.assertEqual(page["recorded_state"], "managed_complete", page.get("reason"))
+                    self.assertFalse(scratch.parent.exists())
+                    self.assertFalse(page["copies_may_exist"])
         finally:
             server.shutdown()
             if thread.ident is not None:
@@ -903,13 +1871,6 @@ class ArchiveRestoreCommands(ProcessFixture, unittest.TestCase):
             instance.close()
             instance.store.close()
             daemon.pg_stop(self.product_cfg)
-
-        self.start()
-        self.assertFalse(scratch.parent.exists())
-        self.assertEqual(list(root.iterdir()), [root / "lock"])
-        with self.client() as client:
-            page = released(client, client.call("deletion_status", deletion_id=fields["deletion_id"]))
-            self.assertFalse(page["copies_may_exist"])
 
     def test_BK11g_test_restore_loads_keys_replays_and_preserves_live_secrets(self):
         with self.client() as client:
@@ -953,9 +1914,12 @@ class ArchiveRestoreCommands(ProcessFixture, unittest.TestCase):
                 os.killpg(job.pid, signal.SIGKILL)
             job.wait(15)
             job.stderr.close()
-        report = self.result(self.archive_command(source, "test"))
+        scratch = self.archive_command(source, "test")
+        self.assertNotIn(P64_WARNING, scratch.stdout)
+        report = self.result(scratch)
         self.assertTrue(report["ok"])
         self.assertGreater(report["replay"]["applied"], 0)
+        self.assertNotIn("replacements_not_recovered", report["replay"])
         self.assertTrue(all(before[p] == Path(self.places().path(p)).read_bytes() for p in before))
         with self.client() as client:
             self.assertTrue(client.call("ping")["configured"])
@@ -1010,7 +1974,7 @@ class ArchiveRestoreCommands(ProcessFixture, unittest.TestCase):
             previous = self.capture(client)
             source = self.backup(client)
         output = self.archive_command(source, "--reason", "fixture",
-                                      input_text="yes\n" + self.authorization()["credential"] + "\n")
+                                      input_text="yes\n" + self.authorization()["credential"] + "\nyes\n")
         rid = self.result(output)["restore_id"]
         self.stop()
         self.start()
@@ -1063,7 +2027,7 @@ class ArchiveRestoreCommands(ProcessFixture, unittest.TestCase):
             request = new_id()
             original = released(client, client.call("delete_confirm", request_id=request, confirmation_token=token))
         output = self.archive_command(source, "--reason", "fixture",
-                                      input_text="yes\n" + self.authorization()["credential"] + "\n")
+                                      input_text="yes\n" + self.authorization()["credential"] + "\nyes\n")
         rid = self.result(output)["restore_id"]
         self.stop()
         self.start()
@@ -1086,7 +2050,7 @@ class ArchiveRestoreCommands(ProcessFixture, unittest.TestCase):
             source = self.backup(client)
             self.capture(client)
         old = self.authorization()["credential"]
-        self.result(self.archive_command(source, "--reason", "fixture", input_text="yes\n" + old + "\n"))
+        self.result(self.archive_command(source, "--reason", "fixture", input_text="yes\n" + old + "\nyes\n"))
         self.stop()
         self.start()
         with self.client("mcp") as client:
@@ -1109,10 +2073,31 @@ class ArchiveRestoreCommands(ProcessFixture, unittest.TestCase):
             (payload,), = self.sql_target("SELECT payload_ref FROM canonical.event WHERE revision_id = %s",
                                           (original,))
             source = self.backup(client)
-            replacement = released(client, client.call("redact", request_id=new_id(), event_revision=original,
-                                                        remove_spans=[{"byte_start": 3, "byte_end": 9}]))["revision_id"]
+            redaction = released(client, client.call("redact", request_id=new_id(), event_revision=original,
+                                                     remove_spans=[{"byte_start": 3, "byte_end": 9}]))
+            replacement, control = redaction["revision_id"], redaction["control_id"]
+            later = self.backup(client)
+        (position,), = self.sql_target("SELECT log_position FROM canonical.idempotency WHERE operation = 'redaction'")
+        kit = archive.Kit.parse(self.kit_file.read_text())
+
+        def expect_offer(output, verified):
+            self.assertEqual(output.stdout.count(P64_WARNING), 1)
+            offer = {k: verified.manifest[k] for k in ("archive_id", "cut", "cut_at", "created_at")}
+            self.assertEqual(json.loads(output.stdout.splitlines()[0]), offer)
+
+        with tempfile.TemporaryDirectory(dir=self.root) as work:
+            donor = archive.validate(str(later), kit, os.path.join(work, "later"), pg_bin=PG_BIN)
+            self.assertIn(f"payloads/{replacement}", donor.manifest["parts"])
+            declined = self.archive_command(later)
+            expect_offer(declined, donor)
+            self.assertEqual(self.result(declined), {"state": "not_confirmed"})
+            selected = archive.validate(str(source), kit, os.path.join(work, "selected"), pg_bin=PG_BIN)
         proof = self.authorization()["credential"]
-        staged = self.result(self.archive_command(source, "--reason", "fixture", input_text="yes\n" + proof + "\n"))
+        command = self.archive_command(source, "--reason", "fixture", input_text="yes\n" + proof + "\nyes\n")
+        expect_offer(command, selected)
+        staged = self.result(command)
+        self.assertNotIn("replacements_not_recovered", staged)
+        self.assertNotIn(replacement, command.stdout)
         self.stop()
         # Stop before the daemon can begin serving or run the background purge.
         with patch.dict(os.environ, {"UPMS_TEST_FAILPOINTS": "restore.after_purge=hold"}):
@@ -1133,24 +2118,121 @@ class ArchiveRestoreCommands(ProcessFixture, unittest.TestCase):
             client.call("session_open", request_id=new_id(), integration={"name": "fixture", "build": "1"})
             missing = released(client, client.call("expand", revision=original, detail="full"))
             self.assertEqual(missing["error"], "not_found_or_unauthorized")
-        (proof, missing), = self.sql_target("SELECT proof, missing_references FROM canonical.restore_record"
-                                           " WHERE restore_id = %s", (staged["restore_id"],))
-        self.assertEqual(proof, "proven")
-        self.assertIn(replacement, [item["ref"] for item in missing])
-        with self.client() as client:
+        rid = staged["restore_id"]
+        gap = {"position": position, "ref": replacement, "control": control}
+        self.assertEqual(self.sql_target("SELECT 1 FROM canonical.record WHERE revision_id = %s", (replacement,)), [],
+                         "the unselected archive supplied the replacement")
+        self.assertEqual(self.sql_target("SELECT proof, missing_references, replacements_not_recovered"
+                                         " FROM canonical.restore_record WHERE restore_id = %s", (rid,)),
+                         [("proven", [], [gap])])
+        deadline = monotonic() + 40
+        while self.sql_target("SELECT purged_position IS NULL FROM canonical.deletion WHERE deletion_id = %s",
+                              (control,)) == [(True,)]:
+            self.assertLess(monotonic(), deadline, "redaction purge bookkeeping did not settle")
+            sleep(0.1)
+
+        def view(client):
             fields = {"logical_id": logical, "detail": "index"}
-            labels = []
+            pages, statuses, texts = [], [], []
             for _ in range(32):
                 reply = client.call("get_history", **fields)
                 page = released(client, reply)
-                labels.extend(c.get("replacement") for row in page["revisions"] for c in row["controls"])
-                next_calls = json.loads(reply["envelope"])["next_calls"]
-                if not next_calls:
-                    break
-                fields = next_calls[0]["args"]
-            else:
-                self.fail("history did not complete")
-            self.assertIn(f"replacement missing since restore {staged['restore_id']}", labels)
+                self.assertIn("revisions", page)
+                pages.append({key: value for key, value in page.items()
+                              if key not in ("snapshot", "release_record_ref", "continuation_token")})
+                texts.append(reply["content"])
+                envelope = json.loads(reply["envelope"])
+                statuses.append(envelope["status"])
+                if not envelope["next_calls"]:
+                    return pages, statuses, texts
+                fields = envelope["next_calls"][0]["args"]
+            self.fail("history did not complete")
+
+        def labels(pages):
+            return [control.get("replacement") for page in pages for row in page["revisions"]
+                    for control in row["controls"]]
+
+        def record(client, *, lost=(), unchecked=()):
+            from psycopg.types.json import Jsonb
+
+            self.sql_target("UPDATE canonical.restore_record SET missing_references = %s,"
+                            " replacements_not_recovered = %s WHERE restore_id = %s RETURNING restore_id",
+                            (Jsonb(list(lost)), Jsonb(list(unchecked)), rid))
+            status = client.call("status")
+            return view(client), {name: value for name, value in status.items() if name.startswith("restore_")}
+
+        with self.client() as client:
+            self.assertIn(f"cleaned text not recovered at restore {rid}", labels(view(client)[0]))
+            absent = record(client)
+            hidden = dict(gap, restriction_tags=["fixture-denies-unknown-tag"])
+            self.assertEqual(record(client, unchecked=[hidden]), absent)
+            self.assertEqual(record(client, lost=[hidden]), absent)
+            # A typed loss record exercises projection only. This fixture does not prove
+            # that every copy was lost, and is not evidence for the loss classifier.
+            shown, status = record(client, lost=[gap])
+            self.assertIn(f"cleaned text missing since restore {rid}", labels(shown[0]))
+            self.assertEqual(status, absent[1])
+
+
+class ServedProcess(ProcessFixture):
+    """A running upmsd whose scope admits the language and embedding processors."""
+    capture, preview = ArchiveRestoreCommands.capture, ArchiveRestoreCommands.preview
+    armed = None
+
+    def setUp(self):
+        ArchiveRestoreCommands.setUp(self)
+        self.stop()
+        path = Path(self.path)
+        path.write_text(f"embedding_model_dir = {json.dumps(MODEL_DIR)}\n" + path.read_text())
+        self.product_cfg = config.load(self.path)
+        self.start()
+        with self.client() as owner:
+            applied = owner.call("config_apply", request_id=new_id(), digest=self.product_cfg.digest)
+            self.assertEqual(applied["outcome"], "committed")
+            (scope, version, quota, grant), = self.sql_target(
+                "SELECT scope_id,revision_no,quota_bytes,default_session_grant FROM canonical.scope_config"
+                " ORDER BY revision_no DESC LIMIT 1")
+            update = owner.call("set_scope_config", request_id=new_id(), scope_id=scope,
+                                expected_revision=version, quota_bytes=quota, default_session_grant=grant,
+                                eligible_processors=["upms.lang", embedding.PROCESSOR])
+            self.assertEqual(update["outcome"], "committed")
+
+    def child_env(self):
+        env = super().child_env()
+        if self.armed is not None:
+            env["UPMS_TEST_FAILPOINTS"] = f"{self.armed}=hold"
+        return env
+
+    def restart(self, armed):
+        self.stop()
+        self.armed = armed
+        self.start()
+
+    def worker(self, scope, tier="A", *, observe="", trace=None):
+        program = """
+import sys
+from upms import config, credentials, embedding, objectstore
+from upms.client import IndexClient
+from upms.process import disable_dumps
+from upms.worker import Worker
+disable_dumps()
+settings = config.load(sys.argv[1])
+places = credentials.CredentialPlaces(settings.owner_dir, settings.service_dir)
+store = objectstore.ObjectStore(settings.objects)
+try:
+    with IndexClient(settings.socket, places) as client:
+        segment = Worker(settings.tenant, settings.worker_conninfo(), store, client,
+                         admit_staging=True, model=embedding.LocalModel(settings.embedding_model_dir)
+                         ).build(sys.argv[2], "append", tier=sys.argv[3])
+        if segment is None:
+            raise SystemExit(1)
+finally:
+    store.close()
+"""
+        if observe:
+            program = program.replace("disable_dumps()\n", "disable_dumps()\n" + observe)
+        return subprocess.Popen([sys.executable, "-c", program, str(self.path), scope, tier, str(trace)],
+                                env=self.child_env(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
 
 @unittest.skipUnless(UNIX and PG_BIN, "needs separate local log, standby, and daemon endpoints")
@@ -1250,6 +2332,8 @@ class ReplicaArchiveContinuity(ReplicaArchiveContinuityBase):
             gap = client.call("status")["restore_coverage"]
             self.assertEqual(len(gap), 1)
             self.assertIn(rid, gap[0])
+            self.assertTrue(gap[0].startswith("records committed after "), gap)
+            self.assertTrue(gap[0].endswith(f" may be missing; gap end unknown (restore {rid})"), gap)
             key = self.inst_kms().get_secret(restore.LOG_KEY_SECRET)
             local = Path(self.product_cfg.local_log).read_bytes()
             self.assertTrue(local == b"".join(self.service.server.copy.frames()))
@@ -1271,7 +2355,7 @@ class ReplicaArchiveContinuity(ReplicaArchiveContinuityBase):
             self.assertEqual(absent["error"], "not_found_or_unauthorized")
         (interval,), = self.sql_target("SELECT gap_interval FROM canonical.restore_record WHERE restore_id = %s", (rid,))
         self.assertLess(interval.lower, lost_at[0])
-        self.assertGreater(interval.upper, lost_at[0])
+        self.assertIsNone(interval.upper)
         self.assertEqual(self.sql_target("SELECT basis->>'attestation', basis->'markers' FROM canonical.restore_continuity"
                                          " WHERE restore_id = %s", (rid,)), [("yes", [])])
         frames = Path(self.product_cfg.local_log).read_bytes()
@@ -1283,7 +2367,7 @@ class ReplicaArchiveContinuity(ReplicaArchiveContinuityBase):
         self.assertEqual(attempts[0]["replayable_state"]["basis"]["position"], candidate["position"])
         self.assertNotIn("credential", json.dumps(attempts))
         self.result(self.front("restore", "--archive", str(source), "--kit", str(kit), "--reason", "fixture",
-                               input_text="yes\n" + self.authorization()["credential"] + "\n"))
+                               input_text="yes\n" + self.authorization()["credential"] + "\nyes\n"))
         self.stop()
         self.start()
         with self.client() as client:
@@ -1313,15 +2397,17 @@ class ReplicaArchiveContinuityLostAck(ReplicaArchiveContinuityBase):
                 offer = client.call("status")["continuity_candidate"]
                 arguments = {**self.authorization(), "restore_id": rid, "answer": "yes",
                              "candidate_digest": offer["candidate_digest"]}
-                for expected in (2, 4):
+                # The second reply is lost after step 2: the acknowledgement no longer waits (Amendment 17, §18).
+                for expected, code in ((2, "restore_unproven"), (4, "restore_incomplete")):
                     with self.assertRaises(UpmsError) as refused:
                         client.call("restore_attest_continuity", **arguments)
                     self.assertEqual(refused.exception.code, "recovery_log_unavailable")
-                    self.assertEqual(refused.exception.fields.get("copy"), "offsite")
+                    request = f"continuity:{rid}:{offer['candidate_digest']}" if expected == 2 else f"restore:{rid}"
+                    self.assertEqual(refused.exception.fields, {"pending": True, "request_id": request})
                     self.assertEqual(interrupted[-1], expected)
                     with self.assertRaises(UpmsError) as closed:
                         client.call("capture_direct", request_id=new_id(), text="closed fixture")
-                    self.assertEqual(closed.exception.code, "restore_unproven")
+                    self.assertEqual((closed.exception.code, closed.exception.fields["restore_id"]), (code, rid))
             # The CLI's attest-continuity requires an interactive terminal for
             # re-authentication; retry the same request through the owner connection.
             with self.client() as client:
@@ -1359,6 +2445,7 @@ class ReplicaArchiveContinuityRefresh(ReplicaArchiveContinuityBase):
 class ReplicaArchiveStale(ReplicaRecoveryCommands):
     def test_BK3_ii_vi_marker_blocks_affirmation_and_vii_unknown_stays_closed(self):
         self.enable()
+        held_record = self.capture()["result"]["result"]["revision_id"]
         source, kit = self.make_archive()
         self.assertIn("result", self.set_replica(False))
         self.inst.archives.publish_disable_markers()
@@ -1382,11 +2469,85 @@ class ReplicaArchiveStale(ReplicaRecoveryCommands):
             candidate = client.call("status")["continuity_candidate"]
             self.assertTrue(candidate["unreachable"])
             self.assertEqual(self.attest(client, rid, "unknown")["state"], "restore_unproven")
-            self.assertEqual(client.call("status")["restore_unproven"]["restore_id"], rid)
+            closed = client.call("status")["restore_unproven"]
+            self.assertEqual(closed["restore_id"], rid)
             opened = client.call("restore_acknowledge", **self.authorization(), restore_id=rid, confirmed=True)
             self.assertEqual(opened["proof"], "unproven_acknowledged")
+            # The restored settings still name the lost replica: no read before the owner takes it away (§14.3).
+            client.call("backup_config_set", **self.authorization(), replica_enabled=False, request_id=new_id())
+            loss_is_named(self, client, held_record, rid, closed["interval"][0])
         self.assertEqual(self.sql_target("SELECT basis->>'attestation' FROM canonical.restore_continuity"
                                          " WHERE restore_id = %s", (rid,)), [("unknown",)])
+
+
+class PhysicalCutOverTheLog(ReplicaRecoveryCommands):
+    """One test for each subclass: it halts the primary and leaves the pair of clusters used."""
+    archive_wal = True
+
+    def restored_over_the_log(self, typed, *options):
+        """A physical cut restored over the instance's own log, with ``typed`` at the prompts."""
+        self.enable()
+        self.capture()
+        repository = self.physical_repository()
+        self.finish_physical_cut(repository)
+        source, = [p for p in repository.root.iterdir() if p.is_dir()]
+        self.lose_primary(lose_local=False)
+        return self.front("restore", "--fault-class", "corruption", "--from", str(repository.root), "--physical-id",
+                          source.name, "--kms", self.second_kms._path, *options, input_text=typed)
+
+    def withheld(self, answer, recorded):
+        report = self.result(self.restored_over_the_log(self.authorization()["credential"] + answer))
+        self.assertEqual(report["state"], "restore_unproven")
+        self.start()
+        self.assertEqual(self.sql_target("SELECT state, log_source, continuity_candidate->'local_log'->>'answer'"
+                                         " FROM upms_meta.restore_state WHERE restore_id = %s", (report["restore_id"],)),
+                         [("closed_unproven", "surviving_copy", recorded)])
+
+
+@unittest.skipUnless(UNIX and PG_BIN, "needs a PostgreSQL physical recovery cut")
+class PhysicalCutRefusesWrongCredential(PhysicalCutOverTheLog):
+    def test_BK3_physical_cut_refuses_a_wrong_credential_before_it_shows_the_log(self):
+        refused = self.restored_over_the_log("00" * 32 + "\nyes\n")
+        self.assertNotEqual(refused.returncode, 0)
+        # The command prints the code alone for a refusal that is no recovery error (errors.restore_diagnostic).
+        self.assertEqual(refused.stderr.splitlines()[-1], "upms: forbidden")
+        self.assertNotIn("surviving_local_log", refused.stdout)
+        self.assertIsNone(restore_command._retired(Path(self.product_cfg.data_dir)), "a refused restore replaced the instance")
+
+
+@unittest.skipUnless(UNIX and PG_BIN, "needs a PostgreSQL physical recovery cut")
+class PhysicalCutUnknown(PhysicalCutOverTheLog):
+    def test_BK3_physical_cut_with_unknown_takes_no_proof_from_the_log(self):
+        self.withheld("\nunknown\n", "unknown")
+
+
+@unittest.skipUnless(UNIX and PG_BIN, "needs a PostgreSQL physical recovery cut")
+class PhysicalCutNo(PhysicalCutOverTheLog):
+    def test_BK3_physical_cut_with_no_takes_no_proof_from_the_log(self):
+        self.withheld("\nno\n", "no")
+
+
+@unittest.skipUnless(UNIX and PG_BIN, "needs a PostgreSQL physical recovery cut")
+class PhysicalCutNoAnswer(PhysicalCutOverTheLog):
+    def test_BK3_physical_cut_without_an_answer_takes_no_proof_from_the_log(self):
+        self.withheld("\n", "none")
+
+
+@unittest.skipUnless(UNIX and PG_BIN, "needs a PostgreSQL physical recovery cut")
+class PhysicalCutYes(PhysicalCutOverTheLog):
+    def test_BK3_physical_cut_takes_the_surviving_log_on_the_owners_yes(self):
+        # The instance has a replica: without its log the replay waits, and nothing is recorded as proven.
+        report = self.result(self.restored_over_the_log(
+            self.authorization()["credential"] + "\nyes\n", "--replica-log", self.service.endpoint))
+        self.assertEqual(report["state"], "replaying")
+        self.start(serving=True)
+        with self.client() as client:
+            self.assertNotIn("restore_unproven", client.call("status"))
+        self.assertEqual(self.sql_target("SELECT proof, log_source, continuity_candidate->'local_log'->>'answer'"
+                                         " FROM upms_meta.restore_state WHERE restore_id = %s", (report["restore_id"],)),
+                         [("proven", "surviving_in_place", "yes")])
+        self.assertEqual(self.sql_target("SELECT restore_id, proof, continuity->'local_log'->>'answer'"
+                                         " FROM canonical.restore_record"), [(report["restore_id"], "proven", "yes")])
 
 
 @unittest.skipUnless(UNIX and PG_BIN, "needs a PostgreSQL physical recovery cut")
@@ -1396,10 +2557,33 @@ class PhysicalCorruptionCut(ReplicaRecoveryCommands):
     def test_T13d_g_X18_earlier_physical_cut_uses_keys_and_contains_missing_outcome(self):
         self.enable()
         captured = self.capture()["result"]["result"]["revision_id"]
+        original = self.capture()["result"]["result"]["revision_id"]
         self.assertIn("result", self.call("scope_key_rotate", scope=self.ids["scope"]))
-        repository = self.physical_repository()
-        self.finish_physical_cut(repository)
+        repository = self.physical_repository(archived=True)
+        run, late = subprocess.run, {}
+
+        def base_backup(command, **options):
+            """Two captures after the base backup and before the cut, in two segments: only the archived log has them."""
+            done = run(command, **options)
+            if os.path.basename(command[0]) == "pg_basebackup":
+                for _ in range(2):
+                    self.sql("SELECT pg_switch_wal()")
+                    marker = f"Synthetic post-base capture number {len(late)}."
+                    answer = self.call("capture_direct", request_id=new_id(), text=marker)
+                    late[answer["result"]["result"]["revision_id"]] = marker
+            return done
+
+        with patch.object(subprocess, "run", base_backup):
+            self.finish_physical_cut(repository)
+        self.assertEqual(len(late), 2)
         source, = [p for p in repository.root.iterdir() if p.is_dir()]
+        redaction = self.call("redact", request_id=new_id(), event_revision=original,
+                              remove_spans=[{"byte_start": 0, "byte_end": 10}])["result"]
+        receipt = json.loads(redaction["envelope"])
+        self.assertIsNone(receipt["error"])
+        edited = receipt["result"]
+        position, = self.sql("SELECT log_position FROM canonical.idempotency WHERE operation = 'redaction'")[0]
+        gap = {"position": position, "ref": edited["revision_id"], "control": edited["control_id"]}
         first = self.narrow(1, 1 << 24)
         second = self.narrow(2, 1 << 23)
         self.assertEqual(self.call("set_scope_config", **first)["result"]["outcome"], "committed")
@@ -1412,10 +2596,20 @@ class PhysicalCorruptionCut(ReplicaRecoveryCommands):
         self.assertNotIn(pending, self.inst.logged.log.resolved())
         prior_secrets = self.authorization()
         self.lose_primary(lose_local=False)
+        # A real instance has its database inside its data directory, and the restore reads the statement there.
+        shutil.move(self.primary.data, self.product_cfg.pg_data)
         old_key_store = Path(self.product_cfg.key_store).read_bytes()
         args = ("restore", "--fault-class", "corruption", "--from", str(repository.root), "--physical-id",
                 source.name, "--kms", self.second_kms._path, "--replica-log", self.service.endpoint)
-        report = self.result(self.front(*args))
+        output = self.front(*args, input_text=self.authorization()["credential"] + "\nyes\n")
+        self.assertNotIn(P64_WARNING, output.stdout)
+        report = self.result(output)
+        # Core §12.7: the statement of the instance that is replaced stands before the question about its log.
+        shown, asked = (output.stdout.index(name) for name in ('{"protection": ', '{"surviving_local_log": '))
+        self.assertLess(shown, asked)
+        statement, _ = json.JSONDecoder().raw_decode(output.stdout[shown:])
+        self.assertTrue(statement["protection"]["configured_replica"])
+        self.assertNotIn("could not be read", output.stderr)
         retained, = restore_command._staging_dirs(Path(self.product_cfg.data_dir))
         self.assertTrue((retained / "keys" / "kms.json").read_bytes() == old_key_store)
         refused = self.front(*args)
@@ -1425,7 +2619,8 @@ class PhysicalCorruptionCut(ReplicaRecoveryCommands):
         self.start()
         with self.client() as client:
             status = client.call("status")
-            self.assertTrue(status["restore_coverage"])
+            warning, = status["restore_coverage"]
+            self.assertIn("may be missing; gap end unknown", warning)
             self.assertEqual(status["protection"]["restore_custody"],
                              [{"kind": "retained_instance", "state": "unknown_custody"}])
             self.assertEqual(status["restore_unresolved"][0]["position"], pending)
@@ -1436,14 +2631,74 @@ class PhysicalCorruptionCut(ReplicaRecoveryCommands):
         row, = self.sql_target("SELECT gap_interval, fault_class, backup_position, log_position_applied,"
                                " unresolved_entries FROM canonical.restore_record")
         self.assertEqual(row[1], "corruption")
-        self.assertIsNotNone(row[0])
+        self.assertIsNone(row[0].upper)
         self.assertGreater(row[2], 0)
         self.assertGreaterEqual(row[3], pending)
         self.assertEqual(row[4], [pending])
+        self.assertEqual(self.sql_target("SELECT missing_references, replacements_not_recovered"
+                                         " FROM canonical.restore_record"), [([], [gap])])
+        self.assertEqual(self.sql_target("SELECT revision_id FROM canonical.record WHERE revision_id = %s",
+                                         (gap["ref"],)), [])
         self.assertEqual(self.sql_target("SELECT max(revision_no), min(quota_bytes)"
                                          " FROM canonical.scope_config WHERE scope_id = %s", (self.ids["scope"],)),
                          [(2, 1 << 24)])
-        self.assertEqual(self.sql_target("SELECT 1 FROM canonical.event WHERE revision_id = %s", (captured,)), [(1,)])
+        with closing(ObjectStore(self.product_cfg.objects)) as store:
+            for revision in (captured, *late):
+                (ref,), = self.sql_target("SELECT payload_ref FROM canonical.event WHERE revision_id = %s", (revision,))
+                unit, digest, _ = parse_payload_ref(ref)
+                sealed = store.get(unit, digest)
+                self.assertTrue(sealed)
+                if revision in late:
+                    from upms import crypto
+
+                    cfg = self.product_cfg
+                    keys = LocalKeyStore(cfg.key_store, create=False)
+                    (key_id, version, wrapped, scope_key), = self.sql_target(
+                        "SELECT key_id, key_version, wrapped_key, scope_key_ref FROM canonical.key_inventory"
+                        " WHERE subject_ref = %s AND key_kind = 'unit_data'", (unit,))
+                    key = keys.unwrap(scope_key, bytes(wrapped), crypto.wrap_context(cfg.tenant, key_id, version, unit))
+                    self.assertEqual(crypto.open_sealed(key, cfg.tenant, unit, "payload", sealed),
+                                     late[revision].encode())
+
+
+class RetainedPhysicalRestore(ReplicaRecoveryCommands):
+    archive_wal = True
+
+    def test_r2_linked_parent_preserves_a_previously_restored_instance(self):
+        self.enable()
+        revision = self.capture()["result"]["result"]["revision_id"]
+        (payload,), = self.sql("SELECT payload_ref FROM canonical.event WHERE revision_id=%s", (revision,))
+        repository = self.physical_repository(archived=True)
+        self.finish_physical_cut(repository)
+        bundle, = [p for p in repository.root.iterdir() if p.is_dir()]
+        proof = self.authorization()["credential"]
+        self.lose_primary(lose_local=False)
+        data = Path(self.product_cfg.data_dir).resolve()
+        predecessor = data.with_name("original-fixture-data")
+        data.rename(predecessor)
+        args = ("restore", "--fault-class", "corruption", "--from", str(repository.root),
+                "--physical-id", bundle.name, "--kms", self.second_kms._path,
+                "--replica-log", self.service.endpoint)
+        self.result(self.front(*args, "--credentials-from", str(predecessor / "credentials"),
+                               input_text=proof + "\nyes\n"))
+        self.assertFalse((data / ".restore-retired").exists())
+        self.assertTrue(os.getxattr(data, "user.upms.backup-work"))
+        (data / "retained-content").write_bytes(b"synthetic content of the first restore")
+
+        alias = data.parent / "linked-parent"
+        alias.symlink_to(data.parent, target_is_directory=True)
+        raw = self.path.read_bytes()
+        self.path.write_bytes(raw.replace(os.fsencode(self.product_cfg.data_dir), os.fsencode(alias / data.name)))
+        self.product_cfg = config.load(self.path)
+        self.result(self.front(*args, input_text=proof + "\nyes\n"))
+        retained, = restore_command._staging_dirs(data)
+        self.assertEqual((retained / "retained-content").read_bytes(), b"synthetic content of the first restore")
+        from upms.capture import parse_payload_ref
+        from upms.objectstore import ObjectStore
+
+        with closing(ObjectStore(str(retained / "objects"))) as store:
+            self.assertTrue(store.exists(parse_payload_ref(payload)[0]))
+        self.assertFalse((data / "retained-content").exists())
 
 
 class PromotedNodeLoss(ReplicaRecoveryCommands):
@@ -1471,6 +2726,12 @@ class PromotedNodeLoss(ReplicaRecoveryCommands):
         with self.client() as client:
             rid = client.call("status")["restore_unproven"]["restore_id"]
             self.assertEqual(self.attest(client, rid, "yes")["proof"], "proven")
+            warnings = client.call("status")["restore_coverage"]
+            if fault == "site_loss":
+                warning, = warnings
+                self.assertIn("may be missing; gap end unknown", warning)
+            else:
+                self.assertEqual(warnings, [])
             self.disable_restored_replica(client)
         self.assertEqual(self.sql_target("SELECT fault_class, unresolved_entries FROM canonical.restore_record"),
                          [(fault, [])])
@@ -1568,8 +2829,9 @@ class PhysicalAppendWindow(ReplicaRecoveryCommands):
         configuration = self.narrow(1, 1 << 28)
         configuration["default_session_grant"] = bootstrap.DEFAULT_SESSION_GRANT
         self.assertEqual(self.call("set_scope_config", **configuration)["result"]["outcome"], "committed")
+        yes = self.call("restriction_tag_question", target=tagged, tag="fixture")["result"]["confirmation_token"]
         self.assertEqual(self.call("add_restriction_tag", request_id=new_id(), target=tagged,
-                                   tag="fixture")["result"]["outcome"], "committed")
+                                   tag="fixture", confirmation_token=yes)["result"]["outcome"], "committed")
         applied = self.send("correct", request_id=new_id(), target_revision=corrected, replacement="New synthetic text.")
         replacement = json.loads(applied["envelope"])["result"]["revision_id"]
         payload, = self.sql("SELECT payload_ref FROM canonical.event WHERE revision_id = %s", (victim,))[0]
@@ -1579,7 +2841,8 @@ class PhysicalAppendWindow(ReplicaRecoveryCommands):
         self.lose_primary(lose_local=False)
         report = self.result(self.front("restore", "--fault-class", "corruption", "--from", str(repository.root),
                                        "--physical-id", cut.name, "--kms", self.second_kms._path,
-                                       "--replica-log", self.service.endpoint))
+                                       "--replica-log", self.service.endpoint,
+                                       input_text=self.authorization()["credential"] + "\nyes\n"))
         self.assertIs(report["credentials_replaced"], False)
         self.start()
         self.assertCountEqual(self.sql_target(session_state, (session_ids,)), source_sessions)
@@ -1640,7 +2903,9 @@ class TerminalRestoreFixture(ReplicaRecoveryCommands):
         def hook(name):
             if name == "replica.before_canonical":
                 points.append(name)
-                self.assertIn("result", self.capture())
+                # This save passed its check before the deletion came; a later one would wait for it (D-221).
+                with patch.object(self.inst.committer, "barrier_pending", return_value=False):
+                    self.assertIn("result", self.capture())
             if name == "replica.before_decision":
                 points.append(name)
                 raise delivery._Injected(name)
@@ -1690,13 +2955,106 @@ class TerminalPromotion(TerminalRestoreFixture):
             status = client.call("backup_status")
             self.assertTrue(status["configuration"]["replica_enabled"])
             self.assertEqual(status["replica_core"], "resynchronizing")
-            with self.assertRaises(UpmsError) as blocked:
-                client.call("delete_confirm", **fields)
-            self.assertEqual((blocked.exception.code, blocked.exception.fields),
-                             ("replica_unavailable", {"reason": "replacement_standby_required"}))
+            memory = {"search": {"query_text": "durability"}, "delete_confirm": fields,
+                      "capture_direct": {"request_id": new_id(), "text": "Synthetic durability fixture."}}
+
+            def refused(reason):
+                """D4 §18 (W-39): a read, a capture and a change, and what still answers. A refusal tells what the
+                last round of the retry thread saw, so a part that has just gone is named after the next one."""
+                until = monotonic() + 30
+                while monotonic() < until:
+                    with self.assertRaises(UpmsError) as seen:
+                        client.call("search", **memory["search"])
+                    if seen.exception.fields.get("reason") == reason:
+                        break
+                    sleep(0.2)
+                for op, args in memory.items():
+                    with self.subTest(op, reason=reason), self.assertRaises(UpmsError) as blocked:
+                        client.call(op, **args)
+                    self.assertEqual((blocked.exception.code, blocked.exception.fields),
+                                     ("replica_unavailable", {"reason": reason}))
+                for op in ("status", "hostcheck", "backup_status", "backup_inventory"):
+                    client.call(op)
+
+            refused("replacement_standby_required")
             self.service.stop()
+            refused("log_copy_unavailable")
             self.disable_restored_replica(client)
             self.terminal_result(client, pending, fields)
+            self.assertEqual(client.call("capture_direct", **memory["capture_direct"])["outcome"], "committed")
+            self.assertIsNone(json.loads(client.call("search", **memory["search"])["envelope"])["error"])
+
+
+class TerminalReplacement(ReplicaRecoveryCommands):
+    """W-39's repair on a real restore: a new standby, the log copy at its socket, and the program itself."""
+
+    def replacement_standby(self):
+        from types import SimpleNamespace
+
+        from psycopg.conninfo import make_conninfo
+
+        from .pgcluster import Cluster
+
+        cfg = self.product_cfg
+        with open(os.path.join(cfg.pg_data, "pg_hba.conf"), "a") as hba:
+            hba.write("local replication upms_backup peer map=upms\n")
+        with open(os.path.join(cfg.pg_data, "postgresql.auto.conf"), "a") as settings:
+            settings.write(f"synchronous_standby_names = '{replica.STANDBY_SETTING}'\n")
+        daemon.pg_start(cfg, extra_options="-c synchronous_commit=local")        # as the fixture's own primary
+        standby = Cluster()
+        self.addCleanup(standby.stop)
+        return standby.start(upstream=SimpleNamespace(conninfo=lambda user: make_conninfo(
+            host=cfg.pg_socket_dir, dbname="postgres", user=user)))
+
+    def test_W39_a_restored_instance_serves_once_its_replacement_is_proved(self):
+        self.enable()
+        revision = self.capture()["result"]["result"]["revision_id"]
+        self.wait_standby()
+        self.secondary.halt()
+        self.lose_primary(lose_local=True)
+        self.result(self.front("restore", "--fault-class", "node_loss", "--from", self.secondary.data,
+                               "--kms", self.second_kms._path, "--mirror", self.mirror.root,
+                               "--replica-log", self.service.endpoint))
+        proof = "SELECT proved_secondary FROM upms_meta.restore_state WHERE restore_id = %s"
+        self.start()
+        with self.client() as client:
+            rid = client.call("status")["restore_unproven"]["restore_id"]
+            self.assertEqual(self.attest(client, rid, "yes")["proof"], "proven")
+            with self.assertRaises(UpmsError) as blocked:
+                client.call("search", query_text="durability")
+            self.assertEqual(blocked.exception.code, "replica_unavailable")
+        self.assertEqual(self.sql_target(proof, (rid,)), [(None,)])
+        self.stop()
+        standby = self.replacement_standby()
+        self.daemon_program = (*self.daemon_program, "--test-replica", standby.sock, self.service.endpoint,
+                               self.second_kms._path, "--test-replica-mirror", self.mirror.root)
+        self.start(serving=True)
+
+        def served(client, op, **args):
+            until = monotonic() + 60                        # the round of the start, or one of the next
+            while True:
+                try:
+                    return client.call(op, **args)
+                except UpmsError as error:
+                    if error.code != "replica_unavailable" or monotonic() > until:
+                        raise
+                    sleep(0.2)
+
+        with self.client() as client:
+            self.assertIsNone(json.loads(served(client, "search", query_text="durability")["envelope"])["error"])
+            self.assertNotIn((None,), self.sql_target(proof, (rid,)))
+            saved = client.call("capture_direct", request_id=new_id(), text="Synthetic durability fixture.")
+            self.assertEqual(saved["outcome"], "committed")
+            change = {"target_revision": revision, "replacement": "Synthetic edit."}
+            changed = released(client, client.call("correct", request_id=new_id(), **change))
+            self.assertIn("revision_id", changed)
+            self.service.stop()                             # only the log copy goes (§14.3)
+            self.assertIsNone(json.loads(client.call("search", query_text="durability")["envelope"])["error"])
+            request = new_id()
+            change["target_revision"] = changed["revision_id"]
+            late = released(client, client.call("correct", request_id=request, **change))
+            self.assertEqual({key: late.get(key) for key in ("error", "pending", "request_id")},
+                             {"error": "recovery_log_unavailable", "pending": True, "request_id": request})
 
 
 class TerminalPhysical(TerminalRestoreFixture):
@@ -1710,7 +3068,8 @@ class TerminalPhysical(TerminalRestoreFixture):
         self.lose_primary(lose_local=False)
         self.result(self.front("restore", "--fault-class", "corruption", "--from", str(repository.root),
                                "--physical-id", cut.name, "--kms", self.second_kms._path,
-                               "--replica-log", self.service.endpoint))
+                               "--replica-log", self.service.endpoint,
+                               input_text=self.authorization()["credential"] + "\nyes\n"))
         self.start()
         with self.client() as client:
             self.disable_restored_replica(client)
@@ -1825,7 +3184,9 @@ class PreviewReferenceRestore(PreviewReferenceRestoreBase):
 
         def change_after_prepare(point):
             if point == "replica.before_canonical":
-                note()
+                # This note passed its check before the deletion came; a later one would wait for it (D-221).
+                with patch.object(self.inst.committer, "barrier_pending", return_value=False):
+                    note()
 
         self.inst.replica.hook = change_after_prepare
         fresh = self.send("delete_confirm", conn=agent, request_id=new_id(), confirmation_token=token,
@@ -1903,6 +3264,47 @@ class PreviewReferenceContained(PreviewReferenceRestoreBase):
             refused = released(client, client.call("delete_preview", targets=[target],
                                                    request_id=new_id(), task_ref=task))
             self.assertEqual(refused, {"error": "scope_contained", "restore_id": rid})
+
+
+class UnresolvedRestoreWithoutStandby(ReplicaRecoveryCommands):
+    def test_RL1_the_owner_can_switch_the_lost_replica_off_while_an_entry_is_unresolved(self):
+        """D4 §§14.4–14.5: only the owner can settle the entry after restoring continuity."""
+        from upms.crypto import LocalKeyStore
+
+        def check_pending(enabled):
+            self.assertEqual(client.call("backup_status")["configuration"]["replica_enabled"], enabled)
+            self.assertEqual(self.sql_target("SELECT unresolved_entries FROM canonical.restore_record"), [([position],)])
+            key = LocalKeyStore(self.product_cfg.key_store).get_secret(restore.LOG_KEY_SECRET)
+            entries = restore._chain(key, Path(self.product_cfg.local_log).read_bytes(), torn_tail_allowed=False)
+            self.assertFalse(any(entry.body.get("decides") == position for entry in entries))
+
+        self.enable()
+        source, kit = self.make_archive()
+        self.inst.replica.hook = delivery.Failpoints({"replica.before_canonical": "fail"}).hit
+        with self.assertRaises(delivery._Injected):
+            self.call("set_scope_config", **self.narrow(1, 1 << 25))
+        position = self.inst.logged.log.head
+        self.lose_primary(lose_local=True)
+        rid = self.stage_archive(source, kit)
+        with self.client() as client:
+            self.assertEqual(self.attest(client, rid, "yes")["proof"], "proven")
+            check_pending(True)
+            with self.assertRaises(UpmsError) as blocked:
+                client.call("restore_resolve", position=position, choice="set_aside", request_id=new_id(),
+                            **self.authorization())
+            # D4 §18 names the code. The reason is this program's own word, which no text fixes: it tells
+            # a missing standby from an outage.
+            self.assertEqual((blocked.exception.code, blocked.exception.fields),
+                             ("replica_unavailable", {"reason": "replacement_standby_required"}))
+            check_pending(True)
+            try:
+                self.disable_restored_replica(client)
+            except UpmsError as error:
+                self.fail(f"the switch was refused: {error.code}")
+            check_pending(False)
+            resolved = client.call("restore_resolve", position=position, choice="set_aside", request_id=new_id(),
+                                   **self.authorization())
+            self.assertEqual(resolved["resolution"]["outcome"], "committed")
 
 
 class RestoreVersusRestart(ReplicaRecoveryCommands):

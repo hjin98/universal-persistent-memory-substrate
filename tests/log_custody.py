@@ -1,4 +1,4 @@
-"""W-4 (evidence 1.89, scan S-6): no log or stderr of UPMS holds payload.
+"""W-4 (evidence 1.90, scan S-6): no log or stderr of UPMS holds payload.
 
 ``python -m tests`` uses it for every run. ``start`` taps the launcher and, through the fixture's
 ``sitecustomize`` copy, every Python child. A tapped process records, as it runs:
@@ -87,17 +87,24 @@ def _from_upms(depth):
     return sys._getframe(depth + 1).f_globals.get("__name__", "").split(".")[0] == "upms"
 
 
+def _kit_display():
+    """Whether the caller of the tap is the one call that shows the owner a new kit (D4 §15). The kit's lines count
+    everywhere else."""
+    frame = sys._getframe(2)
+    return frame.f_globals.get("__name__") == "upms.cli" and frame.f_code.co_name == "_show_recovery_kit"
+
+
 def _tap_stderr(tap, test_process):
     write, show = sys.stderr.write, builtins.print
 
     def tapped_write(text):
         # A test runner's own output quotes fixtures; only what UPMS code writes there is a log.
-        if not test_process or _from_upms(1):
+        if (not test_process or _from_upms(1)) and not _kit_display():
             tap.log(text)
         return write(text)
 
     def tapped_print(*values, sep=" ", end="\n", file=None, flush=False):
-        if file is not None and file is sys.stderr and _from_upms(1):         # redirected or not
+        if file is not None and file is sys.stderr and _from_upms(1) and not _kit_display():     # redirected or not
             tap.log((sep or "").join(map(str, values)) + (end or ""))
         show(*values, sep=sep, end=end, file=file, flush=flush)
 
@@ -217,7 +224,7 @@ class Report:
         own = set()
         for path in directory.glob("servers-*"):
             own.update(_words(path.read_text()))
-        words, runs, hashes, self.texts = set(), set(), set(), 0
+        words, runs, hashes, spelled, self.texts = set(), set(), set(), set(), 0
         for path in directory.glob("texts-*"):
             for line in path.read_text().splitlines():
                 text = json.loads(line)
@@ -226,12 +233,13 @@ class Report:
                 words.update(found)
                 runs.update(_runs(found))
                 hashes.update(_hashes(text))
+                spelled.update(WORD.findall(text))
+        for word in spelled | {word.casefold() for word in spelled}:
+            hashes.update(_hashes(word))
         # Whole words of three characters or fewer count only in a run: they are in every log.
         words = {word for word in words - known - own if not IDENTITY.fullmatch(word)
                  and (len(word) > 3 or not word.isascii())}
         runs = {run for run in runs - known_runs if not own.issuperset(run)}
-        for word in words:
-            hashes.update(_hashes(word))
         self.logs, self.lines, self.hits = {}, 0, []
         for path in sorted((*directory.glob("stderr-*"), *directory.glob("postgres-*"))):
             kind = path.name.split("-")[0]

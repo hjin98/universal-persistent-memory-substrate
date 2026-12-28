@@ -27,10 +27,11 @@ import os
 import struct
 import threading
 import time
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from typing import Protocol
 
-from . import canonical
+from . import canonical, crypto
 from .errors import UpmsError
 
 MAC_BYTES = 32
@@ -65,17 +66,49 @@ VOID_REASONS = frozenset({"revision_changed", "authorization_changed", "target_a
 GENESIS = "0" * 64
 
 
-class LogError(Exception):
-    """A log copy is inconsistent in a way reconciliation may not repair."""
+class LogError(UpmsError):
+    """A log copy is inconsistent in a way reconciliation may not repair: ``recovery_log_unavailable`` with its reason,
+    wherever the log is required (F-B59-03). It does not pass by itself, unlike ``CopyUnavailable``."""
 
-    def __init__(self, *args, copy="local", reason="invalid_chain"):
-        super().__init__(*args)
+    def __init__(self, *_, copy="local", reason="invalid_chain"):
+        super().__init__("recovery_log_unavailable", reason=reason)
         self.copy = copy
         self.reason = reason
 
 
-class CopyUnavailable(Exception):
-    """The off-site copy did not acknowledge within its deadline."""
+class CopyUnavailable(UpmsError):
+    """A copy of the log does not work now: the off-site one did not acknowledge within its deadline, or the disk of the
+    local one failed. It says so where it happens, so that no caller guesses it from an ``OSError`` of its own
+    (F-B48-04 to -06). It is ``recovery_log_unavailable``, whose fields a request adds (D4 §14.2)."""
+
+    def __init__(self, *_, copy="offsite", reason="unreachable") -> None:
+        super().__init__("recovery_log_unavailable")
+        self.copy, self.reason = copy, reason
+
+
+@contextmanager
+def _local_io():
+    """The files of the local copy. An operation that fails leaves open what the copy holds."""
+    try:
+        yield
+    except OSError as error:
+        raise CopyUnavailable(copy="local", reason="io_error") from error
+
+
+@contextmanager
+def _opened(path, mode="rb"):
+    """A file of the local copy. What fails between its opening and its close keeps its own name, also when the close
+    fails after it (F-B59-02)."""
+    with _local_io():
+        file = open(path, mode)
+    try:
+        yield file
+    except BaseException:
+        with suppress(OSError):
+            file.close()
+        raise
+    with _local_io():
+        file.close()
 
 
 class PositionConflict(LogError):
@@ -86,8 +119,7 @@ class PositionConflict(LogError):
 
 
 def refusal(error):
-    if isinstance(error, CopyUnavailable):
-        return UpmsError("recovery_log_unavailable", copy="offsite", reason="unreachable")
+    """The refusal of the start and the restore, which names the copy and the reason."""
     return UpmsError("recovery_log_unavailable", copy=error.copy, reason=error.reason)
 
 
@@ -179,16 +211,28 @@ def check_binding(binding: object) -> None:
 
 
 def read_frames(raw: bytes) -> tuple[list[bytes], int]:
-    """Split a log file into framed records; returns them and the offset where a torn tail starts."""
+    """Split a log file into framed records; returns them and the offset where a torn tail starts. Only an append that
+    never completed is a torn tail: an incomplete length, or an admissible one whose frame is incomplete (F-R6R-01).
+    Any other rest is the last record. No key authenticates it, so no reader takes the log for a shorter one (F-B62-01)."""
     out, off = [], 0
     while off + _LEN.size <= len(raw):
         (n,) = _LEN.unpack_from(raw, off)
         end = off + _LEN.size + n + MAC_BYTES
-        if n > MAX_ENTRY_BYTES or end > len(raw):
+        if n > MAX_ENTRY_BYTES:
+            end = len(raw)
+        elif end > len(raw):
             break
         out.append(raw[off:end])
         off = end
     return out, off
+
+
+def floor(conn, tenant) -> int:
+    """The last position that the canonical store names. A log that ends before it is damaged (F-B62-01)."""
+    return conn.execute("SELECT greatest(0, (SELECT max(log_position) FROM canonical.idempotency WHERE tenant_id = %(t)s),"
+                        " (SELECT max(log_position_applied) FROM canonical.restore_record WHERE tenant_id = %(t)s),"
+                        " (SELECT max(log_head) FROM upms_meta.restore_state WHERE tenant_id = %(t)s))",
+                        {"t": tenant}).fetchone()[0]
 
 
 def authenticated_prefix(key: bytes, frames: list[bytes], *, materialize=True) -> list[Entry]:
@@ -264,6 +308,7 @@ class LogCopy(Protocol):
 
     def append(self, position: int, framed: bytes) -> None: ...
     def frames(self) -> list[bytes]: ...
+    def trim(self, head: int, observed: bytes) -> None: ...
     def sync(self) -> None: ...
 
 
@@ -279,6 +324,7 @@ class FileLogCopy:
     """
 
     @classmethod
+    @_local_io()
     def open_local(cls, path: str) -> "FileLogCopy":
         """Open the configured instance log, preserving a pre-unification restore log."""
         directory = os.path.dirname(os.path.abspath(path))
@@ -299,6 +345,16 @@ class FileLogCopy:
             return local
         return cls(path)
 
+    # Entered around the write of each entry: a serving instance's fence refuses it there, once its serving
+    # session is lost (§5.4). The file itself cannot refuse.
+    while_serving = nullcontext
+
+    def require_serving(self):
+        """Admit one off-site entry. The socket transport also checks each partial send."""
+        with self.while_serving():
+            pass
+
+    @_local_io()
     def __init__(self, path: str) -> None:
         self.path = path
         self._lock = threading.Lock()
@@ -311,118 +367,165 @@ class FileLogCopy:
         self._sync_dir()
 
     def _sync_dir(self) -> None:
-        dfd = os.open(os.path.dirname(os.path.abspath(self.path)), os.O_RDONLY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
+        _fsync_path(os.path.dirname(os.path.abspath(self.path)))
 
+    @_local_io()
     def frames(self) -> list[bytes]:
         with open(self.path, "rb") as f:
             return read_frames(f.read())[0]
 
+    @_local_io()
     def sync(self) -> None:
         """Establish the durability of what the copy holds: the file and its directory entry."""
         _fsync_path(self.path)
         self._sync_dir()
 
+    @_local_io()
     def raw(self) -> bytes:
         with open(self.path, "rb") as f:
             return f.read()
 
     def append(self, position: int, framed: bytes) -> None:
+        # ``while_serving`` is the caller's: what fails there is no fault of these files.
         with self._lock:
             raw = self.raw()
             held, end = read_frames(raw)
             if position <= len(held):
                 if held[position - 1] != framed:
                     raise PositionConflict(position)
-                _fsync_path(self.path)           # its durability may not have been established
+                with _local_io():
+                    _fsync_path(self.path)       # its durability may not have been established
                 return
             if position != len(held) + 1:
                 raise LogError(f"position {position} before {len(held) + 1}")
-            fd = os.open(self.path, os.O_WRONLY)
-            try:
-                os.ftruncate(fd, end)            # drop a torn tail before appending
-                os.lseek(fd, end, os.SEEK_SET)
-                _write_all(fd, framed)
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+            with _opened(self.path, "r+b") as file:
+                fd = file.fileno()
+                with self.while_serving(), _local_io():
+                    crypto.admit()               # its last wait is over; what was admitted may finish (D4 §15)
+                    os.ftruncate(fd, end)        # drop a torn tail before appending
+                    os.lseek(fd, end, os.SEEK_SET)
+                    _write_all(fd, framed)
+                with _local_io():
+                    os.fsync(fd)
 
-    def replace_from(self, position: int, frames: list[bytes]) -> None:
+    @_local_io()
+    def replace_from(self, position: int, frames: list[bytes], *, expected: bytes | None = None) -> None:
         """Rewrite the file as its first ``position - 1`` frames followed by ``frames``."""
         with self._lock:
-            held, _ = read_frames(self.raw())
-            data = b"".join(held[:position - 1] + frames)
-            tmp = self.path + ".tmp"
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            try:
-                _write_all(fd, data)
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-            with open(tmp, "rb") as f:           # verify before it replaces the log
-                if f.read() != data:
-                    os.unlink(tmp)
-                    raise OSError("log replacement failed verification")
-            os.replace(tmp, self.path)
-            dfd = os.open(os.path.dirname(os.path.abspath(self.path)), os.O_RDONLY)
-            try:
-                os.fsync(dfd)
-            finally:
-                os.close(dfd)
+            raw = self.raw()
+            if expected is not None and raw != expected:
+                raise LogError("local copy changed during repair")
+            self._replace(b"".join(read_frames(raw)[0][:position - 1] + frames))
+
+    @_local_io()
+    def trim(self, head: int, observed: bytes) -> None:
+        """Discard the checked, unproved suffix at the request of the serving log writer."""
+        with self._lock:
+            raw = self.raw()
+            held, end = read_frames(raw)
+            if not 0 <= head < len(held) or hashlib.sha256(raw[:end]).digest() != observed:
+                raise LogError("off-site copy changed during repair", copy="offsite")
+            self._replace(b"".join(held[:head]))
+
+    def _replace(self, data: bytes) -> None:
+        tmp = self.path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            _write_all(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        with open(tmp, "rb") as f:           # verify before it replaces the log
+            if f.read() != data:
+                os.unlink(tmp)
+                raise OSError("log replacement failed verification")
+        os.replace(tmp, self.path)
+        self._sync_dir()
 
 
 @dataclass
 class ReconcileReport:
     head: int
+    digest: str
     copied_to_local: list[int]
     copied_to_offsite: list[int]
     local_tail_discarded: int        # bytes of an unauthenticated local tail dropped
     local_replaced_from: int | None  # first position replaced from the off-site copy
 
 
-def reconcile(key: bytes, local: FileLogCopy, offsite: LogCopy | None) -> ReconcileReport:
+def _held(key, prefix, *copies):
+    """``prefix`` with the entries after it that either copy holds: a break in one is no end if the other has the entry."""
+    frames = [entry.framed for entry in prefix]
+    last = prefix[-1].digest if prefix else GENESIS
+    while True:
+        here = {copy[len(frames)] for copy in copies if len(copy) > len(frames)}
+        fitting = [entry for entry in (parse(key, framed) for framed in here) if entry is not None
+                   and (entry.body.get("position"), entry.body.get("previous_digest")) == (len(frames) + 1, last)]
+        if len(fitting) != 1:                        # nothing more, or two entries of one position
+            break
+        frames.append(fitting[0].framed)
+        last = fitting[0].digest
+    return authenticated_prefix(key, frames) if len(frames) > len(prefix) else prefix
+
+
+def reconcile(key: bytes, local: FileLogCopy, offsite: LogCopy | None, *, known: int = 0,
+              known_digest: str | None = None) -> ReconcileReport:
     """Start-up steps (a)–(c) of §14.2: bring both copies to their common authenticated log.
 
     An entry exists if a complete, authenticated copy of it is present in either
     copy. The local tail that fails authentication is discarded only where the
     off-site copy does not hold that position, and replaced from it otherwise.
     Two different authenticated entries at one position cannot be reconciled
-    and raise ``PositionConflict``.
+    and raise ``PositionConflict``. The store names ``known`` entries, or a running
+    writer has seen them: if neither copy holds them all, nothing is discarded.
     """
     raw = local.raw()
     local_frames, end = read_frames(raw)
     torn_bytes = len(raw) - end
     loc = authenticated_prefix(key, local_frames)
     # With the replica disabled there is one copy, and (a) and (b) apply to it alone (§14.2).
-    off = authenticated_prefix(key, offsite.frames()) if offsite is not None else []
-    common = 0
+    off_frames = offsite.frames() if offsite is not None else []
+    off = authenticated_prefix(key, off_frames)
+    longest = _held(key, max((loc, off), key=len), local_frames, off_frames)
+    if len(longest) < known:
+        raise LogError(reason="invalid_chain")
+    if known and known_digest is not None and longest[known - 1].digest != known_digest:
+        raise PositionConflict(known)
     for a, b in zip(loc, off):
         if a.framed != b.framed:
             raise PositionConflict(a.position)
-        common += 1
-    replaced_from = None
-    if len(loc) < len(local_frames) or torn_bytes:
-        # The local log has an unauthenticated tail after its authenticated prefix.
-        if len(off) > len(loc):
-            replaced_from = len(loc) + 1
-        local.replace_from(len(loc) + 1, [])
-    to_local = [e.position for e in off[len(loc):]]
-    if to_local:
-        local.replace_from(len(loc) + 1, [e.framed for e in off[len(loc):]])
-    to_offsite = [e.position for e in loc[len(off):]] if offsite is not None else []
+    # A break is no license to drop an individually authenticated frame after it.
+    for held, prefix in ((local_frames, loc), (off_frames, off)):
+        for framed in held[len(prefix):]:
+            if (entry := parse(key, framed)) is not None:
+                position = entry.body.get("position")
+                if not (type(position) is int and 0 < position <= len(longest)
+                        and longest[position - 1].framed == framed):
+                    raise PositionConflict(position)
+    local_tail = len(loc) < len(local_frames) or torn_bytes
+    to_local = longest[len(loc):]
+    if to_local or local_tail:
+        with local.while_serving():
+            local.replace_from(len(loc) + 1, [e.framed for e in to_local], expected=raw)
+            local.sync()
+    else:
+        local.sync()
+    to_offsite = [e.position for e in longest[len(off):]] if offsite is not None else []
     if offsite is not None:
-        for e in loc[len(off):]:
+        if len(off) < len(off_frames):
+            if not to_offsite:
+                raise LogError(copy="offsite")
+            local.require_serving()
+            offsite.trim(len(off), hashlib.sha256(b"".join(off_frames)).digest())
+        for e in longest[len(off):]:
+            local.require_serving()
             offsite.append(e.position, e.framed)
-    local.sync()                                 # what both copies hold is now durable (F-I5-02)
-    if offsite is not None:
         offsite.sync()
-    return ReconcileReport(head=max(len(loc), len(off)), copied_to_local=to_local,
+    return ReconcileReport(head=len(longest), digest=longest[-1].digest if longest else GENESIS,
+                           copied_to_local=[e.position for e in to_local],
                            copied_to_offsite=to_offsite,
                            local_tail_discarded=len(raw) - sum(len(e.framed) for e in loc),
-                           local_replaced_from=replaced_from)
+                           local_replaced_from=len(loc) + 1 if local_tail and to_local else None)
 
 
 class RecoveryLog:
@@ -438,18 +541,23 @@ class RecoveryLog:
     is ever pending, and ``flush_pending`` has nothing to send (D4 0.48 §14.2).
     """
 
-    def __init__(self, key: bytes, local: FileLogCopy, offsite: LogCopy | None) -> None:
+    def __init__(self, key: bytes, local: FileLogCopy, offsite: LogCopy | None, *,
+                 known: int = 0, known_digest: str | None = None) -> None:
         self.key = key
         self.local = local
         self.offsite = offsite
         self.hook = lambda _: None
+        self.on_copy_failure = lambda: None
         self._lock = threading.Lock()
         self._attempts = {}
-        self._uncertain = False
+        self._uncertain = None                    # the entry whose local append may have failed or not
+        self._damaged = False
         frames = local.frames()
         entries = authenticated_prefix(key, frames, materialize=False)
-        if len(entries) != len(frames):
-            raise LogError("unauthenticated local entries: run reconcile first")
+        if not known <= len(entries) == len(frames):
+            raise LogError("missing or unauthenticated local entries: run reconcile first")
+        if known and known_digest is not None and entries[known - 1].digest != known_digest:
+            raise PositionConflict(known)
         # Readable is not durable (F-I5-02): an append whose synchronization failed before a
         # restart left bytes that read back. Both copies are synchronized before their heads
         # are trusted; if the off-site copy cannot be, every entry counts as pending until it is.
@@ -460,8 +568,8 @@ class RecoveryLog:
             return
         try:
             offsite.sync()
-            self._offsite_head = len(authenticated_prefix(key, offsite.frames()))
-        except (CopyUnavailable, OSError):
+            self._offsite_head = self._prove_copy(self._offsite_frames(offsite), min_head=known)
+        except CopyUnavailable:
             self._offsite_head = 0
 
     def configure_offsite(self, copy: LogCopy | None, *, verified_head: int = 0) -> None:
@@ -471,14 +579,31 @@ class RecoveryLog:
 
     def reconcile_offsite(self, copy: LogCopy) -> None:
         with self._lock:
-            report = reconcile(self.key, self.local, copy)
-            self._reload()
+            report = reconcile(self.key, self.local, copy, known=self._head, known_digest=self._last_digest)
+            self._reload(known=report.head)
+            self._prove_copy(self._offsite_frames(copy), min_head=report.head)
             self.offsite = copy
             self._offsite_head = report.head
+            self._damaged = False
 
     @property
     def head(self) -> int:
         return self._head
+
+    @property
+    def size(self) -> int:
+        """The bytes of its entries, without the file."""
+        return self._offsets[-1]
+
+    @property
+    def frontier(self):
+        """Local positions for validating an observation, without waiting for the log copy."""
+        if not self._uncertain:
+            return self._head, self._last_digest, self._offsite_head
+
+    @property
+    def repair_needed(self):
+        return self._damaged
 
     @property
     def pending(self) -> list[int]:
@@ -486,18 +611,86 @@ class RecoveryLog:
             return []
         return list(range(self._offsite_head + 1, self._head + 1))
 
+    def durable_heads(self) -> tuple[int, int]:
+        """Capture the local and independently acknowledged second-copy positions."""
+        with self._lock:
+            if self._damaged:
+                raise self._damage()
+            return self._head, self._offsite_head if self.offsite is not None else 0
+
     def entries(self) -> list[Entry]:
-        return authenticated_prefix(self.key, self.local.frames())
+        """Every entry. A chain that breaks off is damaged, and never passes for the whole log."""
+        head = self._head
+        frames = self.local.frames()
+        entries = authenticated_prefix(self.key, frames)
+        if not head <= len(entries) == len(frames):
+            raise self._damage()
+        return entries
+
+    def _prove_local(self):
+        entries = self.entries()
+        if self._head and entries[self._head - 1].digest != self._last_digest:
+            raise self._damage()
+        return entries
+
+    def _offsite_frames(self, copy):
+        try:
+            return copy.frames()
+        except LogError:
+            self._damage()
+            raise
+
+    def _prove_copy(self, frames, *, min_head, local=None):
+        remote = authenticated_prefix(self.key, frames)
+        local = self._prove_local() if local is None else local
+        common = min(len(remote), len(local))
+        if common and remote[common - 1].digest != local[common - 1].digest:
+            self._damage()
+            raise PositionConflict(common)
+        if not min_head <= len(remote) == len(frames) <= len(local):
+            raise self._damage()
+        return len(remote)
+
+    def prove_offsite(self, copy, position, digest, required):
+        acknowledged = min(required, self._offsite_head)
+        try:
+            frames = self._offsite_frames(copy)
+            # Status may sample the acknowledged prefix while the next send still owns the writer lock.
+            local = self.entries()
+            if position and (len(local) < position or local[position - 1].digest != digest):
+                raise self._damage()
+            return self._prove_copy(frames, min_head=acknowledged, local=local) >= required
+        except LogError:
+            return False
+
+    def _damage(self):
+        """Proved damage: nothing more is written before the log has been read as whole (F-B62-01)."""
+        self._damaged = True
+        return LogError(reason="invalid_chain")
+
+    def _settled(self, *, reprove=True):
+        """Before each write."""
+        if self._damaged:
+            if self.offsite is None:
+                self._prove_local()
+            else:
+                if not reprove:
+                    raise self._damage()  # admission under the canonical commit lock cannot wait for off-site I/O
+                self._prove_copy(self._offsite_frames(self.offsite), min_head=self._offsite_head)
+                self.offsite.sync()
+            self._damaged = False
+        if self._uncertain:
+            self._reload()
 
     def entry(self, position):
         offsets = self._offsets
         if not 0 < position < len(offsets):
             return None
-        with open(self.local.path, "rb") as file:
+        with _opened(self.local.path) as file:
             def read(pos):
                 parsed = parse(self.key, self._frame_at(file, offsets, pos))
                 if parsed is None or parsed.position != pos:
-                    raise LogError(reason="invalid_chain")
+                    raise self._damage()
                 return parsed
 
             entry = read(position)
@@ -507,6 +700,7 @@ class RecoveryLog:
             return entry
 
     @staticmethod
+    @_local_io()
     def _frame_at(file, offsets, pos):
         file.seek(offsets[pos - 1])
         return file.read(offsets[pos] - offsets[pos - 1])
@@ -517,7 +711,12 @@ class RecoveryLog:
 
     def pending_position(self, principal, reference):
         # Capture calls this with the commit lock held. It must never wait on
-        # the independent copy or parse unrelated operation parts.
+        # a copy or parse unrelated operation parts. ``_reload`` renews the index before it clears the
+        # uncertain entry, so that entry is read first.
+        entry = self._uncertain
+        if (entry is not None and entry.body["kind"] in OPERATION_KINDS
+                and self._reference(entry.body["request_binding"]) == (principal, reference)):
+            raise CopyUnavailable(copy="local", reason="io_error")
         return next(iter(self._pending_operations.get((principal, reference), ())), None)
 
     def unresolved_positions(self):
@@ -557,31 +756,61 @@ class RecoveryLog:
         self._head = len(entries)
         self._last_digest = entries[-1].digest if entries else GENESIS
 
-    def _reload(self) -> None:
+    def _reload(self, *, known: int = 0) -> None:
         """Re-establish the head from the local copy after an uncertain append (F-I4-02).
 
         The local copy's authenticated prefix is what exists; it is synchronized
         before the head moves past an entry whose durability was uncertain.
         """
-        self.local.sync()
-        self._index(authenticated_prefix(self.key, self.local.frames(), materialize=False))
-        self._uncertain = False
+        raw = self.local.raw()
+        frames, end = read_frames(raw)
+        entries = authenticated_prefix(self.key, frames, materialize=False)
+        if (not max(self._head, known) <= len(entries) == len(frames)
+                or self._head and entries[self._head - 1].digest != self._last_digest):
+            raise self._damage()
+        if self._uncertain is not None:
+            # A failed local write was never eligible for the off-site copy. Keep the
+            # known prefix and settle only the position that this writer attempted.
+            if (len(entries) > self._head and
+                    (len(entries) != self._uncertain.position or entries[-1].framed != self._uncertain.framed)):
+                raise self._damage()
+        with self.local.while_serving():             # whoever settles changes the files only as a writer may (§5.4)
+            if self._uncertain is not None and end != len(raw):
+                self.local.replace_from(len(entries) + 1, [], expected=raw)
+            self.local.sync()
+        self._index(entries)
+        self._uncertain = None
 
-    def append(self, body: dict, *, flush: bool = True) -> Entry:
-        """Append locally (durably); then, unless ``flush`` is false, send pending entries off-site."""
+    def settle(self) -> None:
+        """Show whether the entry of an uncertain append exists, before a request asks for its own (D4 §6.2)."""
         with self._lock:
             if self._uncertain:
                 self._reload()
+
+    def append(self, body: dict, *, flush: bool = True, admission=None, check=None) -> Entry:
+        """Append locally (durably); then, unless ``flush`` is false, send pending entries off-site."""
+        with self._lock, ExitStack() as guarded:
+            self._settled(reprove=flush)
+            if self._head:                      # nothing is written behind a damaged entry
+                with _opened(self.local.path) as file:
+                    if hashlib.sha256(self._frame_at(file, self._offsets, self._head)).hexdigest() != self._last_digest:
+                        raise self._damage()
+            self.hook("log.before_local_append")
+            if check is not None:
+                guarded.enter_context(check())
+            if admission is not None:
+                body = {**body, "admitted_at": admission()}
             entry = frame(self.key, {**body, "position": self._head + 1,
                                      "previous_digest": self._last_digest})
-            self.hook("log.before_local_append")
+            if body["kind"] in DECISION_KINDS:          # it states what happened (D4 §15)
+                guarded.enter_context(crypto.apart())
             try:
                 self.local.append(entry.position, entry.framed)
             except BaseException:
-                self._uncertain = True
+                self._uncertain = entry
                 try:
                     self._reload()
-                except OSError:
+                except CopyUnavailable:
                     pass                          # still uncertain; the next call reloads again
                 raise
             self._offsets.append(self._offsets[-1] + len(entry.framed))
@@ -595,13 +824,27 @@ class RecoveryLog:
             self.flush_pending()
         return entry
 
-    def retry_operation(self, binding):
+    def retry_operation(self, binding, takes=lambda at: True):
+        """What an earlier try made for the entry, if its parts are there and ``takes`` still has time for it."""
         attempt = self._attempts.get(self._reference(binding))
         if attempt is None:
             return None
-        body, _ = attempt
+        body, positions, started = attempt
+        if positions:
+            # The last part may have failed. Its place then holds nothing, or another entry.
+            part = self.entry(positions[-1])
+            if part is None or (part.body.get("operation"), part.body.get("number")) != (
+                    body["result_id"], len(positions) - 1):
+                positions.pop()
+        if not positions:
+            self.finish_preparation(binding)
+            return None                          # nothing of it is there, so it reserves nothing (F-B40-03)
         if body["request_binding"] != binding:
             raise UpmsError("idempotency_conflict")
+        if not takes(started):
+            self.finish_preparation(binding)
+            return None                          # it is made anew: a kept body renews nothing (D4 §15)
+        crypto.admit(started)
         return body
 
     def finish_preparation(self, binding):
@@ -615,31 +858,26 @@ class RecoveryLog:
         state = canonical.dumps(body["replayable_state"])
         compact = {key: value for key, value in body.items() if key != "replayable_state"}
         reference = self._reference(body["request_binding"])
-        _, positions = self._attempts.get(reference, (body, []))
+        # Until the operation entry is there, a repeat after any failure goes on with these parts.
+        _, positions, _ = self._attempts.setdefault(reference, (body, [], crypto.started()))
         digest = hashlib.sha256(state).hexdigest()
-        try:
-            if self._head > self._offsite_head:
-                self.flush_pending()
-            for number, start in enumerate(range(len(positions) * PART_BYTES, len(state), PART_BYTES),
-                                           start=len(positions)):
-                piece = base64.b64encode(state[start:start + PART_BYTES]).decode("ascii")
-                part = self.append({"kind": PART_KIND, "operation": body["result_id"], "number": number,
-                                    "piece": piece, "time": body["time"]}, flush=False)
-                positions.append(part.position)
-                self.flush_pending(through=part.position)
-                hook("recovery_log.after_operation_part")
-        except CopyUnavailable:
-            if positions:
-                self._attempts[reference] = (body, positions)
-            raise
+        if self._head > self._offsite_head:
+            self.flush_pending()
+        for number, start in enumerate(range(len(positions) * PART_BYTES, len(state), PART_BYTES),
+                                       start=len(positions)):
+            piece = base64.b64encode(state[start:start + PART_BYTES]).decode("ascii")
+            positions.append(self._head + 1)
+            positions[-1] = self.append({"kind": PART_KIND, "operation": body["result_id"], "number": number,
+                                         "piece": piece, "time": body["time"]}, flush=False).position
+            self.flush_pending(through=positions[-1])
+            hook("recovery_log.after_operation_part")
         compact["state_parts"] = {"positions": positions, "count": len(positions), "digest": digest}
         return compact
 
     def flush_pending(self, *, through: int | None = None) -> None:
         """Send queued entries to the off-site copy in position order; raises ``CopyUnavailable``."""
-        with self._lock:
-            if self._uncertain:
-                self._reload()
+        with self._lock, crypto.apart():
+            self._settled()
             if self.offsite is None:
                 self._offsite_head = self._head
                 return
@@ -647,20 +885,29 @@ class RecoveryLog:
             append_until = getattr(self.offsite, "append_until", None)
             end = self._head if through is None else min(through, self._head)
             if self._offsite_head < end:
-                with open(self.local.path, "rb") as file:
+                with _opened(self.local.path) as file:
                     previous = (hashlib.sha256(self._frame_at(file, self._offsets, self._offsite_head)).hexdigest()
                                 if self._offsite_head else GENESIS)
                     for pos in range(self._offsite_head + 1, end + 1):
                         framed = self._frame_at(file, self._offsets, pos)
                         entry = parse(self.key, framed)
                         if entry is None or entry.position != pos or entry.body["previous_digest"] != previous:
-                            raise LogError(reason="invalid_chain")
-                        self.hook("log.before_offsite_send")
-                        if append_until is None:
-                            self.offsite.append(pos, framed)
-                        else:
-                            append_until(pos, framed, deadline)
-                        self.hook("log.drop_offsite_ack")
+                            raise self._damage()
+                        try:
+                            self.hook("log.before_offsite_send")
+                            self.local.require_serving()
+                            if append_until is None:
+                                self.offsite.append(pos, framed)
+                            else:
+                                append_until(pos, framed, deadline)
+                            self.hook("log.drop_offsite_ack")
+                        except Exception as error:
+                            self.on_copy_failure()
+                            if isinstance(error, LogError):
+                                self._damage()
+                                if isinstance(error, PositionConflict):
+                                    self._prove_copy(self._offsite_frames(self.offsite), min_head=self._offsite_head)
+                            raise
                         previous = entry.digest
                         self._offsite_head = pos
                         self.hook("log.after_offsite_ack")

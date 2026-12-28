@@ -46,15 +46,16 @@ request, one response. The right stays ``sending``, counted as possibly sent.
 """
 from __future__ import annotations
 
-import argparse
 import json
+import math
 import os
 import sys
 import threading
 from typing import BinaryIO, Callable
 
 from . import checkpoint, config, credentials
-from .client import Client
+from .canonical import escape
+from .client import Client, RequestEncodingError
 from .errors import UpmsError
 from .ids import new_id
 from .protocol import ProtocolError
@@ -83,7 +84,7 @@ _READ_OPTIONS = {"detail": {"enum": ["index", "excerpt", "full"]},
                  "continuation_token": {}}
 _APPROVABLE_READ = {**_READ_OPTIONS, "approval_ref": {}}
 _WRITE_OPTIONS = {"declarations": _DECLARATIONS, "request_id": {},
-                  "marks": {"type": "array"}, "restriction_tags": _STRING_LIST}
+                  "marks": {"type": "array"}}
 
 
 TOOLS = [
@@ -129,20 +130,20 @@ TOOLS = [
          "neighbors": {},
          "detail": {"enum": ["index", "excerpt", "full"]},
          "max_content": {}, "task_ref": {},
-         "continuation": {}, "approval_ref": {}}}},
+         "continuation": {}, "min_position": {}, "approval_ref": {}}}},
     {"name": "upms_explain_access",
      "description": _DATA,
      "inputSchema": {"type": "object", "properties": {
          "target": {}, "detail": {"enum": ["index", "excerpt", "full"]},
          "max_content": {}, "task_ref": {}}}},
     {"name": "upms_record_coordination",
-     "description": "Writes require declarations. Read all offer pages before choosing a key. " + _DATA,
+     "description": "Writes require declarations. Read every offer page before choosing. " + _DATA,
      "inputSchema": {"type": "object", "properties": {
          "kind": {"enum": ["decision", "commitment", "blocker", "ownership_claim", "interface_agreement"]},
          "key": {"description": "Label, key_id, label + language, or system + identifier."},
          "value": {}, "due": {}, "supersedes": {},
          "decision": {},
-         "offer_ref": {}, "key_offer_ref": {}, "key_choice": {"type": "object",
+         "offer_ref": {}, "key_offer_ref": {}, "expected_revision": {}, "key_choice": {"type": "object",
                            "description": "{reuse:key_id}, {supersede:revision}, or {new:{label,language}}"},
          **_WRITE_OPTIONS, **_APPROVABLE_READ}}},
     {"name": "upms_close_coordination",
@@ -215,6 +216,7 @@ PROCEDURE = (
     "3. Before relying on a remembered fact, upms_expand its exact source.\n"
     "4. Ask for the next layer of detail only for the items you need.\n"
     "5. Record your decisions and checkpoints as you go.\n"
+    "In a result's text, stored text stands in double quotes with JSON escapes. UPMS wrote the rest.\n"
     "Use kind referent with mention and referent_ref, kind index_term with term, "
     "or send [{\"kind\":\"none\"}]. Mark web or tool text external. Decisions take status, decision_kind, "
     "decider, authority_basis_ref, purpose, "
@@ -308,7 +310,7 @@ class Server:
                 continue
             try:
                 msg = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 self._write({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
                 continue
             self.handle(msg)
@@ -322,7 +324,13 @@ class Server:
         if "id" not in msg:
             return                                         # notifications need no answer
         rid, method, params = msg["id"], msg["method"], msg.get("params") or {}
+        if rid is not None and (type(rid) not in (str, int, float)
+                                or isinstance(rid, float) and not math.isfinite(rid)):
+            self._write({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}})
+            return
         try:
+            if not isinstance(params, dict):
+                raise Invalid("invalid params")
             if method == "initialize":
                 result = self.initialize(params)
             elif method == "ping":
@@ -346,13 +354,20 @@ class Server:
             self._write({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": str(e)}})
             return
         except UpmsError as e:
-            self._write({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": e.code}})
+            named = e.code == "replica_unavailable" and "reason" in e.fields
+            reason = {"data": {"reason": e.fields["reason"]}} if named else {}
+            self._write({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": e.code, **reason}})
             return
         self._write({"jsonrpc": "2.0", "id": rid, "result": result})
 
     def initialize(self, params: dict) -> dict:
         info = params.get("clientInfo") or {}
-        name, build = str(info.get("name") or "unknown")[:128], str(info.get("version") or "unknown")[:128]
+        if not isinstance(info, dict):
+            raise Invalid("invalid clientInfo")
+        name, build = info.get("name") or "unknown", info.get("version") or "unknown"
+        if not isinstance(name, str) or not isinstance(build, str):
+            raise Invalid("invalid clientInfo")
+        name, build = name[:128], build[:128]
         if self.session_id is None:
             r = self._call("session_open", request_id=new_id(), integration={"name": name, "build": build})
             if r["outcome"] != "committed" or "error" in r["result"]:
@@ -370,7 +385,7 @@ class Server:
         arguments = params.get("arguments") if isinstance(params, dict) else None
         arguments = {} if arguments is None else arguments      # MCP: arguments may be absent
         try:
-            if name not in TOOL_OPERATIONS:
+            if not isinstance(name, str) or name not in TOOL_OPERATIONS:
                 raise Invalid("unknown tool")
             if self.session_id is None:
                 raise Invalid("not initialized")
@@ -418,6 +433,8 @@ class Server:
         # upmsd as data and refused there (F-I8BR-02).
         try:
             return self.client.call(op, **args)
+        except RequestEncodingError:
+            raise Invalid("arguments cannot be encoded") from None
         except UpmsError:
             raise
         except (OSError, ConnectionError, ProtocolError, ValueError):
@@ -425,7 +442,9 @@ class Server:
             raise SystemExit(2)
 
     def _write(self, obj: dict, *, releasing=False) -> None:
-        data = (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        encoded = escape(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+        data = (encoded + "\n").encode(
+            "utf-8", errors="backslashreplace")
         timer = threading.Timer(self.write_timeout, self._exit, (3,))
         timer.start()
         try:
@@ -447,7 +466,9 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, RuntimeError, ValueError, AttributeError):
         print("upms-mcp: crash_dump_protection_unavailable", file=sys.stderr)
         return 2
-    ap = argparse.ArgumentParser(prog="upms-mcp")
+    from .terminal import ArgumentParser
+
+    ap = ArgumentParser(prog="upms-mcp")
     ap.add_argument("--config", default=os.environ.get("UPMS_CONFIG"))
     a = ap.parse_args(argv)
     if not a.config:

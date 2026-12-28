@@ -4,36 +4,42 @@ from __future__ import annotations
 import argparse
 import contextlib
 import ctypes
+import errno
 import fcntl
 from dataclasses import replace
 from datetime import datetime, timezone
 import getpass
-import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import select
+import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 
 import psycopg
+from .db.serving import connect
 
-from . import archive, backup, backup_worker, credentials, crypto, delivery, gateb_entry, gateb_lock, recovery_log, restore
+from . import archive, backup, backup_work, backup_worker, credentials, crypto, delivery, gateb_entry, gateb_lock, reads, recovery_log, release, restore, terminal
 from .client import Client
 from .errors import UpmsError, restore_diagnostic
 from .ids import is_id, new_id
-from .capture import parse_payload_ref
+from .protocol import ProtocolError
+from .capture import parse_payload_ref, payload_io, still_wanted
 
 
 @contextlib.contextmanager
 def checked(step, reason, *, recovering=None):
     try:
         yield
-    except (OSError, ValueError, psycopg.Error, subprocess.SubprocessError, delivery._Injected) as error:
-        fields = {"step": step, "reason": reason}
+    except (OSError, ValueError, crypto.KmsUnavailable, psycopg.Error, subprocess.SubprocessError,
+            delivery._Injected) as error:
+        fields = {"step": step, "reason": reason, **crypto.outage(error)}
         if isinstance(error, psycopg.Error) and error.sqlstate is not None:
             fields["sqlstate"] = error.sqlstate
         if recovering is not None:
@@ -59,12 +65,13 @@ def pg(cfg, command, *args):
     cmd = [os.path.join(cfg.pg_bin, command), *args]
     with checked("load", reason):
         if command != "pg_verifybackup":
-            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120, check=True)
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120, check=True,
+                           pass_fds=backup_work.child_fds())
             return
         # This is a short, disposable diagnostic. The verifier stops at the
         # first error, and the path and message never reach the caller.
         result = subprocess.run([cmd[0], "--exit-on-error", *args], stdout=subprocess.DEVNULL,
-                                stderr=subprocess.PIPE, timeout=120)
+                                stderr=subprocess.PIPE, timeout=120, pass_fds=backup_work.child_fds())
         if result.returncode:
             reason = next((name for pattern, name in _VERIFY_FAILURES if re.search(pattern, result.stderr)), reason)
             raise UpmsError("restore_incomplete", step="load", reason=reason)
@@ -194,9 +201,10 @@ def guard_archive(instance, signing_public, owner):
     signing = instance.kms.get_secret(archive.SIGNING_SECRET)
     if signing is None or archive.signing_public_hex(signing) != signing_public:
         raise UpmsError("archive_identity_mismatch")
-    with instance.archives.busy, psycopg.connect(instance.core_conninfo, autocommit=True) as conn:
+    with instance.archives.busy, connect(instance.core_conninfo, autocommit=True) as conn:
         if conn.execute("SELECT 1 FROM canonical.release_right WHERE tenant_id = %s"
-                        " AND state IN ('sending', 'uncertain') LIMIT 1", (cfg.tenant,)).fetchone():
+                        " AND state IN ('sending', 'uncertain') AND NOT starts_with(send_owner_connection, %s)"
+                        " LIMIT 1", (cfg.tenant, release.WORKER)).fetchone():
             raise UpmsError("restore_incomplete", reason="outstanding_send")
         current = backup.current_config(conn, cfg.tenant)
         if current is None or not current["recovery_public_key"]:
@@ -337,18 +345,51 @@ def _archive_source(cfg, name, kit, work):
         return archive.validate(name, kit, os.path.join(work, "verified"), pg_bin=cfg.pg_bin)
     if ":" not in name:
         raise UpmsError("archive_failed", reason="target_unavailable")
-    backend, path = name.split(":", 1)
-    folder, basename = path.rsplit("/", 1) if "/" in path else ("", path)
+    folder, basename = _remote_name(name)
     if not archive.NAME.fullmatch(basename):
         raise UpmsError("archive_failed", reason="target_unavailable")
     local = os.path.join(work, "source.upmsarc")
+    with _remote_folder(cfg, folder, work) as target:
+        target.fetch(basename, local)
+    return archive.validate(local, kit, os.path.join(work, "verified"), pg_bin=cfg.pg_bin)
+
+
+def _remote_name(name):
+    """``remote:folder`` and the last part of the path."""
+    backend, path = name.split(":", 1)
+    folder, basename = path.rsplit("/", 1) if "/" in path else ("", path)
+    return f"{backend}:{folder}", basename
+
+
+@contextlib.contextmanager
+def _remote_folder(cfg, name, work):
+    backend, folder = name.split(":", 1)
     with _transfer(cfg, work, True) as transfer:
         settings = backup._check_target({"target_id": new_id(), "class": "remote", "policy": "single",
                                          "locator": {"remote": backend, "path": folder, "backend": "local"}})
         backup.require_off_scratch(backup.scratch_refusal(settings, transfer.config_dump(), read=True))
-        target = transfer.target(settings)
-        target.fetch(basename, local)
-    return archive.validate(local, kit, os.path.join(work, "verified"), pg_bin=cfg.pg_bin)
+        yield transfer.target(settings)
+
+
+def _is_folder(name):
+    """Whether ``--archive`` names a place to look in: a directory, or a remote path without an archive's name."""
+    return os.path.isdir(name) or (":" in name and not os.path.lexists(name)
+                                   and not archive.NAME.fullmatch(_remote_name(name)[1]))
+
+
+def _discover(cfg, args):
+    """Take the newest valid archive of the folder as the selection (D4 §14.5, Discovery). It then goes the way of
+    an archive that the owner named: it alone is validated again and shown before the confirmation."""
+    folder = args.archive
+    with _offer_work(cfg) as work, checked("load", "archive_validation"):
+        kit = _read_kit(cfg, args)
+        with (contextlib.nullcontext(backup.LocalTarget(new_id(), folder)) if os.path.isdir(folder)
+              else _remote_folder(cfg, folder, work)) as target:
+            best, seen = backup.discover(target, kit, work, pg_bin=cfg.pg_bin)
+    found = None if best is None else folder + ("" if folder.endswith(("/", ":")) else "/") + best.name
+    print(json.dumps({"archive": found, "rejected": {d.name: d.rejected for d in seen if d.rejected},
+                      **({"state": "no_valid_archive"} if best is None else {})}, sort_keys=True), flush=True)
+    return found
 
 
 def _read_kit(cfg, args):
@@ -371,65 +412,81 @@ def repair_payloads(instance, *, archive_name, kit_path, recovery_key):
     args = argparse.Namespace(kit=kit_path, recovery_key=recovery_key)
     kit = _read_kit(cfg, args)
     recovered = 0
-    with tempfile.TemporaryDirectory(prefix="payload-repair-", dir=cfg.data_dir) as work:
+    with backup_work.producer(cfg.data_dir), backup_work.temporary(cfg.data_dir, "payload-repair-") as work:
         validated = _archive_source(cfg, archive_name, kit, work)
         if validated.manifest["tenant_id"] != cfg.tenant:
             raise UpmsError("archive_identity_mismatch")
         parts = validated.manifest["parts"]
-        with instance.committer._commit_lock, psycopg.connect(instance.core_conninfo, autocommit=True) as conn:
-            candidates = []
-            remaining = dict(instance.payload_repairs)
-            from . import mirror
+        from . import mirror
 
-            secondary = mirror.pending_copy(instance.committer)
+        candidates = []
+        listed = instance.repairs.snapshot()
+        with connect(instance.core_conninfo, autocommit=True) as conn:
             for revision, ref in mirror.live_references(conn, cfg.tenant):
-                if remaining.get(revision) != ref:
+                if listed.get(revision) != ref:
                     continue
-                unit, digest, run = parse_payload_ref(ref)
+                unit, digest, _ = parse_payload_ref(ref)
                 part = f"payloads/{unit}"
                 if part not in parts:
                     continue
                 if parts[part] != digest:
                     raise UpmsError("archive_failed", reason="verification_failed", part="payloads")
-                candidates.append((revision, unit, digest, run, validated.part(part)))
+                candidates.append((revision, ref, unit, digest, part))
+        for revision, ref, unit, digest, part in candidates:
+            data = validated.read_part(part)
             try:
-                for revision, unit, digest, run, path in candidates:
-                    data = Path(path).read_bytes()
-                    if hashlib.sha256(data).hexdigest() != digest:
-                        raise UpmsError("archive_failed", reason="verification_failed", part="payloads")
-                    staged = instance.store.find_staged(run, unit, digest) or instance.store.stage(run, unit, data)
-                    instance.store.publish(staged, repair=True)
-                    instance.store.make_durable(unit, digest)
-                    if secondary is not None:
-                        mirror.copy(instance.store, secondary, unit, digest, run, repair=True)
-                    recovered += 1
-                    remaining.pop(revision)
-            finally:
-                instance.payload_repairs = remaining
+                with payload_io():
+                    instance.store.put(unit, digest, data, repair=True, discard_stages=True,
+                                       admit=still_wanted(instance.committer, ref))
+                binding = mirror.generation(instance.committer)
+                if binding is not None:
+                    with mirror.optional_copy(instance.committer, binding):
+                        mirror.copy(instance.store, binding.store, unit, digest, repair=True,
+                                    admit=still_wanted(instance.committer, ref, binding))
+            except UpmsError as error:
+                if error.fields.get("reason") != "no_event":
+                    raise
+                continue                        # deleted since the list was made
+            recovered += 1
+            instance.repairs.resolved(revision, ref)
     return {"repaired": recovered}
 
 
-def _scratch(base, socket, cfg):
-    os.mkdir(base, 0o700)
-    return replace(cfg, data_dir=base, pg_socket_dir=socket,
+def _scratch(base: str, socket, cfg):
+    path = Path(base)
+    if path.name == "data":        # enclosed by a private test job
+        path.mkdir(mode=0o700)
+    else:
+        backup_work.make_directory(path, "restore_stage", cfg.tenant)
+    return replace(cfg, data_dir=base, configured_data_dir=None, configured_credentials=(), pg_socket_dir=socket,
                    owner_dir=os.path.join(base, "restore-owner"),
                    service_dir=os.path.join(base, "credentials"))
 
 
 def _approved(prompt):
     try:
-        return input(prompt + " Type yes to continue: ").strip() == "yes"
+        return terminal.answer(prompt + " Type yes to continue: ").strip() == "yes"
+    except terminal.AbandonedQuestion:
+        raise
     except EOFError:
         return False
 
 
-def _local_log(path):
+@contextlib.contextmanager
+def _replaced_instance(cfg):
+    """The database of the instance to be replaced, for as long as the restore verifies its owner."""
+    from .daemon import pg_start, pg_stop
+
+    pg_start(cfg)
     try:
-        return Path(path).read_bytes()
-    except FileNotFoundError:
-        return None
-    except OSError:
-        raise UpmsError("recovery_log_unavailable", copy="local", reason="io_error") from None
+        with psycopg.connect(cfg.core_conninfo(), autocommit=True) as conn:
+            yield conn, credentials.server_key(crypto.LocalKeyStore(cfg.key_store, create=False))
+    finally:
+        pg_stop(cfg)
+
+
+def _local_log(path):
+    return (restore.surviving_log(path) or (None, None))[0]
 
 
 def _replica_log(path):
@@ -445,18 +502,12 @@ def _replica_log(path):
         return None
 
 
-def _stage_archive(cfg, stage, validated, work, args, hook, *, in_place, gap_end):
-    surviving = _local_log(cfg.local_log) if in_place else None
+def _stage_archive(cfg, stage, validated, work, args, hook, *, in_place, gap_end, owner=None):
+    """``in_place``: the restore replaces an existing instance, whose log and ``owner`` are here."""
+    surviving = restore.surviving_log(cfg.local_log) if in_place else None
     replica = _replica_log(args.replica_log)
-    if surviving is not None:
-        # Pass a private copy; proof comes from its configured provenance, established before copying.
-        local = os.path.join(work, "surviving.log")
-        archive._write_file(local, surviving)
-    else:
-        local = None
     key = bytes.fromhex(validated.keys()["log_key"])
-    with open(validated.part("config/backup_config.json")) as settings:
-        targets = _settings(key, json.load(settings), surviving, replica)
+    targets = _settings(key, json.loads(validated.read_part("config/backup_config.json")), surviving and surviving[0], replica)
     with _transfer(cfg, work, any(t["class"] == "remote" for t in targets) and replica is not None) as transfer:
         marker_targets = [_MarkerTarget(t, transfer) for t in targets]
         with cluster(stage, fresh=True) as admin:
@@ -465,7 +516,7 @@ def _stage_archive(cfg, stage, validated, work, args, hook, *, in_place, gap_end
                     validated, admin_conninfo=admin, core_conninfo=stage.core_conninfo(), data_dir=stage.data_dir,
                     pg_bin=stage.pg_bin, cfg=stage, confirm=lambda _: True,
                     credentials=credentials.CredentialPlaces(stage.owner_dir, stage.service_dir),
-                    surviving_log=local, surviving_log_in_place=in_place, replica_log=replica,
+                    surviving=cfg.local_log if surviving is not None else None, owner=owner, replica_log=replica,
                     targets=marker_targets, fault_class="corruption" if in_place else (args.fault_class or "machine_loss"),
                     gap_end=gap_end, replica_log_socket=args.replica_log, scratch=args.test,
                     hook=hook, stage_only=True, empty_cluster=True)
@@ -547,8 +598,7 @@ def _staging_dirs(data):
         return []
     prefix = f".{data.name}.restore-"
     return sorted(path for path in data.parent.iterdir()
-                  if path.name.startswith(prefix) and path.name != prefix + "tests"
-                  and (path.is_symlink() or path.is_dir()))
+                  if path.name.startswith(prefix) and path.name != prefix + "tests")
 
 
 def _test_root(data):
@@ -566,8 +616,7 @@ def _test_root_exists(root):
 
 
 def _test_jobs(root):
-    return sorted(path for path in root.iterdir()
-                  if path.name.startswith("job-") and not path.is_symlink() and path.is_dir())
+    return sorted(path for path in root.iterdir() if path.name != "lock")
 
 
 def restore_custody(data_dir):
@@ -591,25 +640,54 @@ def restore_custody(data_dir):
 
 @gateb_entry.guarded(lambda cfg, *args, **kwargs: cfg, gateb_entry.Transaction.LAUNCH,
                     paths=lambda cfg, old, **kwargs: (old, kwargs.get("cluster_dir")))
-def _remove_stage(cfg, old, *, cluster_dir=None):
-    from .daemon import pg_running, pg_stop
-
-    data = old if cluster_dir is None else cluster_dir
-    if old.is_symlink() or data.is_symlink() or (data / "pg").is_symlink():
-        raise UpmsError("restore_incomplete", reason="restore_staging_unsafe")
-    staging = replace(cfg, data_dir=str(data))
+def _remove_stage(cfg, old, *, cluster_dir=None, archived=False, keep_unmarked=False):
     with checked("cutover", "restore_staging_cleanup"):
-        if (data / "pg").exists() and pg_running(staging, timeout=5):
-            pg_stop(staging)
-            if pg_running(staging, timeout=5):
-                raise UpmsError("restore_incomplete", reason="restore_staging_running")
-        shutil.rmtree(old)
-        try:
-            old.lstat()
-        except FileNotFoundError:
-            _sync_directory(old.parent)
-        else:
-            raise UpmsError("restore_incomplete", reason="restore_staging_cleanup")
+        kind = "restore" if cluster_dir is not None else "restore_stage"
+        pg = (cluster_dir or old) / "pg"
+        backup_work.remove_tree(old, kind, claimed=archived, private=cluster_dir is not None,
+                                instance=cfg.tenant, stop=lambda mount: _stop_work_cluster(pg, mount),
+                                keep_unmarked=keep_unmarked)
+
+
+def _stop_work_cluster(pg, mount):
+    """Stop only a postmaster bound to this job. A stale PID needs no signal."""
+    with contextlib.suppress(FileNotFoundError), backup_work.directory(pg) as directory:
+        if backup_work._mount(directory) != mount:
+            raise backup_work.Unproved("postmaster_mount")
+        fd = os.open("postmaster.pid", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, "rb") as file:
+            if not stat.S_ISREG(os.fstat(fd).st_mode) or os.fstat(fd).st_uid != os.geteuid():
+                raise backup_work.Unproved("postmaster")
+            pid, locator, *_ = file.read(4096).splitlines()
+            if not pid.isdigit() or int(pid) < 2:
+                raise backup_work.Unproved("postmaster")
+        with contextlib.ExitStack() as held:
+            libc = ctypes.CDLL(None, use_errno=True)
+            if os.uname().machine != "x86_64" or sys.platform != "linux":
+                raise backup_work.Unproved("postmaster_handle")
+            # These bindings are missing from the installed Python and C library.
+            ticket = libc.syscall(434, int(pid), 0)  # pidfd_open
+            if ticket < 0:
+                if ctypes.get_errno() == errno.ESRCH:
+                    return
+                raise backup_work.Unproved("postmaster_handle")
+            held.callback(os.close, ticket)
+            args = (Path("/proc") / pid.decode("ascii") / "cmdline").read_bytes().split(b"\0")
+            if not args[0].endswith(b"/postgres") or b"-D" not in args:
+                return
+            try:                    # both names must reach this directory. Where one leads nowhere, nothing is proved
+                if not os.path.samefile(args[args.index(b"-D") + 1], directory):
+                    return
+                bound = os.path.samefile(locator, directory)
+            except OSError:
+                bound = False
+            if not bound:
+                raise backup_work.Unproved("postmaster")
+            requested = libc.syscall(424, ticket, signal.SIGINT, None, 0)  # pidfd_send_signal
+            if requested and ctypes.get_errno() == errno.ESRCH:
+                return
+            if requested or not select.select([ticket], [], [], 5)[0]:
+                raise backup_work.Unproved("postmaster_running")
 
 
 @gateb_entry.guarded(lambda cfg: cfg, gateb_entry.Transaction.LAUNCH)
@@ -622,10 +700,10 @@ def cleanup_retired(cfg):
     old, kind = retired
     if old.is_symlink() or old.exists() and not old.is_dir():
         raise UpmsError("restore_incomplete", reason="replacement_marker")
-    if old.is_dir():
-        if kind == "retain":
-            return
-        _remove_stage(cfg, old)
+    if old.is_dir() and kind == "retain":
+        return
+    if kind == "archived":
+        _remove_stage(cfg, old, archived=True)
     (data / ".restore-retired").unlink()
     _sync_directory(data)
 
@@ -636,7 +714,10 @@ def sweep_staging(cfg):
     retired = _retired(data)
     for path in _staging_dirs(data):
         if retired is None or path != retired[0]:
-            _remove_stage(cfg, path)
+            if path.name.startswith(f".{data.name}.restore-work-"):
+                backup_work.remove_tree(path, "restore", instance=cfg.tenant, keep_unmarked=True)
+            else:
+                _remove_stage(cfg, path, keep_unmarked=True)
     cleanup_retired(cfg)
 
 
@@ -664,10 +745,33 @@ def _publish(stage, cfg, replacing, identity, *, archived=False):
 
 @gateb_entry.guarded(lambda cfg, staging: cfg, gateb_entry.Transaction.LAUNCH)
 def _discard_stage(cfg, staging):
-    if staging.is_dir():
-        retired = _retired(Path(cfg.data_dir))
-        if retired is None or staging != retired[0]:
-            _remove_stage(cfg, staging)
+    preserve_error = sys.exc_info()[0] is not None
+    with contextlib.suppress(UpmsError, OSError) if preserve_error else contextlib.nullcontext():
+        if staging.is_dir():
+            retired = _retired(Path(cfg.data_dir))
+            if retired is None or staging != retired[0]:
+                _remove_stage(cfg, staging)
+
+
+def _show_protection(read):
+    """The protection statement of the instance that a restore replaces, if it can be read (core §12.7)."""
+    try:
+        statement = read()
+    except (UpmsError, OSError, ProtocolError, psycopg.Error):
+        print("upms: The protection statement of the present instance could not be read.", file=sys.stderr, flush=True)
+    else:
+        print(json.dumps({"protection": statement}, sort_keys=True), flush=True)
+
+
+def _live_protection(cfg):
+    places = credentials.CredentialPlaces(cfg.owner_dir, cfg.service_dir)
+    with Client.from_places(cfg.socket, places, "cli") as client:
+        return client.call("backup_status")
+
+
+def _stopped_protection(instance):
+    with reads.read_snapshot(instance.core_conninfo) as conn:
+        return instance.protection(conn)
 
 
 def _live_proof(args):
@@ -679,19 +783,17 @@ def _live_proof(args):
         raise UpmsError("forbidden", reason="reauthentication_required") from None
 
 
-def _stop_live(cfg, validated, args):
+def _stop_live(cfg, validated, args, proof):
     places = credentials.CredentialPlaces(cfg.owner_dir, cfg.service_dir)
-    proof = _live_proof(args)
     with Client.from_places(cfg.socket, places, "cli") as client:
         return client.call("restore_prepare_live", credential=proof, reason=args.reason, confirmed=True,
                            archive_id=validated.archive_id, cut=validated.manifest["cut"],
                            signing_public=validated.kit_signing_public_key)
 
 
-def _guard_stopped(cfg, source, args, hook):
+def _guard_stopped(cfg, source, proof, hook):
     from .daemon import Instance, pg_running, pg_start, pg_stop
 
-    proof = _live_proof(args)
     started = False
     instance = None
     try:
@@ -701,19 +803,22 @@ def _guard_stopped(cfg, source, args, hook):
                 pg_start(cfg)
             try:
                 instance = Instance(cfg)
-            except (crypto.KmsUnavailable, UpmsError):
-                raise UpmsError("restore_incomplete", reason="live_instance_unreadable") from None
+                instance.hold_serving(instance._own)
+            except UpmsError as error:
+                raise UpmsError("restore_incomplete", reason="live_instance_unreadable", **crypto.outage(error)) from None
             instance.authenticator.start(instance.places)
             try:
+                credentials.server_key(instance.kms)            # an outage is named here, never by the gate
                 owner = restore.owner_entry(instance.authenticator, bytes.fromhex(proof),
                                             conninfo=instance.core_conninfo, kms=instance.kms,
                                             tenant_id=cfg.tenant)
-            except (ValueError, UpmsError):
-                raise UpmsError("forbidden", reason="reauthentication_required") from None
+            except (ValueError, UpmsError) as error:
+                raise UpmsError("forbidden", reason="reauthentication_required", **crypto.outage(error)) from None
             instance.start()
             if (instance.archives is None or instance.logged is None
                     or not instance.configuration_applied()):
                 raise UpmsError("restore_incomplete", reason="live_instance_unreadable")
+            _show_protection(lambda: _stopped_protection(instance))
             with instance.committer.disk.monitoring():
                 result = guard_archive(instance, source.kit_signing_public_key, owner)
             hook("restore.after_live_archive")
@@ -728,22 +833,66 @@ def _guard_stopped(cfg, source, args, hook):
                 pg_stop(cfg)
 
 
-def _run_archive(cfg, args, work, hook):
-    from .daemon import pg_running, pg_stop, runtime_lock
-
-    started_at = datetime.now(timezone.utc)
+def _validated_selection(cfg, args, work):
     with checked("load", "archive_validation"):
         kit = _read_kit(cfg, args)
         source = _archive_source(cfg, args.archive, kit, work)
+        restore._archive_registry(source.manifest)
     if source.manifest["tenant_id"] != cfg.tenant:
         raise UpmsError("archive_identity_mismatch")
-    offer = {k: source.manifest[k] for k in ("archive_id", "cut", "cut_at", "created_at")}
-    for name in ("cut_at", "created_at"):
-        offer[name] = restore.utc(datetime.fromisoformat(offer[name]))
-    if not args.test:
-        print(json.dumps(offer, sort_keys=True), flush=True)
-        if not _approved("Restore the displayed cut?"):
-            return {"state": "not_confirmed"}
+    return source
+
+
+def _local_selection(name):
+    try:
+        info = os.stat(name)
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns
+
+
+@contextlib.contextmanager
+def _offer_work(cfg):
+    """Account for private offer files through interruption, without visiting the live store."""
+    root = _test_root(Path(cfg.data_dir))
+    gateb_entry.require_off_scratch(root)
+    root.mkdir(mode=0o700, exist_ok=True)
+    _test_root_exists(root)
+    with (backup_work.producer(cfg.data_dir),
+          backup_work.lock_file(root / "lock", fcntl.LOCK_SH) as fd,
+          backup_work.inherit(fd),
+          backup_work.temporary(root, "job-") as work):
+        yield work
+
+
+@contextlib.contextmanager
+def _confirmed_selection(cfg, args):
+    from .upgrade import require_legacy_programs
+
+    require_legacy_programs()
+    while True:
+        with _offer_work(cfg) as work:
+            selected = _local_selection(args.archive)
+            source = _validated_selection(cfg, args, work)
+            if selected != _local_selection(args.archive):
+                continue
+            offer = {k: source.manifest[k] for k in ("archive_id", "cut", "cut_at", "created_at")}
+            for name in ("cut_at", "created_at"):
+                offer[name] = restore.utc(datetime.fromisoformat(offer[name]))
+            print(json.dumps(offer, sort_keys=True), flush=True)
+            if not _approved(restore.ARCHIVE_WARNING):
+                yield None
+                return
+            if selected == _local_selection(args.archive):
+                yield source
+                return
+
+
+def _run_archive(cfg, args, work, hook, *, source=None):
+    from .daemon import pg_running, pg_stop, runtime_lock
+
+    if args.test:
+        source = _validated_selection(cfg, args, work)
     with tempfile.TemporaryDirectory(
             prefix="ur-", dir=work if args.test else gateb_entry.temporary_parent()) as socket:
         if args.test:
@@ -762,11 +911,15 @@ def _run_archive(cfg, args, work, hook):
                     with gateb_entry.route(cfg, distinct=True) as (_, enrolled_host):
                         if enrolled_host:
                             raise gateb_entry.refusal("distinct_target_unproved")
-                guard = _stop_live(cfg, source, args)
+                _show_protection(lambda: _live_protection(cfg))
+                proof = _live_proof(args)
+                guard = _stop_live(cfg, source, args, proof)
                 stack.enter_context(runtime_lock(cfg, blocking=True))
             replacing = Path(cfg.data_dir).exists()
             if replacing and guard is None:
-                guard = _guard_stopped(cfg, source, args, hook)
+                proof = _live_proof(args)
+                guard = _guard_stopped(cfg, source, proof, hook)
+            owner = restore.LiveOwner(bytes.fromhex(proof), cfg.tenant, lambda: _replaced_instance(cfg)) if replacing else None
             if replacing and pg_running(cfg):
                 pg_stop(cfg)
                 if pg_running(cfg):
@@ -776,8 +929,8 @@ def _run_archive(cfg, args, work, hook):
             staging = _published_name(cfg, identity)
             stage = _scratch(str(staging), socket, cfg)
             try:
-                result = _stage_archive(cfg, stage, source, work, args, hook, in_place=replacing,
-                                        gap_end=(datetime.fromisoformat(guard["cut_at"]) if guard else started_at))
+                result = _stage_archive(cfg, stage, source, work, args, hook, in_place=replacing, owner=owner,
+                                        gap_end=(datetime.fromisoformat(guard["cut_at"]) if guard else None))
                 hook("restore.before_exchange")
                 with checked("cutover", "new_credentials"):
                     _provision_pending(stage, cfg, result["restore_id"])
@@ -805,27 +958,11 @@ def add_arguments(parser):
     parser.add_argument("--test", action="store_true")
 
 
-@contextlib.contextmanager
-def _test_lock(root, *, blocking):
-    fd = os.open(root / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise UpmsError("restore_incomplete", reason="test_restore_directory")
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            if blocking:
-                raise
-            yield False
-        else:
-            yield True
-    finally:
-        os.close(fd)
-
-
 def _sweep_test_jobs(cfg, root):
     """The caller holds the exclusive scratch lock."""
     for job in _test_jobs(root):
+        if re.fullmatch(r"job-[a-z0-9_]+", job.name) is None:
+            raise UpmsError("restore_incomplete", reason="restore_staging_cleanup")
         _remove_stage(cfg, job, cluster_dir=job / "data")
 
 
@@ -835,8 +972,8 @@ def sweep_test_jobs(cfg):
     gateb_entry.require_off_scratch(root)
     with checked("prepare", "test_restore_directory"):
         if _test_root_exists(root):
-            with _test_lock(root, blocking=False) as acquired:
-                if acquired:
+            with backup_work.lock_file(root / "lock", fcntl.LOCK_EX, allow_busy=True) as fd:
+                if fd is not None:
                     _sweep_test_jobs(cfg, root)
 
 
@@ -845,13 +982,15 @@ def _test_work(cfg):
     root = _test_root(Path(cfg.data_dir))
     root.mkdir(mode=0o700, exist_ok=True)
     _test_root_exists(root)
-    with _test_lock(root, blocking=False) as acquired:
-        if not acquired:
+    with (backup_work.producer(cfg.data_dir),
+          backup_work.lock_file(root / "lock", fcntl.LOCK_EX, allow_busy=True) as fd):
+        if fd is None:
             raise UpmsError("restore_incomplete", reason="test_restore_running")
         _sweep_test_jobs(cfg, root)
         work = Path(tempfile.mkdtemp(prefix="job-", dir=root))
         try:
-            yield str(work)
+            with backup_work.inherit(fd):
+                yield str(work)
         finally:
             _remove_stage(cfg, work, cluster_dir=work / "data")
 
@@ -877,27 +1016,25 @@ def restore_lease(cfg):
 def _restore_work(cfg, scratch, *, distinct=False, transaction=gateb_entry.Transaction.LAUNCH, extra=()):
     from .daemon import require_no_launch_record, runtime_lock
 
-    if scratch:
-        with contextlib.ExitStack() as job:
-            job.enter_context(gateb_entry.admit_direct(cfg, transaction,
-                                                       extra=(_test_root(Path(cfg.data_dir)), *extra)))
+    data = Path(cfg.data_dir)
+    area = _test_root(data) if scratch else data.parent
+    distinct = not scratch and distinct and not os.path.lexists(data)
+    with (gateb_entry.admit_direct(cfg, transaction, distinct=distinct, extra=(area, *extra)),
+          contextlib.ExitStack() as held):
+        if scratch:
             with runtime_lock(cfg, suffix=".cutover"):
                 require_no_launch_record(cfg, allow_missing_directory=True)
-                work = job.enter_context(_test_work(cfg))
-            # The legacy test-job lock now protects the isolated work directory.
+                work = held.enter_context(_test_work(cfg))
             yield work
-        return
-    # Upgrade and daemon startup acquire this lock before the runtime lease.
-    # A journal cannot appear between ordinary admission and replacement.
-    data = Path(cfg.data_dir)
-    distinct = distinct and not os.path.lexists(data)
-    with contextlib.ExitStack() as held:
-        held.enter_context(gateb_entry.admit_direct(cfg, transaction, distinct=distinct, extra=(data.parent, *extra)))
+            return
+        # Upgrade and startup take cutover before acquiring the runtime lease.
         if gateb_entry.endpoint_locks_for(cfg) is None:
-            held.enter_context(runtime_lock(cfg, suffix=".cutover"))
+            fd = held.enter_context(runtime_lock(cfg, suffix=".cutover"))
+            held.enter_context(backup_work.inherit(fd))
         require_no_launch_record(cfg, allow_missing_directory=True)
+        held.enter_context(backup_work.producer(cfg.data_dir))
         sweep_staging(cfg)
-        with tempfile.TemporaryDirectory(prefix=f".{data.name}.restore-work-", dir=data.parent) as work:
+        with backup_work.temporary(data.parent, f".{data.name}.restore-work-", instance=cfg.tenant) as work:
             yield work
 
 
@@ -908,14 +1045,14 @@ def configured_inputs(args):
 
 
 def require_inputs_off_scratch(name, *paths):
-    """Refuse scratch inputs that are not operands of ``route``. An archive name may be no file."""
-    if name and os.path.isfile(name):
+    """Refuse scratch inputs that are not operands of ``route``. An archive name may be no local path."""
+    if name and os.path.exists(name):
         paths = (name, *paths)
     gateb_entry.require_off_scratch(*(Path(path).absolute() for path in paths if path))
 
 
 def main(cfg, argv):
-    parser = argparse.ArgumentParser(prog="upms restore")
+    parser = terminal.ArgumentParser(prog="upms restore")
     add_arguments(parser)
     args = parser.parse_args(argv)
     from .daemon import _log
@@ -930,11 +1067,25 @@ def main(cfg, argv):
                        else gateb_entry.Transaction.IN_PROCESS)
         distinct = bool(not args.test and (archive or physical))
         require_inputs_off_scratch(args.archive, args.recovery_key)
-        with (checked("prepare", "working_directory"),
+        with (checked("prepare", "working_directory"), contextlib.ExitStack() as stack):
+            source = None
+            if archive and not args.test:
+                with gateb_entry.admit_direct(cfg, transaction, distinct=not os.path.lexists(cfg.data_dir),
+                                              extra=(_test_root(Path(cfg.data_dir)), *configured_inputs(args))):
+                    pass                # the host admits the target and inputs before the offer's first effect
+                if _is_folder(args.archive):
+                    args.archive = _discover(cfg, args)
+                    if args.archive is None:
+                        return 1
+                source = stack.enter_context(_confirmed_selection(cfg, args))
+                if source is None:
+                    print(json.dumps({"state": "not_confirmed"}))
+                    return 0
+            work = stack.enter_context(
               _restore_work(cfg, args.test, distinct=distinct, transaction=transaction,
-                            extra=configured_inputs(args)) as work):
+                            extra=configured_inputs(args)))
             if archive:
-                result = _run_archive(cfg, args, work, hook)
+                result = _run_archive(cfg, args, work, hook, source=source)
             elif physical:
                 from .physical_restore import run
 
@@ -943,6 +1094,10 @@ def main(cfg, argv):
                 raise UpmsError("plan_invalid", reason="restore_source")
         print(json.dumps(result, sort_keys=True))
         return 0
+    except terminal.AbandonedQuestion:
+        return 1
+    except (recovery_log.LogError, recovery_log.CopyUnavailable) as error:
+        print(f"upms: {restore_diagnostic(recovery_log.refusal(error))}", file=os.sys.stderr)
     except UpmsError as error:
         from .physical_restore import VERIFICATION_PARTS
 
@@ -951,6 +1106,4 @@ def main(cfg, argv):
             print(f"upms: {error.code} part={part}", file=os.sys.stderr)
         else:
             print(f"upms: {restore_diagnostic(error)}", file=os.sys.stderr)
-    except (recovery_log.LogError, recovery_log.CopyUnavailable) as error:
-        print(f"upms: {restore_diagnostic(recovery_log.refusal(error))}", file=os.sys.stderr)
     return 1

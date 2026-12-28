@@ -1,12 +1,16 @@
-"""Version 1 structural atoms and deterministic rule extraction."""
+"""Structural atoms and deterministic rule extraction."""
 from __future__ import annotations
 
 import re
+from array import array
 from dataclasses import dataclass
 from datetime import date, timedelta
 
-VERSION = "1"
+# The extraction is item 4 of the analyzer of D4 §9.1. Its rules are those of version 1; the new identity of
+# the analyzer makes E2 be built anew too (D-221).
+VERSION = "3"
 MAX_CANDIDATE_BYTES = 4096
+STEP = 1 << 15  # characters between two calls of ``step``
 KINDS = frozenset({"path", "url", "issue", "date", "quantity", "code", "declared", "referent", "tag", "key"})
 
 # The exact, case-sensitive input spelling is kept in the canonical source.
@@ -24,6 +28,8 @@ _FACTOR = rf"{_PREFIX}{_UNIT}(?:\^-?[0-9]++|[²³⁰¹⁴-⁹]++)?(?![\w^])"
 _QUANTITY = re.compile(
     rf"(?<![\w.])[+−-]?(?:[0-9]++(?:\.[0-9]++)?|\.[0-9]++)(?:[eE][+-]?[0-9]++)?[ \t\u00a0]*+"
     rf"{_FACTOR}(?:[·*/]{_FACTOR})*+(?![\w·*/^])")
+# Where a part of a long text may end. A quantity alone can cross a space, from its number to its unit.
+PART_END = re.compile(r"\n|(?<=[^0-9 \t\u00a0]) | (?=[0-9#/~\x60])")
 _CODE = re.compile(r"(?<!`)\x60([^\W\d]\w*+(?:(?:\.|::)[^\W\d]\w*+)*+)\x60(?!`)")
 
 
@@ -75,17 +81,22 @@ def _url(value):
     return value[:end]
 
 
-def extract(text: bytes, span: tuple[str, int], start=0) -> tuple[Extraction, ...]:
-    """Extract verbatim byte slices; offsets are absolute in the representation."""
+def extract(text: bytes, span: tuple[str, int], start=0, step=lambda: None) -> tuple[Extraction, ...]:
+    """Extract verbatim byte slices; offsets are absolute in the representation. ``step`` is called
+    between the parts of a long text's work."""
     decoded = text.decode("utf-8")
-    byte_at = [start]
-    for c in decoded:
+    byte_at = array("L", [start])
+    for number, c in enumerate(decoded):
+        if not number % STEP:
+            step()
         byte_at.append(byte_at[-1] + len(c.encode("utf-8")))
     found, urls = [], []
     for kind, pattern in (("url", _URL), ("path", _PATH), ("issue", _ISSUE), ("date", _DATE),
                           ("quantity", _QUANTITY), ("code", _CODE)):
         url_index = 0
+        step()
         for match in pattern.finditer(decoded):
+            step()
             lo, hi = match.span(1 if kind == "code" else 0)
             if kind == "url":
                 start_of_scheme = _SCHEME_START.search(decoded, lo, decoded.find("://", lo, hi))
@@ -110,4 +121,5 @@ def extract(text: bytes, span: tuple[str, int], start=0) -> tuple[Extraction, ..
                 if url_index < len(urls) and urls[url_index][0] < hi:
                     continue
             found.append(Extraction(kind, value, span, (byte_at[lo], byte_at[hi])))
+    step()
     return tuple(sorted(found, key=lambda hit: (hit.byte_range, hit.kind)))

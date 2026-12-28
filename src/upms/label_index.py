@@ -5,7 +5,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 
-from . import embedding
+from . import crypto, embedding
 from .errors import UpmsError
 from .ids import new_id
 
@@ -28,7 +28,11 @@ _KEYS = """
                        AND i.revision_id = k.revision_id)
       AND EXISTS (SELECT 1 FROM canonical.coordination c JOIN canonical.record cr
                    USING (tenant_id, revision_id)
-                   WHERE c.tenant_id = k.tenant_id AND c.key_ref = k.key_id AND c.status = 'open'
+                   WHERE c.tenant_id = k.tenant_id AND c.key_ref = k.key_id
+                   AND (c.status = 'open' OR EXISTS (       -- also open for a reader without the act's tag
+                       SELECT 1 FROM canonical.coordination_action a JOIN canonical.record act
+                       USING (tenant_id, revision_id) WHERE a.tenant_id = c.tenant_id AND a.applied
+                       AND a.target_ref = c.revision_id AND act.restriction_tags <> '{}'))
                    AND cr.archive_state = 'active' AND NOT EXISTS (
                        SELECT 1 FROM canonical.inactive_revision i WHERE i.tenant_id = c.tenant_id
                        AND i.revision_id = c.revision_id) AND NOT EXISTS (
@@ -75,9 +79,9 @@ def _current(conn, tenant, job):
 # retried, so one key cannot hold the head of the queue. A missing model is not here:
 # it is checked before any manifest is committed.
 TERMINAL_REASONS = frozenset({"embedding_input_too_long", "key", "integrity"})
-# A runtime failure that may clear (F-I10B3-A02): recorded with a retry time under
-# capped exponential backoff, while later labels proceed.
-TRANSIENT_REASONS = frozenset({"embedding_inference"})
+# A failure that may clear (F-I10B3-A02), an outage of the key store and the end of the attempt's time included
+# (F-CE-01): recorded with a retry time under capped exponential backoff, while later labels proceed.
+TRANSIENT_REASONS = frozenset({"embedding_inference", "kms", "key_deadline"})
 RETRY_BASE_SECONDS, RETRY_MAX_SECONDS = 30, 3600
 # 30 s * 2**7 = 3840 s already exceeds the cap, so the exponent is bounded before
 # exponentiation and arithmetic cannot overflow (F-I10B4-A01).
@@ -135,35 +139,8 @@ def run_once(committer, local_model, processing, hook):
         job = committer.internal(begin)
         if job is None:
             return False
-        try:
-            with reads_snapshot(committer) as conn:
-                sealed = _current(conn, tenant, job)
-                labels = _open(conn, committer, job.revision, "registry", sealed)["labels"]
-            vectors = {language: model.query(normalized(label)).tobytes().hex()
-                       for language, label in labels.items()}
-        except UpmsError as error:
-            reason = error.fields.get("reason")
-            if error.code != "payload_unavailable" or reason not in TERMINAL_REASONS | TRANSIENT_REASONS:
-                raise
-            transient = reason in TRANSIENT_REASONS
 
-            def refuse(txn):
-                _current(txn.conn, tenant, job)
-                txn.conn.execute(
-                    "INSERT INTO serving.a_label AS a (tenant_id, revision_id, binding, reason, retry_after, attempts)"
-                    " VALUES (%s,%s,%s,%s, CASE WHEN %s THEN clock_timestamp() + make_interval(secs => %s) END, 1)"
-                    " ON CONFLICT (tenant_id, revision_id, binding) DO UPDATE SET reason = EXCLUDED.reason,"
-                    " attempts = least(a.attempts + 1, %s), retry_after = CASE WHEN %s THEN clock_timestamp()"
-                    " + make_interval(secs => least(%s, %s * power(2, least(a.attempts, %s)))) END",
-                    (tenant, job.revision, _PURPOSE, reason, transient, RETRY_BASE_SECONDS, ATTEMPTS_MAX,
-                     transient, RETRY_MAX_SECONDS, RETRY_BASE_SECONDS, RETRY_MAX_EXPONENT))
-                _record(txn, job, "failed", reason)
-
-            committer.internal(refuse)
-            return True
-        hook("processing.after_input_before_outcome")
-
-        def publish(txn):
+        def publish(txn, vectors):
             _current(txn.conn, tenant, job)
             if committer.disk is not None:
                 committer.disk.require()
@@ -174,8 +151,38 @@ def run_once(committer, local_model, processing, hook):
                              (tenant, job.revision, _PURPOSE, txn.seal(job.revision, job.scope, _PURPOSE, vectors)))
             _record(txn, job, "completed")
 
-        committer.internal(publish)
-        return True
+        def embed():
+            try:
+                with reads_snapshot(committer) as conn:
+                    sealed = _current(conn, tenant, job)
+                    labels = _open(conn, committer, job.revision, "registry", sealed)["labels"]
+                vectors = {language: model.query(normalized(label)).tobytes().hex()
+                           for language, label in labels.items()}
+                hook("processing.after_input_before_outcome")
+                committer.internal(lambda txn: publish(txn, vectors))
+            except UpmsError as error:
+                reason = error.fields.get("reason")
+                if error.code != "payload_unavailable" or reason not in TERMINAL_REASONS | TRANSIENT_REASONS:
+                    raise
+                transient = reason in TRANSIENT_REASONS
+
+                def refuse(txn):
+                    _current(txn.conn, tenant, job)
+                    txn.conn.execute(
+                        "INSERT INTO serving.a_label AS a (tenant_id, revision_id, binding, reason, retry_after, attempts)"
+                        " VALUES (%s,%s,%s,%s, CASE WHEN %s THEN clock_timestamp() + make_interval(secs => %s) END, 1)"
+                        " ON CONFLICT (tenant_id, revision_id, binding) DO UPDATE SET reason = EXCLUDED.reason,"
+                        " attempts = least(a.attempts + 1, %s), retry_after = CASE WHEN %s THEN clock_timestamp()"
+                        " + make_interval(secs => least(%s, %s * power(2, least(a.attempts, %s)))) END",
+                        (tenant, job.revision, _PURPOSE, reason, transient, RETRY_BASE_SECONDS, ATTEMPTS_MAX,
+                         transient, RETRY_MAX_SECONDS, RETRY_BASE_SECONDS, RETRY_MAX_EXPONENT))
+                    _record(txn, job, "failed", reason)
+
+                committer.internal(refuse, apart=True)
+            return True
+
+        with committer.reading({job.scope}):        # from before the label is opened until its vectors are gone
+            return embed()
     finally:
         processing.leave("ordinary", time.monotonic() - started)
 
@@ -188,8 +195,9 @@ def permitted(conn, committer, key):
             and embedding.policy(conn, committer.tenant_id, key.scope) is not None)
 
 
-def load(conn, committer, key):
-    """Read derived vectors only after the caller has authorized the corresponding key."""
+def load(conn, committer, key, *, preparing=False):
+    """Read derived vectors only after the caller has authorized the corresponding key. While an offer is prepared
+    (``preparing``), an outage of the KMS is raised: the stored offer would miss the match for good (F-B29-06)."""
     import numpy as np
     from .coordination import _open
 
@@ -205,8 +213,21 @@ def load(conn, committer, key):
         return tuple(vector for values in data.values()
                      if (vector := np.frombuffer(bytes.fromhex(values), dtype="<f4")).shape == (embedding.DIMENSIONS,)
                      and np.isfinite(vector).all())
-    except (UpmsError, ValueError, TypeError, AttributeError):
+    except (UpmsError, ValueError, TypeError, AttributeError) as error:
+        if preparing and isinstance(error, crypto.KmsUnavailable):
+            raise
         return ()
+
+
+def stored(conn, committer, keys, known={}):
+    """The digest of each vector that ``load`` could read now and that is not ``known``. It opens none."""
+    vectors = dict(conn.execute(
+        "SELECT revision_id, sha256(sealed) FROM serving.a_label WHERE tenant_id = %s AND binding = %s"
+        " AND revision_id = ANY(%s) AND sealed IS NOT NULL",
+        (committer.tenant_id, _PURPOSE, [key.revision for key in keys])).fetchall())
+    return {key.revision: vectors[key.revision] for key in keys
+            if vectors.get(key.revision) != known.get(key.revision) and key.revision in vectors
+            and permitted(conn, committer, key)}
 
 
 def matches(left, right):

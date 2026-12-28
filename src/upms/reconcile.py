@@ -16,6 +16,11 @@ KINDS = {"reconcile", "reconcile_none", "residual", "residual_exit"}
 POLICY_NOTICE = "expired by the provider's stated policy, not verified"
 
 
+def residual_notice(item):
+    """What a provider-held residual copy entry says (D4 §14.5)."""
+    return f"earlier versions on {item['target']} after {item['archive_time']} may be held by the provider"
+
+
 def utc(value):
     return value.astimezone(timezone.utc).isoformat()
 
@@ -282,7 +287,7 @@ def scan(writer, owner, restore_id, target_ids, *, none=False):
     with writer._conn() as conn:
         if owner != backup._owner(conn, tenant):
             raise UpmsError("forbidden")
-    with writer.locked() as lock_fd:
+    with writer.locked(work=False) as lock_fd:
         with writer._conn() as conn:
             row = _row(conn, tenant, restore_id)
             if row[1] != "open":

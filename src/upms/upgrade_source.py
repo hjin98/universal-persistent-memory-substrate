@@ -54,8 +54,8 @@ class StartingCut:
     payloads: tuple[Payload, ...]
 
 
-def _refuse(reason: str) -> UpmsError:
-    return UpmsError("schema_unsupported", reason="recovery_profile_unavailable", check=reason)
+def _refuse(reason: str, **cause: str) -> UpmsError:
+    return UpmsError("schema_unsupported", reason="recovery_profile_unavailable", check=reason, **cause)
 
 
 # These executors can produce rows without a cut-sized working set. Reject
@@ -314,8 +314,8 @@ def _suffix(source, selected, entries, rows, result_reader, *, tenant, name, pos
             result_ids.append(result_id)
             _publication_result(source, result_reader, tenant, result_id, *rows[op.position][6:8],
                                 {"backup_id": copy_id, "state": state["state"]})
-    except (KeyError, TypeError, ValueError, InvalidTag, crypto.ScopeKeyAbsent, crypto.KmsUnavailable):
-        raise _refuse("archive_result") from None
+    except (KeyError, TypeError, ValueError, InvalidTag, crypto.ScopeKeyAbsent, crypto.KmsUnavailable) as error:
+        raise _refuse("archive_result", **crypto.outage(error)) from None
     if len(set(result_ids)) != 3 or rows[suffix[-2].position][7] != committed_at:
         raise _refuse("archive_suffix")
     with source.cursor(row_factory=dict_row) as cur:
@@ -424,12 +424,13 @@ def _payloads(source, selected, result_reader, store, tenant):
             if not is_id(key_id):
                 raise _refuse("payload_key_id")
             ciphertext = store.get(unit, digest)
-            unwrapped, _ = result_reader.unwrap_with_time(key_id, version, unit, wrapped, scope, cache=False)
-            crypto.open_sealed(unwrapped, tenant, unit, "payload", ciphertext)
+            result_reader.key_cache.timed(lambda: crypto.open_sealed(       # an attempt for each unit (D4 §15)
+                result_reader.unwrap_with_time(key_id, version, unit, wrapped, scope, cache=False)[0],
+                tenant, unit, "payload", ciphertext))
             out.append(Payload(unit, digest, revision, key_id, version))
         return tuple(out)
-    except (OSError, ObjectUnavailable, ValueError, InvalidTag, crypto.ScopeKeyAbsent, crypto.KmsUnavailable):
-        raise _refuse("payload_unverified") from None
+    except (OSError, ObjectUnavailable, ValueError, InvalidTag, crypto.ScopeKeyAbsent, crypto.KmsUnavailable) as error:
+        raise _refuse("payload_unverified", **crypto.outage(error)) from None
 
 
 def verify_starting_cut(source: psycopg.Connection, anchor: psycopg.Connection, *,

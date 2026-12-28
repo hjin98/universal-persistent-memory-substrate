@@ -1,4 +1,4 @@
-"""T36 and T46 (evidence 1.89 sections 2.2 and 4.4): the released overview against the reference
+"""T36 and T46 (evidence 1.90 sections 2.2 and 4.4): the released overview against the reference
 projection of every fact of D4 section 11, computed from a complete replay of the canonical commits."""
 from datetime import datetime, timedelta, timezone
 import json
@@ -17,8 +17,17 @@ from . import test_coordination
 from .test_increment16c_db import BatchFixture
 from .test_session_capture import NONE, fields
 
+NOTICE = ("a newer checkpoint that you cannot read may exist."      # D4 11.1, Amendment 16
+          " A status change or conflict that you cannot read may also exist.")
+
+NO_COPY = "Backup: no verified off-machine archive; see upms backup status"             # D4 14.5
+
 TABLES = ("record", "event", "rendering", "key_registry_entry", "coordination", "coordination_action", "control",
           "tombstone", "session_grant", "session", "scope_config")
+
+
+# What every line has, whatever it says (D4 11.2): its handle, scope, sources, classes, tags and state.
+WRAPPER = {"handle", "title", "scope", "sources", "source_classes", "tags", "stale", "partial", "label"}
 
 
 def canonical_tables(case) -> dict:
@@ -71,7 +80,8 @@ class Reading:
     """What a reader learns from the released pages alone. It is given nothing else."""
 
     def __init__(self, pages):
-        self.pages, self.warned = pages, False
+        self.pages = pages
+        self.notices, self.start = {page.get("notice") for page in pages}, None
         self.coordination, self.checkpoints, self.controls, self.events = {}, {}, {}, {}
         self.grants, self.changes, self.strange, self.lines = {}, [], [], []
         for page in pages:
@@ -103,7 +113,7 @@ class Reading:
         elif kind == "task_checkpoint" and "checkpoint" in line:
             body = line["checkpoint"]
             self.checkpoints[body["task_ref"]] = {
-                "revision": ref, "author": _who(line["author"]),
+                "revision": ref, "author": _who(line["author"]), "time": _when(line["time"]),
                 **{name: body[name] for name in ("objective", "open_questions", "blockers", "next_steps",
                                                  "decision_refs", "obligation_refs", "artifact_refs")},
                 "confirmed_work": [(item["text"], item["evidence_refs"],
@@ -119,13 +129,13 @@ class Reading:
             event, = cited
             self.events[event] = {"observed": (_when(line["time"]), line["time_precision"]), "source": kind,
                                   "author": _who(line["author"]), "quoted": line.get("excerpt")}
-        elif kind == "backup_warning" and not self.warned:       # D4 14.5: one L0 line while a warning holds
-            self.warned = True
+        elif kind == "overlay_start" and self.start is None:
+            self.start = ref, line.get("task_ref"), _when(line["time"])
         else:
             self.strange.append(line)
 
 
-def disagreements(facts, seen, level) -> list:
+def disagreements(facts, seen, level, session) -> list:
     """Where the released pages and the reference differ. What D4 leaves open is neither asked nor refused."""
     out = []
 
@@ -143,8 +153,9 @@ def disagreements(facts, seen, level) -> list:
     same("coordination", facts.coordination, seen.coordination)
     for ref, row in facts.coordination.items():                    # 12.1 item 3: rendered so, never as in force
         shown = json.dumps(seen.of(ref), ensure_ascii=False)
-        if row["decision"] and "decided by {decider} under {authority} for {purpose}, effective ".format(
-                **row["decision"]) not in shown or "in force" in shown:
+        stated = row["decision"] and "decided by {decider} under {authority} for {quoted}, effective ".format(
+            **row["decision"], quoted=json.dumps(row["decision"]["purpose"], ensure_ascii=False))
+        if stated and json.dumps(stated, ensure_ascii=False)[1:-1] not in shown or "in force" in shown:
             out.append(("decision rendering", ref, row["decision"], shown))
     same("checkpoint", facts.checkpoints, seen.checkpoints,
          {item[1] for item in facts.undecided if isinstance(item, tuple) and item[0] == "task"})
@@ -163,6 +174,13 @@ def disagreements(facts, seen, level) -> list:
         if got["quoted"] is not None and (want["quote"] is False or got["quoted"] not in want["text"]):
             out.append(("event quotation", ref, want, got))
 
+    if seen.notices != {None if session is None else NOTICE}:     # on each page for a session, never for the owner
+        out.append(("checkpoint notice", None, session, seen.notices))
+    warned = {page.get("backup_warning") for page in seen.pages}  # D4 14.5: this store never had an archive
+    if warned != {NO_COPY if level == "L0" else None}:
+        out.append(("backup warning", None, level, warned))
+    if seen.start != facts.start:
+        out.append(("start of the overlay", None, facts.start, seen.start))
     if facts.changes is not None:
         served = {}
         for at, refs in seen.changes:
@@ -176,7 +194,8 @@ def disagreements(facts, seen, level) -> list:
             served.setdefault(place[0], set()).update(refs if records else ())
         same("change", {position: records for position, (_, records, _) in facts.changes.items()}, served)
     for page in seen.pages:
-        if facts.earlier is not None and not facts.earlier[0] <= page["earlier_changes"] <= facts.earlier[1]:
+        if (page["earlier_changes"] is not None if facts.earlier is None else page["earlier_changes"] is None
+                or not facts.earlier[0] <= page["earlier_changes"] <= facts.earlier[1]):
             out.append(("earlier changes", None, facts.earlier, page["earlier_changes"]))
         if level == "L0" and page["coverage"] != facts.coverage:
             out.append(("coverage", None, facts.coverage, page["coverage"]))
@@ -238,7 +257,7 @@ class OverviewReplay(BatchFixture):
         self.fail("the overview did not finish paging")
 
     def facts(self, conn=None):
-        return reference.project(canonical_tables(self), reference.Reader((conn or self.mcp).session_id),
+        return reference.project(canonical_tables(self), reference.Reader((conn or self.mcp).session_id, self.ids["owner"]),
                                  datetime.now(timezone.utc))
 
     def agree(self, conn=None, levels=("L0", "L1")):
@@ -247,13 +266,38 @@ class OverviewReplay(BatchFixture):
         for level in levels:
             pages, text = self.read_pages(conn, level)
             seen, facts = Reading(pages), self.facts(conn)
-            self.assertEqual(disagreements(facts, seen, level), [], level)
+            self.assertEqual(disagreements(facts, seen, level, (conn or self.mcp).session_id), [], level)
+            self.text_agrees(seen, text)
             for ref, row in seen.coordination.items():             # the agent reads the text, not the JSON
-                self.assertIn(row["value"], text)
-                self.assertTrue(not row["decision"] or row["decision"]["labels"] - {reference.INTERPRETATION}
-                                <= {label for label in row["decision"]["labels"] if label in text})
+                item, = [line for line in seen.of(ref) if line["title"] == "Coordination"]
+                line, = [part for part in text.splitlines() if f"[{item['handle']}]" in part]
+                self.assertIn(row["value"], line)
+                self.assertIn(item["author"], line)
+                self.assertIn(item["status"], line)
+                if row["decision"]:
+                    for label in row["decision"]["labels"] - {reference.INTERPRETATION}:
+                        self.assertIn(label, line)
             first = first or (facts, seen)
         return first
+
+    def text_agrees(self, seen, text):
+        """W-51: the text of each line carries the key, the time and the change of its data; a locator carries
+        time, source and author alone."""
+        rows = text.splitlines()
+        for item in seen.lines:
+            row, = [row for row in rows if f"[{item['handle']}]" in row]
+            for name in ("key", "time", "time_precision", "changes"):
+                stated = json.dumps(item[name], sort_keys=True, ensure_ascii=False,
+                                    separators=(",", ":")) if item.get(name) or name == "time" and name in item else None
+                self.assertEqual(f'"{name}":' in row, stated is not None, (name, row))
+                if stated is not None:
+                    self.assertIn(f'"{name}":{stated}', row)
+            if item["kind"] == "overlay_start":
+                self.assertIn(item["revision_id"], row)
+                self.assertIn(json.dumps(item.get("task_ref")), row)
+            if item["title"] == "Recent event" and set(item["source_classes"]) & {"R", "X"}:
+                self.assertEqual(item.keys() - WRAPPER, {"kind", "time", "time_precision", "author"})
+        self.seen_kinds = getattr(self, "seen_kinds", set()) | {item["title"] for item in seen.lines}
 
     def dated(self, delta):
         """Commits made as if `delta` ago."""
@@ -413,11 +457,17 @@ class RichMemory(OverviewReplay):
         self.assertNotIn(made["old event"], seen.events)
 
         # With checkpoints: the latest one of each open task, and the changes since the reader's last.
+        # Random identities move the longest checkpoint across the page limit, where references in the author's own
+        # words give way (tests/test_p87.py). Here every reference is compared, so the pages have a little more room.
+        roomy = patch.dict(overview.LEVEL_LIMITS, L0=1600)
+        roomy.start()
+        self.addCleanup(roomy.stop)
         self.save("ship it", "A stale objective")
         proof = self.capture_text("The build passed.")
         self.save("ship it", "Ship the release", next_steps=["tag it"], decision_refs=[made["decision"]["revision_id"]],
-                  obligation_refs=[made["promise"]["revision_id"]], artifact_refs=[proof],
-                  confirmed_work=[{"text": "built", "evidence_refs": [proof]}, {"text": "announced"}])
+                  obligation_refs=[made["promise"]["revision_id"]], artifact_refs=[proof, "src/ship.py", "commit 3d58c86"],
+                  confirmed_work=[{"text": "built", "evidence_refs": [proof]}, {"text": "announced"},
+                                  {"text": "tested", "evidence_refs": ["CI run 812"]}])
         self.save("dead end", "Abandoned objective", task_state="closed")
         self.save("explore", "Look around", next_steps=["read more"])
         self.capture_text("After the last checkpoint.")
@@ -427,7 +477,8 @@ class RichMemory(OverviewReplay):
         self.assertEqual(self.answers(seen)["Where does each open task stand, and what comes next?"],
                          {"ship it": ("Ship the release", ("tag it",)), "explore": ("Look around", ("read more",))})
         self.assertEqual(seen.checkpoints["ship it"]["confirmed_work"],
-                         [("built", [proof], False), ("announced", [], True)])
+                         [("built", [proof], False), ("announced", [], True), ("tested", ["CI run 812"], True)])
+        self.assertEqual(seen.checkpoints["ship it"]["artifact_refs"], [proof, "src/ship.py", "commit 3d58c86"])
         self.assertEqual(len(seen.changes), 2)
         self.agree(fresh)
 
@@ -439,6 +490,8 @@ class RichMemory(OverviewReplay):
         self.assertEqual(seen.coordination[updated]["value"], "Finish on Tuesday.")
         self.assertEqual(self.sql("SELECT count(*) FROM serving.hub_change"), before)
         self.assertEqual(before, [(0,)])
+        self.assertLessEqual({"Coordination", "Control", "Recent event", "Change", "Task checkpoint", "Changes since"},
+                             self.seen_kinds)
         # The outbox then catches up and changes nothing.
         self.inst.projection.drain_ready(1024)
         self.assertGreater(self.sql("SELECT count(*) FROM serving.hub_change")[0][0], 30)

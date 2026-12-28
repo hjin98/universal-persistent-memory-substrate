@@ -10,6 +10,7 @@ from time import monotonic, time
 import psycopg
 from psycopg.types.json import Jsonb
 
+from .db.serving import connect
 from . import canonical
 from .errors import UpmsError
 from .ids import is_id, new_id
@@ -66,7 +67,7 @@ def offer(delivery, caller, scope, operation, task_ref, budget, args, *, self_se
     subject = [
         "retrieval-approval", caller.principal, caller.session_id, scope, allowance.task_key,
         operation, self_service, args]
-    if operation == "search":
+    if operation == "search" or page is not None and operation in ("get_overview", "get_context"):
         subject.append(budget)
     binding = hmac.digest(key, canonical.dumps(subject), "sha256")
 
@@ -154,7 +155,7 @@ def engine_remaining(delivery, caller, allowance, *, conn=None):
     if allowance is None:
         return None
     if conn is None:
-        with psycopg.connect(delivery.committer.conninfo, autocommit=True) as opened:
+        with connect(delivery.committer.conninfo, autocommit=True) as opened:
             return engine_remaining(delivery, caller, allowance, conn=opened)
     row = conn.execute(
         "SELECT engine_used_ms FROM canonical.task_allowance WHERE tenant_id = %s"
@@ -187,7 +188,7 @@ def settle_engine(delivery, caller, allowance, reserved, elapsed):
         delivery.committer.internal(lambda txn: txn.conn.execute(
             "UPDATE canonical.task_allowance SET engine_used_ms = engine_used_ms + %s"
             " WHERE tenant_id = %s AND session_id = %s AND task_key = %s",
-            (difference, txn.tenant_id, caller.session_id, allowance.task_key)))
+            (difference, txn.tenant_id, caller.session_id, allowance.task_key)), apart=True)
 
 
 @contextmanager

@@ -4,21 +4,27 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+from array import array
 from collections import defaultdict
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from typing import Callable
+from functools import partial
+from itertools import groupby
+from typing import Callable, Iterable
 
 import psycopg
 from cryptography.exceptions import InvalidTag
 
-from . import analyzer, authz, canonical, crypto, lexical, rendering
+from . import analyzer, authz, borders, canonical, crypto, lexical, rendering
 from .errors import UpmsError
 
 FORMAT = 1
 DELTA_SPAN_TARGET = 10_000
 DELTA_AGE_TARGET = 60.0
 POSTINGS, SUMMARY, STATISTICS = "postings", "summary", "statistics"
+WRITE_STEP = 1 << 20  # bytes of a body written before the worker's lease is looked at again
+PIECE = 1 << 14  # numbers of a posting written at once
 
 
 @dataclass(frozen=True)
@@ -56,9 +62,44 @@ def _content_key(key: bytes, tier: str) -> bytes:
     return hmac.digest(key, f"upms/{tier}/segment-encryption\0".encode(), "sha256")
 
 
-def encode(tenant: str, segment: Segment, kind: str, key: bytes, value: object) -> bytes:
+def encode(tenant: str, segment: Segment, kind: str, key: bytes | Callable[[], bytes], value: object) -> bytes:
+    """Request a live key only once the whole document is ready to seal."""
+    document = canonical.dumps({"format": FORMAT, "value": value})
+    return _seal(tenant, segment, kind, key() if callable(key) else key, document)
+
+
+def _seal(tenant, segment, kind, key, document):
     return crypto.seal(_content_key(key, segment.tier), tenant, segment.identity, segment.associated_data(kind),
-                       canonical.dumps({"format": FORMAT, "value": value}))
+                       document)
+
+
+def seal_parts(tenant, segment, key, terms, entries, statistics) -> tuple[bytes, bytes, bytes]:
+    """The sealed postings, summary and statistics of a segment.
+
+    ``key`` is the index key, or a callable that gives it. A worker's callable checks the time that is left, and
+    is called between the steps of a long body. ``entries(term)`` gives a term's list in pieces of
+    JSON text, and ``statistics(terms)`` that of the statistics; the documents are those of ``encode``, without a
+    second copy as Python objects: for millions of terms one such step takes longer than the time kept for it."""
+    current = key if callable(key) else lambda: key
+    terms, checked = sorted(terms), 0
+    document = bytearray(f'{{"format":{FORMAT},"value":{{'.encode())
+    for number, term in enumerate(terms):
+        document += f'{"," if number else ""}"{term}":['.encode()
+        for piece in entries(term):
+            document += piece.encode()
+            if len(document) - checked >= WRITE_STEP:
+                current()
+                checked = len(document)
+        document += b"]"
+    document += b"}}"
+    postings = _seal(tenant, segment, POSTINGS, current(), document)
+    del document
+    sealed = [postings]
+    for kind, text in ((SUMMARY, lambda: "[" + ",".join(map('"{}"'.format, terms)) + "]"),
+                       (STATISTICS, lambda: statistics(terms))):
+        document = f'{{"format":{FORMAT},"value":{text()}}}'.encode()
+        sealed.append(_seal(tenant, segment, kind, current(), document))
+    return tuple(sealed)
 
 
 def decode(tenant: str, segment: Segment, kind: str, key: bytes, sealed: bytes):
@@ -69,45 +110,73 @@ def decode(tenant: str, segment: Segment, kind: str, key: bytes, sealed: bytes):
     return body["value"]
 
 
-@dataclass
-class Posting:
-    positions: list[int] = field(default_factory=list)
-    advances: list[int] = field(default_factory=list)
-    offsets: list[list[int]] = field(default_factory=list)
+_LISTS = (lambda numbers: map(str, numbers[0::4]), lambda numbers: map(str, numbers[1::4]),
+          lambda numbers: map("[{},{}]".format, numbers[2::4], numbers[3::4]))
+
+
+def _pieces(numbers):
+    """JSON text, in pieces, of a term's positions, advances and [start, end] offsets: the four numbers of each token."""
+    if len(numbers) <= 4 * PIECE:               # almost every term of a Chinese text
+        whole = numbers.tolist()
+        yield "[" + "],[".join([",".join(texts(whole)) for texts in _LISTS]) + "]"
+        return
+    for number, texts in enumerate(_LISTS):
+        yield ",[" if number else "["
+        for at in range(0, len(numbers), 4 * PIECE):
+            yield ("," if at else "") + ",".join(texts(numbers[at:at + 4 * PIECE]))
+        yield "]"
 
 
 class Builder:
     def __init__(self, segment: Segment):
         self.segment = segment
-        self.postings: dict[str, dict[tuple[str, int], dict[str, Posting]]] = defaultdict(dict)
+        self.postings: dict[str, dict[tuple[str, int], dict[str, array]]] = defaultdict(dict)
         self.span_count = 0
+        self.terms = defaultdict(dict)      # by representation, the keyed term of each word: the key is used once for it
+        self.border_entries = {}
 
-    def add(self, span: lexical.Span, tokens: tuple[analyzer.Token, ...], key: bytes) -> None:
+    def add_borders(self, tenant, run, payload, key, step):
+        first, last = run[0], run[-1]
+        signs = borders.signs(payload[first.start:last.end], [s.end - first.start for s in run[:-1]], step)
+        purpose = _border_purpose(first.revision, first.number, last.number)
+        sealed = encode(tenant, self.segment, purpose, key, signs)
+        self.border_entries.setdefault(first.revision, {})[str(first.number)] = [last.number, sealed.hex()]
+
+    def add(self, span: lexical.Span, tokens: Iterable[analyzer.Token],
+            key: bytes | Callable[[], bytes]) -> None:
         self.span_count += 1
+        current = key if callable(key) else lambda: key
+        terms = self.terms[span.representation]
         for token in tokens:
-            term = analyzer.keyed_term(key, token.text, version=self.segment.version,
-                                       representation=span.representation).hex()
+            term = terms.get(token.text)
+            if term is None:
+                term = terms[token.text] = analyzer.keyed_term(current(), token.text, version=self.segment.version,
+                                                               representation=span.representation).hex()
             lanes = self.postings[term].setdefault(span.ref, {})
-            posting = lanes.get(token.stream)
-            if posting is None:
-                posting = lanes[token.stream] = Posting()
-            posting.positions.append(token.position)
-            posting.advances.append(token.advance)
-            posting.offsets.append([span.start + token.start, span.start + token.end])
+            numbers = lanes.get(token.stream)
+            if numbers is None:
+                numbers = lanes[token.stream] = array("I")
+            numbers.extend((token.position, token.advance, span.start + token.start, span.start + token.end))
 
-    def seal(self, tenant: str, key: bytes) -> tuple[bytes, bytes, bytes]:
-        postings = {
-            term: [[revision, no, [[stream, p.positions, p.advances, p.offsets] for stream, p in lanes.items()]]
-                   for (revision, no), lanes in documents.items()]
-            for term, documents in self.postings.items()
-        }
-        return (
-            encode(tenant, self.segment, POSTINGS, key, postings),
-            encode(tenant, self.segment, SUMMARY, key, sorted(postings)),
-            encode(tenant, self.segment, STATISTICS, key,
-                   {"spans": self.span_count,
-                    "document_frequencies": {term: len(documents) for term, documents in postings.items()}}),
-        )
+    def _entries(self, term):
+        for n, ((revision, no), lanes) in enumerate(self.postings[term].items()):
+            yield f'{"," if n else ""}["{revision}",{no},['
+            for m, (stream, numbers) in enumerate(lanes.items()):
+                yield f'{"," if m else ""}["{stream}",'
+                yield from _pieces(numbers)
+                yield "]"
+            yield "]]"
+
+    def seal(self, tenant: str, key) -> tuple[bytes, bytes, bytes]:
+        extra = (',"border_comparison":' + canonical.dumps(borders.IDENTITY).decode()
+                 + ',"borders":' + canonical.dumps(self.border_entries).decode()) if self.border_entries else ""
+        return seal_parts(tenant, self.segment, key, self.postings, self._entries, lambda terms: (
+            '{"document_frequencies":{' + ",".join([f'"{term}":{len(self.postings[term])}' for term in terms])
+            + f'}},"spans":{self.span_count}' + extra + "}"))
+
+
+def _border_purpose(revision, first, last):
+    return f"border/{revision}/{first}/{last}"
 
 
 def segments(conn, tenant, scope, tier, state, *, details=True):
@@ -228,6 +297,29 @@ class Execution:
     rendering: Execution | None = None
     evaluated: set[tuple[str, int]] = field(default_factory=set)
     satisfied: set[tuple[str, int]] = field(default_factory=set)
+    fragment_spans: frozenset[tuple[str, int]] = frozenset()     # where a Chinese fragment of the plan can be missed
+    border_spans: set[tuple[str, int]] = field(default_factory=set)
+
+    def settle(self, undecided) -> None:
+        """Within a larger formula a fragment counts only where the formula is still open (D4 §10.4)."""
+        settled = (self.fragment_spans & self.unevaluated_spans.keys()) - undecided
+        for ref in settled:
+            del self.unevaluated_spans[ref]
+        for ref in self.border_spans - undecided:
+            if self.unevaluated_spans.get(ref) == borders.REASON:
+                del self.unevaluated_spans[ref]
+        self.border_spans.intersection_update(undecided)
+
+        def part(found):
+            if found.reason != "atom_not_representable" or not found.pending & settled:
+                return found
+            pending = found.pending - settled
+            return replace(found, pending=pending) if pending else Part("evaluated", found.spans)
+
+        self.delta = part(self.delta)
+        self.segments = {identity: part(found) for identity, found in self.segments.items()}
+        if self.rendering is not None:
+            self.rendering.settle(undecided)
 
     @property
     def absence(self) -> bool:
@@ -270,7 +362,7 @@ def positive_atoms(node) -> list[tuple[tuple[str, tuple[frozenset[str], ...]], .
 def _possible(node, atom_possible) -> bool:
     """Unknown is represented as possible. A negated atom is always unknown."""
     if isinstance(node, lexical.Atom):
-        return node.negated or atom_possible(node.paths)
+        return node.negated or atom_possible(node)
     children = (_possible(child, atom_possible) for child in node.operands)
     return all(children) if node.conjunction else any(children)
 
@@ -292,17 +384,48 @@ def _occurrences(paths, entries) -> lexical.Ranges:
     return tuple(sorted(ranges))
 
 
-def _exact(node, entries) -> lexical.Ranges | None:
+def _fragments(node) -> frozenset[str]:
     if isinstance(node, lexical.Atom):
-        hit = _occurrences(node.paths, entries)
-        if node.negated:
-            return None if hit else ()
-        return hit or None
-    answers = [_exact(child, entries) for child in node.operands]
-    matched = [answer for answer in answers if answer is not None]
-    if not matched or (node.conjunction and len(matched) != len(answers)):
-        return None
-    return tuple(sorted({interval for answer in matched for interval in answer}))
+        return node.fragments
+    return frozenset().union(*map(_fragments, node.operands))
+
+
+def _truth(node, rule, kind, entries) -> tuple[bool | None, lexical.Ranges]:
+    """The formula's truth in a span of this rule and kind, with the ranges that its true parts confirm (D2 §10.5).
+    ``None``: the rule has no form of an atom, or can miss it (D4 §9.1). On a Chinese span the other parts can still
+    decide the formula (§10.4); on another only those of a disjunction that permits partial answers."""
+    if isinstance(node, lexical.Atom):
+        atom = node.on(kind)
+        if rule not in atom.applicable_rules:
+            return None, ()
+        hit = _occurrences(atom.paths, entries)
+        if hit:
+            return not atom.negated, () if atom.negated else hit
+        return None if kind in atom.fragments else atom.negated, ()
+    parts = [_truth(child, rule, kind, entries) for child in node.operands]
+    values = [value for value, _ in parts]
+    decisive = not node.conjunction
+    if None in values and (decisive not in values or kind is None and not node.partial_disjunction):
+        return None, ()
+    if (decisive in values) is not decisive:
+        return False, ()
+    return True, tuple(sorted({interval for value, ranges in parts if value for interval in ranges}))
+
+
+def _border_open(node, rule, kind, entries, possible):
+    """Tell whether a crossing can still change the result, separately from analyzer limits."""
+    def state(part):
+        if isinstance(part, lexical.Atom):
+            crossing = part.spelling in possible and not _occurrences(part.on(kind).paths, entries)
+            return (None, True) if crossing else (_truth(part, rule, kind, entries)[0], False)
+        children = [state(child) for child in part.operands]
+        decisive = not part.conjunction
+        if any(value is decisive for value, _ in children):
+            return decisive, False
+        return (None if any(value is None for value, _ in children) else not decisive,
+                any(crossing for _, crossing in children))
+
+    return bool(possible) and state(node)[1]
 
 
 def _posting_entries(postings, terms):
@@ -317,35 +440,26 @@ def _posting_entries(postings, terms):
 
 def _tokens(node):
     if isinstance(node, lexical.Atom):
-        return {term for path in node.paths for position in path.positions for term in position}
+        paths = node.paths + (node.bare.paths if node.bare is not None else ())
+        return {term for path in paths for position in path.positions for term in position}
     return set().union(*map(_tokens, node.operands))
 
 
 def _keyed(node, terms):
     if isinstance(node, lexical.Atom):
-        return lexical.Atom(tuple(lexical.Path(path.stream, tuple(frozenset(terms[t] for t in position)
-                                                                   for position in path.positions))
-                                  for path in node.paths), node.negated, node.applicable_rules)
-    return lexical.Formula(node.conjunction, tuple(_keyed(p, terms) for p in node.operands))
+        return replace(node, bare=node.bare and _keyed(node.bare, terms), paths=tuple(
+            lexical.Path(path.stream, tuple(frozenset(terms[t] for t in position) for position in path.positions))
+            for path in node.paths))
+    return replace(node, operands=tuple(_keyed(p, terms) for p in node.operands))
 
 
-def _applicable_rules(node, *, partial=False) -> frozenset[str]:
+def _applicable_rules(node, kind=None, *, partial=False) -> frozenset[str]:
     if isinstance(node, lexical.Atom):
-        return node.applicable_rules
+        return node.on(kind).applicable_rules
     if partial and node.partial_disjunction:
-        return frozenset().union(*(_applicable_rules(child, partial=True) for child in node.operands))
-    first, *others = (_applicable_rules(child) for child in node.operands)
+        return frozenset().union(*(_applicable_rules(child, kind, partial=True) for child in node.operands))
+    first, *others = (_applicable_rules(child, kind) for child in node.operands)
     return first.intersection(*others)
-
-
-def _span_exact(node, entries, rule) -> lexical.Ranges | None:
-    if isinstance(node, lexical.Formula) and node.partial_disjunction:
-        hits = [_span_exact(child, entries, rule) for child in node.operands]
-        matched = [hit for hit in hits if hit is not None]
-        return tuple(sorted({interval for hit in matched for interval in hit})) if matched else None
-    if rule in _applicable_rules(node):
-        return _exact(node, entries)
-    return None
 
 
 def _canonical_entries(tokens, start):
@@ -357,10 +471,11 @@ def _canonical_entries(tokens, start):
 
 
 def pruned_matches(segments, spans, matches) -> bool:
-    """A verified match in a pruned segment refutes its physical coverage claim."""
-    if not matches:
-        return False
-    return any(coverage((span for span in spans if span.ref in matches), segments)[0].values())
+    """A verified match in a pruned segment refutes its physical coverage claim, if it was compared in time (D4 §15)."""
+    found = bool(matches) and any(coverage((span for span in spans if span.ref in matches), segments)[0].values())
+    if found:
+        crypto.check()
+    return found
 
 
 def original_fact(span, ranges):
@@ -395,6 +510,7 @@ class Snapshot:
         self.position = position[0]
         self.contained = scope_row[0] is not None
         self.caller = caller
+        self.border_remaining = None
         self.ready = conn.execute(
             "SELECT key_version, key_check FROM serving.e1_ready WHERE tenant_id = %s AND scope_id = %s",
             (tenant, scope)).fetchone()
@@ -442,6 +558,93 @@ class Snapshot:
         if e2.contains_structural(predicate):
             return e2.compile_plan(predicate, language, script)
         return lexical.compile_plan(predicate, language, script)
+
+    def border_candidates(self, spans, spellings, *, index_key, clock, stop):
+        """Use signs only from a current segment containing the entire admitted run."""
+        if not spellings or len(spans) < 2:
+            return {}
+        counts = defaultdict(int)
+        for span in spans:
+            counts[span.revision] += 1
+        revisions = {ref for ref, n in counts.items() if n > 1}
+        if not revisions:
+            return {}
+        if stop is not None and stop(()) is not None:
+            return None
+        budget_end = None if self.border_remaining is None else clock() + self.border_remaining()
+        try:
+            window = nullcontext() if budget_end is None else lexical.statement_deadline(self.conn, budget_end, clock)
+            with window:
+                maps = borders.gap_maps(self.conn, self.tenant, revisions)
+        except lexical.LeaseEnded:
+            return None
+        assigned, _ = coverage(spans, self.segments, analyzer.VERSION)
+        owners = {span.ref: part for part, rows in assigned.items() for span in rows}
+        segments = {segment.identity: segment for segment in self.segments}
+        directories, found = {}, defaultdict(set)
+        for revision, group in groupby(sorted((s for s in spans if s.revision in revisions), key=lambda s: s.ref),
+                                       key=lambda s: s.revision):
+            gaps, complete = maps.get(revision, ((), False))
+            for run in borders.runs(group, gaps):
+                if stop is not None and stop(()) is not None:
+                    return None
+                first, last = run[0], run[-1]
+                part = owners.get(first.ref)
+                signs = None
+                if (complete and part is not None and segments[part].span_ranges is not None
+                        and all(owners.get(s.ref) == part for s in run)):
+                    segment = segments[part]
+                    try:
+                        if part not in directories:
+                            directories[part] = None, {}
+                            lease = index_key(self.conn, self.scope, segment.key_version)
+                            until = lease.deadline if budget_end is None else min(lease.deadline, budget_end)
+                            with lexical.statement_deadline(self.conn, until, clock):
+                                row = self.conn.execute(
+                                    "SELECT statistics FROM serving.e1_body"
+                                    " WHERE tenant_id=%s AND scope_id=%s AND segment_id=%s",
+                                    (self.tenant, self.scope, part)).fetchone()
+                            stats = (decode(self.tenant, segment, STATISTICS, lease.use(clock), row[0])
+                                     if row and row[0] and digest(row[0]) == segment.stats_ref else {})
+                            entries = stats.get("borders", {}) if stats.get(
+                                "border_comparison") == borders.IDENTITY else {}
+                            directories[part] = lease, entries
+                        lease, entries = directories[part]
+                        if lease is not None:
+                            lease.use(clock)
+                        end, encrypted = entries[revision][str(first.number)]
+                        if end == last.number:
+                            purpose = _border_purpose(revision, first.number, last.number)
+                            signs = decode(self.tenant, segment, purpose, lease.use(clock), bytes.fromhex(encrypted))
+                            lease.use(clock)
+                            if not isinstance(signs, list) or len(signs) != len(run) - 1 or not all(map(borders.valid, signs)):
+                                signs = None
+                    except lexical.LeaseEnded:
+                        if budget_end is not None and lexical.statement_milliseconds(budget_end, clock) < 1:
+                            return None
+                        signs = None
+                    except (InvalidTag, KeyError, TypeError, ValueError, AttributeError, UpmsError):
+                        signs = None
+                for n, (left, right) in enumerate(zip(run, run[1:])):
+                    if stop is not None and stop(()) is not None:
+                        return None
+                    if signs is not None:
+                        try:
+                            lease.use(clock)
+                        except UpmsError:
+                            signs = None
+                    sign = None if signs is None else signs[n]
+                    pending = set()
+                    for query in spellings:
+                        if stop is not None and stop(()) is not None:
+                            return None
+                        if borders.possible(sign, query):
+                            pending.add(query)
+                    if pending:
+                        found[left.ref].update(pending)
+                        found[right.ref].update(pending)
+                signs = sign = None
+        return found
 
     def evaluate(self, plan: lexical.Plan, *, index_key: Callable, read: Callable, clock: Callable,
                  prune: bool = True, now: Callable = lambda: datetime.now(timezone.utc),
@@ -496,88 +699,105 @@ class Snapshot:
         if plan.version != analyzer.VERSION or plan.representation not in (analyzer.ORIGINAL, analyzer.RENDERING):
             return self._unavailable(out, spans, "unsupported_plan_version")
 
-        applicable = _applicable_rules(plan.root)
-        evaluable = _applicable_rules(plan.root, partial=True)
+        applicable, evaluable = ({kind: _applicable_rules(plan.root, kind, partial=partial)
+                                  for kind in (None, "zh", "Hant")} for partial in (False, True))
+        fragments = _fragments(plan.root)
+        kinds = {s.ref: kind for s in spans if (kind := s.kind) in fragments} if fragments else {}
+        out.fragment_spans = frozenset(kinds)
         out.unevaluated_spans = {s.ref: "atom_not_representable" for s in spans
-                                 if analyzer.rule(s.language, s.script) not in applicable}
-        active_lease = None
+                                 if s.ref not in kinds and analyzer.rule(s.language, s.script) not in applicable[s.kind]}
 
-        def verify_key(fresh=False):
-            nonlocal active_lease
-            if fresh or active_lease is None or clock() >= active_lease.deadline:
-                active_lease = None
-                version, check = self.ready
-                lease = (index_key(self.conn, self.scope, version, fresh=True) if fresh
-                         else index_key(self.conn, self.scope, version))
-                if not hmac.compare_digest(key_check(lease.use(clock), self.tenant, self.scope, version), check):
-                    raise UpmsError("payload_unavailable", reason="index_key")
-                active_lease = lease
-            return active_lease
-
-        def with_key_renewal(work):
-            nonlocal active_lease
-            try:
-                return work(False), None
-            except UpmsError as exc:
-                reason = exc.fields.get("reason")
-                expired = (reason in ("key", "index_key") and active_lease is not None
-                           and clock() >= active_lease.deadline)
-                if reason not in ("key_deadline", "key_statement_timeout") and not expired:
-                    raise
-            # Leave the failed stack and drop its lease before requesting fresh authorization.
-            # A cached key with less than a millisecond left cannot protect a new SQL statement.
-            active_lease = None
-            halt = stop(out.matches) if stop is not None else None
-            if halt is not None:
-                return None, halt
-            return work(True), None
+        def verify_key():
+            version, check = self.ready
+            lease = index_key(self.conn, self.scope, version)
+            if not hmac.compare_digest(key_check(lease.use(clock), self.tenant, self.scope, version), check):
+                raise UpmsError("payload_unavailable", reason="index_key")
+            return lease
 
         try:
-            verify_key()
+            # Until when the scope's key authorizes. The key itself is let go: files are read next (F-B19-02).
+            until = verify_key().deadline
         except UpmsError:
             return self._unavailable(out, spans, "index_key")
+        border_hits = self.border_candidates(spans, borders.queries(plan.root),
+                                             index_key=index_key, clock=clock, stop=stop)
+        if border_hits is None:
+            return self._unavailable(out, spans, "work_budget")
 
         # Cache results, including evaluated nonmatches, only within this execution. No text or
         # decrypted postings are retained between evaluations.
         checked = {}
 
-        def confirm(span, rule, fresh):
+        def decided(span, truth, crossing):
+            """The span has no match, or a fragment that can be missed leaves that open."""
+            ref = span.ref
+            if truth is None:
+                out.unevaluated_spans[ref] = "atom_not_representable"
+                out.evaluated.discard(ref)
+            else:
+                out.unevaluated_spans.pop(ref, None)
+                out.evaluated.add(ref)
+            if crossing:
+                out.border_spans.add(ref)
+                out.unevaluated_spans.setdefault(ref, borders.REASON)
+                out.evaluated.discard(ref)
+            else:
+                out.border_spans.discard(ref)
+
+        def skipped(span, entries, root):
+            """The postings leave no possible match: the text is not read."""
+            if span.ref in kinds or span.ref in border_hits:
+                rule = analyzer.rule(span.language, span.script)
+                decided(span, _truth(root, rule, span.kind, entries)[0],
+                        _border_open(root, rule, span.kind, entries, border_hits.get(span.ref)))
+            elif span.ref not in out.unevaluated_spans:
+                out.evaluated.add(span.ref)
+
+        def alive():
+            crypto.check()
+            if clock() >= until:
+                raise lexical.LeaseEnded("key_deadline")
+
+        def confirm(span, rule):
             if span.ref not in checked:
-                lease = verify_key(fresh)
-                with lexical.statement_deadline(self.conn, lease.deadline, clock):
+                with lexical.statement_deadline(self.conn, until, clock):
                     payload = read(self.conn, span)
-                answer = _span_exact(plan.root, _canonical_entries(lexical.analyze_span(span, payload), span.start),
-                                     rule)
-                satisfied = answer is not None
+                alive()
+                entries = _canonical_entries(lexical.analyze_span(span, payload), span.start)
+                truth, answer = _truth(plan.root, rule, span.kind, entries)
+                crossing = _border_open(plan.root, rule, span.kind, entries, border_hits.get(span.ref))
+                satisfied = truth and not crossing
+                if not satisfied:                           # only a certain match is one, with or without NOT
+                    answer = None
+                payload = entries = None                    # another file may be read next
                 route_match = None
                 if answer and span.representation == analyzer.RENDERING:
                     if render_input is None:
                         raise UpmsError("payload_unavailable", reason="rendering_input")
-                    with lexical.statement_deadline(self.conn, lease.deadline, clock):
-                        insertions, original, source = render_input(self.conn, span)
+                    with lexical.statement_deadline(self.conn, until, clock):
+                        insertions, original, source, rendered = render_input(self.conn, span)
+                    alive()
                     # An inserted space or punctuation can leave the canonical phrase match intact.
                     tokens = analyzer.analyze(original, source.language, source.script)
                     source_rule = analyzer.rule(source.language, source.script)
-                    copied = _span_exact(plan.root, _canonical_entries(tokens, source.start), source_rule) or ()
+                    _, copied = _truth(plan.root, source_rule, source.kind, _canonical_entries(tokens, source.start))
                     answer = tuple(hit for hit in answer if rendering.project(hit, insertions, source.start)
                                    not in copied) or None
                     if answer:
                         route_match = {
                             "via": "rendering_insertion", "representation": analyzer.RENDERING,
                             "revision": span.revision, "span": span.citation, "byte_range": (source.start, source.end),
-                            "text": original, "rendered_text": payload[span.start:span.end].decode(),
+                            "text": original, "rendered_text": rendered,
                             "insertion_ranges": insertions, "match_ranges": answer,
                             "modality": "interpretation", "act_state": "unconfirmed", "assessments": [],
                             "span_classes": span.source_classes,
                         }
                 elif answer == () and span.representation == analyzer.RENDERING:
                     answer = None
-                lease.use(clock)
+                alive()
+                decided(span, truth, crossing)
                 if satisfied:
                     out.satisfied.add(span.ref)
-                    out.unevaluated_spans.pop(span.ref, None)
-                if satisfied or span.ref not in out.unevaluated_spans:
-                    out.evaluated.add(span.ref)
                 if route_match is not None:
                     out.route_matches[span.ref] = [route_match]
                 checked[span.ref] = answer
@@ -597,31 +817,29 @@ class Snapshot:
                 if halt is not None:
                     return Part("unevaluated", len(rows), halt)
                 rule = analyzer.rule(span.language, span.script)
-                if rule not in evaluable:
+                if rule not in evaluable[span.kind] and span.ref not in kinds:
                     continue
                 try:
-                    _, halt = with_key_renewal(lambda fresh: confirm(span, rule, fresh))
-                    if halt is not None:
-                        return Part("unevaluated", len(rows), halt)
+                    confirm(span, rule)
                 except (UpmsError, UnicodeError):
                     failed = True
             return Part("unevaluated" if failed else "evaluated", len(rows),
                         "canonical_or_key_unavailable" if failed else reason)
 
-        def select_candidates(segment, rows, fresh):
+        def select_candidates(segment, rows):
             nonlocal prune
             where = " FROM serving.e1_body WHERE tenant_id = %s AND scope_id = %s AND segment_id = %s"
             binding = (self.tenant, segment.scope, segment.identity)
-            current = verify_key(fresh)
+            current = verify_key()
             lease = current
             if segment.key_version != self.ready[0]:
                 with lexical.statement_deadline(self.conn, current.deadline, clock):
-                    lease = (index_key(self.conn, self.scope, segment.key_version, fresh=True) if fresh
-                             else index_key(self.conn, self.scope, segment.key_version))
+                    lease = index_key(self.conn, self.scope, segment.key_version)
             deadline = min(current.deadline, lease.deadline)
             with lexical.statement_deadline(self.conn, deadline, clock):
                 stored = self.conn.execute("SELECT summary, statistics" + where, binding).fetchone()
-            key = lease.use(clock)
+            key = partial(lease.use, clock)
+            key()
             if stored is None:
                 return rows, "body_missing"
             summary, stats = stored
@@ -629,59 +847,61 @@ class Snapshot:
                 if (summary is None or stats is None or digest(summary) != segment.summary_ref
                         or digest(stats) != segment.stats_ref):
                     raise ValueError("summary or statistics checksum")
-                dictionary = set(decode(self.tenant, segment, SUMMARY, key, summary))
-                decode(self.tenant, segment, STATISTICS, key, stats)
-                terms = {t: analyzer.keyed_term(key, t, version=plan.version,
+                dictionary = set(decode(self.tenant, segment, SUMMARY, key(), summary))
+                decode(self.tenant, segment, STATISTICS, key(), stats)
+                terms = {t: analyzer.keyed_term(key(), t, version=plan.version,
                                                representation=plan.representation).hex() for t in _tokens(plan.root)}
                 keyed = _keyed(plan.root, terms)
-                lease.use(clock, reason="index_key")
+                key()
             except InvalidTag:
                 if segment.key_version != self.ready[0]:
                     return Part("unevaluated", len(rows), "segment_key_or_integrity")
                 return rows, "segment_integrity"
             except (TypeError, ValueError, UnicodeError):
                 return rows, "segment_integrity"
-            if not _possible(keyed, lambda paths: any(
-                    all(options & dictionary for options in path.positions) for path in paths)):
+            pending = set().union(*(border_hits.get(s.ref, ()) for s in rows)) if border_hits else set()
+            if not _possible(keyed, lambda atom: atom.spelling in pending or any(all(options & dictionary for options in path.positions)
+                                                     for form in {atom, atom.on("Hant")} for path in form.paths)):
                 if pruned_matches((segment,), spans, out.satisfied):
                     out.pruning_incident = out.pruning_disabled = True
                     prune = False
                     return rows, "false_negative_prune"
-                out.evaluated.update(s.ref for s in rows if s.ref not in out.unevaluated_spans)
-                return Part("pruned", len(rows), "dictionary")
+                # Which words of the plan stand here is one matter for all spans, readable or not. If any
+                # does, a span that a fragment may leave open is decided by its own postings below.
+                if not (dictionary & set(terms.values()) and any(s.ref in kinds for s in rows)):
+                    key()
+                    for s in rows:
+                        skipped(s, {}, keyed)
+                    return Part("pruned", len(rows), "dictionary")
             try:
                 with lexical.statement_deadline(self.conn, deadline, clock):
                     postings, = self.conn.execute("SELECT postings" + where, binding).fetchone()
-                documents = _posting_entries(decode(self.tenant, segment, POSTINGS,
-                                                     lease.use(clock, reason="index_key"), postings),
+                documents = _posting_entries(decode(self.tenant, segment, POSTINGS, key(), postings),
                                              terms.values())
-                lease.use(clock, reason="index_key")
+                key()
             except (InvalidTag, AttributeError, TypeError, ValueError, UnicodeError):
                 return rows, "postings_integrity"
             candidates = []
             for s in rows:
-                lease.use(clock, reason="index_key")
-                if _possible(keyed, lambda paths: bool(_occurrences(paths, documents.get(s.ref, {})))):
+                key()
+                entries = documents.get(s.ref, {})
+                if _possible(keyed, lambda atom: bool(_occurrences(atom.on(s.kind).paths, entries))):
                     candidates.append(s)
-                elif s.ref not in out.unevaluated_spans:
-                    out.evaluated.add(s.ref)
-            lease.use(clock, reason="index_key")
+                else:
+                    skipped(s, entries, keyed)
+            key()
             return candidates, None
 
         def evaluate_segment(segment, rows):
             halt = stop(out.matches) if stop is not None else None
             if halt is not None:
                 return Part("unevaluated", len(rows), halt)
-            if segment.version != plan.version:
-                return scan(rows, "analyzer_version")
             if not prune:
                 return scan(rows, "pruning_disabled")
             try:
-                selection, halt = with_key_renewal(lambda fresh: select_candidates(segment, rows, fresh))
+                selection = select_candidates(segment, rows)
             except UpmsError as exc:
                 return Part("unevaluated", len(rows), exc.fields.get("reason", "index_key"))
-            if halt is not None:
-                return Part("unevaluated", len(rows), halt)
             if isinstance(selection, Part):
                 return selection
             candidates, reason = selection
@@ -689,25 +909,34 @@ class Snapshot:
             return Part(result.status, len(rows), result.reason)
 
         def with_coverage(part, rows):
-            # A stop names its own reason; an unrepresentable span never hides it.
+            # A stop names its own reason; an unrepresentable span never hides it, nor a fragment a failed read.
             reason = part.reason
-            if reason not in ("work_budget", "candidate_cap") and any(s.ref in out.unevaluated_spans for s in rows):
+            hiding = {s.ref for s in rows if s.ref in out.unevaluated_spans}
+            hiding -= {ref for ref in hiding if out.unevaluated_spans[ref] == borders.REASON}
+            if reason == "canonical_or_key_unavailable":
+                hiding -= out.fragment_spans
+            if reason not in ("work_budget", "candidate_cap") and hiding:
                 part = Part("unevaluated", len(rows), "atom_not_representable")
             if part.status == "unevaluated":
                 return replace(part, pending=frozenset(s.ref for s in rows if s.ref not in out.evaluated))
             return part
 
         out.delta = with_coverage(scan(delta), delta)
-        previously_pruned = {}
+        previously_pruned, scanned = {}, {s.ref for s in delta}
         for segment in self.segments:
-            rows = assigned.get(segment.identity, ())
-            if segment.version != plan.version:
-                out.segments[segment.identity] = with_coverage(
-                    Part(out.delta.status, len(rows), "analyzer_version"), rows)
-                continue
+            rows, own = assigned.get(segment.identity, ()), segment.version == plan.version
+            if not own:                         # what the plan's version covers makes no gap here (D4 §9.3, W-106)
+                rows = [s for s in rows if s.ref in scanned]
             if not rows:
                 # Nothing of the population is here: there is nothing to evaluate or prune.
                 out.segments[segment.identity] = Part("evaluated", 0)
+                continue
+            if not own:
+                pending = out.delta.pending.intersection(s.ref for s in rows)
+                reason = ("atom_not_representable" if pending and out.delta.reason == "atom_not_representable"
+                          else "analyzer_version")
+                out.segments[segment.identity] = Part(
+                    "unevaluated" if pending else "evaluated", len(rows), reason, pending)
                 continue
             part = evaluate_segment(segment, rows)
             if part.status == "pruned":
@@ -765,37 +994,34 @@ class Snapshot:
                 with lexical.statement_deadline(self.conn, lease.deadline, clock):
                     row = self.conn.execute("SELECT postings" + where,
                                             (self.tenant, segment.scope, segment.identity)).fetchone()
-                key = lease.use(clock)
-                keyed = {analyzer.keyed_term(key, token, version=analyzer.VERSION,
+                keyed = {analyzer.keyed_term(lease.use(clock), token, version=analyzer.VERSION,
                                              representation=representation).hex(): token for token in tokens}
-                postings = decode(self.tenant, segment, POSTINGS, key, row[0])
+                postings = decode(self.tenant, segment, POSTINGS, lease.use(clock), row[0])
                 lease.use(clock)
-            except (UpmsError, InvalidTag, AttributeError, TypeError, ValueError, UnicodeError):
-                stats.uncounted += len(rows)
-                continue
-            owned = {span.ref for span in rows}
-            try:
+                owned = {span.ref for span in rows}
                 found = [((revision, no), token, sum(len(positions) for _, positions, *_ in lanes))
                          for term, token in keyed.items() for revision, no, lanes in postings.get(term, ())
                          if (revision, no) in owned]
-            except (AttributeError, TypeError, ValueError):
+                lease.use(clock)
+            except (UpmsError, InvalidTag, AttributeError, TypeError, ValueError, UnicodeError):
                 stats.uncounted += len(rows)
                 continue
             for span in rows:
                 document(span)
             for ref, token, n in found:
                 occurrence(tuple(ref), token, n)
+        lease = postings = None                             # files are read next (F-B19-02)
         for span in canonical_rows:
             if stop is not None and stop(0) is not None:
                 stats.uncounted += 1
                 stats.stopped = stop(0)
                 continue
             try:
-                payload = read(self.conn, span)
                 found = {}
-                for token in lexical.analyze_span(span, payload):
+                for token in lexical.analyze_span(span, read(self.conn, span)):
                     if token.text in tokens:
                         found[token.text] = found.get(token.text, 0) + 1
+                crypto.check()
             except (UpmsError, UnicodeError):
                 stats.uncounted += 1
                 continue

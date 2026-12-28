@@ -24,6 +24,8 @@ from dataclasses import dataclass
 from typing import Callable
 
 import psycopg
+
+from .db.serving import connect
 from psycopg.types.json import Jsonb
 
 CONSUMERS = ("indexer", "projection", "purge")
@@ -102,7 +104,7 @@ class Consumer:
     def run(self, limit: int = 1000) -> int:
         """Handle pending positions in order; raises ``Blocked`` at the first failure."""
         handled = 0
-        with psycopg.connect(self.conninfo, autocommit=True) as conn:
+        with connect(self.conninfo, autocommit=True) as conn:
             while handled < limit:
                 d = self._next(conn, self.watermark(conn))
                 if d is None:
@@ -118,7 +120,7 @@ class Consumer:
         """Record a blocked position as failed with its coverage effect, unblocking its successors."""
         if not coverage_effect:
             raise ValueError("a failed position needs its coverage effect")
-        with psycopg.connect(self.conninfo, autocommit=True) as conn, conn.transaction():
+        with connect(self.conninfo, autocommit=True) as conn, conn.transaction():
             conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",
                          (f"outbox|{self.tenant_id}|{self.consumer}",))
             d = self._next(conn, self.watermark(conn))
@@ -143,7 +145,7 @@ def index_consumer(jobs):
     tenant = jobs.tenant
 
     def finished(conn, entry):
-        if entry.event_kind == "event_committed":
+        if entry.event_kind in ("event_committed", "replacement_opened"):
             revision = entry.refs[0]
         elif entry.event_kind in ("correction_applied", "redaction_applied") and len(entry.refs) > 1:
             revision = entry.refs[1]

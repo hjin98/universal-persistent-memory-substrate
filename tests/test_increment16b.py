@@ -32,7 +32,8 @@ class CliAndResources(unittest.TestCase):
     def test_X23_init_defaults_align_with_config_lookup(self):
         with patch.dict(os.environ, {"HOME": "/fixture/home", "XDG_DATA_HOME": "/fixture/share",
                                     "XDG_CONFIG_HOME": "/fixture/settings", "XDG_RUNTIME_DIR": "/fixture/run"},
-                        clear=True), patch.object(cli, "disable_dumps"), patch.object(cli, "init") as init, \
+                        clear=True), patch.object(cli, "disable_dumps"), \
+                patch.object(cli, "init", return_value="/fixture/settings/upms/config.toml") as init, \
                 redirect_stdout(io.StringIO()):
             self.assertEqual(cli.main(["init"]), 0)
             init.assert_called_once_with(data_dir="/fixture/share/upms", config_dir="/fixture/settings/upms",
@@ -320,7 +321,7 @@ class CliAndResources(unittest.TestCase):
                 Path(output).write_bytes(b"dump")
 
             with patch.object(archive.os, "statvfs", return_value=volume), \
-                    patch.object(archive.psycopg, "connect", return_value=nullcontext(snap)), \
+                    patch.object(archive, "connect", return_value=nullcontext(snap)), \
                     patch.object(archive, "_check_deadline"), \
                     patch.object(archive, "_dump_canonical_snapshot", side_effect=dump), \
                     patch.object(archive, "_pg_dump", side_effect=dump), \
@@ -365,9 +366,17 @@ class CliAndResources(unittest.TestCase):
             self.assertEqual(refused.exception.fields["reason"], "worker_saturated")
             engine.leave("sweep", 3)
         engine.enter("ordinary")
+        try:
+            engine.enter("sweep")                   # each lane has its own place
+        except UpmsError as refusal:
+            self.fail(f"ordinary work refused the sweep: {refusal.fields}")
+        engine.leave("sweep", 0)
         engine.leave("ordinary", 4)
-        self.assertEqual(engine.status(), {"capture_in_flight": 0, "index_in_flight": 0,
-                                           "index_worker_seconds": 7, "sweep_worker_seconds": 3})
+        self.assertEqual(engine.cut()[2], {"capture_in_flight": 0, "index_in_flight": 0,
+                                           "index_worker_seconds": 7, "sweep_worker_seconds": 3,
+                                           "waiting_without_worker_seconds": 0,
+                                           "worker_ends": {lane: {"count": None, "last": None, "covered_seconds": 0}
+                                                           for lane in ("ordinary", "sweep")}})
         now = datetime(2040, 1, 1, tzinfo=timezone.utc)
         requested = {"oldest": now, "requested": True, "scope": "new", "tier": "E2"}
         aged = {"oldest": now - timedelta(days=1), "requested": False, "scope": "old"}
@@ -376,6 +385,41 @@ class CliAndResources(unittest.TestCase):
         self.assertEqual(IndexJobs.lane(work, "sweep"), [aged])
         self.assertEqual(IndexJobs.lane(work, "sweep", held={"old"}), [requested])
         self.assertEqual(IndexJobs.lane(work, "ordinary"), [requested, ordinary])
+
+    def test_p25_reserved_work_gets_a_turn_under_a_steady_stream_of_other_jobs(self):
+        """D4 §16 (F-B14-04). A job holds the lane whenever the reserved work asks, twice a second."""
+        now = [1000.0]
+        engine = resources.Processing(clock=lambda: now[0])
+
+        def admitted(**kind):
+            try:
+                engine.enter("ordinary", **kind)
+            except UpmsError as refusal:
+                self.assertEqual(refusal.fields["reason"], "worker_saturated")
+                return False
+            return True
+
+        for turn in range(2):
+            began = now[0]
+            self.assertTrue(admitted())
+            while not admitted(reserve=True):
+                now[0] += 0.4
+                if engine.lanes:
+                    engine.leave("ordinary", 0.4)
+                admitted()                                  # the next job is there at once
+                now[0] += 0.1
+                self.assertLess(now[0] - began, 32, "the stream of jobs starves the reserved work")
+            self.assertGreaterEqual(now[0] - began, 30)
+            engine.leave("ordinary", 0)
+        # Work that no longer asks keeps nobody waiting.
+        self.assertTrue(admitted())
+        while now[0] < began + 100:
+            now[0] += 0.5
+            admitted(reserve=True)
+        engine.leave("ordinary", 0)
+        self.assertFalse(admitted())
+        now[0] += 6
+        self.assertTrue(admitted())
 
     def test_W18_allocation_is_versioned_with_legacy_default(self):
         common = dict(tenant="fixture", data_dir="/tmp/data", socket="/tmp/d/socket", pg_socket_dir="/tmp/pg",
@@ -410,7 +454,8 @@ fds = [int(value) for value in sys.argv[2:]]
                 stack.enter_context(os.fdopen(wfd, "wb", buffering=0)))
 
     def test_HC1_daemon_starts_checker_before_accepting_without_waiting_for_report(self):
-        instance = SimpleNamespace(cfg=SimpleNamespace(data_dir="/fixture"), restore_pending="waiting")
+        instance = SimpleNamespace(cfg=SimpleNamespace(data_dir="/fixture"), restore_pending="waiting",
+                                   committer=SimpleNamespace())
         service = daemon.Daemon(instance)
 
         def accept():

@@ -17,7 +17,13 @@ Schema version 1::
     owner_dir = "/abs/…"              # the owner's credential (§4.2)
     service_dir = "/abs/…"            # the service principals' credentials
 
-    # embedding_model_dir = "/abs/…/onnx" # optional pinned local model
+    # Optional, with their defaults:
+    # embedding_model_dir = "/abs/…/onnx" # pinned local model; none
+    # segment_cache_bytes = 4294967296  # opened index segments kept in memory
+    # retrieval_configuration = 1       # 1 or 2
+    # retrieval_ordering = 1            # 1 or 2
+    # task_engine_ms = 30000            # engine time of one task
+    # task_content_ref = 50000          # reference tokens of content for one task
 
     [sessions]
     binding = "conservative"          # profile 0.60 §3.2 (D-177)
@@ -43,6 +49,7 @@ import os
 import re
 import tomllib
 from dataclasses import dataclass
+from pathlib import Path
 
 from psycopg.conninfo import make_conninfo
 
@@ -97,6 +104,8 @@ class Config:
     task_engine_ms: int = DEFAULT_TASK_ENGINE_MS
     task_content_ref: int = DEFAULT_TASK_CONTENT_REF
     segment_cache_bytes: int = DEFAULT_SEGMENT_CACHE_BYTES
+    configured_data_dir: str | None = None   # lexical operand for Gate B's path checks
+    configured_credentials: tuple[str, ...] = ()
 
     def settings(self) -> dict:
         """What a configuration revision records: every setting, and no secret."""
@@ -138,14 +147,19 @@ class Config:
     def pg_data(self) -> str:
         return pg_data_path(self.data_dir)
 
+    def _conninfo(self, user: str, database: str | None = None) -> str:
+        # Day intervals measure elapsed time even across a local clock change.
+        return make_conninfo(host=self.pg_socket_dir, dbname=database or self.database, user=user,
+                             options="-c timezone=UTC")
+
     def core_conninfo(self) -> str:
-        return make_conninfo(host=self.pg_socket_dir, dbname=self.database, user="upms_core")
+        return self._conninfo("upms_core")
 
     def worker_conninfo(self) -> str:
-        return make_conninfo(host=self.pg_socket_dir, dbname=self.database, user="upms_worker")
+        return self._conninfo("upms_worker")
 
     def super_conninfo(self, superuser: str, database: str | None = None) -> str:
-        return make_conninfo(host=self.pg_socket_dir, dbname=database or self.database, user=superuser)
+        return self._conninfo(superuser, database)
 
 
 def parse(raw: bytes) -> Config:
@@ -201,9 +215,31 @@ def parse(raw: bytes) -> Config:
     for field, value in (("task_engine_ms", engine), ("task_content_ref", content)):
         if type(value) is not int or not 0 <= value <= 9_999_999_999:
             raise ConfigError(f"{field} must be a non-negative integer of at most ten digits")
-    return Config(doc["tenant"], doc["data_dir"], doc["socket"], doc["pg_socket_dir"], doc["database"],
+    configured = Path(doc["data_dir"])
+    try:
+        data = configured.parent.resolve() / configured.name
+        if data.is_symlink():
+            raise ConfigError("data_dir must name the directory itself, not a symbolic link")
+    except (OSError, RuntimeError) as error:
+        raise ConfigError("data_dir cannot be resolved") from error
+    if not _PATH_CHARS.fullmatch(str(data)):
+        raise ConfigError(f"resolved data_dir {str(data)!r} has unsupported characters."
+                          " Choose a location whose resolved path uses supported characters.")
+    configured_credentials = []
+    for key in ("owner_dir", "service_dir"):
+        path = Path(doc[key])
+        try:
+            resolved = path.parent.resolve() / path.name
+        except (OSError, RuntimeError) as error:
+            raise ConfigError(f"{key} parent cannot be resolved") from error
+        if resolved != path and resolved.is_relative_to(data):
+            configured_credentials.append(str(path))
+            doc[key] = str(resolved)
+    return Config(doc["tenant"], str(data), doc["socket"], doc["pg_socket_dir"], doc["database"],
                   doc["pg_bin"], doc["owner_dir"], doc["service_dir"], s["binding"],
-                  hashlib.sha256(raw).hexdigest(), adapter, allocation, model_dir, retrieval, ordering, engine, content, segment_bytes)
+                  hashlib.sha256(raw).hexdigest(), adapter, allocation, model_dir, retrieval, ordering,
+                  engine, content, segment_bytes, str(configured) if configured != data else None,
+                  tuple(configured_credentials))
 
 
 def load(path: str) -> Config:
@@ -274,8 +310,8 @@ def apply(committer, cfg: Config, *, owner: str, transmitter: str, request_id: s
                                        "transmitter": transmitter})
         return {"revision_no": no, "unchanged": False}
 
-    import psycopg
-    with psycopg.connect(committer.conninfo, autocommit=True) as c:
+    from .db.serving import connect
+    with connect(committer.conninfo, autocommit=True) as c:
         scope = committer.result_scope_for(c, owner, None)
     return committer.commit(principal=owner, request_id=request_id, operation="config_apply",
                             logical_args={"digest": cfg.digest}, result_scope=scope,

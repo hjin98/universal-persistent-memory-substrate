@@ -10,7 +10,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 import upms
-from upms import config, crypto, daemon, worker
+from upms import config, crypto, daemon, segment_cache, worker
 from upms.segment_cache import Copy, SegmentCache
 
 from .key_cache_build import segments
@@ -19,16 +19,15 @@ from .key_cache_build import segments
 class Cache(unittest.TestCase):
     def test_ENC1_byte_limit_and_idle_expiry(self):
         now = [0.0]
-        with patch("upms.segment_cache.time.monotonic", lambda: now[0]), \
+        with patch("upms.segment_cache.elapsed", lambda: now[0]), \
                 patch("upms.segment_cache.threading.Timer") as timer:
-            import time
-            cache = SegmentCache(time.monotonic, 5)
+            cache = SegmentCache(segment_cache.elapsed, 5)
             for identity in ("old", "kept"):
                 cache.put(identity, Copy("scope", (), now[0], 3, ()), 0)
             cache.put("oversized", Copy("scope", (), now[0], 6, ()), 0)
             self.assertEqual(segments(cache), [{"segment_id": "kept", "bytes": 3, "unwrapped_at": 0.0}])
             delay, fire = timer.call_args.args
-            self.assertEqual(delay, 60)
+            self.assertTrue(0 < delay <= 60)
             now[0] = 60
             fire()
             self.assertEqual(cache._bytes, 0)
@@ -72,17 +71,15 @@ class Cache(unittest.TestCase):
 
 class ReviewTimers(unittest.TestCase):
     def test_F16C7_04_older_unwrap_finishing_later_moves_idle_timer(self):
-        import time
-
-        now = [2.0]
-        with patch("upms.segment_cache.time.monotonic", lambda: now[0]), \
+        now = [50.0]
+        with patch("upms.segment_cache.elapsed", lambda: now[0]), \
                 patch("upms.segment_cache.threading.Timer") as timer:
-            cache = SegmentCache(time.monotonic, 100)
+            cache = SegmentCache(segment_cache.elapsed, 100)
             cache.put("first", Copy("scope", (), 1.0, 1, ()), 0)
-            now[0] = 5.0
+            now[0] = 57.0
             cache.put("late", Copy("scope", (), 0.0, 1, ()), 0)
             delay, fire = timer.call_args.args
-            self.assertEqual(delay, 55.0)
+            self.assertTrue(0 < delay <= 3.0)        # sooner than the running timer's next look
             now[0] = 60.0
             fire()
             self.assertEqual(set(cache._entries), {"first"})

@@ -9,7 +9,8 @@ from unittest.mock import patch
 import psycopg
 from psycopg.types.json import Jsonb
 
-from upms import authz, capture, config, deferred_language, embedding, index, lang, lexical, reads, restore, sessions
+from upms import (authz, capture, config, crypto, deferred_language, embedding, index, lang, language_worker, lexical, lifecycle,
+                  reads, restore, sessions)
 from upms.db import migrate
 from upms.errors import UpmsError
 from upms.ids import new_id
@@ -97,6 +98,137 @@ class Correction(SearchCase):
         _, result, _ = self.search(query_text="配置", filters={"languages": ["zh"]})
         self.assertIn(revision, result["groups"]["exact"])
 
+    def logged(self, revision):
+        """The ``language_tag`` of each correction of the note in the recovery log."""
+        return [entry.body["replayable_state"]["language_tag"] for entry in self.inst.logged.log.entries()
+                if entry.body["kind"] == "correction" and entry.body["replayable_state"]["target"] == revision]
+
+    def recorded(self, revision):
+        return self.sql("SELECT language, script, analysis_generation FROM canonical.span WHERE revision_id = %s", (revision,))
+
+    def controls(self, revision):
+        return [c["language_tag"] for c in self.revisions(revision, conn=self.owner)[0]["controls"]]
+
+    def test_W58_a_correction_to_bare_zh_chooses_or_keeps_the_script(self):
+        """D4 §§12.3, 14.1 with Amendment 13 (D-225)."""
+        classify, read = lang.chinese_script, reads._text
+        for text, saved, expected in (
+                ("部署", "Zyyy", "Hani"), ("网络部署", "Zyyy", "Hans"), ("後續部署", "Zyyy", "Hant"), ("2026", "Zyyy", "Zyyy"),
+                ("络續部署", "Zyyy", "Hani"), ("deployment", "Latn", "Latn"), ("deployment 部署", "Latn", "Hani"),
+                ("部署", "Hant", "Hant"), ("网络部署", "Hant", "Hant"), ("後續部署", "Hans", "Hans")):
+            with self.subTest(text=text, saved=saved):
+                revision, request = self.put(text, [(text, "und", saved)]), new_id()
+                with patch.object(lang, "chinese_script", side_effect=classify) as classified, \
+                        patch.object(reads, "_text", side_effect=read) as opened:
+                    first = self.correct_tag(revision, "zh", request=request)
+                # The classifier is the one of capture, and only for a text with Han whose script is not told yet.
+                self.assertEqual(opened.call_count, int(saved not in ("Hans", "Hant")))
+                self.assertEqual(classified.call_count, int(saved not in ("Hans", "Hant") and "部" in text))
+                state = {"span": 0, "tag": "zh", "generation": 1, "script": expected}
+                again = self.correct_tag(revision, "zh", request=request)
+                self.assertTrue(again["replayed"])
+                self.assertEqual(again["control_id"], first["control_id"])
+                self.assertEqual(self.recorded(revision), [("zh", expected, 1)])
+                self.assertEqual(self.logged(revision), [state])
+                control, = self.controls(revision)
+                self.assertEqual({key: control[key] for key in state}, state)
+                self.assertEqual((control["detected"]["tag"], control["detected"]["script"]), ("und", saved))
+
+    def test_W58_admission_comes_before_the_text_is_read(self):
+        text = "部署"
+        revision, request = self.put(text, [(text, "und", "Zyyy")]), new_id()
+        blind = self.session()
+        _, source = self.sql("SELECT revision_no, default_session_grant FROM canonical.scope_config"
+                             " WHERE scope_id=%s ORDER BY revision_no DESC LIMIT 1", (self.scope,))[0]
+        self.assertEqual(self.ok(self.owner, "set_session_grant", session_id=blind.session_id, request_id=new_id(),
+                                 expected_revision=0, grant={**source, "read": False})["outcome"], "committed")
+        head = self.inst.logged.log.head
+
+        def refused(conn):
+            return self.mutate("correct", revision, conn=conn, request_id=new_id(),
+                               language_tag={"span": 0, "tag": "zh"})["error"]
+
+        jobs = "SELECT (SELECT count(*) FROM canonical.processing), (SELECT count(*) FROM canonical.input_manifest)"
+        before = self.sql(jobs)
+        with patch.object(reads, "_text", side_effect=AssertionError("the text was read before the request was admitted")):
+            with patch.dict(self.inst.logged.contained, {self.scope: 1}):       # as after a restore, D4 §14.4
+                self.assertEqual(refused(self.owner), {"error": "restore_unresolved", "scope": self.scope})
+            restore_id = new_id()
+            self.sql("INSERT INTO canonical.restore_record (restore_id, tenant_id, commit_position, committed_at,"
+                     " fault_class, log_position_applied, proof, unproven_interval, acknowledged_at)"
+                     " VALUES (%s, %s, 0, now(), 'process_failure', 0, 'unproven_acknowledged',"
+                     " tstzrange(now() - interval '1 hour', now()), now())", (restore_id, self.tenant))
+            self.sql("UPDATE canonical.scope SET containment = %s WHERE scope_id = %s", (restore_id, self.scope))
+            self.addCleanup(self.sql, "UPDATE canonical.scope SET containment = NULL WHERE scope_id = %s", (self.scope,))
+            self.assertEqual(refused(self.mcp), {"error": "scope_contained", "restore_id": restore_id})
+            self.assertEqual(refused(blind)["error"], "not_found_or_unauthorized")
+        self.assertEqual((self.recorded(revision), self.inst.logged.log.head), ([("und", "Zyyy", 0)], head))
+        with patch.object(lang, "tag", side_effect=AssertionError("the identifier ran in containment")):
+            self.correct_tag(revision, "zh", request=request)                   # §14.6: the owner's direct entry
+        self.assertEqual(self.recorded(revision), [("zh", "Hani", 1)])
+        self.assertEqual(self.sql(jobs), before, "a processor ran or was queued")
+
+    def test_p37r3_an_outage_does_not_decide_the_script_of_a_correction_to_zh(self):
+        """D4 §§9.1, 12.3, 15 (F-B29-06): while the text cannot be read for now, the correction is refused and nothing of
+        it is kept. Its repeat finds the script. A text that is lost still gets its tag."""
+        def rows():
+            return [self.sql(f"SELECT count(*) FROM canonical.{table}") for table in ("control", "idempotency")]
+
+        store, kms = self.inst.store, self.inst.kms
+        get, unwrap, open_copy = store.get, kms.unwrap, lexical.open_copy
+        text = "配置缓存"
+        for name, reason in (("kms", "kms"), ("disk", "payload_io"), ("late", "key_deadline"), ("lost", None)):
+            with self.subTest(name):
+                revision, request = self.put(text, [(text, "und", "Zyyy")]), new_id()
+                self.inst.committer.key_cache.drop_subject(revision)
+
+                fired = []
+
+                def got(unit, digest, name=name, revision=revision):
+                    if unit == revision and name in ("disk", "lost"):
+                        fired.append(name)
+                        if name == "disk":
+                            raise OSError(5, "input/output error")
+                    return get(unit, digest)
+
+                def unwrapped(ref, wrapped, context, name=name, revision=revision):
+                    if name == "kms" and context.endswith(revision.encode()):
+                        fired.append(name)
+                        raise crypto.KmsUnavailable()
+                    return unwrap(ref, wrapped, context)
+
+                if name == "lost":
+                    self.assertTrue(store.remove(revision))
+                before, head = rows(), self.inst.logged.log.head
+                def opened(*args, name=name, **options):
+                    if name == "late":                      # the key ended twice while the text was opened
+                        fired.append(name)
+                        raise lexical.LeaseEnded("key_deadline")
+                    return open_copy(*args, **options)
+
+                with patch.object(store, "get", got), patch.object(kms, "unwrap", unwrapped), \
+                        patch.object(lexical, "open_copy", opened):
+                    out = self.mutate("correct", revision, conn=self.owner, request_id=request,
+                                      language_tag={"span": 0, "tag": "zh"})
+                self.assertIn(name, fired)
+                if reason is not None:
+                    self.assertEqual(out["error"], {"error": "payload_unavailable", "reason": reason},
+                                     "the correction was decided without its text")
+                    self.assertEqual((rows(), self.inst.logged.log.head), (before, head))
+                    self.assertEqual(self.recorded(revision), [("und", "Zyyy", 0)])
+                    self.correct_tag(revision, "zh", request=request)
+                script = "Zyyy" if reason is None else "Hans"
+                self.assertEqual(self.recorded(revision), [("zh", script, 1)])
+                self.assertEqual([(tag["generation"], tag["script"]) for tag in self.logged(revision)], [(1, script)])
+                once = rows(), self.inst.logged.log.head
+                self.assertTrue(self.correct_tag(revision, "zh", request=request)["replayed"])
+                self.assertEqual((rows(), self.inst.logged.log.head), once)
+                if name == "lost":                      # the text itself is lost too, not only hidden from the correction
+                    with reads.read_snapshot(self.core_dsn) as conn, self.assertRaises(UpmsError) as gone:
+                        reads._text(self.inst.committer, store, reads.target(
+                            conn, authz.Caller(self.ids["owner"]), self.tenant, revision))
+                    self.assertEqual(gone.exception.to_dict(), {"error": "payload_unavailable", "reason": "not_published"})
+
     def test_Q4_5_stale_E1_E2_merge_and_rebuild_cannot_publish(self):
         for tier, mode in (("E1", APPEND), ("E2", APPEND), ("E1", MERGE), ("E1", REBUILD)):
             with self.subTest(tier=tier, mode=mode):
@@ -136,7 +268,7 @@ class Recovery(RestoreCase):
     def test_Q4_5_archive_replays_logged_tag_corrections(self):
         text = "配置缓存"
         with patch.object(lang, "tag", return_value=[lang.TaggedSpan(0, len(text.encode()), "und", "Zyyy", None)]):
-            revision = self.record(self.committer, self.store, text)
+            revision, new, old = (self.record(self.committer, self.store, words) for words in (text, "部署", "部署"))
         old_cut = self.archive_cls()
         ops = restore.LoggedOperations(self.committer, self.log,
                                        restore.handlers(self.tenant, committer=self.committer, store=self.store))
@@ -144,14 +276,27 @@ class Recovery(RestoreCase):
             args = {"target_revision": revision, "language_tag": {"span": 0, "tag": tag}}
             result = ops.run(principal=self.owner, request_id=new_id(), operation="correction", args=args)
             self.assertEqual(result.outcome, "committed")
+        # An entry from before Amendment 13 has no script. It keeps its own rule: the recorded one stays.
+        decide = lifecycle.Barrier.stage
+        for target in (new, old):
+            def stage(barrier, prepared, target=target):
+                decide(barrier, prepared)
+                if target == old:
+                    del prepared.replayable_state["language_tag"]["script"]
+
+            with patch.object(lifecycle.Barrier, "stage", stage):
+                self.assertEqual(ops.run(principal=self.owner, request_id=new_id(), operation="correction", args={
+                    "target_revision": target, "language_tag": {"span": 0, "tag": "zh"}}).outcome, "committed")
         corrections = [entry.body["replayable_state"] for entry in self.log.entries()
-                       if entry.body["kind"] == "correction"]
+                       if entry.body["kind"] == "correction" and entry.body["replayable_state"]["target"] == revision]
         self.assertEqual([state["language_tag"]["generation"] for state in corrections], [1, 2, 3])
         self.assertEqual(corrections[-1]["language_tag"]["script"], "Hans")
-        out = self.restore(old_cut, surviving=self.local_log.raw(), in_place=True)
-        current = self.q(out["core"], "SELECT language,script,analysis_generation,language_corrected"
-                         " FROM canonical.span WHERE revision_id=%s", (revision,))
-        self.assertEqual(current, [("zh", "Hans", 3, True)])
+        with patch.object(lang, "has_han", side_effect=AssertionError("replay classified a text")):
+            out = self.restore(old_cut, surviving=self.local_log.raw(), in_place=True)
+        for target, expected in ((revision, ("Hans", 3)), (new, ("Hani", 1)), (old, ("Zyyy", 1))):
+            current = self.q(out["core"], "SELECT language,script,analysis_generation,language_corrected"
+                             " FROM canonical.span WHERE revision_id=%s", (target,))
+            self.assertEqual(current, [("zh", *expected, True)])
 
     def reviewed(self, out, committer, ops):
         scope = self.ids["scope"]
@@ -201,6 +346,7 @@ class Recovery(RestoreCase):
         result = ops.run(principal=self.owner, request_id=new_id(), operation="redaction",
                          args={"event_revision": ref, "remove_spans": [{"byte_start": 0, "byte_end": 11}]})
         self.assertEqual(result.outcome, "committed")
+        ops.handlers["redaction"].finish(result)            # as the daemon does; it publishes the new text
         retained = result.result["revision_id"]
         pending = self.q(out["core"], "SELECT language,language_deferred IS NOT NULL"
                          " FROM canonical.span WHERE revision_id=%s", (retained,))
@@ -243,7 +389,7 @@ class Recovery(RestoreCase):
 
         with psycopg.connect(out["admin"], autocommit=True) as conn:
             for reason in ("kms", "payload_io", "key_deadline"):
-                with patch.object(lexical, "payload", side_effect=UpmsError("payload_unavailable", reason=reason)):
+                with patch.object(lexical, "open_payload", side_effect=UpmsError("payload_unavailable", reason=reason)):
                     self.assertTrue(run())
                     self.assertFalse(run(), "a retry ran before its scheduled time")
                 advanced = conn.execute(
@@ -251,6 +397,36 @@ class Recovery(RestoreCase):
                     " WHERE revision_id=%s AND isfinite(language_retry_at)"
                     " AND language_retry_at > statement_timestamp()", (ref,))
                 self.assertEqual(advanced.rowcount, 1, "the transient failure did not schedule a finite retry")
+            # D4 §15 (Amendment 15): the time ends before the publication. Nothing is published, and the failure is
+            # recorded in a time of its own.
+            # Nor is an answer used that the end of the identifier's process held up (F-B62-05).
+            cache, call_each = jobs.committer.key_cache, language_worker.call_each
+            clock = cache.clock
+            for failures, where in ((4, "language.before_publish"), (5, "answer")):
+                shift = [0.0]
+
+                def pause(point, where=where, shift=shift):
+                    shift[0] += 60 * (point == where)
+
+                def answered(*args, pause=pause, **options):
+                    found = call_each(*args, **options)
+                    pause("answer")
+                    return found
+
+                with self.subTest(where), patch.object(cache, "clock", lambda shift=shift: clock() + shift[0]), \
+                        patch.object(language_worker, "call_each", answered), cache.attempt(), \
+                        patch.object(deferred_language, "_tag", side_effect=deferred_language._tag) as used:
+                    try:
+                        self.assertTrue(deferred_language.run_once(jobs, processing, pause))
+                    except UpmsError as error:
+                        self.fail(f"the late step ended without a record: {error.to_dict()}")
+                    self.assertEqual(used.called, where != "answer")
+                self.assertEqual(conn.execute(
+                    "SELECT analysis_generation, isfinite(language_retry_at) AND language_retry_at > statement_timestamp()"
+                    " FROM canonical.span WHERE revision_id=%s", (ref,)).fetchall(), [(0, True)])
+                self.assertEqual(conn.execute(
+                    "SELECT count(*) FROM canonical.processing WHERE outcome = 'failed'").fetchone(), (failures,))
+                conn.execute("UPDATE canonical.span SET language_retry_at='-infinity' WHERE revision_id=%s", (ref,))
         self.assertTrue(run())
         self.assertEqual(self.q(out["core"], "SELECT language,analysis_generation,language_deferred,language_retry_at"
                                " FROM canonical.span WHERE revision_id=%s", (ref,)), [("en", 1, None, None)])
@@ -290,6 +466,9 @@ class Recovery(RestoreCase):
         refused = restore.review(ops, **self.entry(out), **review, request_id=new_id(),
                                  language_binding={**binding["language_binding"], "endpoint": "other"})
         self.assertEqual(refused.outcome, "void")
+        refused = restore.review(ops, **self.entry(out), **review, request_id=new_id(),
+                                 language_binding={**binding["language_binding"], "version": lang.DETECTOR})
+        self.assertEqual(refused.outcome, "void")
         self.assertFalse(deferred_language.run_once(jobs, processing, lambda _: None))
         self.assertEqual(restore.review(ops, **self.entry(out), **review,
                                         language_binding=binding["language_binding"]).outcome, "committed")
@@ -302,7 +481,7 @@ class Recovery(RestoreCase):
                                " AND processing_kind='language_tags' AND invoker='indexer'")
             self.assertEqual(manifests, [(1,)])
 
-        with patch.object(lang, "tag", wraps=lang.tag) as detect:
+        with patch.object(language_worker, "call_each", wraps=language_worker.call_each) as detect:
             self.assertTrue(deferred_language.run_once(jobs, processing, at_input))
             self.assertEqual(detect.call_count, 1)
             self.assertTrue(deferred_language.run_once(jobs, processing, at_input))  # tagged exclusion only
@@ -345,17 +524,18 @@ class DetectionRace(test_contained_restore_db.ContainedRestore):
         text = "配置缓存"
         raced = self.direct_capture(self.owner, text)
         peer = self.direct_capture(self.owner, "The cache remains available in this fixture.")
-        real, admitted, resume, seen = lang.tag, Event(), Event(), []
+        real, admitted, resume, seen = language_worker.call_each, Event(), Event(), []
 
-        def detector(given):
-            if given != text:
-                return real(given)
-            seen.append(given)
+        def detector(texts, **options):
+            given = texts()
+            if given != [text]:
+                return real(lambda: given, **options)
+            seen.extend(given)
             admitted.set()
             self.assertTrue(resume.wait(60))
-            return [lang.TaggedSpan(0, len(text.encode()), "en", "Latn", 0.95)]
+            return [[lang.TaggedSpan(0, len(text.encode()), "en", "Latn", 0.95)]]
 
-        with patch.object(lang, "tag", detector):
+        with patch.object(language_worker, "call_each", detector):
             try:
                 self.review(self.scope)
                 self.assertTrue(admitted.wait(60), "the daemon did not start the deferred detection")
@@ -463,6 +643,9 @@ class Eligibility(SearchCase):
                 self.applied("suppress", ref, conn=self.owner)
             if rng.randrange(3) == 0:
                 self.sql("UPDATE canonical.record SET archive_state='archived' WHERE revision_id=%s", (ref,))
+        redacted = self.own("SECRET fixture")
+        self.applied("redact", redacted, remove_spans=[{"byte_start": 0, "byte_end": 7}])
+        refs.append(redacted)
         self.sql("""INSERT INTO canonical.tombstone
                     (tenant_id, logical_or_revision_id, commit_position, committed_at, unit_kind, deleted_at, request_id)
                     SELECT tenant_id, revision_id, commit_position, committed_at, 'event', committed_at, %s
@@ -479,11 +662,18 @@ class Eligibility(SearchCase):
                            authz.Caller(self.ids["owner"], ungranted.session_id),
                            authz.Caller(self.ids["owner"], ""), authz.Caller(self.ids["owner"], new_id()),
                            authz.Caller(new_id())):
-                for route in ("explicit", "proactive"):
+                for route in ("explicit", "proactive", "inspection", "history"):
                     caller = replace(caller, route=route)
                     expected = {ref for ref in refs if authz.readable(conn, caller, ref)}
-                    actual = authz.readable_revisions(conn, caller, refs)
+                    expected_deleted = {ref for ref in refs if authz.deleted_link(conn, caller, ref)}
+                    deleted_markers = set()
+                    with patch.object(authz, "readable", wraps=authz.readable) as scalar:
+                        actual = authz.readable_revisions(conn, caller, refs, deleted=deleted_markers)
+                        self.assertEqual(scalar.call_count, 0, route)
                     self.assertEqual(actual == expected, True, "batch and scalar predicates diverged")
+                    self.assertEqual(deleted_markers, expected_deleted, route)
+                    if route in ("inspection", "history"):
+                        continue
                     with patch.object(authz, "readable", wraps=authz.readable) as scalar:
                         snapshot = index.Snapshot(conn, self.tenant, self.scope, caller=caller)
                         self.assertEqual(scalar.call_count, 0)
@@ -604,17 +794,22 @@ class RenderingWindows(SearchCase):
                             with conn.transaction():
                                 conn.execute("UPDATE canonical.segment SET continuation=%s WHERE segment_id=%s",
                                              (Jsonb(cursor), part.identity))
+                                # A store without step 36 has no steps 49 and 51 either, whose views read the columns of 36.
+                                conn.execute("DROP VIEW canonical.open_span")
+                                conn.execute("DROP TABLE canonical.opening")
                                 conn.execute("DROP FUNCTION upms_meta.backfill_deferred_language(text)")
                                 conn.execute("ALTER TABLE canonical.span DROP COLUMN analysis_generation,"
                                              " DROP COLUMN language_detection, DROP COLUMN language_deferred,"
-                                             " DROP COLUMN language_retry_at, DROP COLUMN language_corrected")
+                                             " DROP COLUMN language_retry_at, DROP COLUMN language_corrected,"
+                                             " DROP COLUMN checkpoint_part")
                                 conn.execute("ALTER TABLE canonical.control DROP COLUMN language_tag")
                                 conn.execute("ALTER TABLE canonical.segment DROP COLUMN analysis_generations,"
                                              " DROP COLUMN windowed_renderings")
                                 conn.execute("ALTER TABLE canonical.scope_config DROP COLUMN reviewed_language_binding")
-                                conn.execute("DELETE FROM upms_migration.record WHERE version=%s",
-                                             (migrate.ANALYSIS_GENERATION_SCHEMA,))
-                            self.assertEqual(migrate.migrate_connection(conn).applied, [migrate.ANALYSIS_GENERATION_SCHEMA])
+                                conn.execute("DELETE FROM upms_migration.record WHERE version = ANY(%s)",
+                                             ([migrate.ANALYSIS_GENERATION_SCHEMA, 49, 51],))
+                            self.assertEqual(migrate.migrate_connection(conn).applied,
+                                             [migrate.ANALYSIS_GENERATION_SCHEMA, 49, 51])
                     self.assertFalse(any(loc.rendering == rendered for loc, _ in self.rows(version)))
                     if operation == "correct":
                         self.build(APPEND, tier="A", embedding_version=2)
@@ -648,7 +843,8 @@ class AuditBranches(SearchCase):
                          " ORDER BY span_no", (ref,))
         self.assertEqual(spans, [(0, 10, "Hans"), (10, 21, "Latn"), (21, 33, "Hans")])
         for confidence, expected in ((0.75, "und"), (0.90, "es")):
-            with patch.object(lang, "_detect", return_value=("es", confidence)):
+            with patch.object(lang, "tag", lambda text, **_: lang.identify(text)), \
+                    patch.object(lang, "_detect", lambda texts: [("es", confidence) for _ in texts]):
                 ref = self.capture_text("Texto de prueba.")
             self.assertEqual(self.sql("SELECT language,language_confidence::float FROM canonical.span"
                                       " WHERE revision_id=%s", (ref,)), [(expected, confidence)])

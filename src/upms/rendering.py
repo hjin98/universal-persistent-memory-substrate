@@ -27,14 +27,18 @@ class Edit:
         return list(dict.fromkeys(e["link_ref"] for e in self.edits))
 
     def authorize(self, conn, tenant, caller):
+        from . import opening
+
         budget = [graph.NODES]
         if not all(authz.readable(conn, caller, ref, remaining=budget) for ref in self.dependencies()):
             raise UpmsError("not_found_or_unauthorized")
         retired = inactive(conn, tenant, self.dependencies())
         if retired:
             raise UpmsError("not_found_or_unauthorized")
+        if opening.waiting(opening.state(conn, tenant, self.revision)):
+            raise opening.unavailable(self.revision)
         row = conn.execute(
-            "SELECT s.byte_start, s.byte_end FROM canonical.span s"
+            "SELECT s.byte_start, s.byte_end FROM canonical.open_span s"
             " JOIN canonical.event e USING (tenant_id, revision_id)"
             " JOIN canonical.record r USING (tenant_id, revision_id)"
             " WHERE s.tenant_id = %s AND s.revision_id = %s AND s.span_no = %s AND r.kind = 'event'"
@@ -43,6 +47,39 @@ class Edit:
         if row is None:
             raise UpmsError("not_found_or_unauthorized")
         return row
+
+
+def dependencies_allow(conn, tenant, revision, ancestors, remaining, allowed, *, current=None, deleted_link=None):
+    """Visit one rendering's source and links under the shared authorization budget."""
+    row = conn.execute("SELECT of_revision, edit_link_refs FROM canonical.rendering"
+                       " WHERE tenant_id = %s AND revision_id = %s", (tenant, revision)).fetchone()
+    if row is None:
+        return False
+    source, links = row
+    parents = ancestors | {revision}
+    if len(parents) > graph.HOPS or len(links) + 1 > remaining[0]:
+        return False
+    return ((current is None or current({revision, source, *links}))
+            and allowed(source, parents, remaining)
+            and all(allowed(ref, parents, remaining)
+                    or deleted_link is not None and remaining[0] > 0 and deleted_link(ref) for ref in links))
+
+
+def dependents(conn, tenant, revision):
+    """Follow the same source and edit edges in reverse for every potentially eligible rendering."""
+    seen = {revision}
+    frontier = seen.copy()
+    for _ in range(graph.HOPS):
+        # One lookup in each index for each reference: with many at once the planner compares every pair instead.
+        frontier = {ref for ref, in conn.execute(
+            "SELECT named.revision_id FROM unnest(%s::text[]) f(ref) CROSS JOIN LATERAL ("
+            "SELECT revision_id FROM canonical.rendering WHERE tenant_id = %s AND of_revision = f.ref UNION ALL "
+            "SELECT revision_id FROM canonical.rendering WHERE tenant_id = %s AND edit_link_refs ? f.ref) named",
+            (list(frontier), tenant, tenant))} - seen
+        if not frontier:
+            break
+        seen.update(frontier)
+    return seen
 
 
 def inactive(conn, tenant, revisions):

@@ -109,7 +109,7 @@ def _structured_key(text, key):
 
 def check_leaks(public, oracle):
     """Detect private key representations in saves, dialogue, and other input text."""
-    from .records import canonical, digest
+    from .records import canonical, digest, unique_index
 
     sources = _payloads(public)
     originals = [(index, _normalized(text)) for index, text in enumerate(sources)]
@@ -117,14 +117,17 @@ def check_leaks(public, oracle):
                    for index, text in enumerate(sources) for encoding, value in _decodings(text)]
     decoded = [(index, encoding, _normalized(value)) for index, encoding, value in raw_decoded]
     stream = originals + [(index, value) for index, _, value in decoded]
-    query_text = {q["id"]: _normalized(q["text"])
-                  for q in [*public.get("questions", []), *public.get("commands", [])]}
+    questions = unique_index([*public.get("questions", []), *public.get("commands", [])],
+                             lambda row: row.get("id"), "public leak-check question")
+    keys = unique_index([*oracle["answers"], *oracle.get("command_keys", [])],
+                        lambda row: row.get("question"), "private leak-check key")
+    query_text = {identity: _normalized(q["text"]) for identity, q in questions.items()}
     hits = set()
 
     def hit(identity, index, mode):
         hits.add((identity, tuple(index) if isinstance(index, tuple) else (index,), mode))
 
-    for key in [*oracle["answers"], *oracle.get("command_keys", [])]:
+    for key in keys.values():
         identity = digest(key)
         raw = canonical(key)
         representations = {

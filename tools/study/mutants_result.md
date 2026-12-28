@@ -1,11 +1,8 @@
 # Study machinery mutation controls
 
-GPT-6.2 Sol (OpenAI) · SSDP 7.2.1 · synthetic implementation evidence.
-
-Round five ran one full sweep and then reran the mutant cases affected by empty verdict strata.
-The original sweep and focused results, with their source digests, are retained in
-`.dev/wip/s16c1/r5/mutants-full.md` and `.dev/wip/s16c1/r5/mutants-focused.md`.
-The focused run replaces only its corresponding rows below.
+SSDP 7.2.1 · synthetic implementation evidence.
+Each mutant runs in a fresh process. Only an assertion failure kills a mutant.
+No product witness, model, judge, human adjudication, or study ran.
 
 | Mutant | Behavioral case | Control | Mutant |
 | --- | --- | --- | --- |
@@ -142,9 +139,9 @@ The focused run replaces only its corresponding rows below.
 | r4_corpus_draw_depends_on_population_size | `tests.test_study_plant.PlantCases.test_6_6_study_independent_draws_shared_phrase_bank_and_budget` | pass | killed |
 | r4_one_shared_phrase | `tests.test_study_plant.PlantCases.test_6_6_study_independent_draws_shared_phrase_bank_and_budget` | pass | killed |
 | r4_short_subject_context | `tests.test_study_plant.PlantCases.test_6_6_study_independent_draws_shared_phrase_bank_and_budget` | pass | killed |
-| r4_shortcut_inclusive_ceiling | `tests.test_study_plant.PlantCases.test_6_6_shortcut_rules_cell_size_exemption_and_strict_ceiling` | pass | killed |
-| r4_shortcut_small_cells_decide | `tests.test_study_plant.PlantCases.test_6_6_shortcut_rules_cell_size_exemption_and_strict_ceiling` | pass | killed |
-| r4_shortcut_absence_exemption_spreads | `tests.test_study_plant.PlantCases.test_6_6_shortcut_rules_cell_size_exemption_and_strict_ceiling` | pass | killed |
+| r4_shortcut_inclusive_ceiling | `tests.test_study_plant.PlantCases.test_6_6_shortcut_rules_cell_size_exemptions_and_strict_ceiling` | pass | killed |
+| r4_shortcut_small_cells_decide | `tests.test_study_plant.PlantCases.test_6_6_shortcut_rules_cell_size_exemptions_and_strict_ceiling` | pass | killed |
+| r4_shortcut_absence_exemption_spreads | `tests.test_study_plant.PlantCases.test_6_6_shortcut_rules_cell_size_exemptions_and_strict_ceiling` | pass | killed |
 | r4_shortcut_budget_resets_per_part | `tests.test_study_plant.PlantCases.test_6_6_shortcut_whole_questions_share_one_budget` | pass | killed |
 | r4_heldout_seed_can_change | `tests.test_study_analysis.ComparativeCases.test_6_5_held_out_cli_rejects_seed_changes_before_generation` | pass | killed |
 | r4_bad_validation_passes | `tests.test_study_analysis.ComparativeCases.test_6_6_condition_validation_counts_all_rejections` | pass | killed |
@@ -157,24 +154,49 @@ The focused run replaces only its corresponding rows below.
 | r5_prerequisite_level_unbound | `tests.test_study_analysis.ComparativeCases.test_6_5_prerequisite_files_bind_digest_and_pass_identity` | pass | killed |
 | r5_foreign_held_out_roster_accepted | `tests.test_study_analysis.ComparativeCases.test_6_5_reproduce_held_out_roster_from_pinned_draw` | pass | killed |
 | r5_retained_assessment_trusted | `tests.test_study_analysis.ComparativeCases.test_6_5_recompute_existing_assessment_and_reject_forgery` | pass | killed |
+| s90_absent_fields_differ | `tests.test_study_plant.PlantCases.test_6_6_every_category_draws_its_fields_from_one_list_whatever_the_answer` | pass | killed |
+| s90_category_has_its_own_field | `tests.test_study_plant.PlantCases.test_6_6_every_category_draws_its_fields_from_one_list_whatever_the_answer` | pass | killed |
+| s90_absent_column_is_filled | `tests.test_study_plant.PlantCases.test_6_6_every_category_draws_its_fields_from_one_list_whatever_the_answer` | pass | killed |
+| s90_absence_has_its_own_facts | `tests.test_study_plant.PlantCases.test_6_6_every_category_draws_its_fields_from_one_list_whatever_the_answer` | pass | killed |
+| s90_absence_question_may_be_present | `tests.test_study_plant.PlantCases.test_6_6_absence_is_always_absent_and_the_rest_with_probability_30_percent` | pass | killed |
+| s90_absent_share_half | `tests.test_study_plant.PlantCases.test_6_6_absence_is_always_absent_and_the_rest_with_probability_30_percent` | pass | killed |
+| s90_absent_share_ten_percent | `tests.test_study_plant.PlantCases.test_6_6_absence_is_always_absent_and_the_rest_with_probability_30_percent` | pass | killed |
+| s90_absence_drawn_per_episode | `tests.test_study_plant.PlantCases.test_6_6_absence_is_always_absent_and_the_rest_with_probability_30_percent` | pass | killed |
+| s90_entries_not_captured | `tests.test_study_plant.PlantCases.test_6_6_every_phrase_of_a_question_is_captured_and_in_the_transcript` | pass | killed |
+| s90_question_word_points_at_the_answer | `tests.test_study_plant.PlantCases.test_6_6_every_phrase_of_a_question_is_captured_and_in_the_transcript` | pass | killed |
+| s90_follow_up_names_no_subject | `tests.test_study_plant.PlantCases.test_6_6_study_independent_draws_shared_phrase_bank_and_budget` | pass | killed |
+| s90_answering_program_exempt_nowhere | `tests.test_study_plant.PlantCases.test_6_6_shortcut_rules_cell_size_exemptions_and_strict_ceiling` | pass | killed |
+| s90_answering_programs_scored_on_absent | `tests.test_study_plant.PlantCases.test_6_6_shortcut_counts_right_values_and_scores_answering_programs_on_present_questions` | pass | killed |
+| s90_always_absent_only_on_absent | `tests.test_study_plant.PlantCases.test_6_6_shortcut_counts_right_values_and_scores_answering_programs_on_present_questions` | pass | killed |
+| s90_citation_decides | `tests.test_study_plant.PlantCases.test_6_6_shortcut_counts_right_values_and_scores_answering_programs_on_present_questions` | pass | killed |
+| s90_one_step_only | `tests.test_study_plant.PlantCases.test_6_6_shortcut_check_draws_its_own_episodes_until_the_counts_suffice` | pass | killed |
+| s90_score_ends_the_drawing | `tests.test_study_plant.PlantCases.test_6_6_shortcut_check_draws_its_own_episodes_until_the_counts_suffice` | pass | killed |
+| s90_steps_share_a_seed | `tests.test_study_plant.PlantCases.test_6_6_shortcut_check_draws_its_own_episodes_until_the_counts_suffice` | pass | killed |
+| s90_half_steps | `tests.test_study_plant.PlantCases.test_6_6_shortcut_check_draws_its_own_episodes_until_the_counts_suffice` | pass | killed |
+| s90_draw_not_kept | `tests.test_study_plant.PlantCases.test_6_6_shortcut_check_draws_its_own_episodes_until_the_counts_suffice` | pass | killed |
+| s90_study_seed_reused | `tests.test_study_analysis.ComparativeCases.test_6_5_prerequisite_files_bind_digest_and_pass_identity` | pass | killed |
+| s90_old_texts_bound | `tests.test_study_analysis.ComparativeCases.test_6_5_the_texts_in_force_are_bound` | pass | killed |
+| s90_supplementary_generator_eligible | `tests.test_study_analysis.ComparativeCases.test_6_5_current_generator_refused_for_qualification` | pass | killed |
+| s90_absence_floor_returns | `tests.test_study_analysis.ComparativeCases.test_6_6_absent_shares_are_reported_and_do_not_decide` | pass | killed |
+| s90_unchecked_protection_refused | `tests.test_study_qualification.EvidenceCases.test_7_protection_that_could_not_be_checked_is_recorded_unclaimed` | pass | killed |
 
-**148/148 killed.** 98/98 distinct targeted controls passed.
+**173/173 killed.** 107/107 targeted controls passed.
 
-## Files after the focused repair
+## Files under test
 
-- `6eeb563cc62a11673f118d6e6f5cf5b8df42baefe3782cf863609d78902ecfc0` `tools/study/__main__.py`
-- `d9c54bbe498ff2a80fffcb4362a79567fc04b3f601bd6abf65a09134fb3f2ec1` `tools/study/analysis.py`
-- `f2f439d13bb22fa0192c65b1247412de8e4004b68fc3c960e06f69756621aabe` `tools/study/diagnostics.py`
+- `695b5d601237a6d26882537bded4189c806fe8bccf19278bc44e776b4b15f59a` `tools/study/__main__.py`
+- `d618c9e6c2ffc4d0149e7fc3b0707438682c9823dcfa659575f005f379d8962a` `tools/study/analysis.py`
+- `c524054da6a72bcd3ee0dc3217459cc1fc035a32eb62faef35ad5d5e4709f2a9` `tools/study/diagnostics.py`
 - `69f029374a79e3cda815ae915e0323109f3499fd67adcab0ca690b799b2c3a73` `tools/study/isolation.py`
 - `7cf328ef9e7e770b47fe6f545248960718abf97115c9fa02a596d4be0e2d649c` `tools/study/kstar.py`
-- `882049fc9ac1d1a28b2d00d7d36f1b5c505e39f18cdfcb4a340f90969e88131e` `tools/study/mutants.py`
+- `93d9cafaf84c98314ac0a13d7c7db19bff1dea7dc0e3d38dac9bd82db41dffbb` `tools/study/mutants.py`
 - `cd28263a61908e31bab136de4c51537f013c4e5fff1f980fedb687be38d65c4f` `tools/study/phrasebank.py`
-- `c043f7a2d035042dece751a168aaa227ecf810f15ae0881db707ed8455cad2d7` `tools/study/plant.py`
-- `09a949f3b045b23766debbac08637a3cc47c27f8cffe9101dd9826d3162519bc` `tools/study/qualification.py`
-- `907543f91fb4964b3ea765cc8c63d566904fbb81b7db8ca571a3bcca8f316dfe` `tools/study/records.py`
+- `be38cc6d0b3f9c175ff5f2a9d6c997c505108217920eadfb70e805428fb3eb8f` `tools/study/plant.py`
+- `89dca7e7581e458031ca1fecbe528560b197b948963f54b581f95ba63c524a9a` `tools/study/qualification.py`
+- `da4eb2ee43e67ad5204d788ea6856f06570d543f05dbcbc99f5d5993df5f52cf` `tools/study/records.py`
 - `59d7fa864e6df46c7bbe2e09a36044efb8f873543ecece54ef59dff1c935917e` `tools/study/reports.py`
-- `7cb594b9a8b255044ed93e7edbb66c678be88d08944f9cb51e35bbed4ab798c1` `tests/test_study_analysis.py`
+- `493fdd4921bdbfc503a37a09af3bda936464823c2ea01b46282bf2242444d7c4` `tests/test_study_analysis.py`
 - `0af671d07b70e1fee83146fd92cc8da08d1ebc684362089feb2ae2e7ac69b866` `tests/test_study_kstar.py`
-- `3984f997f1614d451176a85976e00ca93ea9e68ae658f77e5436724817556754` `tests/test_study_plant.py`
-- `f7dd550d4bf436dd90fa777871bb6d933017063c5eed4426786b58f809187d5f` `tests/test_study_qualification.py`
+- `750eaf99b265aa5e449c774d0d7cec7f725f0bbe022692b57e5d091ef337d398` `tests/test_study_plant.py`
+- `224b3aa5aeaeb4c5856fd4cd78efe6ea6dfbd85d67cf3ef3bc81cbc315ebdf29` `tests/test_study_qualification.py`
 - `7a5422d4fb78fcb06153e911b2c8fad8e0dff540dfe67d85d9db873f794b0574` `tests/test_study_reports.py`

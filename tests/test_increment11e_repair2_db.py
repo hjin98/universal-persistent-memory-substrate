@@ -253,6 +253,8 @@ class AdmissionAndMetadata(prior.ReviewFixture):
         needle, task = word(), word("spent")
         phrase = f"{needle} review admission metadata"
         revision = self.put(phrase)
+        self.build()
+        self.build(tier="A")              # no query is embedded without a tier that can use it (F-CT3-02)
         caller, allowance = self.caller_task(task)
         escalation.reserve_engine(self.inst.delivery, caller, allowance, self.inst.delivery.initial_engine_ms)
         with patch.dict(search.CLASS_CAPS, {"recall": (1.0, 2, 4_000)}):
@@ -334,6 +336,7 @@ class ProjectionBoundaries(prior.ReviewFixture):
         cp = {**fields(task), "objective": needle, "artifact_refs": [], "obligation_refs": [], "decision_refs": []}
         self.assertIsNone(self.checkpoint(cp, self.mcp, declarations=NONE)["error"])
         with patch.object(overview, "time", SCAN_CLOCK), patch.object(
+                search.similarity, "ready_scopes", lambda *args, **kwargs: {self.scope}), patch.object(
                 search, "_metadata_window", side_effect=search.MetadataBudget), patch.object(
                 search, "_query_vector", return_value=(None, "embedding_model", 0)) as vector:
             out = self.send(self.mcp, "get_context", detail="index", task_ref=task)

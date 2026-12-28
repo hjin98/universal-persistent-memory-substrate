@@ -12,7 +12,8 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from upms import archive, authz, config, coordination, delivery, embedding, index, label_index, lexical, reads, search, similarity, worker
+from upms import archive, authz, config, coordination, crypto, delivery, embedding, index, label_index, lexical, reads, search, similarity, worker
+from upms.committer import request_ref
 from upms.errors import UpmsError
 from upms.ids import new_id
 from upms.index_jobs import APPEND, MERGE, REBUILD
@@ -159,7 +160,7 @@ class EarlierIdentityPurge(ChunkAmendment):
                                         (target,))[0]
             else:
                 deletion_id = self.drop([target], self.owner)["deletion_id"]
-            self.finish_purge(deletion_id, states=("complete",))
+            self.finish_purge(deletion_id, states=("managed_complete",))
 
         self.assertNotIn(old.identity, {part.identity for part in self.descriptors()})
         self.assertEqual(self.sql("SELECT segment_id FROM serving.a_body WHERE segment_id=%s", (old.identity,)), [])
@@ -292,7 +293,7 @@ class ChunkCoverage(ChunkAmendment):
         self.assertIsNone(self.envelope(out)["error"])
         result = json.loads(out["result"])
         self.assertEqual(result["items"][0]["expansion"]["byte_range"], [0, len(text.encode())])
-        self.assertIn("\n" + text + "\n", out["content"])
+        self.assertIn(text, [json.loads(line) for line in out["content"].splitlines() if line.startswith('"')])
 
     def test_CH2_one_overlong_input_does_not_discard_the_other_passages(self):
         revision = self.capture_text("# First\nkept\n# Second\nrejected\n# Third\nkept\n")
@@ -783,18 +784,368 @@ class CoordinationLabels(EmbeddingCase):
         _, offline = self.offer(key="database")
         self.assertNotIn(first["revision_id"], {item["revision_id"] for item in offline["similar_open_records"]})
 
+    def test_p55c_the_vector_of_a_label_keeps_the_time_of_the_label(self):
+        """D4 §15 (Amendment 15): a late vector is not published. That a try failed is recorded at any time."""
+        while self.d._embed_labels_once():
+            pass
+        subject = self.create(key="a label whose vector is late")["key_id"]
+        cache, model, shift = self.inst.committer.key_cache, self.model_binding.get(), [0.0]
+        clock, infer = cache.clock, model.query
+        rows = "SELECT sealed IS NULL, reason FROM serving.a_label WHERE revision_id = %s", (subject,)
+
+        def slow(text):
+            shift[0] += 60
+            return infer(text)
+
+        def fails(_text):
+            shift[0] += 60
+            raise UpmsError("payload_unavailable", reason="embedding_inference")
+
+        with patch.object(cache, "clock", lambda: clock() + shift[0]):
+            with patch.object(model, "query", slow):
+                try:
+                    self.assertTrue(self.d._embed_labels_once())
+                except UpmsError as error:
+                    self.fail(f"the attempt that was late is not recorded as failed: {error.to_dict()}")
+            self.assertEqual(self.sql(*rows), [(True, "key_deadline")])
+            self.sql("DELETE FROM serving.a_label WHERE revision_id = %s", (subject,))
+            with patch.object(model, "query", fails):
+                try:
+                    self.assertTrue(self.d._embed_labels_once())
+                except UpmsError as error:
+                    self.fail(f"the old time refused the record of a failure: {error.to_dict()}")
+            self.assertEqual(self.sql(*rows), [(True, "embedding_inference")])
+
+    def test_p43r2_no_label_is_embedded_under_a_reserved_identity(self):
+        """D4 §6.2 (F-B40-01): the model gets no input for a call whose identity a pending log entry holds."""
+        self.create(key="cache-choice")
+        with patch.object(embedding, "request_vector", wraps=embedding.request_vector) as infer:
+            with patch.object(self.inst.committer, "pending_request", return_value=True):
+                out = self.envelope(self.send(self.mcp, "record_coordination", request_id=new_id(), kind="commitment",
+                                              key="database", value="due", declarations=NONE))
+            self.assertEqual((out["error"], infer.call_count), ({"error": "idempotency_conflict"}, 0))
+            self.offer(key="database")
+            self.assertEqual(infer.call_count, 1)
+
+
+class OfferDuringOutage(EmbeddingCase):
+    def test_p37r3_an_outage_while_an_offer_is_prepared_removes_no_match(self):
+        """D4 §12.1 item 1, §15 (F-B29-06): one failed answer of the KMS, for the vector of a candidate or of the named
+        key. The request is refused, nothing is stored for it, and its repeat names the match of a healthy read."""
+        kind = "blocker"
+        healthy = self.create(key="db-choice", kind=kind)
+        named = self.create(key="database", kind="commitment")
+        while self.d._embed_labels_once():
+            pass
+        native = coordination._open
+
+        def revision_of(key):
+            return self.sql("SELECT revision_id FROM canonical.key_registry_entry WHERE key_id = %s", (key,))[0][0]
+
+        def send(key, request):
+            out = self.send(self.mcp, "record_coordination", request_id=request, kind=kind, key=key,
+                            value="blocked on the database choice", declarations=NONE)
+            return self.envelope(out)["error"], json.loads(out["result"] or "{}").get("key_offer")
+
+        def matches(offer):
+            return [row["revision_id"] for row in offer["similar_open_records"]]
+
+        by_id = {"key_id": named["key_id"]}
+        for key, away in (("database", healthy), (by_id, healthy), (by_id, named)):
+            revision, calls, request = revision_of(away["key_id"]), [], new_id()
+
+            def once(conn, committer, subject, purpose, sealed, revision=revision, calls=calls):
+                if subject == revision and purpose == label_index._PURPOSE and not calls:
+                    calls.append(purpose)
+                    raise crypto.KmsUnavailable()
+                return native(conn, committer, subject, purpose, sealed)
+
+            with self.subTest(key=key, away=away["key_id"]):
+                stored = self.sql("SELECT count(*) FROM canonical.idempotency")
+                with patch.object(coordination, "_open", once):
+                    error, _ = send(key, request)
+                    self.assertEqual(calls, [label_index._PURPOSE])
+                    self.assertEqual((error or {}).get("reason"), "kms", "the offer was made without the match")
+                    self.assertEqual(self.sql("SELECT count(*) FROM canonical.idempotency"), stored)
+                    error, offer = send(key, request)
+                self.assertIsNone(error)
+                self.assertIn(healthy["revision_id"], matches(offer))
+                self.assertNotIn("criteria_unevaluated", offer)
+        with self.subTest("a named key that the caller may not read"):
+            secret, readable = revision_of(named["key_id"]), authz.readable
+            args = {"kind": kind, "key": by_id, "value": "blocked", "declarations": NONE}
+            with patch.object(coordination, "_open", side_effect=crypto.KmsUnavailable) as opened, \
+                    patch.object(authz, "readable", lambda conn, who, ref, *more: ref != secret and readable(conn, who, ref, *more)):
+                answer = coordination._prepare_offer(self.inst.committer, authz.Caller(self.ids["owner"]), self.scope,
+                                                     new_id(), args, self.d.processing)
+            self.assertEqual(answer, (frozenset(), None, False, None), "the outage tells that the key is there")
+            opened.assert_not_called()
+
+
+class OfferDuringPublication(EmbeddingCase):
+    def test_p46r_offer_keeps_the_gap_from_a_candidate_opened_at_commit(self):
+        kind, key, request = "ownership_claim", "coverage marker", new_id()
+        args = {"kind": kind, "key": key, "value": "compare the coverage marker", "declarations": NONE}
+        prepare = coordination._prepare_offer
+        late = []
+
+        def open_candidate(*values, **options):
+            prepared = prepare(*values, **options)
+            if values[3] == request:
+                self.assertEqual(prepared[3][1], set())
+                late.append(self.create(kind=kind, key=key))
+                self.assertEqual(self.sql("SELECT sealed FROM serving.a_label WHERE revision_id = %s",
+                                          (late[0]["key_id"],)), [])
+            return prepared
+
+        def offer():
+            reply = self.send(self.mcp, "record_coordination", request_id=request, **args)
+            self.assertIsNone(self.envelope(reply)["error"])
+            return json.loads(reply["result"])["key_offer"]
+
+        with patch.object(coordination, "_prepare_offer", open_candidate):
+            first = offer()
+        self.assertEqual([row["revision_id"] for row in first["similar_open_records"]], [late[0]["revision_id"]])
+        reason = [{"criterion": "label_embedding", "reason": "stored_vector_unavailable"}]
+        self.assertEqual(first.get("criteria_unevaluated"), reason)
+        while self.d._embed_labels_once():
+            pass
+        self.assertEqual(self.sql("SELECT sealed IS NOT NULL FROM serving.a_label WHERE revision_id = %s",
+                                  (late[0]["key_id"],)), [(True,)])
+        again = offer()
+        self.assertEqual(again["offer_id"], first["offer_id"])
+        self.assertEqual(again.get("criteria_unevaluated"), reason)
+
+    def test_p42_a_vector_published_between_comparison_and_commit_is_compared(self):
+        """W-80: a readable vector publication can invalidate preparation, but no exhausted offer is committed."""
+        kind = "interface_agreement"
+        healthy = self.create(key="db-choice", kind=kind)
+        named = self.create(key="database", kind="commitment")
+        prepare = coordination._prepare_offer
+        args = {"kind": kind, "value": "agreed on the database choice", "declarations": NONE}
+        model = self.model_binding.get()
+        by_id = {"key_id": named["key_id"]}
+
+        def drop(away):
+            self.sql("DELETE FROM serving.a_label WHERE revision_id = (SELECT revision_id FROM"
+                     " canonical.key_registry_entry WHERE key_id = %s)", (away["key_id"],))
+
+        def publish(away, *, vector=None):
+            drop(away)
+            if vector is not None:
+                with patch.object(model, "query", return_value=vector):
+                    self.assertTrue(self.d._embed_labels_once())
+            else:
+                self.assertTrue(self.d._embed_labels_once())
+
+        def send(key, request):
+            return self.send(self.mcp, "record_coordination", request_id=request, key=key, **args)
+
+        def count(table):
+            return self.sql(f"SELECT count(*) FROM canonical.{table}")[0][0]
+
+        def request_rows(request):
+            committer, owner = self.inst.committer, self.ids["owner"]
+            binding = request_ref(committer.request_key, self.tenant, owner, request)
+            return self.sql(
+                "SELECT i.outcome, i.result_ref, i.log_position FROM canonical.idempotency i"
+                " JOIN canonical.result_record r ON r.result_id = i.result_ref"
+                " WHERE i.principal = %s AND i.request_ref = %s AND r.operation = 'record_coordination'",
+                (owner, binding))
+
+        def expect_offer(out, request, refs):
+            self.assertIsNone(self.envelope(out)["error"])
+            offer = json.loads(out["result"])["key_offer"]
+            self.assertEqual([row["revision_id"] for row in offer["similar_open_records"]], refs)
+            self.assertEqual(request_rows(request), [("committed", offer["offer_id"], None)])
+            self.assertEqual(self.sql("SELECT entry_kind FROM canonical.release WHERE key_offer_ref = %s",
+                                      (offer["offer_id"],)), [("content",)])
+            return offer
+
+        def during(request, change, *, every=False):
+            tries = []
+
+            def after(*values, **options):
+                result = prepare(*values, **options)
+                if values[3] == request:
+                    tries.append(result)
+                    self.assertLessEqual(len(tries), 5, "a sixth preparation would exceed the retry limit")
+                    if every or len(tries) == 1:
+                        change()
+                return result
+
+            return tries, patch.object(coordination, "_prepare_offer", after)
+
+        self.assertTrue(self.d._embed_labels_once())
+        self.assertTrue(self.d._embed_labels_once())
+        match = [healthy["revision_id"]]
+        with self.subTest("no lexical similarity"):
+            request = new_id()
+            drop(healthy)
+            expect_offer(send("database", request), request, [])
+            publish(healthy)
+
+        for key, away, replace_vector in (("database", healthy, False), ("database", healthy, True),
+                                          (by_id, named, False)):
+            with self.subTest(key=key, replacement=replace_vector):
+                if replace_vector:
+                    publish(away, vector=-model.query("database"))
+                else:
+                    drop(away)
+                request, before = new_id(), [count(table) for table in (
+                    "result_record", "coordination", "key_registry_entry")]
+                tries, cut = during(request, lambda: publish(away))
+                with cut:
+                    offer = expect_offer(send(key, request), request, match)
+                self.assertEqual(len(tries), 2)
+                self.assertEqual([count(table) for table in ("result_record", "coordination", "key_registry_entry")],
+                                 [before[0] + 1, *before[1:]])
+                self.assertNotIn("criteria_unevaluated", offer)
+                if replace_vector:
+                    self.assertFalse(tries[0][0], "the replaced vector already matched")
+
+        for key, away in (("database", healthy), (by_id, named)):
+            with self.subTest(exhaustion=key):
+                request = new_id()
+                before = [count(table) for table in ("idempotency", "result_record", "release")]
+                tries, cut = during(request, lambda: publish(away), every=True)
+                with cut, patch.object(self.inst.logged.log, "append", wraps=self.inst.logged.log.append) as append:
+                    out = self.ok(self.mcp, "record_coordination", request_id=request, key=key, **args)
+                append.assert_not_called()
+                self.assertEqual(len(tries), 5)
+                envelope = self.envelope(out)
+                self.assertEqual(envelope["error"], {"error": "processing_deferred", "reason": "comparison_changed"})
+                self.assertEqual((envelope["counts"], envelope["next_calls"]), ({}, []))
+                self.assertEqual((out["result"], out["content"], out["right_id"]), (None, None, None))
+                self.assertEqual(request_rows(request), [])
+                self.assertEqual([count(table) for table in ("idempotency", "result_record", "release")],
+                                 [before[0], before[1], before[2] + 1])
+                self.assertEqual(self.sql(
+                    "SELECT entry_kind, c_ref, e_ref, released_revisions, session_id, key_offer_ref"
+                    " FROM canonical.release WHERE release_id = %s", (envelope["release_record_ref"],)),
+                    [("size_only", 0, self.inst.delivery.sizer.count(out["envelope"]), [], self.mcp.session_id, None)])
+                expect_offer(send(key, request), request, match)
+                self.assertEqual(count("result_record"), before[1] + 1)
+
+        with self.subTest("hidden publication has no comparison effect"):
+            request = new_id()
+            tries, cut = during(request, lambda: None)
+            with cut:
+                baseline_out = send("database", request)
+                baseline = expect_offer(baseline_out, request, match)
+            baseline_tries = len(tries)
+            hidden = self.create(key="data store choice", kind=kind)
+            readable, together = authz.readable, authz.readable_revisions
+            try:
+                request = new_id()
+                vector = model.query("database")
+                tries, cut = during(request, lambda: publish(hidden, vector=vector), every=True)
+                with cut, patch.object(authz, "readable", lambda conn, caller, ref, *args:
+                                       ref != hidden["revision_id"] and readable(conn, caller, ref, *args)), \
+                        patch.object(authz, "readable_revisions", lambda conn, caller, refs, *args:
+                                     together(conn, caller, refs, *args) - {hidden["revision_id"]}):
+                    hidden_out = send("database", request)
+                    offer = expect_offer(hidden_out, request, match)
+                self.assertEqual([(len(tries), hidden_out["content"]), self.envelope(hidden_out)["error"]],
+                                 [(baseline_tries, baseline_out["content"]), None])
+                self.assertEqual({**offer, "offer_id": baseline["offer_id"]}, baseline)
+            finally:
+                self.close_record(hidden["revision_id"])
+
+        with self.subTest("identifier-only match"):
+            identifier = {"system": "fixture", "identifier": "W80 exact match"}
+            exact = self.create(kind=kind, key=identifier)
+            request = new_id()
+            tries, cut = during(request, lambda: publish(healthy), every=True)
+            with cut:
+                offer = expect_offer(send(identifier, request), request, [exact["revision_id"]])
+            self.assertEqual(len(tries), 1)
+            self.assertNotIn("criteria_unevaluated", offer)
+            self.close_record(exact["revision_id"])
+
+        with self.subTest("request-local inference timeout"):
+            request, release_inference, ended = new_id(), Event(), Event()
+
+            def slow(*args, **kwargs):
+                try:
+                    self.assertTrue(release_inference.wait(15))
+                    return np.empty(embedding.DIMENSIONS, dtype=np.float32)
+                finally:
+                    ended.set()
+
+            tries, cut = during(request, lambda: None)
+            with cut, patch.object(model, "query", slow), patch.object(embedding, "FOREGROUND_SECONDS", 0):
+                try:
+                    offer = expect_offer(send("database", request), request, [])
+                finally:
+                    release_inference.set()
+                    self.assertTrue(ended.wait(15))
+            self.assertEqual(offer["criteria_unevaluated"], [
+                {"criterion": "label_embedding", "reason": "embedding_timeout"}])
+            self.assertEqual(len(tries), 1)
+
+        with self.subTest("named key became processor-ineligible before commit"):
+            request = new_id()
+
+            def publish_then_disable():
+                publish(healthy)
+                self.ok(self.owner, "add_restriction_tag", request_id=new_id(), target=named["key_id"], tag="embargo")
+
+            tries, cut = during(request, publish_then_disable)
+            with cut, patch.object(authz, "tags_allow", return_value=True):
+                expect_offer(send(by_id, request), request, [])
+            self.assertEqual(len(tries), 1)
+
+    def test_p42r_an_offer_names_a_record_that_takes_a_compared_key_before_the_commit(self):
+        """D4 §12.1 item 1 (F-P42R-02): its label is as similar as the one that was compared. If a compared vector is
+        removed meanwhile, the match stays, and the offer says that not every label could be compared."""
+        kind = "blocker"
+        first = self.create(key={"system": "fixture", "identifier": new_id()}, kind=kind,
+                            choice={"new": {"label": "db-choice", "language": "en"}})
+        while self.d._embed_labels_once():
+            pass
+        prepare = coordination._prepare_offer
+
+        def offered(between):
+            def then(*arguments, **options):
+                try:
+                    return prepare(*arguments, **options)
+                finally:
+                    while todo:
+                        todo.pop()()
+
+            todo = [between]
+            with patch.object(coordination, "_prepare_offer", then):
+                _, offer = self.offer(key="database", kind=kind)
+            return [row["revision_id"] for row in offer["similar_open_records"]], offer.get("criteria_unevaluated")
+
+        args, choice = self.offer(key={"key_id": first["key_id"]}, kind=kind)
+        second = []
+
+        def reuse():
+            answer = self.write(args, choice, {"reuse": first["key_id"]})
+            self.assertIsNone(answer["error"])
+            second.append(answer["result"]["revision_id"])
+
+        self.assertEqual(offered(reuse), ([first["revision_id"], *second], None))
+        self.assertEqual(len(second), 1)
+        both = [first["revision_id"], *second]
+        self.assertEqual(offered(lambda: self.sql("DELETE FROM serving.a_label")),
+                         (both, [{"criterion": "label_embedding", "reason": "stored_vector_unavailable"}]))
+        self.assertEqual(offered(lambda: None)[0], [], "the label alone is not similar")
+
+
 class ProtectedOffer(EmbeddingCase):
     def test_T55_C04_protected_first_offer_never_calls_model(self):
         candidate = self.create(key="db-choice")
         self.assertTrue(self.d._embed_labels_once())
         model = self.model_binding.get()
         with patch.object(model, "query", wraps=model.query) as infer:
-            _, offer = self.offer(key="database", restriction_tags=["embargo"])
-            infer.assert_not_called()
-            refs = {item["revision_id"] for item in offer["similar_open_records"]}
-            self.assertNotIn(candidate["revision_id"], refs)
-            _, exact = self.offer(key="db-choice", restriction_tags=["embargo"])
-            self.assertIn(candidate["revision_id"], {item["revision_id"] for item in exact["similar_open_records"]})
+            for conn in (self.mcp, self.owner):         # nobody names a tag while recording (W-111): no offer, no model
+                out = self.send(conn, "record_coordination", request_id=new_id(), kind="commitment", key="database",
+                                value="implementation due", declarations=NONE, restriction_tags=["embargo"])
+                self.assertEqual(self.envelope(out)["error"]["error"], "plan_invalid")
+                self.assertIsNone(out["result"])
             infer.assert_not_called()
         # A readable registry entry can still be ineligible for the processor.
         self.ok(self.owner, "add_restriction_tag", request_id=new_id(), target=candidate["key_id"], tag="embargo")
@@ -867,7 +1218,7 @@ class StalledOffer(EmbeddingCase):
                     self.assertFalse(finished.is_set(), "a timed-out offer must return before native inference exits")
                     self.assertTrue(observed["options"].terminate, "timeout must cancel native inference")
                     self.assertEqual(observed["timeout"], embedding.FOREGROUND_SECONDS)
-                    self.assertEqual(self.d.processing.status()["index_in_flight"], 1)
+                    self.assertEqual(self.d.processing.cut()[2]["index_in_flight"], 1)
                     self.assertNotIn(candidate["revision_id"],
                                      {item["revision_id"] for item in result["similar_open_records"]})
                 finally:
@@ -1212,6 +1563,68 @@ class RoundThreeLabels(EmbeddingCase):
         self.assertNotIn("criteria_unevaluated", complete)
 
 
+class LabelsInAnOutage(EmbeddingCase):
+    def test_p84_a_label_that_meets_an_outage_of_the_key_store_waits_and_comes_back(self):
+        """D4 §§5.2, 9.2, 23 (F-CE-01): each try is an attempt with its manifest, and one that is known to have failed is
+        recorded as failed. So a step every half second must not be a try. What waits is reported (§12.1)."""
+        while self.d._embed_labels_once():
+            pass
+        kms, cache = self.inst.committer.kms, self.inst.committer.key_cache
+        self.addCleanup(setattr, kms, "available", True)
+
+        def away():
+            with cache._lock:
+                cache._entries.clear()                  # as if the minute of every key had passed
+            kms.available = False
+
+        def step():
+            """One step as the daemon's loop makes it: what is refused is logged, and the next step comes."""
+            try:
+                return self.d._embed_labels_once()
+            except UpmsError as error:
+                return error.to_dict()
+
+        def attempts(subject):
+            return sorted(self.sql(
+                "SELECT p.outcome, p.output_coverage->>'reason' FROM canonical.processing p JOIN canonical.input_manifest m"
+                " ON m.manifest_id = p.input_manifest_ref WHERE m.input_revisions->0->>'revision_id' = %s", (subject,)))
+
+        for place in ("before the label is opened", "before its vector is sealed"):
+            with self.subTest(place):
+                kms.available = True
+                opening = place == "before the label is opened"
+                kind = "blocker" if opening else "commitment"          # an offer is compared with all of its kind
+                subject = self.create(key=f"outage database {kind}", kind=kind)["key_id"]
+
+                def cut(point):
+                    if point == "processing.after_input_before_outcome":
+                        away()
+
+                if opening:
+                    away()
+                with patch.object(self.inst, "failpoints", Mock(hit=cut)):
+                    for tries, wait in ((1, 30), (2, 60), (3, 120)):
+                        stepped = [step() for _ in range(10)]
+                        self.assertEqual(stepped, [True] + [False] * 9)
+                        self.assertEqual(attempts(subject), [("failed", "kms")] * tries + [("uncertain", None)] * tries)
+                        (reason, sealed, left), = self.sql(
+                            "SELECT reason, sealed, extract(epoch FROM retry_after - clock_timestamp())::float"
+                            " FROM serving.a_label WHERE revision_id = %s", (subject,))
+                        self.assertEqual((reason, sealed, left is None), ("kms", None, False))
+                        self.assertTrue(wait - 25 < left <= wait, left)
+                        self.sql("UPDATE serving.a_label SET retry_after = clock_timestamp() - interval '1 second'"
+                                 " WHERE revision_id = %s", (subject,))
+                        kms.available = not opening             # the second outage begins anew in each try
+                kms.available = True
+                limitation = {"criterion": "label_embedding", "reason": "stored_vector_unavailable"}
+                _, offer = self.offer(key="outage storage", kind=kind)
+                self.assertIn(limitation, offer.get("criteria_unevaluated") or [])
+                self.assertEqual([self.d._embed_labels_once() for _ in range(2)], [True, False])
+                self.assertIn(("completed", None), attempts(subject))
+                _, offer = self.offer(key="outage storage", kind=kind)
+                self.assertNotIn("criteria_unevaluated", offer)
+
+
 class RoundThreeCarry(EmbeddingCase):
     def test_X27_A01_carried_plaintext_is_released_before_new_inputs_are_embedded(self):
         import gc
@@ -1263,14 +1676,18 @@ class RoundFourLabels(EmbeddingCase):
         self.assertEqual(self.sql("SELECT sealed IS NOT NULL FROM serving.a_label WHERE revision_id = %s",
                                   (fresh["key_id"],)), [(True,)])
 
-    def test_T55_R4A02_retried_offer_reports_current_vector_availability(self):
-        self.create(key="unembedded retry database")
-        args = {"kind": "commitment", "key": "unembedded retry storage", "value": "implementation due",
+    def test_p46_retried_offer_keeps_a_readable_missing_input(self):
+        self.create(key="notification policy", kind="blocker")
+        while self.d._embed_labels_once():
+            pass
+        missing = self.create(key="db-choice", kind="blocker")
+        args = {"kind": "blocker", "key": "database", "value": "implementation due",
                 "declarations": NONE}
         request = new_id()
         first = json.loads(self.send(self.mcp, "record_coordination", request_id=request, **args)["result"])
-        self.assertIn({"criterion": "label_embedding", "reason": "stored_vector_unavailable"},
-                      first["key_offer"].get("criteria_unevaluated") or [])
+        limitation = {"criterion": "label_embedding", "reason": "stored_vector_unavailable"}
+        self.assertNotIn(missing["revision_id"], {row["revision_id"] for row in first["key_offer"]["similar_open_records"]})
+        self.assertEqual(first["key_offer"].get("criteria_unevaluated"), [limitation])
         # The class shares its database: make any waiting retry due, then embed everything.
         self.sql("UPDATE serving.a_label SET retry_after = clock_timestamp() - interval '1 second'"
                  " WHERE retry_after IS NOT NULL")
@@ -1278,7 +1695,44 @@ class RoundFourLabels(EmbeddingCase):
             pass
         retried = json.loads(self.send(self.mcp, "record_coordination", request_id=request, **args)["result"])
         self.assertEqual(retried["key_offer"]["offer_id"], first["key_offer"]["offer_id"])
-        self.assertNotIn("criteria_unevaluated", retried["key_offer"])
+        self.assertEqual(retried["key_offer"].get("criteria_unevaluated"), [limitation])
+        self.assertEqual(retried["key_offer"]["similar_open_records"], first["key_offer"]["similar_open_records"])
+        _, fresh = self.offer(**args)
+        self.assertIn(missing["revision_id"], {row["revision_id"] for row in fresh["similar_open_records"]})
+        self.policy(["upms.lang"])
+        replay = self.send(self.mcp, "record_coordination", offer_ref=first["key_offer"]["offer_id"])
+        self.assertEqual(json.loads(replay["result"])["key_offer"].get("criteria_unevaluated"), [limitation])
+        restricted = self.ok(self.owner, "add_restriction_tag", request_id=new_id(),
+                             target=missing["revision_id"], tag="embargo")
+        self.assertEqual(restricted["outcome"], "committed")
+        hidden = self.send(self.mcp, "record_coordination", offer_ref=first["key_offer"]["offer_id"])
+        self.assertNotIn("criteria_unevaluated", json.loads(hidden["result"])["key_offer"])
+        self.assertNotIn(missing["revision_id"], hidden["content"])
+
+    def test_p46_retried_offer_keeps_a_missing_named_key_only_while_readable(self):
+        kind = "interface_agreement"
+        candidate = self.create(key={"system": "fixture", "identifier": new_id()}, kind=kind,
+                                choice={"new": {"label": "db-choice", "language": "en"}})
+        while self.d._embed_labels_once():
+            pass
+        named = self.create(key="database")
+        _, first = self.offer(key={"key_id": named["key_id"]}, kind=kind)
+        limitation = {"criterion": "label_embedding", "reason": "stored_vector_unavailable"}
+        self.assertEqual(first.get("criteria_unevaluated"), [limitation])
+        while self.d._embed_labels_once():
+            pass
+        _, fresh = self.offer(key={"key_id": named["key_id"]}, kind=kind)
+        self.assertIn(candidate["revision_id"], {row["revision_id"] for row in fresh["similar_open_records"]})
+
+        def redeliver():
+            out = self.send(self.mcp, "record_coordination", offer_ref=first["offer_id"])
+            return json.loads(out["result"])["key_offer"]
+
+        self.assertEqual(redeliver().get("criteria_unevaluated"), [limitation])
+        restricted = self.ok(self.owner, "add_restriction_tag", request_id=new_id(),
+                             target=named["key_id"], tag="embargo")
+        self.assertEqual(restricted["outcome"], "committed")
+        self.assertNotIn("criteria_unevaluated", redeliver())
 
 
 class RoundFiveLabels(EmbeddingCase):
@@ -1297,10 +1751,13 @@ class RoundFiveLabels(EmbeddingCase):
         self.assertNotIn("criteria_unevaluated", first["key_offer"])
         # A readable candidate without a stored vector appears after the offer was stored.
         self.create(key="late label gamma")
-        retried = json.loads(self.send(self.mcp, "record_coordination", request_id=request, **args)["result"])
+        out = self.send(self.mcp, "record_coordination", request_id=request, **args)
+        retried = json.loads(out["result"])
         self.assertEqual(retried["key_offer"]["offer_id"], first["key_offer"]["offer_id"])
         self.assertIn({"criterion": "label_embedding", "reason": "stored_vector_unavailable"},
                       retried["key_offer"].get("criteria_unevaluated") or [])
+        # The text carries the limitation too (D4 §10.5, D1 F-49).
+        self.assertIn("\nNot evaluated: label_embedding (stored_vector_unavailable).\n", out["content"])
 
 
 class RoundSixLabels(EmbeddingCase):
@@ -1435,7 +1892,7 @@ class RoundSevenLabels(EmbeddingCase):
             try:
                 return native_prepare(*arguments, **options)
             finally:
-                self.sql("UPDATE canonical.coordination SET status = 'withdrawn' WHERE revision_id = %s",
+                self.sql("UPDATE canonical.record SET restriction_tags = ARRAY['embargo'] WHERE revision_id = %s",
                          (failing["revision_id"],))
 
         try:
@@ -1499,7 +1956,7 @@ class RoundEightLabels(EmbeddingCase):
                     try:
                         return native_prepare(*arguments, **options)
                     finally:
-                        self.sql("UPDATE canonical.coordination SET status = 'withdrawn' WHERE revision_id = %s",
+                        self.sql("UPDATE canonical.record SET archive_state = 'archived' WHERE revision_id = %s",
                                  (failing["revision_id"],))
 
                 results = self.sql("SELECT count(*) FROM canonical.idempotency")[0][0]
@@ -1514,7 +1971,7 @@ class RoundEightLabels(EmbeddingCase):
                     self.assertEqual((refused["error"] or {}).get("error"), "payload_unavailable", refused)
                     self.assertEqual(self.sql("SELECT count(*) FROM canonical.idempotency")[0][0], results)
                 finally:
-                    self.sql("UPDATE canonical.coordination SET status = 'withdrawn' WHERE revision_id = %s",
+                    self.sql("UPDATE canonical.record SET archive_state = 'archived' WHERE revision_id = %s",
                              (failing["revision_id"],))
                 # With the failing candidate gone, the same request prepares afresh and names
                 # the same records as the history that never had it.

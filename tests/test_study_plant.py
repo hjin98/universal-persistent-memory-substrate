@@ -13,12 +13,17 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from tools.study import diagnostics, isolation, plant
+from tools.study import diagnostics, isolation, phrasebank, plant
 from tools.study.qualification import _identities
-from tools.study.records import CLASSES, LANGUAGES, canonical, digest, read
+from tools.study.records import CLASSES, LANGUAGES, canonical, digest, read, write
 from upms.mcp import tool_args
+from upms.refsize import ReferenceTokens
 
+
+def token_path():
+    return Path(os.environ["UPMS_TOKENIZER_DIR"]) / "tokenizer/o200k_base.tiktoken"
 
 
 class PlantCases(unittest.TestCase):
@@ -164,7 +169,7 @@ class PlantCases(unittest.TestCase):
         main = plant.episodes((1 << 128) + 5, development=10, held_out=10, category_minimum=1,
                               purpose="comparative", historical_fixture=True)
         supplemental = plant.episodes((1 << 128) + 5, development=0, held_out=555, category_minimum=0,
-                                      purpose="supplementary")
+                                      purpose="supplementary", context_budget=300, tokenizer_path=token_path())
         bench = plant.episodes((1 << 128) + 5, development=10, held_out=10, category_minimum=1,
                                bench=True, purpose="comparative", historical_fixture=True)
         def origins(pairs):
@@ -223,7 +228,7 @@ class PlantCases(unittest.TestCase):
     def test_10_6_commands_only_for_qualification_with_private_live_target(self):
         self.assertTrue(all(not public["commands"] for public, _ in self.pairs + self.bench))
         cases = plant.episodes((1 << 128) + 101, development=8, held_out=0, category_minimum=0,
-                               purpose="supplementary")
+                               purpose="supplementary", context_budget=300, tokenizer_path=token_path())
         for public, oracle in cases:
             self.assertEqual(len(public["commands"]), 2)
             self.assertEqual({key["operation"] for key in oracle["command_keys"]}, {"correct", "delete"})
@@ -301,7 +306,6 @@ class PlantCases(unittest.TestCase):
         pairs = plant.episodes(seed, development=100, **settings)
         self.assertEqual(digest(pairs[:5]), digest(plant.episodes(seed, development=5, **settings)))
         self.assertTrue(all(len(set(forms)) >= 30 for forms in BANK.values()))
-        fields = collections.defaultdict(set)
         wrappers = collections.defaultdict(set)
         self.assertEqual(len({oracle["seed"] for _, oracle in pairs}), len(pairs))
         long = total = 0
@@ -309,8 +313,8 @@ class PlantCases(unittest.TestCase):
             self.assertEqual(oracle["phrase_bank"], IDENTITY)
             self.assertEqual(oracle["version"], plant.GENERATOR)
             plant.validate_question_locators(public, oracle)
-            captures = [(text, tokenizer.count(text))
-                        for event in public["events"] if (text := event["arguments"]["text"])]
+            paragraphs = [(text, tokenizer.count(text)) for event in public["events"]
+                          for text in event["arguments"]["text"].split("\n\n")]
             events = {row["id"]: row["arguments"]["text"] for row in public["events"]}
             for fact in oracle["facts"]:
                 for phase, span in zip(fact["stages"], fact["thread_spans"], strict=True):
@@ -319,53 +323,291 @@ class PlantCases(unittest.TestCase):
                     for source in (choice for forms in sources for choice in forms):
                         text = text.replace(source, "{record}")
                     wrappers[public["language"], phase].add(text)
-            for question, answer in zip(public["questions"], oracle["answers"], strict=True):
+            for question in public["questions"]:
                 total += 1
                 subject_totals = []
                 for part in question["parts"]:
-                    fields[part["field_phrase"]].add(answer["verdict"])
-                    subject_totals.append(sum(n for text, n in captures if part["subject_phrase"] in text))
+                    # Only paragraphs that name the subject count: a system may return paragraphs.
+                    subject_totals.append(sum(n for text, n in paragraphs if part["subject_phrase"] in text))
                 long += min(subject_totals) >= 600
         self.assertEqual(len(wrappers), 12)
         self.assertTrue(all(len(forms) >= 25 and forms <= set(BANK[language])
                             for (language, _), forms in wrappers.items()))
         self.assertGreaterEqual(2 * long, total)
-        self.assertGreater(sum(len(verdicts) == 2 for verdicts in fields.values()), len(fields) * 0.75)
 
-    def test_6_6_shortcut_rules_cell_size_exemption_and_strict_ceiling(self):
-        category = "absence_and_abstention"
-        sizes = collections.Counter({(category, "en"): 20, (category, "zh"): 19, ("continuation", "en"): 20})
-        hits = collections.Counter({(category, "en", "always_absent"): 20, (category, "en", "fixed_guess"): 16,
-                                    (category, "zh", "nearest_value"): 19, ("continuation", "en", "fixed_guess"): 15})
-        cells = diagnostics._shortcut_cells(sizes, hits)
+    def test_6_6_every_category_draws_its_fields_from_one_list_whatever_the_answer(self):
+        from upms.refsize import ReferenceTokens
+
+        settings = {"context_budget": 300, "tokenizer": ReferenceTokens(token_path())}
+        fields, absence_kinds = collections.defaultdict(set), set()
+        for category in plant.CATEGORIES:
+            for number in range(24):
+                present, absent = (plant._episode((1 << 128) + number, "episode", "Project", "development", "en",
+                                                  [category], missing, False, False, **settings)
+                                   for missing in (set(), {category}))
+                asked = [[part["field_phrase"] for part in public["questions"][0]["parts"]]
+                         for public, _ in (present, absent)]
+                self.assertEqual(*asked)
+                fields[category].update(asked[0])
+                for (public, oracle), found in ((present, True), (absent, False)):
+                    events = {row["id"]: row["arguments"]["text"] for row in public["events"]}
+                    statement = events[oracle["facts"][0]["span"]["event"]].split("\n\n")[0]
+                    self.assertEqual(f"[{asked[0][0]}]" in statement, found)
+            if category == "absence_and_abstention":
+                absence_kinds = {plant._episode((1 << 128) + number, "episode", "Project", "development", "en",
+                                                [category], {category}, False, False, **settings)[1]["facts"][0]["kind"]
+                                 for number in range(60)}
+        self.assertEqual(set(fields), set(plant.CATEGORIES))
+        self.assertEqual({frozenset(asked) for asked in fields.values()},
+                         {frozenset({"pilot column", "full rollout column"})})
+        # The facts behind absence questions are those behind the other categories' questions.
+        self.assertEqual(absence_kinds, set(plant.KINDS) - {"deletion"})
+
+    def test_6_6_absence_is_always_absent_and_the_rest_with_probability_30_percent(self):
+        with patch("tools.study.plant._episode", side_effect=lambda *args, **_: (args[5], args[6])):
+            draws = plant.episodes((1 << 128) + 7, development=4000, held_out=0, context_budget=300,
+                                   tokenizer_path=token_path())
+        asked, missing = collections.Counter(), collections.Counter()
+        pairs = both = 0
+        for group, absent in draws:
+            asked.update(group)
+            missing.update(absent)
+            others = [category for category in group if category != "absence_and_abstention"]
+            if len(others) > 1:
+                pairs += 1
+                both += set(others[:2]) <= absent
+        self.assertEqual(missing["absence_and_abstention"], asked["absence_and_abstention"])
+        for category in set(plant.CATEGORIES) - {"absence_and_abstention"}:
+            self.assertGreater(asked[category], 800)
+            self.assertAlmostEqual(missing[category] / asked[category], 0.30, delta=0.065)
+        # Independent draws: two questions of one episode are both absent in 9% of the cases.
+        self.assertAlmostEqual(both / pairs, 0.09, delta=0.03)
+
+    def test_6_6_every_phrase_of_a_question_is_captured_and_in_the_transcript(self):
+        pairs = plant.episodes((1 << 128) + 61, development=40, held_out=0, context_budget=300,
+                               tokenizer_path=token_path())
+        entries = collections.Counter()
+        for public, _ in pairs:
+            captured = {row["arguments"]["text"] for row in public["events"]}
+            transcript = {turn["text"] for session in public["sessions"] for turn in session["turns"]}
+            for question in public["questions"]:
+                for part in question["parts"]:
+                    named = [entry for entry in ("first entry", "valid entry", "首次登记", "有效登记")
+                             if entry in part["prompt"]]
+                    self.assertEqual(len(named), 1)
+                    entries[named[0]] += 1
+                    phrases = (part["subject_phrase"], part["field_phrase"], named[0])
+                    self.assertTrue(all(phrase in part["prompt"] for phrase in phrases))
+                    self.assertTrue(any(all(phrase in text for phrase in phrases) for text in captured & transcript))
+        self.assertEqual(len(entries), 4)
+        # The wording of a question points at no kind of statement.
+        labels = set().union(*(diagnostics.content_words(label) for forms in phrasebank.RECORDS.values()
+                               for texts in forms for label in texts))
+        self.assertFalse(labels & set().union(*map(diagnostics.content_words, entries)))
+
+    def test_6_10_no_shared_sentence_blocks_a_bench_paraphrase(self):
+        # A target record contains bank sentences; its English paraphrase may share no content word with them.
+        shared = [*(text for bank in phrasebank.BANK.values() for text in bank), *(en for en, _ in phrasebank.DETAILS),
+                  *(label for label in phrasebank.RECORDS["signed"][0])]
+        aliases = set().union(*(diagnostics.content_words(plant._aliases((area, topic))[0])
+                                for area in plant.ADJECTIVES for topic in plant.WORKSTREAMS))
+        self.assertFalse(aliases & set().union(*map(diagnostics.content_words, shared)))
+
+    def test_6_6_shortcut_rules_cell_size_exemptions_and_strict_ceiling(self):
+        absence = "absence_and_abstention"
+        counts = collections.Counter({(absence, "en", "always_absent"): 20, ("continuation", "en", "fixed_guess"): 20,
+                                      ("continuation", "en", "latest_mention"): 20,
+                                      ("continuation", "zh", "latest_mention"): 19,
+                                      ("continuation", "en", "always_absent"): 40})
+        hits = collections.Counter({(absence, "en", "always_absent"): 20, ("continuation", "en", "fixed_guess"): 15,
+                                    ("continuation", "en", "latest_mention"): 16,
+                                    ("continuation", "zh", "latest_mention"): 19,
+                                    ("continuation", "en", "always_absent"): 31})
+        cells = diagnostics._shortcut_cells(counts, hits)
         self.assertEqual(len(cells), 8 * 3 * 6)
-        self.assertEqual([(cell["category"], cell["language"], cell["heuristic"])
-                          for cell in cells if cell["blocks"]], [(category, "en", "fixed_guess")])
-        self.assertEqual(sum(cell["exempt"] for cell in cells), 3)
+        self.assertEqual({(cell["category"], cell["language"], cell["heuristic"]) for cell in cells if cell["blocks"]},
+                         {("continuation", "en", "latest_mention"), ("continuation", "en", "always_absent")})
+        self.assertEqual({(cell["category"], cell["heuristic"]) for cell in cells if cell["exempt"]},
+                         {(absence, name) for name in diagnostics.SHORTCUTS})
 
-    def test_6_6_shortcut_verdict_cells_are_descriptive(self):
-        path = Path(os.environ["UPMS_TOKENIZER_DIR"]) / "tokenizer/o200k_base.tiktoken"
-        pairs = plant.episodes((1 << 128) + 394, development=8, held_out=0, context_budget=300,
-                               tokenizer_path=path)
-        report = diagnostics.shortcut_check(pairs, context_budget=300, tokenizer_path=path)
-        strata = report["verdict_cells"]
-        self.assertEqual(len(strata), 2 * len(report["cells"]))
-        self.assertFalse(any(cell["decides"] or cell["blocks"] for cell in strata))
-        large = diagnostics.shortcut_verdict_cells(20 * report["items"])
-        self.assertTrue(any(cell["n"] >= 20 and cell["over_ceiling"] for cell in large))
-        self.assertFalse(any(cell["decides"] or cell["blocks"] for cell in large))
-        self.assertEqual(report["passes"], not any(cell["blocks"] for cell in report["cells"]))
-        by_verdict = {(cell["verdict"], cell["category"], cell["language"], cell["heuristic"]): cell
-                      for cell in strata}
-        for cell in report["cells"]:
-            identity = cell["category"], cell["language"], cell["heuristic"]
-            present = by_verdict["present", *identity]
-            absent = by_verdict["absent", *identity]
-            self.assertEqual((present["n"] + absent["n"], present["correct"] + absent["correct"]),
-                             (cell["n"], cell["correct"]))
-            if cell["heuristic"] == "always_absent":
-                self.assertEqual(present["correct"], 0)
-                self.assertEqual(absent["correct"], absent["n"])
+    def test_6_6_shortcut_counts_right_values_and_scores_answering_programs_on_present_questions(self):
+        class Words:
+            @staticmethod
+            def count(text):
+                return len(text.split())
+
+        def case(verdict):
+            part = {"part": 1, "prompt": "pilot column for Elm sync", "subject_phrase": "Elm sync",
+                    "field_phrase": "pilot column"}
+            value = "a replay trace" if verdict == "present" else None
+            # The key cites the second capture; the first holds the same value.
+            text = "Elm sync: a replay trace"
+            turns = [{**turn, "day": n} for n in (1, 2) for turn in
+                     ({"capture_event": str(n), "text": text}, {"capture_event": None, "text": "fixture"})]
+            return ({"episode": verdict, "language": "en", "sessions": [{"turns": turns}],
+                     "events": [{"id": str(n), "day": n, "arguments": {"text": text}} for n in (1, 2)],
+                     "questions": [{"id": verdict, "category": "continuation", "language": "en", "parts": [part]}]},
+                    {"episode": verdict, "answers": [{"question": verdict, "verdict": verdict,
+                                  "parts": [{"part": 1, "value": value,
+                                             "bundles": [[{"event": "2"}]] if value else []}]}]})
+
+        present, absent = diagnostics._shortcut_items([case("present"), case("absent")], 300, Words)
+        self.assertEqual(set(present["outcomes"]), set(diagnostics.SHORTCUTS))
+        self.assertEqual({name for name, outcome in present["outcomes"].items() if outcome["completed"]},
+                         {"name_lookup", "latest_mention", "longest_passage", "nearest_value"})
+        self.assertEqual({name: outcome["completed"] for name, outcome in absent["outcomes"].items()},
+                         {"always_absent": True})
+
+    def test_6_6_answer_and_part_identity_control_key_order(self):
+        public, oracle = next((p, o) for p, o in self.pairs if len(p["questions"]) > 1
+                              and any(len(q["parts"]) > 1 for q in p["questions"]))
+        reversed_oracle = {**oracle, "answers": [{**key, "parts": list(reversed(key["parts"]))}
+                                               for key in reversed(oracle["answers"])]}
+        normalize = lambda rows: [{k: v for k, v in row.items() if k != "episode_digest"} for row in rows]
+        try:
+            reversed_scores = list(diagnostics._scores(public, reversed_oracle))
+        except ValueError as error:
+            self.fail(f"the same keys in a different order must be accepted: {error}")
+        self.assertEqual(list(diagnostics._scores(public, oracle)), reversed_scores)
+        self.assertEqual(normalize(diagnostics._shortcut_items([(public, oracle)], 300, ReferenceTokens(token_path()))),
+                         normalize(diagnostics._shortcut_items([(public, reversed_oracle)], 300, ReferenceTokens(token_path()))))
+        self.assertEqual(plant.roster_entry(public, oracle, void=False),
+                         plant.roster_entry(public, reversed_oracle, void=False))
+        with self.assertRaisesRegex(ValueError, "duplicate answer key"):
+            list(plant.question_keys(public["questions"], [oracle["answers"][0]] * len(oracle["answers"])))
+        with self.assertRaisesRegex(ValueError, "question inventory"):
+            list(plant.question_keys(public["questions"], oracle["answers"][1:]))
+        altered = deepcopy(oracle)
+        altered["answers"][0]["parts"][0]["part"] = 88
+        with self.assertRaisesRegex(ValueError, "part inventory"):
+            list(plant.question_keys(public["questions"], altered["answers"]))
+
+    def test_6_6_shortcut_rejects_reordered_capture_stream(self):
+        public, oracle = self.pairs[0]
+        reordered = {**public, "events": public["events"][::-1]}
+        with self.assertRaisesRegex(ValueError, "chronological transcript"):
+            list(diagnostics._shortcut_items([(reordered, oracle)], 300, ReferenceTokens(token_path())))
+
+    def test_6_6_shortcut_replays_retained_draws_and_reconciles_cells(self):
+        from tools.study import phrasebank
+
+        seed = (1 << 128) + 87
+        tokenizer = ReferenceTokens(token_path()).identity
+        pairs = []
+        for index, (category, language) in enumerate((cat, lang) for cat in plant.CATEGORIES for lang in LANGUAGES):
+            identity = f"ep-{index}"
+            absent = category == plant.ABSENCE
+            question = {"id": identity, "category": category, "language": language,
+                        "parts": [{"part": 1, "prompt": "fixture", "subject_phrase": "elm", "field_phrase": "pilot"}]}
+            public = {"episode": identity, "split": "development", "language": language,
+                      "questions": [question], "events": [], "sessions": []}
+            oracle = {"episode": identity, "split": "development", "version": plant.GENERATOR,
+                      "seed": plant.study_episode_seed(seed, "shortcut_check", "development", index),
+                      "tokenizer": tokenizer, "context_budget": 300, "phrase_bank": phrasebank.IDENTITY,
+                      "answers": [{"question": identity, "verdict": "absent" if absent else "present",
+                                   "parts": [{"part": 1, "value": None if absent else "a trace"}]}]}
+            pairs.append([public, oracle])
+
+        with (tempfile.TemporaryDirectory() as folder,
+              patch.object(diagnostics, "SHORTCUT_STEP", len(pairs)),
+              patch.object(diagnostics, "SHORTCUT_CELL_MINIMUM", 1),
+              patch.object(plant, "episodes", return_value=pairs)):
+            draws = Path(folder)
+            path = draws / "00000001.json"
+            report = diagnostics.shortcut_check(seed=seed, context_budget=300, tokenizer_path=token_path(),
+                                                draw_sink=lambda _, rows: write(path, rows))
+            self.assertTrue(report["passes"])
+            diagnostics.verify_shortcut_report(report, draws, tokenizer_path=token_path())
+            for field in ("cells", "items", "episode_digests"):
+                with self.subTest(field=field), self.assertRaisesRegex(ValueError, "differ from retained draws"):
+                    diagnostics.verify_shortcut_report({**report, field: []}, draws, tokenizer_path=token_path())
+            with self.assertRaisesRegex(ValueError, "differ from retained draws"):
+                diagnostics.verify_shortcut_report({**report, "passes": False}, draws, tokenizer_path=token_path())
+            underfilled = {**report, "cells": [{**cell, "decides": False, "blocks": False}
+                                               for cell in report["cells"]]}
+            with (patch.object(diagnostics, "SHORTCUT_CELL_MINIMUM", 2),
+                  self.assertRaisesRegex(ValueError, "first sufficient coverage")):
+                diagnostics.verify_shortcut_report(underfilled, draws, tokenizer_path=token_path())
+            path.unlink()
+            reordered = [pairs[1], pairs[0], *pairs[2:]]
+            with patch.object(plant, "episodes", return_value=reordered):
+                forged = diagnostics.shortcut_check(seed=seed, context_budget=300, tokenizer_path=token_path(),
+                                                     draw_sink=lambda _, rows: write(path, rows))
+            with self.assertRaisesRegex(ValueError, "draw identity, order or settings"):
+                diagnostics.verify_shortcut_report(forged, draws, tokenizer_path=token_path())
+
+    def test_6_3_audit_rejects_a_repeated_episode_and_an_omitted_item(self):
+        with self.assertRaisesRegex(ValueError, "duplicate public episode"):
+            plant.audit_sheet([*self.pairs, self.pairs[0]], seed=2, size=len(self.pairs))
+        sheet = plant.audit_sheet(self.pairs, seed=2, size=len(self.pairs))
+        for row in sheet["items"]:
+            row.update(wrong=False, ambiguous=False, leaked=False)
+        sheet["items"].pop()
+        # Updating the packet's own manifest cannot remove a public question.
+        sheet["item_manifest"] = digest(plant._audit_material(sheet["items"]))
+        with self.assertRaisesRegex(ValueError, "sampled episode inventory"):
+            plant.audit_result(sheet)
+
+    def test_6_3_audit_result_needs_all_languages_even_with_complete_remaining_items(self):
+        sheet = plant.audit_sheet(self.pairs, size=50, seed=109)
+        sheet["episodes"] = {key: public for key, public in sheet["episodes"].items() if public["language"] != "en"}
+        sheet["items"] = [row for row in sheet["items"] if row["episode"] in sheet["episodes"]]
+        for row in sheet["items"]:
+            row.update(wrong=False, ambiguous=False, leaked=False)
+        sheet.update(size=len(sheet["episodes"]), episodes_digest=digest(sheet["episodes"]),
+                     item_manifest=digest(plant._audit_material(sheet["items"])))
+        with self.assertRaisesRegex(ValueError, "language or class coverage"):
+            plant.audit_result(sheet)
+
+    def test_6_3_bad_corpus_packet_leaves_all_store_names_free(self):
+        with tempfile.TemporaryDirectory() as folder:
+            public, oracle, questions = (Path(folder) / name for name in ("visible", "oracle", "questions"))
+            original = self.pairs[0]
+            tampered = deepcopy(original)
+            tampered[1]["answers"][0]["parts"][0]["locator_event"] = "unknown"
+            with self.assertRaises(KeyError):
+                plant.write_stores(public, oracle, [tampered], questions_dir=questions, seed=1, configuration={})
+            self.assertFalse(any(path.exists() for path in (public, oracle, questions)))
+            plant.write_stores(public, oracle, [original], questions_dir=questions, seed=1, configuration={})
+            self.assertTrue((oracle / "oracle.json").exists())
+
+    def test_6_6_shortcut_check_draws_its_own_episodes_until_the_counts_suffice(self):
+        cells = [(category, language) for category in plant.CATEGORIES for language in LANGUAGES]
+
+        def run(completed):
+            calls, kept = [], []
+
+            def draw(seed, **settings):
+                calls.append((seed, settings))
+                return [(len(calls), "oracle")]
+
+            def items(pairs, *_):
+                # Eight present questions a step in every cell, except one cell with seven.
+                for category, language in cells:
+                    verdict = "absent" if category == "absence_and_abstention" else "present"
+                    names = ("always_absent",) if verdict == "absent" else diagnostics.SHORTCUTS
+                    for _ in range(7 if (category, language) == ("multilingual", "zh") else 8):
+                        yield {"category": category, "language": language, "verdict": verdict,
+                               "outcomes": {name: {"completed": completed} for name in names}}
+
+            with (patch.object(plant, "episodes", side_effect=draw),
+                  patch.object(diagnostics, "_shortcut_items", side_effect=items)):
+                report = diagnostics.shortcut_check(seed=(1 << 128) + 9, context_budget=300, tokenizer_path=token_path(),
+                                                    draw_sink=lambda number, pairs: kept.append((number, pairs)))
+            return report, calls, kept
+
+        good, calls, kept = run(False)
+        bad, repeated, _ = run(True)
+        # 7 + 7 + 7 reaches 20 in the scarcest cell; 8 + 8 + 8 elsewhere. The scores do not change the stop.
+        self.assertEqual((len(calls), len(repeated)), (3, 3))
+        self.assertEqual((good["passes"], bad["passes"]), (True, False))
+        self.assertEqual(len({seed for seed, _ in calls}), 3)
+        self.assertEqual(good["seeds"], [seed for seed, _ in calls])
+        self.assertTrue(all(settings["development"] == 100 and settings["held_out"] == 0
+                            and settings["purpose"] not in {"comparative", "bench", "supplementary"}
+                            for _, settings in calls))
+        self.assertEqual(kept, [(n, [(n, "oracle")]) for n in (1, 2, 3)])
+        self.assertEqual((good["episodes"], len(good["items"])), (3, 3 * (8 * len(cells) - 1)))
 
     def test_6_6_shortcut_whole_questions_share_one_budget(self):
         question = {"category": "continuation", "language": "en",
@@ -417,7 +659,8 @@ class IsolationCases(unittest.TestCase):
 
     def add(self, *pieces):
         for piece in pieces:
-            self.public["events"].append({"arguments": {"text": piece}})
+            self.public["events"].append({"id": f"fixture-injected-{len(self.public['events'])}",
+                                          "arguments": {"text": piece}})
 
     def test_6_3_verbatim_key_excludes_episode(self):
         self.add(self.key.decode())
@@ -429,6 +672,15 @@ class IsolationCases(unittest.TestCase):
             record = read(o / "oracle.json")
             self.assertTrue(record["episodes"][0]["leak"]["void"])
             self.assertEqual(record["episodes"][0]["public_digest"], digest(self.public))
+
+    def test_6_3_leak_check_cannot_shadow_a_question(self):
+        questions = self.public["questions"]
+        duplicate = {**questions[0], "text": "a replacement probe"}
+        with self.assertRaisesRegex(ValueError, "duplicate public leak-check question"):
+            isolation.check_leaks({**self.public, "questions": [*questions, duplicate]}, self.oracle)
+        keys = self.oracle["answers"]
+        with self.assertRaisesRegex(ValueError, "duplicate private leak-check key"):
+            isolation.check_leaks(self.public, {**self.oracle, "answers": [*keys, keys[0]]})
 
     def test_6_3_encoded_key(self):
         self.add(base64.b64encode(self.key).decode())
@@ -539,7 +791,8 @@ else:
 
     def test_6_3_generator_command_retains_private_run_manifest(self):
         self.check_generator_manifest({"purpose": "supplementary", "development": 1, "held_out": 0,
-                                       "category_minimum": 0})
+                                       "category_minimum": 0, "context_budget": 300,
+                                       "tokenizer_path": str(token_path())})
 
     def test_6_6_comparative_generate_defaults_to_development(self):
         self.check_generator_manifest({"purpose": "comparative", "context_budget": 300,

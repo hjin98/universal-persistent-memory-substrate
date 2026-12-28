@@ -6,8 +6,8 @@ import unittest
 from unittest.mock import patch
 from pathlib import Path
 
-from tools.study.qualification import CLASS_RATES, FREEZE_SCHEMA, Lineage, freeze
-from tools.study.records import digest, evidence, read
+from tools.study.qualification import CLASS_RATES, FREEZE_SCHEMA, Lineage, calibration_rates, freeze
+from tools.study.records import digest, evidence, protection_claim, protection_evidence, read
 
 
 
@@ -136,7 +136,7 @@ class QualificationCases(unittest.TestCase):
                 exceeded = {item["measure"] for item in report["resources"] if not item["passes"]}
                 self.assertEqual(exceeded, {measure})
 
-    def test_10_6_invalid_inputs_are_consumed_before_evaluation(self):
+    def test_10_6_invalid_inputs_are_retained_without_claiming_the_attempt(self):
         invalid = (("nan", lambda rows: rows[0]["metrics"].update(engine=float("nan"))),
                    ("list", lambda rows: rows[0].update(structural_checks=["wrong shape"])))
         for name, change in invalid:
@@ -147,30 +147,37 @@ class QualificationCases(unittest.TestCase):
                 lineage.enroll(self.plan)
                 rows = deepcopy(self.rows)
                 change(rows)
-                result = lineage.assess(1, rows)
-                self.assertEqual(result["status"], "invalid_attempt")
-                self.assertTrue((lineage.root / "00000001.input.json").exists())
-                self.assertTrue((lineage.root / "00000001.result.json").exists())
-                with self.assertRaises(ValueError):
-                    lineage.assess(1, self.rows)
+                with self.assertRaisesRegex(ValueError, "rate-00000001"):
+                    lineage.assess(1, rows)
+                self.assertFalse((lineage.root / "00000001.input.json").exists())
+                self.assertFalse((lineage.root / "00000001.result.json").exists())
+                failed, = (lineage.root / "submissions").glob("*.input.json")
+                self.assertEqual(read(failed)[0]["request"], rows[0]["request"])
+                self.assertEqual(lineage.assess(1, self.rows)["status"], "pass")
 
     def test_10_6_interrupted_attempt_cannot_accept_replacement_input(self):
         self.lineage.enroll(self.plan)
-        def interrupt_after_receipt(*_):
+        from tools.study.qualification import write as real_write
+
+        def interrupt_after_receipt(path, value):
+            if not path.name.endswith(".result.json"):
+                return real_write(path, value)
             receipt = self.lineage.root / "00000001.receipt.json"
             self.assertTrue(receipt.exists())
             raw = (self.lineage.root / "00000001.input.json").read_bytes()
             self.assertEqual(read(receipt)["input_digest"], hashlib.sha256(raw).hexdigest())
             raise KeyboardInterrupt
 
-        with patch.object(self.lineage, "_evaluate", side_effect=interrupt_after_receipt):
+        with patch("tools.study.qualification.write", side_effect=interrupt_after_receipt):
             with self.assertRaises(KeyboardInterrupt):
                 self.lineage.assess(1, self.rows)
         input_path = self.lineage.root / "00000001.input.json"
         pinned_input = input_path.read_bytes()
         self.assertFalse((self.lineage.root / "00000001.result.json").exists())
+        replacement = deepcopy(self.rows)
+        replacement[0]["X"] = 10
         with self.assertRaises((ValueError, FileExistsError)):
-            self.lineage.assess(1, self.rows[:-1])
+            self.lineage.assess(1, replacement)
         self.assertEqual(input_path.read_bytes(), pinned_input)
 
     def test_6_2_joint_all_or_nothing_and_alpha_continues(self):
@@ -221,14 +228,103 @@ class QualificationCases(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.lineage.enroll(self.plan)
 
-    def test_10_6_incomplete_attempt_retained_and_cannot_be_extended(self):
+    def test_10_6_incomplete_packet_does_not_claim_the_attempt(self):
         self.lineage.enroll(self.plan)
-        invalid = self.lineage.assess(1, self.rows[:-1])
-        self.assertEqual(invalid["status"], "invalid_attempt")
-        self.assertEqual(invalid["accepted_classes"], [])
-        self.assertEqual(len(invalid["items"]), len(self.rows) - 1)
+        with self.assertRaisesRegex(ValueError, self.rows[-1]["request"]):
+            self.lineage.assess(1, self.rows[:-1])
+        self.assertFalse((self.lineage.root / "00000001.input.json").exists())
+        self.assertFalse((self.lineage.root / "00000001.result.json").exists())
+        received, = (self.lineage.root / "submissions").glob("*.input.json")
+        self.assertEqual(read(received), self.rows[:-1])
+        self.assertEqual(self.lineage.assess(1, self.rows)["status"], "pass")
         with self.assertRaises(ValueError):
             self.lineage.assess(1, self.rows)
+
+    def test_10_6_final_incomplete_rate_assessment_allows_fresh_attempt_only(self):
+        from tools.study.__main__ import main
+        from tools.study.records import write
+
+        self.lineage.enroll(self.plan)
+        reason = "The provider's measurements were corrupted"
+        lost_episode = self.rows[-1]["episode"]
+        rows = [row for row in self.rows if row["episode"] != lost_episode]
+        contradictory = deepcopy(rows)
+        contradictory[0]["metrics"]["engine"] = -1
+        for packet, message in ((self.rows, "complete submission"), (contradictory, "measured engine")):
+            with self.assertRaisesRegex(ValueError, message):
+                self.lineage.assess(1, packet, final_incomplete_reason=reason)
+            self.assertFalse((self.lineage.root / "00000001.input.json").exists())
+        rows[0]["structural_checks"]["no_false_negative_prune"] = False
+        expected = [{"request": row["request"], "reason": "missing_request"}
+                    for row in self.rows if row["episode"] == lost_episode]
+        folder = Path(self.directory.name)
+        cli_input = folder / "incomplete.json"
+        cli_output = folder / "assessment"
+        write(cli_input, {"root": str(self.lineage.root), "number": 1, "rows": rows,
+                          "final_incomplete_reason": reason})
+        self.assertEqual(main(["lineage-assess", str(cli_input), str(cli_output)]), 0)
+        result = read(cli_output / "result.json")
+        self.assertEqual(result["status"], "inconclusive")
+        self.assertEqual(result["accepted_classes"], [])
+        self.assertNotIn("bounds", result)
+        self.assertEqual(result["structural_failures"][0]["check"], "no_false_negative_prune")
+        self.assertEqual(result["missing_results"], expected)
+        self.assertEqual(result["final_incomplete_reason"], reason)
+        accepted_path = self.lineage.root / "00000001.input.json"
+        self.assertEqual(read(accepted_path)["missing_results"], expected)
+        self.assertEqual(result["input_digest"], hashlib.sha256(accepted_path.read_bytes()).hexdigest())
+        with self.assertRaisesRegex(ValueError, "latest open attempt"):
+            self.lineage.assess(1, self.rows)
+        fresh, measured = plan_pack("fresh")
+        fresh["freeze"].update(attempt_number=2, attempt_level="1/80")
+        reused = deepcopy(fresh)
+        displaced = reused["roster"][0]["episode"]
+        for request in reused["roster"]:
+            if request["episode"] == displaced:
+                request.update(episode=lost_episode, independence=self.rows[-1]["independence"])
+        with self.assertRaisesRegex(ValueError, "reuses development or previous"):
+            self.lineage.enroll(reused)
+        self.assertEqual(self.lineage.enroll(fresh)["alpha"], 0.0125)
+        self.assertEqual(self.lineage.assess(2, measured)["earlier_attempts"][0]["status"], "inconclusive")
+
+    def test_6_5_invalid_slot_records_leave_names_free(self):
+        from tools.study.qualification import initialize_paired_lineage, prepare_comparison, register_bench
+        from tools.study.records import write
+        from tests.test_study_analysis import BenchCases
+
+        base = Path(self.directory.name)
+        file = base / "record.json"
+        with self.assertRaises(ValueError):
+            write(file, {"invalid": float("nan")})
+        self.assertFalse(file.exists())
+        write(file, {"corrected": True})
+        with self.assertRaises(FileExistsError):
+            write(file, {})
+        self.assertEqual(read(file), {"corrected": True})
+
+        root = base / "paired"
+        schedule = self.plan["freeze"]["attempt_schedule"]
+        invalid = {"episodes": [], "origins": [["seed"]]}
+        for kind in ("paired", "rate"):
+            loc = base / kind
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "development episode or origin"):
+                if kind == "paired":
+                    initialize_paired_lineage(loc, study_lineage="fixture", kind="bench",
+                                                attempt_schedule=schedule, development=invalid)
+                else:
+                    Lineage(loc).initialize(schedule=schedule, development=invalid)
+            self.assertFalse(loc.exists())
+        initialize_paired_lineage(root, study_lineage="fixture", kind="bench", attempt_schedule=schedule,
+                                    development={"episodes": [], "origins": []})
+        settings, _ = BenchCases.fixture()
+        loc = base / "bench"
+        with self.assertRaises(ValueError):
+            register_bench(loc, settings={**settings, "unused": float("nan")})
+        self.assertFalse(loc.exists())
+        register_bench(loc, settings=settings)
+        with self.assertRaisesRegex(ValueError, "prepare a qualifying comparison"):
+            prepare_comparison(base / "draw", settings=settings)
+        self.assertFalse((base / "draw").exists())
 
     def test_10_6_joint_bound_failure_despite_passing_point_estimate(self):
         self.lineage.enroll(self.plan)
@@ -250,6 +346,25 @@ class QualificationCases(unittest.TestCase):
         self.assertEqual(len(report["items"]), len(self.rows) + 1)
         self.assertEqual(report["status"], "fail")
         self.assertTrue(all(bound["denominator"] == 12 for bound in report["bounds"]))
+
+    def test_10_6_extra_requests_cannot_dilute_roster_resource_percentile(self):
+        self.lineage.enroll(self.plan)
+        for row in self.rows:
+            row["metrics"]["engine"] = row["metrics"]["engine_limit"]
+        self.rows[0]["metrics"]["engine"] *= 2
+        extra = [{**self.rows[1], "request": f"not-counted-{i}"} for i in range(30)]
+        result = self.lineage.assess(1, [*self.rows, *extra])
+        panel = next(row for row in result["resources"] if row["measure"] == "engine" and row["class"] == "recall")
+        self.assertEqual(panel["denominator"], 12)
+        self.assertFalse(panel["passes"])
+        self.assertEqual(result["status"], "fail")
+        self.assertEqual({row["denominator"] for row in result["supplementary_resources"]}, {30})
+
+    def test_6_2_development_request_cannot_be_counted_twice(self):
+        row = {**self.rows[0], "split": "development"}
+        self.assertEqual(calibration_rates([row], x_max=None)["groups"][0]["rates"]["e_wc"]["False"], 1)
+        with self.assertRaisesRegex(ValueError, "duplicate development request"):
+            calibration_rates([row, row], x_max=None)
 
     def test_10_7_context_unknown_does_not_pass_exceedance_bound(self):
         self.lineage.enroll(self.plan)
@@ -277,3 +392,19 @@ class EvidenceCases(unittest.TestCase):
         for key, value in (("mutants", {"m1": "survived"}), ("executed", False), ("failpoint_fired", False)):
             with self.subTest(key=key):
                 self.assertEqual(evidence(**{**kwargs, key: value})["result"], "gap")
+
+    def test_7_protection_that_could_not_be_checked_is_recorded_unclaimed(self):
+        kwargs = {"result": "pass", "build_hashes": {"app": digest("fixture")}, "profile_revision": "fixture",
+                  "configuration_revision": "fixture", "fixture_seeds": [2], "mutants": {"m1": "killed"},
+                  "executed": True, "failpoint_fired": None}
+
+        def recorded(row, synchronized=False):
+            try:
+                return protection_claim(protection_evidence(**kwargs, protection={
+                    "would_lose": {"row": row}, "replica_synchronized": synchronized}))
+            except ValueError:
+                return None
+
+        self.assertEqual(recorded("unknown"), ("unclaimed", "unknown"))
+        self.assertIsNone(recorded("unknown", synchronized=True))
+        self.assertIsNone(recorded("other"))

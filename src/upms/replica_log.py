@@ -5,7 +5,7 @@ test binding uses it directly. Neither end writes request bytes to logs.
 """
 from __future__ import annotations
 
-import argparse
+from contextlib import ExitStack, nullcontext
 import fcntl
 import os
 import socket
@@ -15,6 +15,7 @@ import struct
 import time
 
 from .process import disable_dumps
+from .protocol import send_frame
 from .recovery_log import (COPY_DEADLINE, CopyUnavailable, FileLogCopy, LogError, MAX_ENTRY_BYTES,
                            PositionConflict, read_frames)
 
@@ -42,6 +43,8 @@ def _remaining(deadline):
 
 
 class LogClient:
+    while_serving = staticmethod(nullcontext)
+
     def __init__(self, path):
         self.path = path
 
@@ -59,10 +62,21 @@ class LogClient:
         return sock
 
     def _call(self, request, deadline, *, frames=False):
+        refused = []
+
+        def admit():
+            """The caller's guard, around one send. What fails in it is no fault of this copy (F-B59-02)."""
+            try:
+                (guard := ExitStack()).enter_context(self.while_serving())
+            except OSError as error:
+                refused.append(error)
+                raise
+            return guard
+
         try:
             with self._connect(deadline) as sock:
-                sock.settimeout(_remaining(deadline))
-                sock.sendall(request)
+                sock.setblocking(False)
+                send_frame(sock, request, admit, timeout=_remaining(deadline))
                 status = _receive(sock, 1, deadline)
                 if status == b"C":
                     raise PositionConflict("off-site position differs")
@@ -72,11 +86,13 @@ class LogClient:
                 if frames:
                     while size := _HEADER.unpack(_receive(sock, _HEADER.size, deadline))[1]:
                         if size > _MAX_FRAME:
-                            raise LogError("invalid off-site frame length")
+                            raise LogError("invalid off-site frame length", copy="offsite")
                         out.append(_receive(sock, size, deadline))
                 _remaining(deadline)
                 return out
-        except (OSError, EOFError):
+        except (OSError, EOFError) as error:
+            if error in refused:
+                raise
             raise CopyUnavailable from None
 
     def append_until(self, position, framed, deadline):
@@ -87,6 +103,9 @@ class LogClient:
 
     def frames(self):
         return self._call(b"F", time.monotonic() + COPY_DEADLINE, frames=True)
+
+    def trim(self, head, observed):
+        self._call(b"R" + _HEADER.pack(head, len(observed)) + observed, time.monotonic() + COPY_DEADLINE)
 
     def sync(self):
         self._call(b"S", time.monotonic() + COPY_DEADLINE)
@@ -104,10 +123,15 @@ class _Request(socketserver.BaseRequestHandler):
                 if position < 1 or not 0 < size <= _MAX_FRAME:
                     return
                 framed = _receive(sock, size, deadline)
-                if read_frames(framed) != ([framed], size):
+                if read_frames(framed + framed)[0] != [framed, framed]:         # one whole frame, with nothing beside it
                     return
                 copy.append(position, framed)
                 self.server.after_append()
+            elif command == b"R":
+                head, size = _HEADER.unpack(_receive(sock, _HEADER.size, deadline))
+                if size != 32:
+                    return
+                copy.trim(head, _receive(sock, size, deadline))
             elif command in (b"S", b"F"):
                 copy.sync()
             else:
@@ -125,7 +149,7 @@ class _Request(socketserver.BaseRequestHandler):
                 sock.sendall(b"C")
             except OSError:
                 pass
-        except (OSError, EOFError, LogError):
+        except (OSError, EOFError, LogError, CopyUnavailable):
             return
 
 
@@ -181,7 +205,9 @@ class LogServer(socketserver.UnixStreamServer):
 
 
 def main():
-    parser = argparse.ArgumentParser(prog="upms replica log copy")
+    from .terminal import ArgumentParser
+
+    parser = ArgumentParser(prog="upms replica log copy")
     parser.add_argument("--socket", required=True)
     parser.add_argument("--log", required=True)
     args = parser.parse_args()

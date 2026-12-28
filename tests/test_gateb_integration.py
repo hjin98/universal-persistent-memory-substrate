@@ -270,6 +270,9 @@ binding = "conservative"
                                       SimpleNamespace(getpwuid=lambda _: SimpleNamespace(pw_dir=str(self.root)))))
 
     def command(self, *options, status=0, reason=None):
+        if not options:                     # PREPARE has no command: D4 5.4 point 1 refuses the instance
+            prepare = lambda: upgrade.prepare_gate_b(config.load(str(self.config_file)))
+            return prepare() if reason is None else self.hold(reason, prepare)
         with redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr:
             result = cli.main(["--config", str(self.config_file), "upgrade", *options])
         self.assertEqual(result, status, (options, stdout.getvalue(), stderr.getvalue()))
@@ -341,7 +344,7 @@ binding = "conservative"
     def test_W04a_d_prelaunch_replacement_kills_and_sync_faults(self):
         self.enroll()
         no_launch(self)
-        prepare = lambda hit: upgrade.upgrade(self.cfg, hook=hit)
+        prepare = lambda hit: upgrade.prepare_gate_b(self.cfg, hook=hit)
         project = lambda hit: upgrade.reconcile_gate_b(self.cfg, hook=hit)
         for invoke, publisher, path in (
             (prepare, "ledger", self.ledger),
@@ -531,7 +534,7 @@ binding = "conservative"
         no_launch(self)
         gate.write_bytes(b"".join(row for row in raw.splitlines(keepends=True) if not row.startswith(b"enrollment\t")))
         try:
-            self.hold("owner_enrollment_line_missing", lambda: upgrade.upgrade(self.cfg))
+            self.hold("owner_enrollment_line_missing", lambda: upgrade.prepare_gate_b(self.cfg))
         finally:
             gate.write_bytes(raw)
         with self.ordinary() as enrolled_host:
@@ -548,7 +551,7 @@ binding = "conservative"
             return original(root, *args, **kwargs)
 
         with patch.object(locks, "acquire", mismatch):
-            self.hold("target_allocation_unproved", lambda: upgrade.upgrade(self.cfg))
+            self.hold("target_allocation_unproved", lambda: upgrade.prepare_gate_b(self.cfg))
         self.assertEqual((self.ledger.read_bytes(), self.owner.snapshot_files()), saved)
 
     def test_P01_P03_W04f_owner_rechecks_FIRST_after_valid_activation_plan(self):
@@ -906,6 +909,24 @@ binding = "conservative"
             self.assertEqual((self.preparation_stores(), self.owner.snapshot_files()), before)
         finally:
             self.owner.ready.write_bytes(marker)
+
+    def test_the_upgrade_refuses_every_state_of_gate_b(self):
+        """D4 0.86 §5.4 point 1 (T16(a) U5): an enrolment, active or not, and an attempt with its custody."""
+        self.enterContext(patch.object(upgrade, "Server", side_effect=AssertionError("PostgreSQL started")))
+        self.owner.invoke("authorize", ENROLLMENT)
+        self.command("--enroll")
+        for state, reach in (("pending", lambda: None), ("active", lambda: self.owner.invoke("activate")),
+                             ("prepared", self.command)):
+            reach()
+            with self.subTest(enrolment=state):
+                before = self.preparation_stores(), self.owner.snapshot_files()
+                with redirect_stdout(StringIO()), redirect_stderr(StringIO()) as stderr:
+                    for options in ((), ("--give-up",)):
+                        self.assertEqual(cli.main(["--config", str(self.config_file), "upgrade", *options]), 3)
+                self.assertEqual(stderr.getvalue().count('"error": "schema_unsupported", "reason": "gate_b"'), 2,
+                                 stderr.getvalue())
+                self.assertEqual((self.preparation_stores(), self.owner.snapshot_files()), before)
+        self.assertEqual(self.read().ledger.records[-1].kind, "prepared")
 
     def test_T14_fault_facts_append_to_the_existing_normal_chain(self):
         from upms.gateb_b3_helper import _record_fault
@@ -1530,7 +1551,7 @@ binding = "conservative"
         committer = SimpleNamespace(data_dir=cfg.data_dir, tenant_id="fixture", kms=object(),
                                     conninfo="fixture", internal=first_effect)
         instance = SimpleNamespace(cfg=cfg, fenced=SimpleNamespace(is_set=lambda: False),
-                                   replica=SimpleNamespace(startup_replay=False),
+                                   replica=SimpleNamespace(startup_replay=False, gated=False),
                                    logged=SimpleNamespace(committer=committer), kms=committer.kms,
                                    store=object(), _log_key=b"fixture")
         service = SimpleNamespace(instance=instance, _admission=Lock(), _quiescing=False,
@@ -1539,7 +1560,7 @@ binding = "conservative"
         operations.instance = instance
         operations.closing = SimpleNamespace(is_set=lambda: False)
         operations.busy = SimpleNamespace(acquire=first_effect)
-        operations.deadline = None
+        operations.deadline, operations.kept_results = None, {}
         operations.principal = "fixture"
         operations.hook = first_effect
         writer = operations.writer(controlled=False)
@@ -1605,7 +1626,8 @@ binding = "conservative"
                            "backup_kit", "backup_config_set", "backup_run", "backup_reconcile", "cancel_deletion",
                            "delete_confirm", "deletion_status", "deletion_attest", "scope_key_rotate"):
                     with self.subTest(rpc=op):
-                        result = daemon.Daemon.dispatch(service, SimpleNamespace(handle=first_effect),
+                        result = daemon.Daemon.dispatch(service, SimpleNamespace(handle=first_effect,
+                                                                                 _agent_accounts=lambda op: False),
                                                         {"id": 1, "op": op, "args": {}})
                         launch = ("restore_repair_payloads", "restore_prepare_live", "backup_run", "backup_reconcile")
                         reason = ("protected_transaction_held_by_b0d" if op in launch else

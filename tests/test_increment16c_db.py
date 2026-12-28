@@ -38,10 +38,11 @@ class BatchFixture(DeletionFixture):
 
 
 class Ranges(BatchFixture):
-    def test_F01_split_commit_has_no_delta_after_bounded_append(self):
+    def test_F01_bounded_append_leaves_no_delta(self):
         self.jobs.batch_spans = 2
-        parts = [("ordinary ", "en", "Latn")] * 6 + [("needle", "en", "Latn")]
-        self.put("".join(part[0] for part in parts), parts)
+        # E1 bounds a batch of notes without splitting an individual stored run.
+        for text in ["ordinary"] * 6 + ["needle"]:
+            self.put(text)
         for _ in range(4):
             try:
                 self.run_due(APPEND)
@@ -119,7 +120,7 @@ class Sweep(BatchFixture):
                 self.assertIsNone(self.run_due(APPEND, lane="sweep"))
                 now[0] = 630
                 self.assertEqual(processing.window()["lock_wait"], 10)
-                self.assertEqual(processing.status()["sweep_worker_seconds"], 260)
+                self.assertEqual(processing.cut()[2]["sweep_worker_seconds"], 260)
             receipt = self.drop([old])
             self.inst.purge.tick()
             with psycopg.connect(self.core_dsn, autocommit=True) as conn:
@@ -141,8 +142,7 @@ class Sweep(BatchFixture):
 
 class Restart(BatchFixture):
     def test_X27_rebuild_resumes_each_exact_tier_after_worker_loss_and_restart(self):
-        for _ in range(5):
-            self.put("Restart fixture.")
+        notes = [self.put("Restart fixture.") for _ in range(5)]
         tiers = ("E1", "E2")
         prior = {tier: self.build(tier=tier) for tier in tiers}
         first, requests = {}, {}
@@ -185,13 +185,17 @@ class Restart(BatchFixture):
                     self.assertGreater(second.first, first[tier].last)
                     self.assertEqual([s.identity for s in self.catalog(tier)], [prior[tier].identity])
                     third = self.run_due(REBUILD, tier=tier)
-                    self.assertGreater(third.first, second.last)
+                    self.assertGreater(third.first, first[tier].last)
+                    # Each note stands in one part: what the lost worker had is done once, and nothing else again.
+                    self.assertEqual(sorted(ref for part in (first[tier], second, third) for ref in part.span_ranges),
+                                     sorted(notes))
                     self.assertEqual({p.identity for p in self.catalog(tier)},
                                      {first[tier].identity, second.identity, third.identity})
                     self.assertEqual(self.jobs.request_status(self.scope, requests[tier], tier), "published")
                     self.assertEqual(self.sql(f"SELECT count(*) FROM {table(tier, 'body')}"), [(3,)])
         finally:
             restarted.close()
+            old.hold_serving()                    # the fixture commits as the serving instance again
             old.committer.acquire()
 
 class Rebuild(BatchFixture):
@@ -208,6 +212,8 @@ class Rebuild(BatchFixture):
         appended = self.run_due(APPEND, lane="sweep")
         self.assertIn(addition, appended.span_ranges)
         receipt = self.drop([refs[0]])
+        # The deletion's own commit ends the affected staged part and no other (D4 §15).
+        self.assertEqual({s.identity for s in self.catalog(state="building")}, {second.identity})
         self.finish_purge(receipt["deletion_id"])
         self.assertEqual({s.identity for s in self.catalog(state="building")}, {second.identity})
         self.assertFalse(self.sql("SELECT 1 FROM serving.e1_body WHERE segment_id = %s", (first.identity,)))
@@ -544,22 +550,22 @@ class OwnerRequests(BatchFixture):
 
 
 class LongCapture(SearchCase):
-    def test_R2_02_megabyte_capture_renews_keys_and_continues(self):
+    def test_R2_02_megabyte_capture_goes_on_over_batches_of_one_attempt(self):
         data = ("recover " * 44000).ljust(1_000_000)
         revision = self.put(data)
         self.assertEqual(self.sql("SELECT payload_bytes FROM canonical.event WHERE revision_id=%s",
                                   (revision,)), [(1_000_000,)])
         current = [self.jobs.clock()]
-        renewals = []
+        asked = []
         # An expired lease must fail this test without aborting the suite.
         watchdog_exits = []
         original = self.jobs.lease
         model = self.model_binding.get()
         passage = model.passage
 
-        def lease(job, unit, prior=None):
-            renewals.append(unit)
-            return original(job, unit, prior=prior)
+        def lease(job, unit, prior=None, **options):
+            asked.append(unit)
+            return original(job, unit, prior=prior, **options)
 
         def advance(*args, **kwargs):
             current[0] += 4
@@ -583,12 +589,12 @@ class LongCapture(SearchCase):
             self.assertEqual(self.jobs.schedule(tier="A"), [])
         segments = self.descriptors()
         self.assertGreater(len(segments), 1)
-        self.assertGreater(renewals.count(revision), len(segments))
+        self.assertEqual(asked.count(revision), len(segments))
         locators = sorted(loc.chunk for loc, _ in self.rows(embedding.SERVED, physical=True))
         self.assertGreater(len(locators), 100)
         self.assertEqual(locators, list(range(len(locators))))
         print(f"Long capture 1000000 bytes, {len(segments)} segments, {len(locators)} passages, "
-              f"{renewals.count(revision)} unit leases", flush=True)
+              f"{asked.count(revision)} unit leases", flush=True)
 
 
 class StaleSchedule(BatchFixture):
@@ -665,9 +671,11 @@ class Reserve(BatchFixture):
             return {"state": "disk_reserve", "headroom_bytes": 0} if reserve else real(*args, **kwargs)
 
         with patch.object(disk, "_status", side_effect=status):
-            error, _ = self._first_seen_at_bind(lambda scope: reserve.append(scope))
+            error, staged = self._first_seen_at_bind(lambda scope: reserve.append(scope))
         self.assertEqual(error.code, "disk_reserve")
         self.assertFalse(self.catalog(state="building"))
+        self.assertEqual(self.sql("SELECT segment_id FROM serving.e1_body WHERE segment_id = %s",
+                                  (staged.identity,)), [])
 
     def test_X27_containment_first_seen_at_bind_issues_no_work(self):
         contained = self.inst.committer.contained
@@ -687,10 +695,11 @@ class Scale(SearchCase):
         model = self.model_binding.get()
         vector = np.zeros(embedding.DIMENSIONS, dtype=np.float32)
         vector[0] = 1
+        self.builder().run_scheduled(self.scope, APPEND, lane="sweep")
+        self.assertEqual(self.jobs.schedule(tier="E1"), [])
         with patch.object(model, "passage", return_value=vector) as infer:
             for _ in range(8):
                 self.builder().run_scheduled(self.scope, APPEND, tier="A", lane="sweep")
-                self.builder().run_scheduled(self.scope, APPEND, lane="sweep")
             self.assertEqual(infer.call_count, 2000)
             self.assertEqual(self.jobs.schedule(tier="A"), [])
             arrival = self.capture_text("One fresh arrival.")

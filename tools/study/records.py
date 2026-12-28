@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import random
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
-VERSION = "study/4"
+VERSION = "study/5"
 LANGUAGES = ("en", "zh", "mixed")
 CLASSES = ("orientation", "recall", "explanation", "decision_basis", "mutating_command")
 
@@ -28,13 +30,49 @@ def rng(seed, label):
 
 
 def write(path, value):
-    # A run directory is exclusive. Neither a completed run nor a failed run is overwritten.
-    with Path(path).open("xb") as stream:
-        stream.write(canonical(value) + b"\n")
+    write_bytes(path, canonical(value) + b"\n")
+
+
+def write_bytes(path, raw):
+    """Publish complete bytes at an exclusive slot in the same directory."""
+    path = Path(path)
+    with NamedTemporaryFile(dir=path.parent, prefix=".pending-", delete=False) as stream:
+        pending = Path(stream.name)
+        try:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.link(pending, path)
+        finally:
+            pending.unlink()
 
 
 def read(path):
-    return json.loads(Path(path).read_bytes())
+    return parse_packet(Path(path).read_bytes())
+
+
+def unique_index(rows, identity, label):
+    """Index a packet in supplied order, refusing missing or repeated identities."""
+    indexed = {}
+    for row in rows:
+        key = identity(row)
+        parts = key if isinstance(key, tuple) else (key,)
+        if not parts or any(type(part) not in (str, int) or part == "" for part in parts):
+            raise ValueError(f"invalid {label} identity")
+        if key in indexed:
+            raise ValueError(f"duplicate {label} identity")
+        indexed[key] = row
+    return indexed
+
+
+def parse_packet(raw):
+    def object_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate JSON field")
+        return fields
+
+    return json.loads(raw, object_pairs_hook=object_fields)
 
 
 def stratified(rows, fields, *, seed, size=None, fraction=None):
@@ -65,12 +103,13 @@ def stratified(rows, fields, *, seed, size=None, fraction=None):
             "items": [rows[index] for index in sorted(selected)]}
 
 
-# Evidence 1.79 §7 and W-28, D4 §24 R-10. Two record kinds, told apart by `kind`. A general record (`evidence`)
+# Evidence 1.90 §7 and W-28, D4 0.86 §24 R-10. Two record kinds, told apart by `kind`. A general record (`evidence`)
 # carries its caller's claim tuple and nothing about deployment protection; it never qualifies as W-28 evidence. A
 # protection record (`protection_evidence`) generates its whole claim tuple from the observed `upms status`
 # protection object and the case's final result. Without that object it is an explicit unobserved gap. Caller
 # prose is kept apart in `caller_input`, attributed and unvalidated, outside the claim tuple.
-_ROWS = {"replica", "verified_off_machine", "declared_only", "none"}
+# `unknown`: the protection could not be checked (core 6.35 §12.7).
+_ROWS = {"replica", "verified_off_machine", "declared_only", "none", "unknown"}
 _DURABLE = "No acknowledged commit is lost when the primary node is lost (D4 §24 R-10)"
 _WITHOUT_REPLICA = "Without a synchronized data replica, node-loss durability is not claimed (D4 §24 R-10)"
 _UNOBSERVED = "The node-loss claim follows an observed `upms status` protection state (D4 §24 R-10)"

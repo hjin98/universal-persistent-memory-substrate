@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import re
 
-from . import bootstrap, capture, embedding, release
+from . import authz, bootstrap, capture, deletion, embedding, release, rendering
 from .errors import UpmsError
 from .ids import is_id, new_id
+from .index_jobs import barred, withdraw_staged
 from .logged import PermissionRevision, Prepared
 
 
@@ -73,25 +74,62 @@ class ScopeConfig(PermissionRevision):
         if current < revision:
             self._write(txn, entry)
 
-    def after_commit(self, ops, entry, result):
-        if cutoff := result.result.get("barrier_cutoff"):
-            release.wait_for_senders(ops.committer, cutoff)
-
 
 class RestrictionTag:
     """Add a narrowing tag. Unknown tag semantics deny at the authorization owner."""
 
     kind = "restriction_tag"
+    WARNING = "Nobody can read, correct or redact this record afterwards, you included. The tag cannot be taken back."
 
     def validate(self, args):
-        if (set(args) != {"target", "tag"} or not is_id(args["target"]) or not isinstance(args["tag"], str)
+        if (set(args) - {"consent"} != {"target", "tag"} or not is_id(args["target"]) or not isinstance(args["tag"], str)
                 or re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", args["tag"]) is None):
             raise UpmsError("plan_invalid", reason="restriction_tag")
+        capture._never_store(args["tag"])
         return args
 
     def authorize(self, conn, principal, state):
         scope = self._target_scope(conn, state["target"])
         PermissionRevision().authorize(conn, principal, {"scope_id": scope})
+
+    def question(self, conn, tenant, principal, state):
+        self.validate(state)
+        self.authorize(conn, principal, state)
+        target, tag = state["target"], state["tag"]
+        caller = authz.Caller(principal, route="inspection")
+        record = authz._target(conn, target)
+        if record[5] != tenant or record[-1]:
+            raise UpmsError("not_found_or_unauthorized")
+        current = self._current(conn, target)
+        if current != target:
+            raise UpmsError("revision_conflict")
+        can_delete = (record[1] == principal and record[6] in deletion.KINDS
+                      and authz.pilot_owner(conn, tenant, caller)
+                      and "w" in authz.rights_on(conn, caller, target, own_deletion=True)
+                      and authz.containment(conn, caller, record[0]) is None)
+        last = "You can still delete the record." if can_delete else "You cannot delete it directly either."
+        return {"actor": principal, "target": target, "tag": tag, "current": current}, last
+
+    @staticmethod
+    def _current(conn, target):
+        row = conn.execute(
+            "SELECT current.revision_id FROM canonical.record r JOIN canonical.record current"
+            " ON current.tenant_id = r.tenant_id AND current.logical_id = r.logical_id"
+            " WHERE r.revision_id = %s AND NOT EXISTS (SELECT 1 FROM canonical.tombstone t"
+            " WHERE t.tenant_id = r.tenant_id AND t.logical_or_revision_id IN (r.revision_id, r.logical_id))"
+            " ORDER BY current.commit_position DESC, current.revision_id DESC LIMIT 1", (target,)).fetchone()
+        return row[0] if row else None
+
+    def _check_consent(self, conn, principal, state):
+        consent = state.get("consent")
+        if consent is None:
+            return                # historical entries already admitted under the earlier contract
+        if any(consent.get(key) != value for key, value in
+               (("actor", principal), ("target", state["target"]), ("tag", state["tag"]))):
+            raise UpmsError("plan_invalid", reason="question_confirmation_required")
+        current = self._current(conn, state["target"])
+        if current is None or current != consent.get("current"):
+            raise UpmsError("revision_conflict")
 
     @staticmethod
     def _target_scope(conn, target):
@@ -101,6 +139,7 @@ class RestrictionTag:
         return row[0]
 
     def prepare(self, conn, principal, state):
+        self._check_consent(conn, principal, state)
         scope = self._target_scope(conn, state["target"])
         return Prepared({**state, "scope_id": scope}, [], [state["target"]], {}, scope)
 
@@ -118,15 +157,19 @@ class RestrictionTag:
                                  " AND NOT (%s = ANY(restriction_tags))", (tag, txn.tenant_id, target, scope, tag))
         if added.rowcount:
             txn.outbox("restriction_tag_added", [target])
-            return release.fence(txn, [scope], entry["request_binding"]["principal"]).cutoff
-        return {}
+        # As with a removal, a batch at work on what names the text is refused, and what is staged with it goes where the
+        # tag bars it (D4 §15, Amendment 27). A rendering is barred with its source, so also what names a rendering of it.
+        affected = deletion._affected(txn.conn, txn.tenant_id, list(rendering.dependents(txn.conn, txn.tenant_id, target)))
+        if added.rowcount:
+            withdraw_staged(txn, {(home, tier, part) for home, tier, part, staged, _ in affected
+                                  if staged and barred(tier, [tag])})
+        # Also for a tag that stands: an older send may still be open behind it (§13.2; F-B14-01).
+        return release.fence(txn, sorted({scope, *(home for home, *_ in affected)}),
+                             entry["request_binding"]["principal"]).cutoff
 
     def apply_live(self, txn, entry):
+        self._check_consent(txn.conn, entry["request_binding"]["principal"], entry["replayable_state"])
         return {"target": entry["replayable_state"]["target"], "barrier_cutoff": self._write(txn, entry)}
 
     def apply_decided(self, txn, entry):
         self._write(txn, entry)
-
-    def after_commit(self, ops, entry, result):
-        if cutoff := result.result.get("barrier_cutoff"):
-            release.wait_for_senders(ops.committer, cutoff)

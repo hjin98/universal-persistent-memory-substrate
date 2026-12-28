@@ -37,8 +37,8 @@ class Captured:
     seal: upgrade_image.Seal
 
 
-def _refuse(check: str) -> UpmsError:
-    return UpmsError("schema_unsupported", reason="recovery_profile_unavailable", check=check)
+def _refuse(check: str, **cause: str) -> UpmsError:
+    return UpmsError("schema_unsupported", reason="recovery_profile_unavailable", check=check, **cause)
 
 
 def installed_reader(entry, state):
@@ -468,8 +468,8 @@ def capture_prepared(server: upgrade.Server, record: dict, *, anchor, selected: 
     except Held as error:
         raise _refuse(str(error)) from None
     except (OSError, ObjectUnavailable, KeyError, TypeError, ValueError, crypto.KmsUnavailable, psycopg.Error,
-            subprocess.SubprocessError):
-        raise _refuse("image_capture") from None
+            subprocess.SubprocessError) as error:
+        raise _refuse("image_capture", **crypto.outage(error)) from None
     finally:
         server.stop()
 
@@ -603,5 +603,6 @@ def verify_prepared(cfg, record: dict, captured: Captured, *, kit: archive.Kit, 
                                       after=True) != binding["role_database_digest"]):
                 raise _refuse("image_oracle")
         upgrade._require_image_prepared(cfg, record)
-    except (OSError, ObjectUnavailable, ValueError, TypeError, KeyError, psycopg.Error, subprocess.SubprocessError):
-        raise _refuse("image_verify_load") from None
+    except (OSError, ObjectUnavailable, ValueError, TypeError, KeyError, crypto.KmsUnavailable, psycopg.Error,
+            subprocess.SubprocessError) as error:
+        raise _refuse("image_verify_load", **crypto.outage(error)) from None
