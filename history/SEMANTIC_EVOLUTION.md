@@ -709,3 +709,11 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Changed meaning:** a release that was stopped before sending counts as possible exposure, but does not show that a decision had a view. The 30 seconds of a task pay for escalated calls only. A gap whose end cannot be placed is said to be open, also in key offers and deletion status.
 - **Trigger:** reviews F-B78, F-RP94, F-RP96 and F-GB77. Three points were SERIOUS CHALLENGES to the core (authority of a decision, open gaps, former secondary copies).
 - **Disposition:** ratified by the owner on 27 December 2026. No code is accepted. The index must be built once more. Former secondary copies are due before the first live standby or mirror. D1 and D2 are unchanged.
+
+## Amendment 8 of D4 0.86: four corrections after the build of Amendments 6 and 7 (28 December 2026)
+
+- **Previous:** T145 failed every incomplete exact result, although D-248 leaves a span undecided where words may cross a border; each restore gap had a line of its own in every reply; the marks of a checkpoint's searchable part stood in the field for mathematical notation; no text allowed a cut of the list of scheduled deletions.
+- **Replacement (D-250, Amendment 8):** T145 asks for exactly the undecided spans that its independent reference finds. Gaps of one wording share a line. The marks have the field `checkpoint_part`. The list has three limits and true totals.
+- **Changed meaning:** a reply tells the number and the outer bounds of the restore gaps, no longer the dates of each; the owner's status still lists each.
+- **Trigger:** reviews F-B79-01, F-B81-06, F-RP104-03, F-RP103-06, F-B81-03 and F-GB82-01. A first draft with a new tool for restore gaps was refused: the tool list has no room for it (D4 §19).
+- **Disposition:** ratified by the owner on 28 December 2026. No code is accepted. The mark needs one step of the database schema. A tag set by mistake still cannot be taken back, and an unused proposed name stays until the owner deletes it. D1 and D2 are unchanged.
