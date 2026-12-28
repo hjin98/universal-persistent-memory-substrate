@@ -1,0 +1,37 @@
+# UPMS P52 · Repair list, comparison refusal and Chinese hint
+
+SSDP 7.2.1. P52 starts at F91 and implements D-231 Texts 2–4 under D4 0.85 and evidence 1.89 as amended. The ratified Amendment 20 draft has SHA-256 `0d460470827c7811c0cd9139deeee676985032ac8c8737f6da01a0f039832344`. The work-line ages and gaps in Text 1 belong to P33R3. Product change totals **two net lines** across three files.
+
+| Text and evidence | Already held in F91 | P52 change and witness |
+| --- | --- | --- |
+| 2 · W-79, C-21-3a/b, X26, Q4-3 | Startup marks missing committed payloads unavailable. Status reads a cached list. Background rechecks start at five minutes, leave failed or wrong reads listed and remove each verified payload. Kit repair selects listed live references, rechecks eligibility at publication and removes each successful repair before acknowledgment. Per-reference removals survive stale scan results. Deferred-language reads count only after abandonment while unfinished. Count and limit disappear together. | The owner receives `payload_repairs_label` with value `Last checked` beside the existing list in status data and CLI JSON. A real archive starts with three missing texts and later repairs all three. Controlled-clock checks return cached status while the second read is held. A separate kit fixture forces another entry's recheck after the kit snapshots the list and before it reads its part. Both removals survive. A held ordinary read and a still-awaited deferred read contribute zero. The suite fills all eight abandoned-read slots, observes the count fall and verifies the agent status refusal. |
+| 3 · W-80, C-12.1-1, C-18-36a, C-13.1-7/8 | Preparation binds readable, processor-eligible vector versions for open same-kind candidates and the readable named key, including previously absent vectors. Five invalidations produce `processing_deferred` with reason `comparison_changed`. The request remains retryable and the agent refusal uses ordinary size-only accounting. Identifier-only offers and request-local inference timeouts already take the ordinary offer path. | The commit-time version check now shares the comparison's request-scope and named-key eligibility gate. F91 could retry when the named key became processor-ineligible while a candidate published a new vector. Witnesses cover candidate publication and replacement, named-key publication, both exhaustion cases and their exact retry, hidden publication at equal preparation count, identifier-only matching and a foreground timeout. Ledger checks cover one offer/result and its release on success, and only the size-only entry on refusal. |
+| 4 · W-56, W-58 | Chinese fragment handling already made short atoms unknown on the relevant spans, preserved that under negation, and found `續部署` in corrected `後續部署` without a hint. | Both renderings use the one fixed two-sentence hint with the three-character qualification. Exact text is asserted independently on both W-56 and W-58 fixtures. The hidden-note control and the separate missing-payload warning also ran. |
+
+## Findings and envelope
+
+The source and fixture runs supplied the three product findings above. No agents ran. I produced, ran and reviewed realized synthetic PostgreSQL, archive and kit, filesystem, serving, scheduling and pinned-model results. The null envelope excludes owner data, real hardware failures, production measurements, scientific results, independent review and gate acceptance. The kit overlap uses an injected archive part whose bytes and digest the product checks. The real archive and kit witness runs separately. The wider Q4-3 wrong-kit, archive-corruption and restore-containment matrix was outside this run. The online-replica status I/O limit and the live-mirror refresh interleaving remain outside W-79. A stalled recheck can leave the cache stale. W-80 concerns fresh offers and eligible published vector versions.
+
+I checked the hash-bound D1 1.22 F-46.1/2 rules for false absence and hidden coverage. The recorded F-B21-02 fragment tension was reached by the W-56/W-58 unknown and hidden controls. Amendment 20 records the repeated-offer gap F-A20-23 against F-46. A separate P46 replay witness kept one prior gap, with broader replay behavior open. I located F-B28-01/02 on hidden work in Amendment 16, whose W-75–77 overview and replay cases were outside the run. W-56 invokes D2 §3.3 for legal pruning. The accepted D2 1.18 text and D-208 record were unavailable in this copy, so the reference and postings checks carry no D2 conformity claim. I found no new D1 tension in the changed paths and made no D1 or D2 contract change.
+
+## Runs and changed files
+
+- `P52-W79-final.log` — 11 passed, including the concurrent kit and recheck, stale recovery-scan protection, and the real X26 archive, daemon, CLI and kit.
+- `P52-W80-W56-W58.log` — 10 passed, including comparison publication and KMS-outage controls, search and context rendering, hidden fragments and corrected or redacted text.
+- `P52-final-regression.log` — 5 passed, including the final W-80 refusal assertions, both deferred-language lane controls and CM-8 fail-closed accounting. All selected Unix-socket tests ran. Each final run reported zero real-host probes and zero fixture payloads in the checked logs.
+- `P52-F91-baseline.log` — three focused tests produced four expected assertion failures. F91 lacked the label, prepared twice where the named key had become ineligible, and gave the old hint on both W-56 fixtures.
+- W-79 killed all seven named faults. The witnesses caught a status payload read, removal on wrong bytes, a returned text still listed, delayed kit removal, missing label, an ordinary read counted, and a still-awaited read counted. See the `P52-79-*.log` files.
+- W-80 killed all seven named faults. The witnesses caught a stored refusal, stale comparison, overlooked absent vector, omitted named key, hidden-vector retry, missing accounting, and a sixth preparation. The corrected stored-refusal mutant failed on the recorded request itself. The earlier extra-attempt probe is logged separately and receives no mutation credit. See the `P52-80-*.log` files.
+
+I evaluated 18 executable product variants by lineage. F91 led to one intermediate guard variant and then final P52. Final P52 supplied the 14 credited single-fault variants and the discarded extra-attempt probe. Early development runs also caught stale expected hint literals, shared-database repair residue, a kit hook placed after publication, and a duplicate key in the hidden fixture. Final runs used corrected fixtures. Tests ran at niceness 19 with at most two test processes at once.
+
+| Changed file | SHA-256 |
+| --- | --- |
+| `src/upms/coordination.py` | `7fb788ea8562201b309dc0c93f7dcd9a1cf8910126b55d67b6e181a24e7b92d2` |
+| `src/upms/daemon.py` | `5ecdd26d24974ba124dc78034b11252d0643345171d9fbed3b0fceba38a53f32` |
+| `src/upms/search.py` | `52cdf75080a7d2a63a30edfaf7c880f84fd00c4755808f0bfc4578b810098f45` |
+| `tests/test_deletion.py` | `e2d3d46044c8ca6668312f1f5c30b05421777677c9e5d21335b9f8cc8d244d5e` |
+| `tests/test_increment10b_db.py` | `a25b2b083fd590f4cf058c543a05ad19cd497959ef05200eeb6fdb77b16cbf72` |
+| `tests/test_increment16c6c_db.py` | `3bac4c84ba5b57d9b6fbe9bf55084b057db17d1a6d62e3aee2909b18699237f6` |
+| `tests/test_increment16c8a_db.py` | `bc682068338c5615400b7b108a8597ea09e89f5297ec7d7e6683d9c232193c9b` |
+| `tests/test_session_capture.py` | `9e22138a410a4e87611da540aa6afae42a1f5544be328fd3fc1ffb7033fe3d73` |

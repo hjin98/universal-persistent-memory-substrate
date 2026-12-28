@@ -1,0 +1,78 @@
+# UPMS Increment 16c · P32 and P36 independent review
+
+25 December 2026 · SSDP 7.2.1 · D4 review by Codex (GPT-6.2 Sol reviewer role) of Claude's implementation and tests.
+
+**Overall NO-PASS. P32 NO-PASS. P36 NO-PASS.** The merged code exposes a hidden checkpoint's commit time, strands sources in coordination expansion, lets coordination writes precede waiting removals, and refuses the fresh preview of a reissued deletion.
+
+## P32 · Checkpoint and overview
+
+| Question | Verdict | Basis |
+| --- | --- | --- |
+| 1. Start and hidden records | **NO-PASS** | Same-scope selection distinguishes the reader's own checkpoint from the latest readable checkpoint of the task. F-B24-01 and F-B24-03 block the wider claim. F-B24-02 bounds the scope claim. |
+| 2. Six readings | **NO-PASS** | Reading 3 loses required locator fields. Two boundary readings need owner clarification. |
+| 3. Source and page walks | **NO-PASS** | On a stable projection, the hub walker starts at the number actually cited and advances by exactly the number shown. Targeted expansion strands sources (F-B24-05). Deadline recovery is limited (F-B24-06). |
+| 4. Three changed X21 tests | **PASS** | The empty hub/hit trial identifies fixed cost by content, excluding earlier one-hit sizing trials. The assertions still check the split, returned hits and excerpts, reuse, and the first row on resumption. They exercise injected overflow, native overflow and reuse after an oversized checkpoint. |
+
+**F-B24-01 · must · Hidden activity changes public freshness.** `overview.py:263–270,531–546`. Place one hidden checkpoint between acquiring the read's release right and taking its snapshot. The readable lines and total are identical, but `as_of` gives the checkpoint's commit time. Separately, the tenant-wide catch-up count and the prefilter history scan include hidden work and can change stale/partial status or elapsed time. Use a reader-visible freshness time and a bounded projection whose observable cutoff does not advance on a hidden checkpoint. Keep the actual position opaque. Reconcile §11.3 with Amendment 10 if the owner intends a public time or a cutoff driven by all tenant commits. Extend W-47 to compare timestamps, cut status and pagination in the paired histories.
+
+**F-B24-02 · limit · Cross-scope continuation remains unimplemented.** `daemon.py:1206–1222`, `capture.py:895–904`, `overview.py:630–645`. A readable checkpoint in an explicitly selected scope still gets a home-scope task key, so the checkpoint is missed. The save accepts a scope argument but authorizes only its owner, and the schema gives each human one personal scope. This is a multi-person fixture trajectory. Use the selected scope's key when such a reader is supported, and settle same-name tasks before searching several scopes.
+
+**F-B24-03 · must · The checkpoint warning is consumed as a row.** `overview.py:646–657,680–698,815–889` and `test_overview.py:712–731`. After the warning is returned once, a second content page has none. Early stale fallback can also omit it. Carry it in the fixed agent-view content, once in JSON and once in text on each content answer, and charge it there. Assert per answer in W-47. Owner views already omit it, and the string itself is constant.
+
+**Readings in the P32 report**
+
+1. **Scopes — owner gap.** Scoped rows are clear. Which readable scopes supply the starting checkpoint of a scope-limited L1 was left implicit. F-B24-02 is the separate explicit-scope mismatch.
+2. **Taskless context — owner gap.** The ordinary overlay rule supplies its watermark. Leading with the latest checkpoint of that checkpoint's task and adopting its objective is an extra choice, and a closed latest checkpoint defeats the stated behavior in `assemble`.
+3. **Index — wrong in part.** Naming the overlay start at both layers is sound. Dropping an open checkpoint's time or an R/X locator's time and author loses the fields added or preserved by §11.1.
+4. **Locators — text.** Channel is source and precision qualifies time. Time, source and author are the semantic fields alongside the common §11.2 citation and access metadata.
+5. **Expand — text.** W-51's text/data parity governs hub lines. The whole-record expansion need not repeat the key in prose.
+6. **Second direct person — text for this slice.** W-49 fixes owner and session views. A separate non-owner direct-person rule belongs to a later multi-person slice.
+
+**F-B24-04 · must · Index drops locator facts.** `overview.py:150–165`. Read one A/R event at `detail=index`: the row carries its channel and loses time, precision and author. The same filter drops open checkpoint times. Carry the required fields in index JSON and text. At excerpt an unknown time is JSON `null`, which the truthiness filter in `_line_text` also drops. Test both layers and null time under W-44/W-51. The existing mixed-event test uses excerpts.
+
+**F-B24-05 · must · Targeted coordination expansion strands omitted sources.** `overview.py:831–840,1097–1106` and `daemon.py:1622–1649`. Expand a record with nine eligible distinct supports. The ninth is counted but expansion finishes without a source token. The hub may omit a closed or suppressed record that can be expanded explicitly. Use the existing source walk for targeted expansion, binding the token to revision, layer, recipient, scope and the full source fingerprint. Route it through the same expand entry point and recheck eligibility on each page.
+
+**F-B24-06 · limit · Source-walk expiry impersonates a changed projection.** `overview.py:600–603`. Force a scan deadline with an unchanged source token; the reply says `hub_projection_changed`. Distinguish a retryable scan cut and preserve the offset. F-B19-04's discarded-result checks are real. F-B19-02's fixture checks the event-file path, and a lease still spans later eligibility queries and key acquisition. The file probe checks the dictionary, while `hub_storage.read_event` also uses the shared key cache. End local lease custody before blocking operations and check both forms of retention before calling §9.6 closed.
+
+## P36 · Acceptance tests and repairs
+
+| Question | Verdict | Basis |
+| --- | --- | --- |
+| 1. Worth of the new tests | **NO-PASS** | Individual dispositions below. |
+| 2. Repairs and removal priority | **NO-PASS** | Interpretation mark and short-save change are direct repairs. Coordination bypasses priority and logged reissue admission is overbroad. |
+| 3. Reissued deletion | **NO-PASS** | Preview release is refused beside another unresolved entry. F-B24-12 gives the narrow repair. |
+| 4. F-P36-04 | **PASS as a reported gap (limit)** | TE-02 retains applicable attribution, while §10.8 defines the checkpoint's index content as headings. The owner should say whether the headings-only record carries the checkpoint author. An excerpt that shows claimed work must preserve its attribution. |
+
+| Case | Verdict and discrimination |
+| --- | --- |
+| a1 · T17/T169 | **NO-PASS**, F-B24-07. Independent wire token counts and task sums distinguish overspend, subject to exercising the race. |
+| a2 · T170 | **PASS** for the addition. Both expand forms assert the source text and a fresh release on fork and restart. The catalogue's mutant errors on its missing `psycopg` import. Adding it only in a scratch copy made both fork and restart fail the source-text assertion. Permission loss is covered separately by the refetch/search case. |
+| a3 · TE-02 bounds | **PASS** for the added excerpt or paging trajectory. It follows the decision to later pages, checks the complete attributed checkpoint at fitting bounds, and requires an envelope with a working index recovery call when too small. Heading-only attribution remains Q4. |
+| a4 · TE-02 rendering | **NO-PASS** for the whole row. Each interpretation-mark omission fails its exact rendering identity/value assertion. The test still omits attribution (F-B24-08). |
+| a5 · U4 | **NO-PASS**, F-B24-10. The new trajectory alone cannot distinguish stale recovery from conforming recovery. |
+| a6 · A7 | **PASS.** `Tap.call` requires the served layer on an envelope with an access answer even at zero allowance, so the `null` substitution fails. |
+| W-37 | **NO-PASS**, F-B24-09. The three reason, no-result and same-request replay checks catch stored refusals. |
+| W-38 | **PASS** for the tagged reissue fixture. It checks both closures, purge, reissue effect, owner service after disposition and a later agent grant. The deletion sibling is a real product failure with an incomplete end-to-end assertion. |
+| W-55 | **PASS** for the capture fixtures. Short and long saves, forced waits of 59/61 s and two removals are checked by commit position. This leaves the coordination path outside that evidence. |
+
+**F-B24-07 · must · The concurrent fresh-preview case can escape.** `test_increment16c8c_db.py:462–545`. The target-set change's fresh `delete_confirm` already ran before the workers meet. The concurrent confirm calls retry it. At ample allowance a concurrent typed refusal can still pass the batch checks. Race a first changed-set confirmation, require the per-producer answer and identity on the ample run, and retain the independent sum check.
+
+**F-B24-08 · must · TE-02 rendering attribution remains unchecked.** `history.py:170–176,405–414` makes the smallest interpretation-state repair and leaves private edges anonymous. The visible rendering row and the new a4 assertions carry no author, so they leave TE-02 attribution unproved where applicable. Compare attribution and status in both forms for readable renderings and check the private case.
+
+**F-B24-09 · must · W-37 can count the wrong failed attempt.** In `test_large_capture_db.py:205–242`, incrementing `input_manifest` and looking at the latest `processing` outcome can reuse the previous failure. Bind the processing delta, outcome and manifest to each of the three individual attempts, including zero for saturation.
+
+**F-B24-10 · must · U4 can bless the wrong restore.** `test_upgrade_serving.py:416–457`. The oracle derives whether the fixture is still undecided after the command's preliminary start and accepts the missing-text observation. It never demands the specific undecided scope be closed, a surviving replacement be served, the destroyed-copy branch or `unknown` containment. Keep the before-first-start command test and independently assert both unresolved lists, missing references and missing-result notices, plus the pre-serving barrier and purge. Exercise each donor/proof branch. F-B11-05 is an open **SERIOUS CHALLENGE** to D4 §14.4 step 3 and U4. Resolve the safety-archive donor rule with the owner. Amendment 11 is a candidate.
+
+**F-B24-11 · must · Coordination saves can go first.** `coordination.py:403–420` directly commits record and close. A close changed the canonical status with a removal reservation active. Use the capture repair's in-lock priority check before the mutation, rolling back and waiting outside the lock, and add coordination to the two-removal trajectory. The `capture.py` check is size-independent, occurs before mutation and excludes a duplicate that writes nothing.
+
+**F-B24-12 · must · Bind both reissue exceptions to the actual resolution.** `logged.py:222–264,533–537` matches scope and raw request ID against any resolution entry. That ignores durable commit/disposition, expected caller and operation. Check one committed disposition and bind tenant, effective principal, operation, request identity and old scope at each admission path. `daemon.py:850–858` then needs only an internal entitlement for the owner's exact fresh deletion preview, tied to that resolution and preview ref. Validate it at `release.hold` and `_commit`. At `begin_send` recheck through the right’s existing `deletion_preview_ref` release link. Cover continuation and refetch. Preserve every other scope check, the current target-set and fence checks, and final-page send before confirmation. Extend the deletion test to confirm while the other entry is open, assert the effect, and verify ordinary reads and other writes remain refused.
+
+## Evidence and limits
+
+Read the two F39-relative diffs, author reports, W22 revision 2, P27/P28 (F-B19), P12/P21 (U4), the merged callers, fixtures and mutant definitions. Verified the owner-bound hashes for D4 0.85, evidence 1.89 and Amendments 1–6, 8, 9 draft 5 and 10 draft 3 (D-209–212, D-214–216, D-219–221). Read D-221 §3 as the correction of the historical description. P32.diff SHA-256 `37c5fa187673aa15e9577d0f154fe860b325b9a58c9f699ce7c40d8f2ba9ab7d`. P36.diff SHA-256 `6324eee1d73e0af5d2aa2eaec781209ad6de4f1a47150a6108495b1072503524`. The merged Python/SQL tree under `src` and `tests` (sorted path, NUL, bytes, NUL) hashes to `c28bc878c401596ad44a36d6522e906b8254228ecdcf38873b6ba020c878788a`.
+
+**Runs.** `B24-P32-short.log` records 67 passes including all seven `ContextShares` tests. `B24-P36-short.log` records 22 passes, the four review-probe failures (timestamp, locator, warning and priority), and the known reissued-deletion failure. Both `U4OverTheInstance` cases executed on Unix sockets. Their passing assertions leave F-B24-10 open. `B24-targeted-expand.log` shows the ninth source counted without a continuation. The initial long-path attempts failed at fixture setup. Retrying via short aliases to directories in the review copy recovered Unix socket coverage. `B24-source-walk.log` records three passes, including the 66-view hub and the 12-view context walk. Their retrieval helper accumulates hits by identity and can mask repeats. The two exploratory `test_large_capture_db.Processes` cases skipped on the long-path setup and were outside the targeted rerun (`test_a_client_that_leaves_finds_its_capture_and_a_killed_daemon_leaves_no_identifier` and `test_large_texts_commit_beside_a_second_client`).
+
+**Null envelope and lineage.** Produced, ran and reviewed realized software results on synthetic fixtures. Material findings from code, tests and tools appear above. No agents. The envelope covers synthetic comparisons of returned fields, page and commit order, accounting and recovery. It excludes live data, production recovery, full-suite coverage, timing/scale qualification and scientific outputs. I ran 14 source variants, the merged control, 12 isolated catalogue mutants derived directly from it, and one fork-mutant descendant with the missing import added. Twelve mutants reached their intended assertions. The original fork mutant had setup-independent `NameError` exceptions. The W-37 mutant also raised a secondary retry error after both stored-result assertions fired. Logs are `B24-mutants.log` and `B24-mutants-extra.log`. Variants were chosen by the claimed obligations, using synthetic fixtures with no held-out data. The other catalogue mutants and the authors' earlier development variants were outside the rerun.
+
+**D1/D2 tensions searched.** The local acceptance maps, review/ratification records and semantic history were searched for D1 1.22 F-39, F-46.2/.3, F-53 and §11, and D2 1.18's retrieval accounting, comparative criterion and predecessors. D-209 settled the waiting-span reading (SC-16C8C-01/F-080-01, Claude and Sol). D-214 settled the covered disclosure reading (F-A4-14/21, Sol). A9 keeps F-W26-01 open (Claude, D1 §11 deletion markers). Astra's F-D122-01 on D1 F-39's historical label and F-D207-R3-01 on D2 §10.8 remain editorial. D-208 answers Astra's SC-D205-R3-01 by supersession. F-B24-01 bears on F-46.2 and F-B24-12 preserves F-53's exact-target boundary. No new conflict in the D1/D2 rules themselves was found. External issues, private owner deliberations and full predecessor-branch history were beyond reach.

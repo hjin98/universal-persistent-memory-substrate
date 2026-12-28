@@ -1,0 +1,12 @@
+# P83, round 2: closing look by the lead (Claude)
+
+27 December 2026 · Codex built round 2; the lead (Claude, same family as the first reviewer) read its whole source difference of 92 lines and the resolved merge. **PASS** with the limits below.
+
+- **F-RP83-01 closed.** The first reviewer's leak probe was run on the merged tree: an `AKIA…` text inserted inside a word is refused with `never_store_match`, and no argument of a saving operation leaves the shape in a record when it stands as a word. Written by the author between letters (`itAKIA…it`) it is accepted in every text, as the pattern is bounded; see the line on the pattern below. Search text with such a shape is still sealed in the plan of the search; no sentence in force asks for more (first review, point 8).
+- **F-RP83-08, must, older than P83, found in this look and repaired by the lead.** The four token patterns used `\b`, for which a Chinese, Japanese or Cyrillic letter and the underscore belong to the same word: `密钥是AKIA….` and `KEY_ghp_…` were stored. Now only a Latin letter or digit beside a token hides it. Test `test_a_token_beside_a_letter_of_another_script_is_recognized`, faults `nsb_*`. This repair has had no outside review yet (goes to B77).
+- **F-RP83-02 closed** by the reviewer's proposed place: an unexpected error ends the connection for the indexer and for `begin_send` and `end_send`; other operations answer `release_unavailable` and log `internal_error`.
+- **F-RP83-03** nesting closed (64 levels at the wire); a NUL in the search filters `languages` and `channels` stays a limit. **F-RP83-04** closed by a real restriction between the two checks. **F-RP83-05, -06** limits. **F-RP83-07** closed.
+- **Redaction.** A key-shaped text that arises only because a redaction removes what stood between two parts is stored: D4 §12.5 asks for exactly the retained bytes. Stated here so that nobody takes it for a gap of the check.
+- **Merge.** Conflicts with P80 in `daemon.py` and `overview.py`: both changes kept; `inst is not None` and `retry_query_cancel` stay out, as P80 removed them.
+
+**Run on the merged tree (sandbox, no sockets):** `test_p83` 27, `test_capture`, `test_daemon`, `test_session_capture`, `test_skeleton` 161, `test_coordination`, `test_lifecycle`, `test_logged` 95, all passed, 10 skipped. 4,542 faults, no invalid anchor. **Null envelope:** not run here: socket tests, the 49 faults of P83 after the merge, the fuzz and legacy probes of the first review. **Variants:** none. **Tensions:** no judgment rests on D1 or D2.

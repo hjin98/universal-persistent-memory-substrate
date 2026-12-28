@@ -1,0 +1,19 @@
+# UPMS increment 16c · P93 · 27 December 2026
+
+SSDP 7.2.1. The six governing files matched D-242 through D-244 by SHA-256, including Amendment 1 with 6(a). D1 1.22 matched its owner record.
+
+- **F-CJ-04.** Discovery shares the scope-size form with unexplored counts. Completed scopes retain exact cells, including zero for an empty scope. The stopped scope reports a lower bound and keeps cells exact where their kind finished. Unreached scopes report unknown with null. Scope summaries stay out of the month-and-kind cell total, and the unknown-structure count follows its own scan. E0 and opening statements run under the metadata deadline.
+- **F-CJ-02.** History and evidence keep the original position while checking current eligibility and the page fingerprint. Overview and context also keep their hub cut, including when it precedes the context retrieval cut. Deletion status checks its projection digest. Preview and coordination offers page stored results with current checks. The latter three paths carry no moving snapshot claim.
+- **F-CJ-08/09.** Status text carries the outside-accounting sentence through managed completion. Preview text gives the bulk flag and delay within the measured page. Direct previews use shared frame fitting. A fitting 5,001-row preview completes in one frame, and a reduced frame gives a continuation. Proposed vote 7b stays with Amendment 2.
+- **F-CJ-07.** The finding missed `configuration_revision` in migration 38. D4 §17 and core §14.2 refer to evaluation records. Processing, discovery and search already carry the instance revision and the evaluated scopes’ revisions in the dedicated column. Release rows record disclosure. An ordinary scope change and reissue verified the binding and plan lineage.
+- Removed `checkpoint.latest`. Its sole caller was a fixture helper, which now uses the production selector. Source delta **+156 / −113** (`discover.py` +105/−64, `history.py` +25/−19, `overview.py` +18/−1, `deletion.py` +8/−10, `checkpoint.py` +0/−19).
+
+**F-CJ-06 remains open with the D4 owner.** The baseline reproduced both symptoms. I-124 is unratified. Earlier finding F-I10AC3-01 and D1 Definition 16.10 require the original beside the rendering, with marked insertions that carry their links and bases. Serving the stored composite alone repeats that defect. Proposed §10.8 wording for this slice follows.
+
+> Full history lists readable renderings with attribution and `body: not_served_in_slice`. For a readable rendering, `expand` returns `unsupported_in_slice`. Absent or unreadable revisions receive the §7.2 refusal.
+
+**Verification.** Whole modules passed for P93 (9), P82/P86/P83 (62 in the 70-test recall run), overview (100), session capture (55), paging recovery (42), and deletion/lifecycle (134). The 81-test discovery/lookup run exposed five stale lookup subtest assertions that treated scope totals as month cells. The 62 discovery cases passed. All 19 lookup tests passed after the oracle distinguished those rows.
+
+All 15 `p93_` faults were killed at their intended assertions. All 4,737 mutant definitions passed the anchor check. Final logs and source digests are in `scratch/logs/`. Tests used disposable fixtures at nice 19, at most three test processes at once. Unix-socket and TCP fixture runs completed.
+
+**Variants and limits.** Three development states shared the merged lineage. The baseline reproduced the defects, the body-only rendering and duplicate configuration-field prototype was discarded, and the final P93 source was the parent of 15 one-fault copies. The tension search covered §10.8 and I-124, earlier rendering reviews, and §17 against core §14.2 and CONF-1/V-63. The rendering projection gap remains. F-CJ-01/P91, F-CJ-03 and F-CJ-05/owner, and D-244 6(a)/P92 remain outside this patch. The null envelope includes the full repository suite, production qualification, concurrent configuration changes during evaluation, and independent review. No subagents.

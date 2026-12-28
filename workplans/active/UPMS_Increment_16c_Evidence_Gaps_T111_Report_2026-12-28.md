@@ -1,0 +1,28 @@
+# T111 · Six evidence gaps (F-GCM-06)
+
+28 December 2026 · SSDP 7.2.1 · merged schema 51 fixture. Applied D4 0.86, evidence 1.90 and Amendments 1/2/3/4/6/7/8 at drafts 6/5/5/3/4/3/3. [Hashes checked against D-242 and D-244–D-250](../../scratch/logs/bindings.txt).
+
+| Case | Ratified requirement | Prior coverage and gap | Added evidence | Open |
+|---|---|---|---|---|
+| W-114 | Exact standing notice independent of search, on both channels and through terminal states. | `test_W104_page_counts_and_W114_notice` covers owner preview, status around purge and redaction data on retry. | Repeated previews, confirmation retries and status through `complete` and `cancelled`, with and without matching search. Redaction data and separate CLI/MCP rendering. | F-T111-01. Search-word clearing remains open. |
+| W-112 | Three totals, strict crossing, both save paths, hard limits and current entitlement. | `test_W112_warning_is_strict_and_owner_only` covers the numeric boundary. `test_W99_admission_cancels_a_schedule_and_withholds_saved_metadata` covers fresh owner status. | Canonical counts/sizes, saves and purges across each bound, quota and reserve refusals, tagged-only crossing, stable agent data, service callers, both humans and the original status replay. | Disposable admission and test bounds. The reserve fixture supplies only the capacity reading. |
+| W-129 | Defaults 10,000/32/5,000, exact authorized totals and effects. Page an oversized deletion and withdraw entitlement. | The long summary doubled rows, access and effects. `ScheduledWalk` already paged real seeded rows. | Stored rows exercise real selection, authorization and framing. Reduced caps exercise turnover. The 41,000-row walk asserts the exact refusal. | Bulk seeding replaces individual confirmations and their delay. The maximum-density frame still doubles row lookup, access and effects for 400,000 candidate names. |
+| W-122 | Applicable restore lines in data and text within ordinary limits. Owner status lists gaps individually. | `Surfaces` covers ordered, reversed, legacy, unproven, late and independent reads. Its 180-gap case raised allowance and omitted agent deletion status. | Repeat agent status and 180 gaps on one ordinary task. Owner still gets all 180 individually. | Stored restore rows supply gaps. |
+| W-103 | 150 local vectors on separate tasks beside indexing in one day. Caps, priority and overdue bound work. | `test_F_I11AR2_04_the_query_embedding_gets_only_what_the_exact_routes_left` covers the initial engine remainder. | 150 real e5 searches, three concurrent index publications, durable task/principal checks, a reduced token cap, slow reissued plan, priority and 31-day witnesses. | F-T111-02/03. Local processing only. |
+| W-106 | Two scopes, three tiers, incremental version coverage, damage, lost text and failed inference. | `test_W106_a_part_of_another_version_is_no_second_cause_of_a_gap` covers the lexical cause. P86's earlier vector test uses one scope. | Two worker-built parts per tier, invariant old-plan counts and absence, scoped missing coverage, damaged bodies, isolated failed inference and payload loss across rebuild. | Exact-tier version identities are fixtures. |
+
+## Program findings
+
+- **F-T111-01** · Redaction's first answer and authorized retry carry the notice in structured data. The CLI and MCP render no separate notice. Render the fixed receipt notice on both surfaces and preserve acknowledgement accounting.
+- **F-T111-02** · A search reaches an unembedded span. The held queue's next one-span embedding batch takes the older sweep input. Record the retrieval demand and use it ahead of sweep candidates.
+- **F-T111-03** · Bound indexing reports an age of 2,678,400 seconds (31 days) without an overdue indication. Derive and render it from the obligation's processing clock and window.
+
+## Runs and limits
+
+- **Controls.** P86 28 checks in 109.81s (2 expected failures). P92 plus two W-103 finding reruns, 16 in 120.63s (2 expected). Shared waiting-span suite, 72 in 397.59s, all passed. [P86](../../scratch/logs/p86-clean-final.txt) · [P92](../../scratch/logs/p92-final.txt) · [Shared fixture](../../scratch/logs/search-waiting-final.txt).
+- **P96.** 45 in 380.87s (1 expected failure). The real summary took 37.81s and the walk 32.00s. The existing `test_RP104_scheduled_and_cancelled_answers_keep_proved_effects_after_purge` crossed 60s at 60.62s. All changed witnesses finished below 60s. [P96](../../scratch/logs/p96-clean-final.txt).
+- **Variants.** 39 killed at their intended assertions in 14.74–52.04s each. 24 single-fault additions in `tests/mutants_t111.py` and 15 inherited from P96/P107/P108 and the lead. Gate B binds the existing catalogue path. Its 5,098 anchors and all 24 supplemental definitions passed. The three program gaps fail on the unmodified source. [Mutants](../../scratch/logs/mutant-results.txt) · [Existing anchors](../../scratch/logs/anchors.txt) · [Added anchors](../../scratch/logs/anchors-t111.txt).
+
+Material findings are F-T111-01–03 and the Gate B path binding. No agents. Searched the recorded retention (F-CI-02) and processing (F-CG-06) tensions. Retention remains open by D-247. The priority and overdue defects reproduced. The fixed redaction warning needs a rendering consistent with zero acknowledgement memory charge.
+
+The null envelope includes the full repository suite, P111 mirror work, live admission, production custody and any external processor. Runs used scratch PostgreSQL over TCP, in-process senders, and env and downloads four levels up because the supplied relative paths were absent. An early wildcard search surfaced two lines from `tests/test_reference_chunker.py`. Those matches were unused and the reference tests were outside the runs.

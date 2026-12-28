@@ -1,0 +1,20 @@
+# P112 round 2 · Review disposition
+
+28 December 2026 · SSDP 7.2.1 · D-245, D-248, D2 §8 and W-103/W-106. [Bindings](../../scratch/logs/r2/bindings.log)
+
+| Finding | Disposition and evidence |
+| --- | --- |
+| F-RP112-01 | Accepted. Priority selects a note and uses the tier’s normal batch limits. E1 changed from the split `[0,1), [1,3)` to `[0,3)` and recovered absence. E2 and A covered `[0,2)` before restart and `[2,4)` after it for a note larger than a batch. E2 found the suffix reference and A retained a cross-span chunk. |
+| F-RP112-02 | Accepted. A credited sweep yields its turn without substituting younger work. Active and recently finished ordinary workers can receive the turn. The ten-hour probe went from 1–8 oldest sweep jobs out of 1,199 to 480–484, all oldest, with 417–421 ordinary turns on the oldest scope and a 20% final-window sweep share. |
+| F-RP112-03 | The clock limit stands. Applied configuration records the intended model and version. Receipts prove individual uses. Neither records continuous loaded service from activation across restarts. At 40 days after capture and one hour after restart, status shows 3,600 seconds with `oldest_due_at_least` and omits `overdue`. |
+| F-RP112-04 | Retire each tier’s hint on committed work or catalog reconciliation. On 8,000 spans and 72 parts, bare / built-only / A-pending medians changed from 633 / 866 / 1,488 to 626 / 623 / 1,240 ms. The first reconciliation costs a round. Later rounds skip completed hints. |
+| F-RP112-05 | Replaced the undated stub with real status checks. Three independent faults accepted a provisional date, ignored renewed permission or ignored restore. Each produced a false overdue indication and was killed. |
+| F-RP112-06 | Dropped caller storage and both read-right checks in scheduling. Authorized search release still checks the caller. Local binding checks processor eligibility, current inputs, tags and barriers. Withdrawal blocks the session’s read while eligible local work remains due. Kept the processing reference because the proposed daemon edit would touch a Gate B bound file. |
+| F-RP112-07 | The status README names `overdue: true` and its model-observation limit. |
+| W-106 | Independent stores for the three cases. The peer’s version-2 A part is seeded outside the query window. Passed 10/10 alone and 10/10 in P86, with 47 tests per module run and every class placement exercised. Removing the seed reproduced the uncounted A gap. |
+
+**Evidence.** Five additional sweep/restart and T145 tests passed. All 19 mutants were killed at intended assertions (13 new, four carried and two reanchored). Older `c16c_r1_restart_prefix` and `a7_merge_published_twice` follow the moved selection and commit anchors. Status and authorization witnesses replace the old undated and withdrawal tests. Against P112.base, source +195/−24 and tests +486/−31. Schema 51 and the protected files are intact. [Results](../../scratch/logs/r2/results.log)
+
+**Findings, realized results and null envelope.** The probes reproduced the split-border failure and showed that the ordinary lane could starve if a busy worker's old poll prevented handoff. No additional agents. Tests used disposable PostgreSQL, local e5 and injected clocks. The between-batch restart reused committed parts with fresh scheduler state. The evidence compares 21 variants comprising reviewed P112, round 2, 18 source mutants and one fixture mutant. SC-I16B-01 still needs lifecycle qualification. Full-suite, production, live rotation under hints and a real killed daemon between those batches were outside this run. No selected test was skipped for socket access.
+
+**Recorded tensions.** Searched the review, D-245/D-248, D1 F-45/F-46.2, D2 §8, W-106 and the first P112 disposition. Found the border, age-order and model-clock tensions above. AC1 and F-46.2 protect access and record existence. An authorized observer can still infer queue timing from ordinary publication under prior knowledge. External trackers and private review traces were outside the search.

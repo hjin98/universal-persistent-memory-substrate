@@ -1,0 +1,44 @@
+# Increment 16c · P2 · Sol review · 25 December 2026
+
+**Overall NO-PASS.** SSDP 7.2.1, D4 implementation review by GPT-6.2 Sol of Claude's P2. **Q1 PASS** for exact postings on completed spans within the checks below. **Q2 NO-PASS** for custody and revocation. **Q3 NO-PASS** for progress and loss accounting. **Q4 PASS** on the author's diagnosis of a tier A breach. **Q5 NO-PASS** for the full claims. All six selected mutants failed their intended tests.
+
+## Findings in order of user impact
+
+**F-B2-01 · A correction can finish while the old worker still reads the text.** Amendment 4 §1 governs §§3.2, 13.2 and 15, S-7 and ENC-1(i). Issue a unit lease, pause analysis, commit a barrier, then resume with 40 s left. `index_jobs.lease` and publication check the epoch, but `daemon.op_index_key` returns the lease without registering a worker drop obligation. `release.fence` and `wait_for_senders` can finish with no sender while the worker still holds the copy. The watchdog sees only time. A later refusal cannot recall the copy. This inherited gap blocks qualification. Register grants atomically against commit, fence late replies and require epoch-bound disposal or confirmed exit within the shared two seconds. Keep the restriction pending on timeout, including across restart.
+
+**F-B2-02 · E2 keeps a private field past expiry.** In `worker.py:324–342`, success clears the iterator and batch, then deletes only the text before dropping the unit watch. I injected a synthetic declaration into the LongSpans E2 fixture. Analysis ended at second 27. With a fresh index lease and 40 seconds of simulated sealing, the caller still held the declaration in `fields` at 67, past the original deadline of 60. This proves retention. A caught add failure can also leave `items` and `batch` live, including an E2 generator holding raw bytes. The escaping-frame tests miss this normal return path. Clear fields, batches and iterators in scoped finally blocks before dropping the watch, close suspended generators and enforce the earliest actual field deadline across pages. Assert reachability at sealing and after caught failures.
+
+**F-B2-03 · A healthy note can wait indefinitely.** I stored a 700,000-byte file and a note under the default cap and injected `MemoryError` at E1 seal whenever the file was present. Three due attempts left both waiting with `index_input`. I advanced retry eligibility between attempts. With singleton selection the note published. Worker.build blames the entire batch, and the scheduler can recombine the oldest due spans forever. A repeated process death can do the same. The F-CT2-01 FullMemory test forces one span and the worker-exit test separates the file by size. Split repeatedly failing batches until the offending span is alone and schedule healthy siblings independently. Even alone, replay from zero cannot cross a prefix that always consumes the 45-second budget. Preserve bounded progress under fresh decryption or route such spans to a qualified slower path. D4 §9.3 requires exact delta evaluation or disclosure. I found no evidence of a false negative in a released answer.
+
+**F-B2-04 · A disconnect can charge an unrelated failure.** In a local database I published one input failure, made it due, began again and closed the connection once. The row became `(2, worker_lost, delayed)`. On conflict, `index_jobs._record_failures` increments any prior count, overwrites the reason and clears isolation. A fresh row gets immediate retry. A stop or upgrade that closes the connection can add up to 256 s to an existing history. Abrupt daemon death can bypass `Connection.closed` entirely. Keep the attempt uncertain (§9.2), distinguish planned interruptions from repeated unexplained losses, preserve input history and reconcile outstanding attempts idempotently on startup. Test both shutdown paths. The precise backoff is delegated.
+
+## Exactness and tier A
+
+**Q1.** Byte selection takes a prefix and admits an oversized first span alone. Ranges are half-open. Replay skips whole completed batches under the same segment version and key, and only a finished span contributes its private postings. The Chinese route maximizes score then end position, retaining the longer tie and rejoining digits. Original offsets and the split postings encoding agreed with controls. Merge reanalyzes assigned spans and retires the pair transactionally on success. A failed attempt leaves a gap for retry. I found no lost, doubled or shifted published posting. The bound counts selected bytes. Opening a span still reads the entire unit.
+
+**Q4 · F-B2-05.** Yes. Under §§3.2, 9.6, 15 and R-14 as clarified by Amendment 4, the original unwrap bounds each dependent copy. In `_embedding_inputs`, `check` replaces leases while the suspended iterator retains raw input, fields and derived passages. A later model call can consume old text after that deadline. The other piece should discard the iterator and its outputs, reopen and decrypt the sources and resume by stable locator. I reviewed the inherited code only.
+
+## Evidence and limits
+
+**Q5.** 33 focused control tests passed in isolated fixtures at nice 19. These covered Analyzer, Steps, LongSpans, byte bounds, exact merge, lost workers, memory pressure, repeated worker exit over socket pairs, both Q4-6 residue tests for F-CT3-01 and X25 publication retry. The larger X25 bound is justified for a single-step disk refusal and retry. Keep the default-bound multi-step case separately. The merge test checks sizes. LongSpans:291–296 checks the failure list and reopen count. Its oracle compares successful spans using the same source functions. Add a second-span lookup after publication. The fake clock checks yields and watched deadlines, missing retained locals. The lost-worker test forces an infinite delay to show selection. Neither establishes fairness under normal retries.
+
+I ran six separate single-edit descendants of the supplied source using the named P2 anchors. All six failed their intended assertions, covering stemmer reuse, Chinese digit splitting, E2 separators, stale text, replayed additions and first-loss delay. Repeated additions triggered input failure before the final equality check. I inspected the P2 mutant list and reviewed the author’s synthetic results. I produced the three synthetic witnesses above. Null envelope: fixed synthetic text, simulated time, injected faults and local PostgreSQL. No owner data, workload qualification, inference or held-out selection. Seven product states including control, no competing repair, no agents. Tools yielded the findings above and the identity limits below.
+
+Initial database runs exceeded socket path limits and a first shortened alias failed cluster setup. Focused reruns used a short process-relative alias into the same scratch directory. RealWorker's two-file named-socket test failed configuration before starting and remains unverified. I did not repeat the large memory and throughput runs, a live barrier race, a daemon restart or the full suite.
+
+I checked the local owner bindings for D4 0.85, evidence 1.89 and Amendments 1–6. I read §§3.2, 8.2, 9.1–9.3, 9.6, 13.2, 15, R-14, related evidence, both patches, closure cases, P2 report, changed worker, analyzer, builders, scheduling, publication, daemon and tests. I searched local records and semantic history for D1 F-46.3 waiting-span disclosure, D2 exact retrieval, pruning, sizing and latency. SC-16C8C-01 records a D4 availability concern. The ledger carries SC-R10-A/B accounting history and F-D207-R3-01 editorial residue. No new D1/D2 conflict found. D2 1.18 full text, external issues and other branches were beyond this export.
+
+## Input SHA-256
+
+- `p2_1_F-CT3-01.patch` — `0fd3803bcfb7b119fc1dd881cd87ecf93559c356ab8a868fd782387b0169bd56`
+- `p2_2_F-CT2-01.patch` — `74bd4ca1e7ebf3882a9b7b13c1fa8b8727cac772b3d371265cc6587599e0f046`
+- `UPMS_Increment_16c_Boost_P2_Report_2026-12-24.md` — `dc228ea9aa15fe52a6e36bbeda1513d82be3acb82fa2791139459671b4f5ace6`
+- `UPMS_Increment_16c_Closure_Tests_2_Report_2026-12-24.md` — `cfca5177bc9c7e16b4c340d7a5a40f4d83c2f3b34965fa33d4ec8cc9cad90c91`
+- `UPMS_Increment_16c_Closure_Tests_3_Report_2026-12-24.md` — `94e56e9f0b1b360d99b6289e6c382848174e6e686f38aae0be87fd3a1058f0c7`
+
+Eleven of 15 file digests match the P2 report, including the implementation and long-text tests. Export differences follow with measured hashes. Reverse patch checks in disposable copies also found context drift in the test README and mutant registry.
+
+- `src/upms/README.md` — `890e6a9e28ad228e903873f834fb9fba7469bab425e98ab9c225c4231f68c031`
+- `tests/README.md` — `d7ddfafb716a12f2b65f6c1fab9114b936b96d05f3894fb17580f9ece209d48e`
+- `tests/review_mutants.py` — `c28a772a7e423b7b14d4ffb1cccbd8ee7f13dc2db7d95a22be6ee6482bc294e7`
+- `tests/test_increment16c8d_db.py` — `ac3507d85452d9aae800e03fb840bcf0096969b709649e93a6d8c50bf04e6509`
